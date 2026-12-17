@@ -624,7 +624,7 @@ private:
     // nil. Valid addresses are [kNullGuardLimit, kWildAddrLimit) (one unsigned compare after the subtract);
     // anything else reads the null buffer at (addr & (kNullGuardLimit - 1)). The runtime warns if Vulkan
     // ever hands out a buffer address at or above kWildAddrLimit (metal_runtime kMaxGuardedBda).
-    static constexpr uint64_t kWildAddrLimit = 1ULL << 40;
+    static constexpr uint64_t kWildAddrLimit = 0xFFULL << 32;
     uint32_t t_v2u32{};
     bool split_by_bitcast{};
     // Unguarded address arithmetic (texture-buffer elements, generic consumers of a guarded root + dynamic offset)

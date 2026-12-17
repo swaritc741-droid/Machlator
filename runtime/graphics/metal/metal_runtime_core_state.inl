@@ -719,7 +719,7 @@ void register_buffer_range(uint64_t base, uint64_t size, std::string label, cons
     if (!base || !size) return;
     // The translator's pointer guard (air_lower_memory.cpp) treats addresses >= 1 TiB as wild (reads go to the null
     // buffer).
-    constexpr uint64_t kMaxGuardedBda = 1ULL << 40;
+    constexpr uint64_t kMaxGuardedBda = 0xFFULL << 32;
     if (base + size > kMaxGuardedBda) {
         static std::atomic<uint32_t> s_warn{0};
         if (s_warn.fetch_add(1, std::memory_order_relaxed) < 5) {

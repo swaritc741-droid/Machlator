@@ -1238,6 +1238,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         }
         // Little left: the freed memory malloc still keeps goes back to the system (purge_malloc_heap).
         if (mem_avail >= 0 && mem_avail < (1024L << 10)) purge_malloc_heap("MemAvailable under 1 GiB", mem_avail >> 10);
+        if (mem_avail >= 0 && mem_avail < (1024L << 10) && g_vk) g_vk->trim_memory();
         if (g_vk) {
             const vk::VkContext::MemoryStats ms = g_vk->memory_stats();
             size_t args_chunks = 0;
