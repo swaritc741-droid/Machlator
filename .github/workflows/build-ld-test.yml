@@ -1,0 +1,35 @@
+name: Build Machlator LD Test APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - Pixel9a-fix
+
+
+jobs:
+  build-ld:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Build Ludashi APK
+        run: python tools/build_apk.py --ludashi
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Machlator-LD-Pixel9a-Test
+          path: work/*.apk
