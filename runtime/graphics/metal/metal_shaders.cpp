@@ -1575,6 +1575,12 @@ std::string init_shader_disk_cache(const std::string& root_dir, const std::strin
                      "after %u (last fault: %s)", tag.c_str(), n, kGpuFaultStrikes, last_context[tag].c_str());
         }
     }
+    // TEST BUILD (Pixel 9a): the 16384x2048 depth pass that every Control DEVICE_LOST breadcrumb report names.
+    // Stubbed to see whether the crash goes away; the shadows from this pass are missing while it is in.
+    for (const char* t : {"vs:48bdab2c76a4", "fs:af6d9de4c23e", "vs:4ad0b707a969", "fs:37418ca5fbf8",
+                          "vs:affcd05db5e0", "vs:bda2383eaa2f", "fs:d0e7716f25e2", "vs:dadc74c37079"}) {
+        deny.insert(t);
+    }
     g_gpu_fault_stubs.store(static_cast<uint32_t>(deny.size()), std::memory_order_relaxed);
     {
         std::lock_guard lock(g_disk_cache_mtx);
