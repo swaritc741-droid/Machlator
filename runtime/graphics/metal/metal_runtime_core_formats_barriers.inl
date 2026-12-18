@@ -121,6 +121,7 @@ VkFormat srgb_to_unorm(VkFormat f) {
         case VK_FORMAT_BC3_SRGB_BLOCK: return VK_FORMAT_BC3_UNORM_BLOCK;
         case VK_FORMAT_BC7_SRGB_BLOCK: return VK_FORMAT_BC7_UNORM_BLOCK;
         case VK_FORMAT_ASTC_4x4_SRGB_BLOCK: return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;  // BC stored as ASTC (bcn)
+        case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK: return VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK;  // BC1 stored as ETC2 (bcn)
         // R8Unorm_sRGB / RG8Unorm_sRGB (MTL 11 / 31): the game views R8Unorm_sRGB textures as R8Unorm (usage 0, no
         // PixelFormatView; Metal allows sRGB <-> UNORM views without it). Until 0.1.63 the pair was missing, the image
         // was not MUTABLE_FORMAT and the view kept the sRGB format, so the shader read sRGB-decoded (darker) values
@@ -141,6 +142,7 @@ VkFormat srgb_twin(VkFormat f) {
         case VK_FORMAT_BC3_UNORM_BLOCK: return VK_FORMAT_BC3_SRGB_BLOCK;
         case VK_FORMAT_BC7_UNORM_BLOCK: return VK_FORMAT_BC7_SRGB_BLOCK;
         case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: return VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+        case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK: return VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK;
         default: return srgb_to_unorm(f);
     }
 }

@@ -16,6 +16,20 @@ jobs:
           path: .deps
           key: apk-toolchain-${{ hashFiles('tools/toolchain.py') }}
 
+      # The BC decode shader changed (etc2_encode.glsl): compile it with the NDK's glslc, as its header says.
+      - name: Compile the BC decode shader
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, "tools")
+          import toolchain
+          glslc = toolchain.ensure(accept_licenses=True).shader_tool("glslc")
+          d = "runtime/graphics/metal/shaders/"
+          subprocess.run([str(glslc), "--target-env=vulkan1.1", "-O", "-mfmt=num", d + "bcn_decode.comp",
+                          "-o", d + "bcn_decode.spv.inc"], check=True)
+          PY
+          wc -c runtime/graphics/metal/shaders/bcn_decode.spv.inc
+
       # Same key on every run, so a newer build installs over the older one.
       - name: Signing key cache
         uses: actions/cache@v4
