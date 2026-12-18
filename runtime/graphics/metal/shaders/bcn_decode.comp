@@ -6,6 +6,7 @@
 // copied into the image with vkCmdCopyBufferToImage.
 //   BC1 / BC2 / BC3 / BC7 -> RGBA8 (sRGB stays sRGB: the image is the _SRGB format, the values are not converted)
 //   BC4 -> R8 (UNORM / SNORM), BC5 -> RG8 (UNORM / SNORM), BC6H -> RGBA16F (alpha 1)
+//   with kEtcOut (driver has ETC2): BC1 -> ETC2 RGB8A1 (etc2_encode.glsl), the size of BC1
 //   with kAstcOut (driver samples ASTC): BC1 / BC2 / BC3 / BC7 -> ASTC 4x4 (re-encoded, astc_encode.glsl)
 // Both buffers are reached by device address; the layout is the runtime's shared pipeline layout, of whose push
 // range only the first 48 bytes are used.
@@ -39,6 +40,8 @@ const uint kModeBC1 = 1u, kModeBC2 = 2u, kModeBC3 = 3u, kModeBC4U = 4u, kModeBC4
            kModeBC5S = 7u, kModeBC6U = 8u, kModeBC6S = 9u, kModeBC7 = 10u;
 // Added to an RGBA8 mode (BC1 / BC2 / BC3 / BC7): write ASTC 4x4 blocks instead of texels (astc_encode.glsl).
 const uint kAstcOut = 0x100u;
+// Added to kModeBC1: write ETC2 RGB8A1 blocks (8 bytes, as BC1) instead of texels (etc2_encode.glsl).
+const uint kEtcOut = 0x200u;
 
 #include "bcn_decode_tables.glsl"
 
@@ -298,6 +301,7 @@ void decode_bc6(bool is_signed) {
 
 // --- ASTC output (kAstcOut) -----------------------------------------------------------------------------------------
 #include "astc_encode.glsl"
+#include "etc2_encode.glsl"
 
 // --- main -----------------------------------------------------------------------------------------------------------
 void main() {
@@ -343,6 +347,14 @@ void main() {
     }
 
     OutWords dst = OutWords(pc.dst);
+    // ETC2 output (BC1 only): one 8-byte block per BC1 block, dst_row = bytes between block rows.
+    if ((pc.mode & kEtcOut) != 0u) {
+        uvec2 blk = etc2_encode_block();
+        uint at2 = uint((uint64_t(id.z) * pc.dst_slice + uint64_t(id.y) * pc.dst_row + uint64_t(id.x) * 8u) >> 2);
+        dst.w[at2] = blk.x;
+        dst.w[at2 + 1u] = blk.y;
+        return;
+    }
     // ASTC output (RGBA8 modes only): one 16-byte block per BC block, dst_row = bytes between block rows.
     if ((pc.mode & kAstcOut) != 0u) {
         uvec4 blk = astc_encode_block();

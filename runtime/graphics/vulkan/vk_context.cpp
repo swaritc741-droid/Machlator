@@ -3120,6 +3120,8 @@ bool VkContext::create_image(
         case VK_FORMAT_BC7_UNORM_BLOCK: view_formats[1] = VK_FORMAT_BC7_SRGB_BLOCK; break;
         case VK_FORMAT_ASTC_4x4_SRGB_BLOCK: view_formats[1] = VK_FORMAT_ASTC_4x4_UNORM_BLOCK; break;
         case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: view_formats[1] = VK_FORMAT_ASTC_4x4_SRGB_BLOCK; break;
+        case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK: view_formats[1] = VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK; break;  // BC1 (bcn)
+        case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK: view_formats[1] = VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK; break;
         // One-way pairs (srgb_to_unorm only): the sRGB image is MUTABLE_FORMAT, its UNORM twin stays plain.
         case VK_FORMAT_R8_SRGB: view_formats[1] = VK_FORMAT_R8_UNORM; break;
         case VK_FORMAT_R8G8_SRGB: view_formats[1] = VK_FORMAT_R8G8_UNORM; break;
