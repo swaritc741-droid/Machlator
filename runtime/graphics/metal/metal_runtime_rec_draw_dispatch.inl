@@ -304,7 +304,7 @@ void enc_draw_primitives_impl(
     uint64_t inst_count,
     uint64_t base_inst) {
     gbuf_log::note_call(enc);
-    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass) return;
+    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass || enc->skip_draws) return;
     if (vcount == 0 || inst_count == 0) return;  // draws nothing (up to 0.3.7: one instance)
     if (bg3fx::skip_draw(enc)) return;
     if (!draw_pipeline(enc, {.kind = DrawCall::kDirect, .prim = prim, .first = vstart, .count = vcount, .instances = inst_count,
@@ -378,7 +378,7 @@ void enc_draw_patches_impl(MlrMTLRenderCommandEncoder* enc, uint64_t ncp, uint64
                            MlrMTLBuffer* patch_idx_buf, MlrMTLBuffer* cp_idx_buf, uint64_t cp_idx_off,
                            uint64_t inst_count, uint64_t base_inst) {
     gbuf_log::note_call(enc);
-    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass || count == 0 || inst_count == 0) return;
+    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass || enc->skip_draws || count == 0 || inst_count == 0) return;
     MlrMTLRenderPipelineState* pso = enc->active_pso;
     static std::atomic<uint32_t> s_warn{0};
     auto drop = [&](const char* why) {
@@ -556,7 +556,7 @@ void enc_draw_indexed_impl(
     int64_t base_vertex,
     uint64_t base_inst) {
     gbuf_log::note_call(enc);
-    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
+    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass || enc->skip_draws ||
         !idx_buf || idx_buf->vk_buf.buffer == VK_NULL_HANDLE || idx_count == 0 || inst_count == 0) return;
     if (bg3fx::skip_draw(enc)) return;
     if (!draw_pipeline(enc, {.kind = DrawCall::kIndexed, .prim = prim, .count = idx_count, .instances = inst_count,
@@ -634,7 +634,7 @@ void enc_draw_indexed_impl(
 // drawPrimitives:indirectBuffer:indirectBufferOffset:
 void enc_draw_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuffer* ibuf, uint64_t ioff) {
     gbuf_log::note_call(enc);
-    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
+    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass || enc->skip_draws ||
         !ibuf || ibuf->vk_buf.buffer == VK_NULL_HANDLE) return;
     if (!draw_pipeline(enc, {.kind = DrawCall::kIndirect, .prim = prim, .args = ibuf, .args_at = ioff})) return;
     bool ready = ensure_bindless_infra();
@@ -667,7 +667,7 @@ void enc_draw_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuf
 void enc_draw_indexed_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, uint64_t itype, MlrMTLBuffer* ibuf, uint64_t ioff,
                                MlrMTLBuffer* indbuf, uint64_t indoff) {
     gbuf_log::note_call(enc);
-    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
+    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass || enc->skip_draws ||
         !ibuf || ibuf->vk_buf.buffer == VK_NULL_HANDLE ||
         !indbuf || indbuf->vk_buf.buffer == VK_NULL_HANDLE) return;
     if (!draw_pipeline(enc, {.kind = DrawCall::kIndexedIndirect, .prim = prim, .indices = ibuf, .index_type = itype,
