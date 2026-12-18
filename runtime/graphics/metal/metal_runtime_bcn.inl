@@ -27,9 +27,15 @@ struct Kind {
     uint32_t texel_bytes = 0;
     VkFormat decoded = VK_FORMAT_UNDEFINED;
     bool astc = false;
+    bool etc2 = false;  // BC1 only: ETC2 RGB8A1 blocks (8 bytes, as BC1) instead of ASTC 4x4 (16)
 };
 
 constexpr uint32_t kAstcOut = 0x100;  // bcn_decode.comp kAstcOut
+constexpr uint32_t kEtcOut = 0x200;   // bcn_decode.comp kEtcOut
+// BC1 stored as ETC2 RGB8A1 where the driver has ETC2 (decided in emulated()): half the size of the ASTC 4x4 form, at
+// ETC1 quality (shaders/etc2_encode.glsl, tools/etc2_encode_test.cpp). shortcut: no launcher switch, a build without
+// it is the way back.
+std::atomic<bool> g_etc2{false};
 // The RGBA8 BC formats are stored as ASTC 4x4 where the driver samples it (decided in emulated()): 1 byte a texel
 // instead of 4, the size of BC2 / BC3 / BC7 and twice that of BC1 (shaders/astc_encode.glsl re-encodes each block).
 std::atomic<bool> g_astc{false};
@@ -37,6 +43,12 @@ std::atomic<bool> g_astc{false};
 bool kind_of_raw(uint64_t mtl_fmt, Kind& k);
 bool kind_of(uint64_t mtl_fmt, Kind& k) {
     if (!kind_of_raw(mtl_fmt, k)) return false;
+    if (k.mode == 1 && g_etc2.load(std::memory_order_relaxed)) {  // BC1
+        const bool srgb = k.decoded == VK_FORMAT_R8G8B8A8_SRGB;
+        k.decoded = srgb ? VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK : VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK;
+        k.etc2 = true;
+        return true;
+    }
     if (k.texel_bytes == 4 && g_astc.load(std::memory_order_relaxed)) {
         const bool srgb = k.decoded == VK_FORMAT_R8G8B8A8_SRGB;
         k.decoded = srgb ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
@@ -120,6 +132,12 @@ bool emulated() {
                (vk_format_features(VK_FORMAT_ASTC_4x4_UNORM_BLOCK) & need_astc) == need_astc &&
                (vk_format_features(VK_FORMAT_ASTC_4x4_SRGB_BLOCK) & need_astc) == need_astc;
         g_astc.store(astc, std::memory_order_relaxed);
+        // BC1 as ETC2 RGB8A1: the same format needs as the ASTC form above.
+        const bool etc2 = f.textureCompressionETC2 == VK_TRUE &&
+                          (vk_format_features(VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK) & need_astc) == need_astc &&
+                          (vk_format_features(VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK) & need_astc) == need_astc;
+        g_etc2.store(etc2, std::memory_order_relaxed);
+        if (etc2) MLR_LOGW(kTag, "BC1 textures are stored as ETC2 RGB8A1 (8 bytes a block, half of ASTC 4x4; softer: ETC1-class quality)");
     }
     if (!decode) {
         MLR_LOGI(kTag, "BC textures: sampled natively by the driver (textureCompressionBC)");
@@ -249,7 +267,11 @@ uint64_t plan(const Kind& k, uint64_t src_addr, uint64_t bpr, uint64_t bpi, uint
     j.src_addr = src_addr;
     j.src_row = static_cast<uint32_t>(row);
     j.src_slice = static_cast<uint32_t>(slice);
-    if (k.astc) {  // one 16-byte ASTC block per BC block: dst_row = bytes between block rows
+    if (k.etc2) {  // one 8-byte ETC2 block per BC1 block
+        j.dst_row = j.blocks_x * 8u;
+        j.dst_slice = j.dst_row * j.blocks_y;
+        j.mode = k.mode | kEtcOut;
+    } else if (k.astc) {  // one 16-byte ASTC block per BC block: dst_row = bytes between block rows
         j.dst_row = j.blocks_x * 16u;
         j.dst_slice = j.dst_row * j.blocks_y;
         j.mode = k.mode | kAstcOut;
@@ -285,7 +307,7 @@ void note(const char* path, const Kind& k, const Job& j, uint64_t in_bytes, uint
     if (n <= 5 || (n & (n - 1)) == 0) {
         MLR_LOGI(kTag, "BC decode #%llu (%s): mode %u%s, %ux%u blocks x %u, %llu -> %llu bytes (totals: %llu blits, %llu "
                  "replaceRegion, %llu MiB -> %llu MiB, %llu skipped)", static_cast<unsigned long long>(n), path,
-                 k.mode, k.astc ? " -> ASTC 4x4" : "", j.blocks_x, j.blocks_y, j.depth,
+                 k.mode, k.etc2 ? " -> ETC2 RGB8A1" : k.astc ? " -> ASTC 4x4" : "", j.blocks_x, j.blocks_y, j.depth,
                  static_cast<unsigned long long>(in_bytes),
                  static_cast<unsigned long long>(out_bytes),
                  static_cast<unsigned long long>(g_stat_blits.load(std::memory_order_relaxed)),
