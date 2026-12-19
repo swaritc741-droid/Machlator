@@ -957,9 +957,16 @@ void scan_buffers_for_fault_pointers(std::vector<uint64_t> addrs) {
 // DEVICE_LOST with no fault address (Mali: "TRANSLATION_FAULT ... addresses=0"): list the 64-bit values in mapped buffers
 // that look like GPU pointers (same high 32 bits as a live buffer) but lie in no live buffer. Each is tagged FREED when it
 // points into a buffer the runtime destroyed, else WILD. The draws holding them are named like the fault-pointer scan.
-void scan_buffers_for_dangling_pointers() {
+// crash: called from the SIGABRT handler (the Mali driver aborts ~3 ms after a fault, before the normal report gets here):
+// no blocking lock, no per-draw naming.
+void scan_buffers_for_dangling_pointers(bool crash = false) {
     std::vector<uint64_t> hit_addrs;
-    std::unique_lock lock(g_buf_range_mtx);
+    std::unique_lock lock(g_buf_range_mtx, std::defer_lock);
+    if (crash) {
+        if (!lock.try_lock()) return;
+    } else {
+        lock.lock();
+    }
     if (g_buf_ranges.empty()) return;
     const uint64_t hi_lo = g_buf_ranges.begin()->first >> 32;
     const auto& last = *g_buf_ranges.rbegin();
@@ -999,7 +1006,7 @@ void scan_buffers_for_dangling_pointers() {
     MLR_LOGE("MLR_MTL", "  dangling-pointer scan: %u pointing into freed buffers, %u wild, in %llu MiB of mapped buffers",
              freed, wild, static_cast<unsigned long long>(scanned >> 20));
     lock.unlock();
-    if (!hit_addrs.empty() && g_draw_bc_info && g_draw_bc_record_only) {
+    if (!crash && !hit_addrs.empty() && g_draw_bc_info && g_draw_bc_record_only) {
         MLR_LOGE("MLR_MTL", "  draws holding those pointers (+offset = the argument-buffer field):");
         for (uint64_t h : hit_addrs) name_draws_holding(h);
     }

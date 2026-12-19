@@ -310,6 +310,8 @@ void surface_available(ANativeWindow* window) {
 
 void report_pipelines_in_flight(int crash_tid, const char* dump_dir, void (*emit)(const char*)) {
     char line[640];
+    // The driver aborts itself right after a GPU fault, so the report of the submit path is cut off: scan here.
+    if (g_gpu_device_lost.load(std::memory_order_relaxed)) scan_buffers_for_dangling_pointers(true);
     for (auto& s : g_inflight) {
         const int32_t tid = s.tid.load(std::memory_order_acquire);
         if (tid == 0) continue;
