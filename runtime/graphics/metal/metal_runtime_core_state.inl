@@ -954,6 +954,57 @@ void scan_buffers_for_fault_pointers(std::vector<uint64_t> addrs) {
     }
 }
 
+// DEVICE_LOST with no fault address (Mali: "TRANSLATION_FAULT ... addresses=0"): list the 64-bit values in mapped buffers
+// that look like GPU pointers (same high 32 bits as a live buffer) but lie in no live buffer. Each is tagged FREED when it
+// points into a buffer the runtime destroyed, else WILD. The draws holding them are named like the fault-pointer scan.
+void scan_buffers_for_dangling_pointers() {
+    std::vector<uint64_t> hit_addrs;
+    std::unique_lock lock(g_buf_range_mtx);
+    if (g_buf_ranges.empty()) return;
+    const uint64_t hi_lo = g_buf_ranges.begin()->first >> 32;
+    const auto& last = *g_buf_ranges.rbegin();
+    const uint64_t hi_hi = (last.first + last.second.size) >> 32;
+    auto live = [&](uint64_t v) {
+        auto it = g_buf_ranges.upper_bound(v);
+        if (it == g_buf_ranges.begin()) return false;
+        --it;
+        return v < it->first + it->second.size;
+    };
+    uint32_t freed = 0, wild = 0, logged = 0;
+    uint64_t scanned = 0;
+    for (const auto& [base, r] : g_buf_ranges) {
+        if (!r.mapped || r.size < 8) continue;
+        const auto* q = static_cast<const uint64_t*>(r.mapped);
+        const size_t n = static_cast<size_t>(r.size / 8);
+        scanned += r.size;
+        for (size_t i = 0; i < n; ++i) {
+            const uint64_t v = q[i];
+            const uint64_t hi = v >> 32;
+            if (v < 0x100000 || hi < hi_lo || hi > hi_hi || live(v)) continue;
+            const FreedRange* fr = nullptr;
+            for (const FreedRange& f : g_freed_ranges) {
+                if (f.base && v >= f.base && v < f.base + f.size) { fr = &f; break; }
+            }
+            (fr ? freed : wild)++;
+            if (logged < 24 && (fr || wild <= 8)) {
+                ++logged;
+                MLR_LOGE("MLR_MTL", "  dangling pointer 0x%llx (%s%s) stored in %s [0x%llx] at +0x%llx",
+                         static_cast<unsigned long long>(v), fr ? "FREED buffer " : "WILD: in no live or recently freed buffer",
+                         fr ? fr->label.c_str() : "", r.label.c_str(), static_cast<unsigned long long>(base),
+                         static_cast<unsigned long long>(i * 8));
+                if (hit_addrs.size() < 8) hit_addrs.push_back(base + i * 8);
+            }
+        }
+    }
+    MLR_LOGE("MLR_MTL", "  dangling-pointer scan: %u pointing into freed buffers, %u wild, in %llu MiB of mapped buffers",
+             freed, wild, static_cast<unsigned long long>(scanned >> 20));
+    lock.unlock();
+    if (!hit_addrs.empty() && g_draw_bc_info && g_draw_bc_record_only) {
+        MLR_LOGE("MLR_MTL", "  draws holding those pointers (+offset = the argument-buffer field):");
+        for (uint64_t h : hit_addrs) name_draws_holding(h);
+    }
+}
+
 VkDescriptorSetLayout g_bindless_set_layout = VK_NULL_HANDLE;
 VkDescriptorPool g_bindless_pool = VK_NULL_HANDLE;
 VkDescriptorSet g_bindless_set = VK_NULL_HANDLE;

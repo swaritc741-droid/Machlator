@@ -1116,7 +1116,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     sync_test::full_barrier(cb->cmd, sync_test::kRpBegin);
     vkCmdBeginRenderPass(cb->cmd, &rpbi, parallel ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
     enc->in_render_pass = true;
-    enc->vrs = g_vk->supports_fsr_2x2() && !parallel && n_color > 0 && vk_format_has_depth(sig.ds) && area.width >= 800;
+    enc->vrs = g_vk->supports_fsr_2x2() && !parallel && n_color > 0 && vk_format_has_depth(sig.ds) && area.width > 960;
     enc->skip_draws = area.width >= 16384;  // TEST BUILD (Pixel 9a Control DEVICE_LOST)
     if (enc->probe_pass || bc_wanted(cb)) {
         // Attachment summary for the GPU breadcrumb of this pass (PSO tags are appended by setRenderPipelineState).

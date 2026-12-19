@@ -500,7 +500,8 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
                 for (uint64_t a : fault_addrs) {
                     if (!describe_fault_address(a) && a >= 0x100000) wild.push_back(a);
                 }
-                scan_buffers_for_fault_pointers(std::move(wild));
+                if (fault_addrs.empty()) scan_buffers_for_dangling_pointers();
+                else scan_buffers_for_fault_pointers(std::move(wild));
                 // A lost device never recovers here, and the Adreno driver crashes (SIGSEGV inside
                 // vulkan.adreno.so) a few seconds later when the game keeps using it. End the run cleanly
                 // instead: the log is complete. What the next launch changes depends on the dump above
