@@ -977,6 +977,8 @@ void scan_buffers_for_dangling_pointers(bool crash = false) {
         --it;
         return v < it->first + it->second.size;
     };
+    struct TexIdHit { uint64_t id; std::string label; uint64_t off; };
+    std::vector<TexIdHit> tex_ids;
     uint32_t freed = 0, wild = 0, logged = 0;
     uint64_t scanned = 0;
     for (const auto& [base, r] : g_buf_ranges) {
@@ -986,6 +988,10 @@ void scan_buffers_for_dangling_pointers(bool crash = false) {
         scanned += r.size;
         for (size_t i = 0; i < n; ++i) {
             const uint64_t v = q[i];
+            if (v >= 0x10000001ULL && v - 0x10000001ULL < kMaxBindlessTextures && tex_ids.size() < 4096) {
+                tex_ids.push_back({v, r.label, i * 8});  // a bindless texture id held in a game buffer
+                continue;
+            }
             const uint64_t hi = v >> 32;
             if (v < 0x100000 || hi < hi_lo || hi > hi_hi || live(v)) continue;
             const FreedRange* fr = nullptr;
@@ -1006,6 +1012,31 @@ void scan_buffers_for_dangling_pointers(bool crash = false) {
     MLR_LOGE("MLR_MTL", "  dangling-pointer scan: %u pointing into freed buffers, %u wild, in %llu MiB of mapped buffers",
              freed, wild, static_cast<unsigned long long>(scanned >> 20));
     lock.unlock();
+    {
+        // Texture ids (0x10000001 + bindless slot) the game's buffers hold, by what their slot says now: a faulting
+        // texture-unit read (Mali "tmu ... read" at an unmapped VA) needs a texture whose slot is released or reset.
+        std::unique_lock bl(g_bindless_mtx, std::defer_lock);
+        if (crash ? bl.try_lock() : (bl.lock(), true)) {
+            uint32_t by_state[4] = {0, 0, 0, 0}, shown = 0;
+            for (const TexIdHit& h : tex_ids) {
+                const SlotDiag* d = slot_diag_locked(h.id);
+                if (!d) continue;
+                ++by_state[d->state & 3];
+                if (d->state != 1 && shown < 12) {
+                    ++shown;
+                    MLR_LOGE("MLR_MTL", "  texture id 0x%llx in %s +0x%llx: slot %s (%ux%u fmt %u, generation %u, live frame %llu, "
+                             "released frame %llu, now frame %llu)",
+                             static_cast<unsigned long long>(h.id), h.label.c_str(), static_cast<unsigned long long>(h.off),
+                             d->state == 0 ? "NEVER REGISTERED" : d->state == 2 ? "RELEASED by the game" : "RESET",
+                             d->w, d->h, d->mtl_fmt, d->generation, static_cast<unsigned long long>(d->live_frame),
+                             static_cast<unsigned long long>(d->released_frame),
+                             static_cast<unsigned long long>(g_present_count.load(std::memory_order_relaxed)));
+                }
+            }
+            MLR_LOGE("MLR_MTL", "  texture-id scan: %zu ids in game buffers: %u live, %u never registered, %u released, %u reset",
+                     tex_ids.size(), by_state[1], by_state[0], by_state[2], by_state[3]);
+        }
+    }
     if (!crash && !hit_addrs.empty() && g_draw_bc_info && g_draw_bc_record_only) {
         MLR_LOGE("MLR_MTL", "  draws holding those pointers (+offset = the argument-buffer field):");
         for (uint64_t h : hit_addrs) name_draws_holding(h);
