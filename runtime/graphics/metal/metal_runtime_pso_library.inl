@@ -576,6 +576,7 @@ struct GfxFixedState {
                 dyn_states[n_dyn++] = VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT;
             }
         }
+        if (g_vk->supports_fsr_2x2()) dyn_states[n_dyn++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
         dyn.dynamicStateCount = n_dyn;
         dyn.pDynamicStates = dyn_states;
 

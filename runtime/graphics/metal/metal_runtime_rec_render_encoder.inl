@@ -1116,6 +1116,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     sync_test::full_barrier(cb->cmd, sync_test::kRpBegin);
     vkCmdBeginRenderPass(cb->cmd, &rpbi, parallel ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
     enc->in_render_pass = true;
+    enc->vrs = g_vk->supports_fsr_2x2() && !parallel && n_color > 0 && vk_format_has_depth(sig.ds) && area.width >= 800;
     enc->skip_draws = area.width >= 16384;  // TEST BUILD (Pixel 9a Control DEVICE_LOST)
     if (enc->probe_pass || bc_wanted(cb)) {
         // Attachment summary for the GPU breadcrumb of this pass (PSO tags are appended by setRenderPipelineState).
@@ -1157,6 +1158,18 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     cb->raster_owner = enc;
     return enc;
 }
+// Pipelines declare the shading rate dynamic (GfxFixedState), so every draw needs one set: 2x2 on 3D passes, else 1x1.
+// Combiners KEEP: only the pipeline rate applies.
+static void enc_set_fsr(VkCommandBuffer cmd, const MlrMTLRenderCommandEncoder* enc) {
+    if (!g_vk->supports_fsr_2x2()) return;
+    static auto fn = reinterpret_cast<PFN_vkCmdSetFragmentShadingRateKHR>(
+        vkGetDeviceProcAddr(g_vk->device(), "vkCmdSetFragmentShadingRateKHR"));
+    const VkExtent2D sz = enc->vrs ? VkExtent2D{2, 2} : VkExtent2D{1, 1};
+    const VkFragmentShadingRateCombinerOpKHR ops[2] = {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+                                                        VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
+    if (fn) fn(cmd, &sz, ops);
+}
+
 void* cb_render_encoder(MlrMTLCommandBuffer* cb, objc::SEL, MlrMTLRenderPassDescriptor* rpd) {
     return adopt_cb_transient(cb, static_cast<objc::ObjcObject*>(cb_render_encoder_impl(cb, rpd, false)));
 }
@@ -1264,6 +1277,7 @@ void enc_set_viewport(MlrMTLRenderCommandEncoder* enc, objc::SEL, MTLViewport vp
     RecGuard rg(enc->rec);
     if (enc->rec->raster_owner == enc) {
         vkCmdSetViewport(enc->rec->cmd, 0, 1, &v);
+        enc_set_fsr(enc->rec->cmd, enc);
         hot_add(kHotDynCalls);
         enc->vp_pending = false;
     }
@@ -1357,6 +1371,7 @@ void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc) MLR_REQUIRES_SHA
         }
         vkCmdSetViewport(cmd, 0, 1, &enc->cur_vp);
         vkCmdSetScissor(cmd, 0, 1, &enc->cur_sc);
+        enc_set_fsr(cmd, enc);
         calls += 2;
         enc->pipe_pending = enc->vp_pending = enc->sc_pending = false;
     } else {
@@ -1370,6 +1385,7 @@ void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc) MLR_REQUIRES_SHA
         }
         if (enc->vp_pending) {
             vkCmdSetViewport(cmd, 0, 1, &enc->cur_vp);
+            enc_set_fsr(cmd, enc);
             ++calls;
             enc->vp_pending = false;
         }

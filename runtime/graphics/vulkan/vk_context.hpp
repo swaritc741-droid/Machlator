@@ -386,6 +386,7 @@ public:
 
     bool supports_dynamic_rendering() const { return has_dynamic_rendering_; }
     bool supports_bda() const { return has_bda_; }
+    bool supports_fsr_2x2() const { return has_fsr_2x2_; }
     bool supports_depth_clip_control() const { return has_depth_clip_control_; }
     bool depth_bias_clamp_enabled() const { return has_depth_bias_clamp_; }
     // dualSrcBlend: Metal [[color(0), index(1)]] outputs and MTLBlendFactorSource1* blend factors.
@@ -608,6 +609,7 @@ private:
     PFN_vkCmdPushDescriptorSetKHR push_descriptor_set_ = nullptr;
     PFN_vkGetShaderModuleIdentifierEXT get_module_identifier_ = nullptr;
     bool has_img_compression_query_ = false;
+    bool has_fsr_2x2_ = false;
     PFN_vkGetImageSubresourceLayout2EXT get_image_layout2_ = nullptr;
     bool has_buffer_marker_ = false;
     PFN_vkCmdWriteBufferMarkerAMD write_buffer_marker_ = nullptr;

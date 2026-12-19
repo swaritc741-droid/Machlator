@@ -107,6 +107,7 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     EncoderRasterState raster{};  // objects are calloc'ed: cb_render_encoder assigns the defaults explicitly
     uint64_t att_hash = 0;  // attachment views + extent of the pass (render pass statistics)
     bool in_render_pass = false;
+    bool vrs = false;  // 2x2 fragment shading rate for this pass (3D: colour + depth, wide enough)
     bool skip_draws = false;  // TEST BUILD: the 16384-wide depth pass is begun and ended but draws nothing
     bool parallel_child = false;
     uint32_t parallel_idx = 0;  // sub-encoder: 1-based place in its parallel encoder (frame probe lines)
