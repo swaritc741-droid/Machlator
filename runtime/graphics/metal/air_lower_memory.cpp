@@ -2376,7 +2376,7 @@ void AirLowering::setup_memory_guard() {
     //   redirected = {null_lo + (lo & (kNullGuardLimit - 1)), null_hi}
     // The runtime aligns null_bda to 1 MiB (metal_runtime kNullBufAlign), so the low-word add never carries and
     // the redirected address equals null_bda + (addr & (kNullGuardLimit - 1)) exactly.
-    static_assert(kWildAddrLimit == (1ULL << 40) && kNullGuardLimit <= (1u << 20), "32-bit guard form assumptions");
+    static_assert(kWildAddrLimit == (0xFFULL << 32) && kNullGuardLimit <= (1u << 20), "32-bit guard form assumptions");
     t_v2u32 = spv.type_vector(t_u32, 2);
     // The two 32-bit words of a u64. One OpBitcast to uvec2 where the driver gets that right; Qualcomm's compiler
     // returns only 16 bits of the low word for a value loaded from a push constant or from memory (metal_runtime's
