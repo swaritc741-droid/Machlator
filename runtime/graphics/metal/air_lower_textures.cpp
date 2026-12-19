@@ -2115,8 +2115,14 @@ void AirLowering::emit_tb_read_fn() {
         spv.emit_op(80 /* OpCompositeConstruct */, {t_v4u32, r, a, b, c, d});
         return r;
     };
+    // The element address must also lie in the guarded range [kNullGuardLimit, kWildAddrLimit): a texture buffer whose
+    // base is nil or garbage (Control on a Pixel 9a faulted reading 0x80) is in bounds by element count alone.
+    const uint32_t valid = op2(176 /* OpULessThan */, t_bool,
+                               op2(130 /* OpISub */, t_u64, waddr, spv.const_u64(kNullGuardLimit)),
+                               spv.const_u64(kWildAddrLimit - kNullGuardLimit));
+    const uint32_t inbg = op2(167 /* OpLogicalAnd */, t_bool, inb, valid);
     uint32_t raddr = spv.alloc_id();
-    spv.emit_op(169 /* OpSelect */, {t_u64, raddr, inb, waddr, nullp});
+    spv.emit_op(169 /* OpSelect */, {t_u64, raddr, inbg, waddr, nullp});
     const uint32_t word = load_u32(raddr);
     const uint32_t z = u32c(0);
     const uint32_t fast = op2(166 /* OpLogicalOr */, t_bool, op2(170 /* OpIEqual */, t_bool, kind, u32c(1)),
@@ -2165,7 +2171,7 @@ void AirLowering::emit_tb_read_fn() {
         // Multi-word kinds (bpp 8 / 16, element-aligned so the shift is 0): word k is read only when
         // 4k < bpp and the element is in range, so 4-byte formats never touch memory past their element.
         auto word_k = [&](uint32_t k) {
-            uint32_t ok = op2(167 /* OpLogicalAnd */, t_bool, inb, op2(176 /* OpULessThan */, t_bool, u32c(4 * k), bpp));
+            uint32_t ok = op2(167 /* OpLogicalAnd */, t_bool, inbg, op2(176 /* OpULessThan */, t_bool, u32c(4 * k), bpp));
             uint32_t a = spv.alloc_id();
             spv.emit_op(169 /* OpSelect */, {t_u64, a, ok, op2(128, t_u64, waddr, spv.const_u64(4 * k)), nullp});
             return load_u32(a);
