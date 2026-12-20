@@ -101,8 +101,11 @@ LoaderDlopenFn find_loader_dlopen(const void* dlopen_addr) {
     char words[16 * 9 + 1] = {};
     for (int i = 0; i < (bl >= 0 ? bl + 1 : 8); ++i) snprintf(words + i * 9, 10, "%08x ", insn[i]);
     MLR_LOGI(kTag, "libdl dlopen@%p: %s(bl at #%d)", dlopen_addr, words, bl);
+    int bl_prev_skip = 0;
     // The caller argument of __loader_dlopen is the return address: `mov x2, x30` right before the BL.
-    if (bl <= 0 || insn[bl - 1] != 0xAA1E03E2u) {
+    // Android 17 builds libdl with pointer authentication: `mov x2, x30 ; xpaci x2 ; bl` (seen in a Pixel 9a log).
+    if (bl > 1 && insn[bl - 1] == 0xDAC143E2u) bl_prev_skip = 1;
+    if (bl <= 0 || insn[bl - 1 - bl_prev_skip] != 0xAA1E03E2u) {
         MLR_LOGE(kTag, "unexpected libdl dlopen prologue (no 'mov x2, x30; bl'), not decoding");
         return nullptr;
     }
