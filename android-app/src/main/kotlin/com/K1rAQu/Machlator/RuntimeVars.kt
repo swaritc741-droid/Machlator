@@ -8,7 +8,7 @@ object RuntimeVars {
     const val TURNIP_NOLRZ = "MACHLATOR_TURNIP_NOLRZ"
 
     /** The texture quality setting: the longest side of a texture, 0 = as the game made it. */
-    val TEXTURE_SIDES = listOf(0, 1024, 512, 256)
+    val TEXTURE_SIDES = listOf(0, 1024, 512, 256, 128, 64)
 
     /** [text] with [name] set to [value] (or removed when null), other lines as they are. */
     fun with(text: String, name: String, value: String?): String {
