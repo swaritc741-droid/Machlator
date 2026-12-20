@@ -65,12 +65,14 @@ struct Block {
     void* mapped = nullptr;
     bool overflow = false;  // beyond the heap's declared size: freed as soon as nothing is bound to it
     uint32_t bound = 0;     // Vulkan objects bound to it, aliasable ones included
+    uint64_t base_bda = 0;  // placement heap: device address of offset 0 (from its first buffer), 0 = not known yet
     std::map<VkDeviceSize, VkDeviceSize> free;  // offset -> length, coalesced
     std::vector<AliasRange> alias_live;         // aliasable resources still alive
 };
 struct Heap {
     VkDeviceSize declared = 0, chunk = 0, block_bytes = 0;
     bool dead = false;  // the game released the MTLHeap; resources made from it may live on
+    bool placement = false;  // MTLHeapTypePlacement: buffers at the game's offsets in one block per memory type
     std::vector<std::unique_ptr<Block>> blocks;
     // Diagnostics ("Heap memory per heap"): creation order, MTLStorageMode, resources alive, bytes of ranges they hold;
     // new blocks beyond the declared size because the heap's resources already filled it (Metal would have answered
@@ -88,6 +90,7 @@ struct Placed {
     VkDeviceSize off = 0, size = 0;
     bool returned = false;  // makeAliasable gave the range back
     Desc desc;
+    bool fixed = false;     // at the game's offset in a placement heap: no free list, overlaps are the game's plan
 };
 struct Stats {
     uint64_t heaps = 0;                                         // automatic heaps alive
@@ -97,6 +100,11 @@ struct Stats {
     uint64_t alias_ranges = 0, alias_bytes = 0;                 // ranges makeAliasable gave back (run)
     uint64_t over_alias = 0, over_alias_bytes = 0;              // placements over a live aliasable resource (run)
     uint64_t fb_heap = 0, fb_dedicated = 0, fb_alloc = 0, fb_map = 0, prefers_dedicated = 0, errors = 0;
+    // Placement heaps (MTLHeapTypePlacement): heaps alive, their blocks, buffers at the game's offsets (alive / run),
+    // and what kept its own memory: textures, an offset the buffer's alignment does not allow, past the heap's end,
+    // block allocation / mapping failed; device addresses not at block base + offset.
+    uint64_t pheaps = 0, pblocks = 0, pblock_bytes = 0, plive = 0, pplaced = 0;
+    uint64_t pfb_tex = 0, pfb_align = 0, pfb_end = 0, pfb_alloc = 0, pbda_bad = 0;
 };
 
 std::atomic<bool> g_on{false};     // MetalDebugOptions::heap_placement (marker machlator_heap_placement)
@@ -111,6 +119,19 @@ thread_local const void* t_heap = nullptr;  // the MTLHeap a resource is being m
 // The resource being made from t_heap takes memory the heap has handed out many times before (Heap::take_fresh): on a Mac
 // it holds what the resource before it left there, so it is not zeroed here either.
 thread_local bool t_stale_ok = false;
+// -[MTLHeap newBufferWithLength:options:offset:] / newTextureWithDescriptor:offset: (FixedScope): the game's offset.
+thread_local bool t_fixed = false;
+thread_local uint64_t t_fixed_off = 0;
+std::atomic<bool> g_placement_heaps{true};  // placement heaps honoured (off: every resource its own memory, as before)
+struct FixedScope {
+    explicit FixedScope(uint64_t off) {
+        t_fixed = true;
+        t_fixed_off = off;
+    }
+    ~FixedScope() { t_fixed = false; }
+    FixedScope(const FixedScope&) = delete;
+    FixedScope& operator=(const FixedScope&) = delete;
+};
 thread_local bool t_over_alias = false;     // this thread's last placement overlaps a live aliasable resource
 thread_local uint64_t t_last_handle = 0;    // ... its handle, and the aliasable resources it overlaps (log)
 thread_local std::string t_over_what;
@@ -185,8 +206,13 @@ void free_block(Heap& h, Block* b) {
     }
     g_st.free_bytes -= std::min<uint64_t>(g_st.free_bytes, free_sum);
     g_vk->free_block(b->mem, b->size, b->mapped != nullptr);
-    if (g_st.blocks) --g_st.blocks;
-    g_st.block_bytes -= std::min<uint64_t>(g_st.block_bytes, b->size);
+    if (h.placement) {
+        if (g_st.pblocks) --g_st.pblocks;
+        g_st.pblock_bytes -= std::min<uint64_t>(g_st.pblock_bytes, b->size);
+    } else {
+        if (g_st.blocks) --g_st.blocks;
+        g_st.block_bytes -= std::min<uint64_t>(g_st.block_bytes, b->size);
+    }
     if (b->overflow) g_st.overflow_bytes -= std::min<uint64_t>(g_st.overflow_bytes, b->size);
     ++g_st.blocks_freed;
     h.block_bytes -= std::min<VkDeviceSize>(h.block_bytes, b->size);
@@ -207,6 +233,14 @@ void unplace_locked(Placed& p) {
     if (!p.block) return;
     Block& b = *p.block;
     if (p.heap->res) --p.heap->res;
+    if (p.fixed) {
+        if (g_st.plive) --g_st.plive;
+        if (b.bound) --b.bound;
+        drop_block_if_idle(*p.heap, p.block);
+        p.block = nullptr;
+        p.heap.reset();
+        return;
+    }
     if (!p.returned) {
         give_range(b, p.off, p.size);
         g_st.held_bytes -= std::min<uint64_t>(g_st.held_bytes, p.size);
@@ -228,6 +262,244 @@ void unplace_locked(Placed& p) {
     p.heap.reset();
 }
 
+// Placement heaps (MTLHeapTypePlacement). Death Stranding's D3D12-style renderer makes 64 / 128 MiB placement heaps,
+// one buffer over each whole heap (made aliasable at once) and thousands of buffers inside them at its own offsets,
+// and addresses data as whole-heap buffer + offset (its kernels' constants lie at such addresses: 0.4.36 log 234025).
+// Up to 0.4.39 every buffer had memory of its own, so what reached a placed buffer (a copy into it, its contents)
+// never appeared at heap + offset, and the other way round. Now a buffer made with -newBufferWithLength:options:offset:
+// is bound at that offset of one block per memory type that spans the heap: the buffers of a heap share memory as on a
+// Mac. Not zeroed (Metal does not clear heap memory, and zeroing would wipe what the overlapping buffers hold).
+// Textures keep memory of their own: an image over memory other data was written to would read through stale
+// compression metadata on Adreno.
+void add_span_locked(const Heap& h, uint64_t handle, VkDeviceSize off, VkDeviceSize size, char kind, const Desc& d);
+bool place_fixed_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out) {
+    Heap& h = *hp;
+    if (!r.is_buffer || !t_fixed) {
+        ++g_st.pfb_tex;
+        return false;
+    }
+    const VkDeviceSize off = t_fixed_off;
+    const VkDeviceSize align = std::max<VkDeviceSize>(1, r.req.alignment);
+    const VkDeviceSize bsize = round_up(h.declared + (1ULL << 20), kPage);  // slack for a rounded-up last buffer
+    auto log_fb = [&](const char* why) {
+        static uint32_t s_n = 0;
+        if (s_n++ < 12) {
+            MLR_LOGW(kTag, "Placement heap %u (%.1f MiB): buffer of %llu B at +0x%llx keeps its own memory (%s, "
+                     "alignment %llu)", h.id, static_cast<double>(h.declared) / (1024.0 * 1024.0),
+                     static_cast<unsigned long long>(r.req.size), static_cast<unsigned long long>(off), why,
+                     static_cast<unsigned long long>(align));
+        }
+    };
+    if (off % align != 0) {
+        ++g_st.pfb_align;
+        log_fb("offset not at the buffer's alignment");
+        return false;
+    }
+    if (off + r.req.size > bsize) {
+        ++g_st.pfb_end;
+        log_fb("past the heap's end");
+        return false;
+    }
+    Block* blk = nullptr;
+    for (auto& b : h.blocks) {
+        if (b->type == r.mem_type) {
+            blk = b.get();
+            break;
+        }
+    }
+    if (!blk) {
+        auto nb = std::make_unique<Block>();
+        if (!g_vk->allocate_block(bsize, r.mem_type, nb->mem)) {
+            ++g_st.pfb_alloc;
+            log_fb("block allocation failed");
+            return false;
+        }
+        nb->type = r.mem_type;
+        nb->size = bsize;
+        nb->free[0] = bsize;  // never taken from: free_block finds it whole
+        g_st.free_bytes += bsize;
+        h.block_bytes += bsize;
+        ++g_st.pblocks;
+        g_st.pblock_bytes += bsize;
+        blk = nb.get();
+        h.blocks.push_back(std::move(nb));
+        if (h.blocks.size() > 1) {
+            static uint32_t s_n = 0;
+            if (s_n++ < 8) {
+                MLR_LOGW(kTag, "Placement heap %u: a second memory type (%u) - its buffers do not share memory with "
+                         "the first type's", h.id, r.mem_type);
+            }
+        }
+    }
+    if (r.need_map && !blk->mapped) {
+        blk->mapped = g_vk->map_block(blk->mem, blk->size);
+        if (!blk->mapped) {
+            ++g_st.pfb_alloc;
+            log_fb("mapping failed");
+            drop_block_if_idle(h, blk);
+            return false;
+        }
+    }
+    ++blk->bound;
+    t_over_alias = true;  // not zeroed
+    t_last_handle = 0;    // no "Heap alias use" line
+    auto [it, inserted] = g_placed.try_emplace(r.handle);
+    if (!inserted) unplace_locked(it->second);
+    Placed p;
+    p.heap = hp;
+    p.block = blk;
+    p.off = off;
+    p.size = r.req.size;
+    p.fixed = true;
+    it->second = std::move(p);
+    add_span_locked(h, r.handle, off, r.req.size, 'B', Desc{});  // overlap audit (0.4.48)
+    ++h.res;
+    ++g_st.plive;
+    ++g_st.pplaced;
+    g_any.store(true, std::memory_order_relaxed);
+    out.memory = blk->mem;
+    out.offset = off;
+    out.mapped = blk->mapped ? static_cast<uint8_t*>(blk->mapped) + off : nullptr;
+    return true;
+}
+
+// After a buffer was placed at the game's offset: its device address must be the block's base + offset (the game adds
+// offsets to the whole-heap buffer's address). Vulkan does not promise it; Turnip and Adreno's driver give it.
+void note_bda(uint64_t handle, uint64_t addr) {
+    if (!handle || !addr || !g_any.load(std::memory_order_relaxed)) return;
+    std::lock_guard lk(g_mtx);
+    auto it = g_placed.find(handle);
+    if (it == g_placed.end() || !it->second.fixed || !it->second.block) return;
+    Block& b = *it->second.block;
+    const uint64_t base = addr - it->second.off;
+    if (b.base_bda == 0) {
+        b.base_bda = base;
+    } else if (b.base_bda != base) {
+        if (g_st.pbda_bad++ < 8) {
+            MLR_LOGE(kTag, "Placement heap %u: buffer at +0x%llx has device address 0x%llx, not block base 0x%llx + "
+                     "offset: the game's addresses miss it", it->second.heap ? it->second.heap->id : 0,
+                     static_cast<unsigned long long>(it->second.off), static_cast<unsigned long long>(addr),
+                     static_cast<unsigned long long>(b.base_bda));
+        }
+    }
+}
+
+// Placement heap overlaps (0.4.48, Death Stranding's distant terrain and cliffs blinking): the game's own plan of a
+// placement heap, buffers at its offsets and textures at theirs (textures have memory of their own here, so a texture
+// and a buffer the game put over the same bytes do not share them as on a Mac). Each new range is checked against the
+// live ones of its heap: texture over buffer, buffer over texture, texture over texture, buffer over buffer; the buffers
+// that span (most of) the heap are left out (every range lies inside them). Counted, and the first ones logged.
+struct Span {
+    VkDeviceSize off = 0, end = 0;
+    char kind = '?';
+    Desc desc;
+    bool whole = false;  // a buffer over half the heap or more
+};
+struct SpanSet {
+    std::multimap<VkDeviceSize, uint64_t> by_off;  // offset -> handle
+    std::unordered_map<uint64_t, Span> spans;     // handle -> range
+    VkDeviceSize max_len = 0;                     // longest non-whole range (how far back an overlap can start)
+};
+std::unordered_map<uint32_t, SpanSet> g_spans;        // heap id -> its live ranges (under g_mtx)
+std::unordered_map<uint64_t, uint32_t> g_span_heap;   // handle -> heap id
+struct OverlapStats {
+    uint64_t tb = 0, bt = 0, tt = 0, bb = 0;          // new texture over buffer, buffer over texture, ...
+    uint64_t tb_bytes = 0, bt_bytes = 0, tt_bytes = 0;
+    uint64_t textures = 0, logged = 0;
+};
+OverlapStats g_ov;
+
+void remove_span_locked(uint64_t handle) {
+    auto hit = g_span_heap.find(handle);
+    if (hit == g_span_heap.end()) return;
+    auto sit = g_spans.find(hit->second);
+    if (sit != g_spans.end()) {
+        SpanSet& ss = sit->second;
+        auto it = ss.spans.find(handle);
+        if (it != ss.spans.end()) {
+            auto [b, e] = ss.by_off.equal_range(it->second.off);
+            for (auto i = b; i != e; ++i) {
+                if (i->second == handle) {
+                    ss.by_off.erase(i);
+                    break;
+                }
+            }
+            ss.spans.erase(it);
+        }
+        if (ss.spans.empty()) g_spans.erase(sit);
+    }
+    g_span_heap.erase(hit);
+}
+
+void add_span_locked(const Heap& h, uint64_t handle, VkDeviceSize off, VkDeviceSize size, char kind, const Desc& d) {
+    if (!handle || size == 0) return;
+    remove_span_locked(handle);
+    SpanSet& ss = g_spans[h.id];
+    Span s;
+    s.off = off;
+    s.end = off + size;
+    s.kind = kind;
+    s.desc = d;
+    s.desc.kind = kind;
+    s.whole = kind == 'B' && size >= h.declared / 2;
+    if (!s.whole) {
+        auto it = ss.by_off.lower_bound(off > ss.max_len ? off - ss.max_len : 0);
+        for (; it != ss.by_off.end() && it->first < s.end; ++it) {
+            auto oit = ss.spans.find(it->second);
+            if (oit == ss.spans.end()) continue;
+            const Span& o = oit->second;
+            if (o.whole || o.end <= off) continue;
+            const VkDeviceSize ov = std::min(o.end, s.end) - std::max(o.off, off);
+            if (kind == 'T' && o.kind == 'B') {
+                ++g_ov.tb;
+                g_ov.tb_bytes += ov;
+            } else if (kind == 'B' && o.kind == 'T') {
+                ++g_ov.bt;
+                g_ov.bt_bytes += ov;
+            } else if (kind == 'T' && o.kind == 'T') {
+                ++g_ov.tt;
+                g_ov.tt_bytes += ov;
+            } else {
+                ++g_ov.bb;
+            }
+            if (kind != o.kind || kind == 'T') {
+                if (g_ov.logged < 40) {
+                    ++g_ov.logged;
+                    MLR_LOGI(kTag, "Placement heap overlap #%llu: heap %u (%.1f MiB) new %s at +0x%llx over %s at +0x%llx "
+                             "(%llu B shared)%s", static_cast<unsigned long long>(g_ov.logged), h.id,
+                             static_cast<double>(h.declared) / (1024.0 * 1024.0), desc_str(s.desc, size).c_str(),
+                             static_cast<unsigned long long>(off), desc_str(o.desc, o.end - o.off).c_str(),
+                             static_cast<unsigned long long>(o.off), static_cast<unsigned long long>(ov),
+                             kind != o.kind ? " - TEXTURE AND BUFFER: separate memory here, the same bytes on a Mac" : "");
+                }
+            }
+        }
+        ss.max_len = std::max(ss.max_len, size);
+    }
+    ss.by_off.emplace(off, handle);
+    ss.spans.emplace(handle, s);
+    g_span_heap[handle] = h.id;
+}
+
+// -[MTLHeap newTextureWithDescriptor:offset:] of a placement heap made a texture with memory of its own: its range in
+// the game's plan (`size` = what heapTextureSizeAndAlignWithDescriptor: told the game).
+void note_tex_span(const void* heap, uint64_t handle, uint64_t off, uint64_t size, const Desc& d) {
+    if (!heap || !handle) return;
+    std::lock_guard lk(g_mtx);
+    auto hit = g_heaps.find(heap);
+    if (hit == g_heaps.end() || !hit->second->placement) return;
+    ++g_ov.textures;
+    add_span_locked(*hit->second, handle, off, size, 'T', d);
+}
+
+// -[MTLBuffer heapOffset] of a buffer placed at the game's offset (0 otherwise).
+uint64_t fixed_offset(uint64_t handle) {
+    if (!handle || !g_any.load(std::memory_order_relaxed)) return 0;
+    std::lock_guard lk(g_mtx);
+    auto it = g_placed.find(handle);
+    return it != g_placed.end() && it->second.fixed ? it->second.off : 0;
+}
+
 // MemoryPlacer::place (ctx = the MTLHeap).
 bool place(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out) {
     std::lock_guard lk(g_mtx);
@@ -244,6 +516,7 @@ bool place(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out)
     if (r.prefers_dedicated) ++g_st.prefers_dedicated;
     const std::shared_ptr<Heap> hp = hit->second;
     Heap& h = *hp;
+    if (h.placement) return place_fixed_locked(hp, r, out);
     const VkDeviceSize gran = g_vk->buffer_image_granularity();
     const VkDeviceSize align = std::max<VkDeviceSize>(std::max<VkDeviceSize>(1, r.req.alignment), gran);
     const VkDeviceSize size = round_up(std::max<VkDeviceSize>(1, r.req.size), gran);
@@ -347,6 +620,7 @@ void cancel(void*, uint64_t handle) {
 Placed take(uint64_t handle) {
     if (!handle || !g_any.load(std::memory_order_relaxed)) return {};
     std::lock_guard lk(g_mtx);
+    remove_span_locked(handle);  // overlap audit: buffers and placement heap textures
     auto it = g_placed.find(handle);
     if (it == g_placed.end()) return {};
     Placed p = std::move(it->second);
@@ -386,6 +660,10 @@ bool make_aliasable(uint64_t handle) {
     if (it == g_placed.end()) return false;
     Placed& p = it->second;
     if (p.returned) return true;
+    if (p.fixed) {  // placement heap: the memory stays where the game put it (overlaps are its plan)
+        p.returned = true;
+        return true;
+    }
     {
         static uint32_t s_logged = 0;
         if (s_logged < 400) {
@@ -418,7 +696,11 @@ bool is_aliasable(uint64_t handle) {
 void heap_gone_locked(std::unordered_map<const void*, std::shared_ptr<Heap>>::iterator it) {
     std::shared_ptr<Heap> h = std::move(it->second);
     g_heaps.erase(it);
-    if (g_st.heaps) --g_st.heaps;
+    if (h->placement) {
+        if (g_st.pheaps) --g_st.pheaps;
+    } else if (g_st.heaps) {
+        --g_st.heaps;
+    }
     h->dead = true;
     // Blocks nothing is bound to go now; the others when their last resource does (each Placed keeps the Heap).
     std::vector<Block*> idle;
@@ -434,6 +716,17 @@ void heap_created(const void* heap, uint64_t type, uint64_t size, uint64_t stora
     std::lock_guard lk(g_mtx);
     if (auto it = g_heaps.find(heap); it != g_heaps.end()) heap_gone_locked(it);  // address of a released heap
     ++s_next_id;
+    if (type == 1 && size != 0 && g_placement_heaps.load(std::memory_order_relaxed)) {
+        auto h = std::make_shared<Heap>();
+        h->declared = size;
+        h->chunk = round_up(size, kPage);
+        h->id = s_next_id;
+        h->storage = storage;
+        h->placement = true;
+        g_heaps.emplace(heap, std::move(h));
+        ++g_st.pheaps;
+        return;
+    }
     if (!g_on.load(std::memory_order_relaxed) || type != 0 || size == 0) return;
     auto h = std::make_shared<Heap>();
     h->declared = size;
@@ -522,12 +815,32 @@ void log_per_heap() {
 // "Heap memory" line, every ~10 s next to "Heaps (M4)".
 void log_stats(double secs) {
     Stats s;
+    OverlapStats ov;
     {
         std::lock_guard lk(g_mtx);
         s = g_st;
+        ov = g_ov;
+    }
+    auto mib = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
+    if (ov.textures) {
+        MLR_LOGI(kTag, "Placement heap overlaps (run): %llu textures at the game's offsets | new texture over a live buffer "
+                 "%llu (%.1f MiB), new buffer over a live texture %llu (%.1f MiB) - those share bytes on a Mac, not here | "
+                 "texture over texture %llu (%.1f MiB), buffer over buffer %llu (whole-heap buffers left out)",
+                 static_cast<unsigned long long>(ov.textures), static_cast<unsigned long long>(ov.tb), mib(ov.tb_bytes),
+                 static_cast<unsigned long long>(ov.bt), mib(ov.bt_bytes), static_cast<unsigned long long>(ov.tt),
+                 mib(ov.tt_bytes), static_cast<unsigned long long>(ov.bb));
+    }
+    if (s.pheaps || s.pplaced) {
+        MLR_LOGI(kTag, "Placement heaps %.1fs: %llu alive, %llu blocks %.1f MiB | buffers at the game's offsets alive "
+                 "%llu (run %llu) | own memory instead: %llu textures, %llu offset off alignment, %llu past the end, "
+                 "%llu allocation / map failed | device address not base + offset: %llu",
+                 secs, static_cast<unsigned long long>(s.pheaps), static_cast<unsigned long long>(s.pblocks),
+                 mib(s.pblock_bytes), static_cast<unsigned long long>(s.plive), static_cast<unsigned long long>(s.pplaced),
+                 static_cast<unsigned long long>(s.pfb_tex), static_cast<unsigned long long>(s.pfb_align),
+                 static_cast<unsigned long long>(s.pfb_end), static_cast<unsigned long long>(s.pfb_alloc),
+                 static_cast<unsigned long long>(s.pbda_bad));
     }
     if (s.placed == 0 && s.fb_heap == 0 && s.blocks == 0) return;
-    auto mib = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
     const std::string errors = s.errors ? " | ERRORS " + std::to_string(s.errors) + " (see the first ones above)" : "";
     MLR_LOGI(kTag,
              "Heap memory %.1fs: placement %s, %llu automatic heaps | %llu blocks %.1f MiB (%.1f MiB beyond the heaps' "

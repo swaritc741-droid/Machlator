@@ -1,4 +1,5 @@
 #include "darwin_abi.hpp"
+#include "darwin_libsystem_ext.hpp"
 #include "darwin_sync.hpp"
 #include "guest_pthread.hpp"
 #include "thread_placement.hpp"
@@ -964,7 +965,7 @@ extern "C" int darwin_qos_class_self() {
 // is refused (ESRCH) instead of reaching Bionic, which aborts on a pthread_t of a thread that is gone.
 namespace {
 struct GuestThread {
-    int64_t sig;                     // Darwin's _PTHREAD_SIG
+    int64_t sig;                     // Darwin's signature: a value of its own for every thread
     void* cleanup_stack;             // struct __darwin_pthread_handler_rec* (the game's own code reads / writes it)
     std::atomic<pthread_t> host;     // 0 once the thread is gone
     int state;                       // kRunning / kEnded / kGone (g_handle_mtx)
@@ -976,7 +977,10 @@ struct DarwinHandlerRec {  // struct __darwin_pthread_handler_rec
     void* arg;
     DarwinHandlerRec* next;
 };
-constexpr int64_t kGuestThreadSig = 0x54485244;  // _PTHREAD_SIG ("THRD")
+// Since macOS 11 the signature is the thread's address mixed with a token of the process, so it differs from thread to
+// thread, and code uses the first word of pthread_self() as a thread id: Granite (Baldur's Gate 3) keeps one transcoder
+// per id, and with the old constant "THRD" two workers decoded tiles into one object (memcpy from NULL).
+constexpr uintptr_t kGuestThreadSig = 0x5448524400000000;
 constexpr int kRunning = 0, kEnded = 1, kGone = 2;
 constexpr size_t kHandleBytes = 256;              // the start of Darwin's 8 KiB struct; the rest reads as zeros
 constexpr size_t kMaxHandles = size_t{1} << 16;
@@ -1031,7 +1035,7 @@ GuestThread* new_handle_locked() {
         g_handle_used.store(n + 1, std::memory_order_release);
     }
     std::memset(static_cast<void*>(h), 0, kHandleBytes);
-    h->sig = kGuestThreadSig;
+    h->sig = static_cast<int64_t>(reinterpret_cast<uintptr_t>(h) ^ kGuestThreadSig);
     return h;
 }
 
@@ -1237,6 +1241,26 @@ int pthread_create_host(
     void* shown_start) {
     const pthread_attr_t* nattr =
         (attr && attr->sig == kReadySig) ? native_attr(attr) : nullptr;
+    // Smallest stack a game thread gets: what Android gives a thread by default, and what -[NSThread start] already
+    // gives (darwin_compat_shims.cpp). On a Mac a small stack is enough for a thread that asks Metal for pipelines (its
+    // compiler runs in another process); here the translator and the Vulkan driver's compiler run on the thread that
+    // asks. Death Stranding's 'AsyncPsoQueue' threads have about 48 KiB: with the Qualcomm driver they overflowed it at
+    // their first pipeline (log 2026-12-16 201459: SIGSEGV with the fault address equal to SP, two threads at once).
+    // Only address space is taken: the pages are committed when touched. The game's attributes stay as it set them.
+    constexpr size_t kMinGuestStack = size_t{1} << 20;
+    pthread_attr_t raised_attr;
+    size_t asked_stack = 0;
+    if (nattr && pthread_attr_getstacksize(nattr, &asked_stack) == 0 && asked_stack < kMinGuestStack) {
+        raised_attr = *nattr;  // a copy, never destroyed: it owns nothing the original does not
+        if (pthread_attr_setstacksize(&raised_attr, kMinGuestStack) == 0) {
+            nattr = &raised_attr;
+            static std::atomic<uint32_t> s_logged{0};
+            if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                MLR_LOGI("MLR_THR", "pthread_create(start=%p): the game asked for a %zu KiB stack, given %zu KiB",
+                         shown_start, asked_stack >> 10, kMinGuestStack >> 10);
+            }
+        }
+    }
     // A QoS class set on the attributes (pthread_attr_set_qos_class_np) is applied by the new thread itself before its
     // start routine runs, as Darwin's libpthread does in _pthread_start.
     int attr_qos = 0, attr_rel = 0;
@@ -1816,6 +1840,7 @@ constexpr int kKernInvalidArgument = 4;
 constexpr int kKernFailure = 5;
 constexpr int kKernInvalidName = 15;
 constexpr int kKernTerminated = 37;
+constexpr int kKernAborted = 14;
 
 struct MachSemaphore {
     FutexSemaphore fsem{0, SemKind::Mach};
@@ -1966,18 +1991,42 @@ extern "C" int darwin_mach_semaphore_signal(uint32_t sem_id) {
     return kKernSuccess;
 }
 
-// An interrupted wait (EINTR) is retried inside, never reported: Darwin answers KERN_ABORTED (14) there, and a retry
-// is the same as the signal handler having run just before the call.
+namespace {
+// What the waiting thread's thread_abort count was when its wait began (thread_abort_counter).
+struct AbortMark {
+    const std::atomic<uint32_t>* word = machlator::darwin::thread_abort_counter();
+    uint32_t seen = word ? word->load(std::memory_order_seq_cst) : 0;
+    bool hit() const { return word && word->load(std::memory_order_seq_cst) != seen; }
+};
+
+int sem_aborted(const char* what, uint32_t sem_id) {
+    static std::atomic<uint32_t> s_logs{0};
+    if (s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        MLR_LOGI("MLR_THR", "%s(%u): ended by thread_abort, KERN_ABORTED (first 8 logged)", what, sem_id);
+    }
+    return kKernAborted;
+}
+}  // namespace
+
+// A signal that interrupts a wait (EINTR) is retried inside, as if its handler had run just before the call - except
+// thread_abort's: Darwin's wait then returns KERN_ABORTED (14), and the waiter may count on it (Mono's thread pool
+// workers at shutdown, issue 39). An abort made before the wait began does not end it.
 extern "C" int darwin_mach_semaphore_wait(uint32_t sem_id) {
     MachSemaphore* s = sem_lookup(sem_id);
     if (!s) return sem_bad_name("semaphore_wait", sem_id, __builtin_return_address(0));
     g_sem_waits.fetch_add(1, std::memory_order_relaxed);
+    const AbortMark mark;
     if (s->legacy.load(std::memory_order_relaxed)) {
-        while (sem_wait(&s->legacy_sem) != 0 && errno == EINTR) {}
+        while (sem_wait(&s->legacy_sem) != 0 && errno == EINTR) {
+            if (mark.hit()) return sem_aborted("semaphore_wait", sem_id);
+        }
         return kKernSuccess;
     }
     const uint32_t gen = s->generation.load(std::memory_order_acquire);
-    s->fsem.wait();
+    using R = machlator::darwin::FutexSemaphore::WaitResult;
+    if (s->fsem.wait_abortable(-1, mark.word, mark.seen, &machlator::darwin::thread_aborts_made) == R::Aborted) {
+        return sem_aborted("semaphore_wait", sem_id);
+    }
     return s->generation.load(std::memory_order_acquire) == gen ? kKernSuccess : kKernTerminated;
 }
 
@@ -1990,6 +2039,7 @@ extern "C" int darwin_mach_semaphore_timedwait(uint32_t sem_id, uint64_t wait_ti
     const int64_t ns = static_cast<int64_t>(static_cast<uint32_t>(wait_time)) * 1000000000LL +
                        static_cast<int32_t>(wait_time >> 32);
     constexpr int kTimedOut = 49;
+    const AbortMark mark;
     if (s->legacy.load(std::memory_order_relaxed)) {
         timespec deadline{};
         clock_gettime(CLOCK_REALTIME, &deadline);
@@ -1999,10 +2049,17 @@ extern "C" int darwin_mach_semaphore_timedwait(uint32_t sem_id, uint64_t wait_ti
         for (;;) {
             if (sem_timedwait(&s->legacy_sem, &deadline) == 0) return kKernSuccess;
             if (errno != EINTR) return kTimedOut;
+            if (mark.hit()) return sem_aborted("semaphore_timedwait", sem_id);
         }
     }
     const uint32_t gen = s->generation.load(std::memory_order_acquire);
-    if (!s->fsem.wait_for_ns(ns)) return kTimedOut;
+    using R = machlator::darwin::FutexSemaphore::WaitResult;
+    switch (s->fsem.wait_abortable(std::max<int64_t>(ns, 0), mark.word, mark.seen,
+                                   &machlator::darwin::thread_aborts_made)) {
+        case R::TimedOut: return kTimedOut;
+        case R::Aborted: return sem_aborted("semaphore_timedwait", sem_id);
+        case R::Got: break;
+    }
     return s->generation.load(std::memory_order_acquire) == gen ? kKernSuccess : kKernTerminated;
 }
 

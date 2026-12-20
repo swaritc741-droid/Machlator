@@ -43,6 +43,7 @@ runtime and Darwin interfaces that the runtime provides are written from scratch
 | Mesa BPTC tables (BC6H / BC7 partitions, anchors, modes) | MIT | `runtime/graphics/metal/shaders/bcn_decode_tables.glsl` | yes, as SPIR-V inside `libmachlator.so` |
 | Android NDK interfaces (AAudio, media, native_window, log) | Apache-2.0 | `linux/compat/`: declarations of the part the runtime uses, with the NDK's values; implemented by `linux/host/android_*.cpp` | no; Linux build only |
 | LLVM libc++ / libc++abi / libunwind 18.1.8, built with the NDK's `__ndk1` namespace | Apache-2.0 WITH LLVM-exception | `linux/docker/Dockerfile`, statically linked | no; in the Linux `machlator` executable |
+| FFmpeg 8.0.1: libavformat, libavcodec, libavutil, libswresample, libswscale (decoders only) | LGPL-2.1-or-later | built by `linux/docker/Dockerfile` from the release tarball; see below | no; shared libraries in the Linux package's `lib/` |
 
 ---
 
@@ -316,6 +317,19 @@ THE SOFTWARE.
 - In the APK: `assets/licenses/Steam-LIBRARIES.txt` (this list) and the licence and notice files found inside the
   libraries (`Steam-*.txt`). The text of the Apache License 2.0 is `Kotlin-Apache-2.0.txt`.
 
+## FFmpeg: LGPL-2.1-or-later
+
+- Where: the Linux package's `lib/` (`libavformat.so.62`, `libavcodec.so.62`, `libavutil.so.60`,
+  `libswresample.so.6`, `libswscale.so.9`), opened at run time by `linux/host/android_media.cpp` to play games'
+  movies. They are separate shared libraries: replace them with another FFmpeg 8 build of the same sonames, or delete
+  `lib/` to use the system's.
+- Source: <https://ffmpeg.org/releases/ffmpeg-8.0.1.tar.xz> (SHA-256
+  `05ee0b03119b45c0bdb4df654b96802e909e0a752f72e4fe3794f487229e5a41`), unmodified, configured as in
+  `linux/docker/Dockerfile` (no GPL or non-free parts).
+- Licence: GNU Lesser General Public License v2.1 or later, carried as `lib/COPYING.LGPLv2.1`.
+
+---
+
 ## LLVM libc++ and libc++abi: Apache-2.0 WITH LLVM-exception
 
 - Where: every native library is linked with `-static-libstdc++` against the Android NDK's libc++.
@@ -343,6 +357,39 @@ CyPort's licence notice is reproduced below for those adapted parts:
 MIT License
 
 Copyright (c) 2026 Thijs Mussig
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## bg3mfx: MIT
+
+bg3mfx (<https://github.com/AndrewTriesToCode/bg3mfx>, version 0.10.0) is a mod for the Mac version of Baldur's Gate 3.
+`runtime/profiles/bg3/` and `runtime/graphics/metal/metal_runtime_bg3fx.inl` use its addresses, checked instruction words
+and patches for the game, its animation kernels (`granny_kernels.h`), its sun shadow mask shader (`bg3_shadow_mask.inc`)
+and its description of how the game's image goes from TAA to FSR 1:
+
+```
+MIT License
+
+Copyright (c) 2026 AndrewTriesToCode
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

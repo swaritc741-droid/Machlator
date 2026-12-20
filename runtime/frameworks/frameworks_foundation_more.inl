@@ -173,8 +173,23 @@ bool read_location(const void* where, std::vector<uint8_t>* out, void** error) {
         return false;
     }
     errno = 0;
-    if (read_whole_file(host_of(where), out, size_t{4} << 30)) return true;
+    const std::string host = host_of(where);
+    // Once per path and outside the game's bundle: where a game keeps what it writes (saves, settings) is not seen
+    // otherwise, these reads bypass the logged open() (Death Stranding's saves, 0.4.25 log).
+    static std::atomic<uint32_t> s_logged{0};
+    const bool note = host.find(".app/") == std::string::npos && s_logged.load(std::memory_order_relaxed) < 200;
+    if (read_whole_file(host, out, size_t{4} << 30)) {
+        if (note && log_first_time(("nsread:" + host).c_str())) {
+            s_logged.fetch_add(1, std::memory_order_relaxed);
+            MLR_LOGI(kTag, "Foundation read %s: %zu bytes (logged once per path)", host.c_str(), out->size());
+        }
+        return true;
+    }
     const int e = errno ? errno : ENOENT;
+    if (note && log_first_time(("nsreadfail:" + host).c_str())) {
+        s_logged.fetch_add(1, std::memory_order_relaxed);
+        MLR_LOGI(kTag, "Foundation read %s failed: %s (logged once per path)", host.c_str(), std::strerror(e));
+    }
     set_cocoa_error(error, cocoa_code(e, false), "The file \xE2\x80\x9C" + t + "\xE2\x80\x9D couldn\xE2\x80\x99t be opened: " + std::strerror(e));
     return false;
 }
@@ -195,6 +210,12 @@ bool write_location(const void* where, const void* data, size_t n, bool atomic, 
         e = errno;
     }
     if (!ok) set_cocoa_error(error, cocoa_code(e, true), "The file \xE2\x80\x9C" + host_path(where) + "\xE2\x80\x9D couldn\xE2\x80\x99t be saved: " + std::strerror(e));
+    // Once per path: a game's saves are written here, past the logged open().
+    if (!ok) {
+        MLR_LOGW(kTag, "Foundation write %s (%zu bytes) failed: %s", host.c_str(), n, std::strerror(e));
+    } else if (log_first_time(("nswrite:" + host).c_str())) {
+        MLR_LOGI(kTag, "Foundation write %s: %zu bytes (logged once per path)", host.c_str(), n);
+    }
     return ok;
 }
 // Copies a file, a folder or a link (host paths). false: errno says why.
@@ -473,6 +494,7 @@ struct OwningEnumObj : objc::ObjcObject {
     CFArrayObj* arr;
     size_t idx;
     std::string* base;  // a directory enumerator's folder (host path), for -fileAttributes
+    uint64_t above;     // '/' in front of the folder's own entries (file URLs: the folder's path), for -level
 };
 objc::ObjcClass* g_cls_owning_enum = nullptr;
 objc::ObjcClass* g_cls_dir_enum = nullptr;
@@ -486,6 +508,7 @@ void* new_enumerator(CFArrayObj* arr, objc::ObjcClass* cls = nullptr, std::strin
     auto* e = static_cast<OwningEnumObj*>(objc::alloc_object(cls ? cls : g_cls_owning_enum, sizeof(OwningEnumObj)));
     e->arr = arr;
     e->idx = 0;
+    e->above = 0;
     e->base = base.empty() ? nullptr : new std::string(std::move(base));
     objc::set_object_dtor(e, &owning_enum_dtor);
     return objc::autorelease_object(e);
@@ -1319,6 +1342,14 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                 return n;
             });
             g_cls_dir_enum = cls_or_new("NSDirectoryEnumerator", en, sizeof(OwningEnumObj));
+            // One object at a time: a for-in loop asks -level (and -skipDescendants) about the one it is at.
+            M(g_cls_dir_enum, "countByEnumeratingWithState:objects:count:", +[](OwningEnumObj* e, SEL, FastEnumState* st, void**, size_t) -> size_t {
+                if (!e || !st || !e->arr || e->idx >= e->arr->items.size()) return 0;
+                st->state = 1;
+                st->items = e->arr->items.data() + e->idx++;
+                st->mutations = &g_no_mutations;
+                return 1;
+            });
             // What was handed out last is a folder: what lies in it is skipped.
             for (const char* sel : {"skipDescendants", "skipDescendents"}) {
                 M(g_cls_dir_enum, sel, +[](OwningEnumObj* e, SEL) {
@@ -1330,7 +1361,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             M(g_cls_dir_enum, "level", +[](OwningEnumObj* e, SEL) -> uint64_t {
                 if (!e || !e->arr || e->idx == 0) return 0;
                 const std::string last = cf_string_utf8(e->arr->items[e->idx - 1]);
-                return static_cast<uint64_t>(std::count(last.begin(), last.end(), '/')) + 1;
+                return static_cast<uint64_t>(std::count(last.begin(), last.end(), '/')) + 1 - e->above;
             });
             M(g_cls_dir_enum, "fileAttributes", +[](OwningEnumObj* e, SEL) -> void* {
                 if (!e || !e->arr || e->idx == 0) return nullptr;
@@ -1621,11 +1652,14 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         M(s_block_pred, "evaluateWithObject:substitutionVariables:", +[](BlockPredicateObj* self, SEL, void* o, void* vars) -> bool {
             return self && self->block && call_block<bool>(self->block, o, vars);
         });
-        // A predicate of a format: not evaluated here; everything passes it, and the log says so once.
-        AM(pred, "evaluateWithObject:", +[](ObjcObject* self, SEL, void*) -> bool {
+        // A predicate of a format: "SELF <operator> <text>" on a string (self_predicate); another one is not evaluated
+        // here: everything passes it, and the log says so once.
+        AM(pred, "evaluateWithObject:", +[](PredicateObj* self, SEL, void* o) -> bool {
+            bool yes = true;
+            if (self && cf_kind_of(o) == CfKind::kString && self_predicate(self->text, cf_string_utf8(o), &yes)) return yes;
             static std::atomic<bool> s_told{false};
             if (!s_told.exchange(true)) {
-                MLR_LOGW(kTag, "-[NSPredicate evaluateWithObject:] '%s': predicates of a format are not evaluated here, every object passes",
+                MLR_LOGW(kTag, "-[NSPredicate evaluateWithObject:] '%s' is not evaluated here, every object passes",
                          cf_string_utf8(fw_msg(self, "predicateFormat")).c_str());
             }
             return true;
@@ -1857,7 +1891,13 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                 arr_insert(r, r->items.size(), u);
                 release_any(u);
             }
-            return new_enumerator(r, g_cls_dir_enum);
+            auto* e = static_cast<OwningEnumObj*>(new_enumerator(r, g_cls_dir_enum));
+            const std::string top = join(dir, "");  // the URLs' paths start with it
+            e->above = static_cast<uint64_t>(std::count(top.begin(), top.end(), '/'));
+            return e;
+        });
+        AM(fm, "stringWithFileSystemRepresentation:length:", +[](void*, SEL, const char* t, uint64_t n) -> void* {
+            return objc::autorelease_object(make_nsstring(t ? std::string(t, n) : std::string()));
         });
         for (const char* sel : {"subpathsAtPath:", "subpathsOfDirectoryAtPath:error:"}) {
             AM(fm, sel, +[](void*, SEL, void* path, void** error) -> void* {

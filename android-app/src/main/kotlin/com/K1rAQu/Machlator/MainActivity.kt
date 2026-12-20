@@ -2001,6 +2001,17 @@ class MainActivity : Activity() {
                 "текстуру до того, как в неё что-то записали.",
                 "Кожна нова кольорова текстура очищається нулями під час створення. Якщо сміття стало чорним — гра читає " +
                 "текстуру до того, як у неї щось записали."))
+        flagToggle(gpu, MachlatorJni.EXP_PARALLEL_INLINE, tr("Parallel passes without secondary buffers",
+            "Параллельные проходы без вторичных буферов", "Паралельні проходи без вторинних буферів"),
+            tr("Passes a game records on several threads at once are drawn straight into the main command buffer, " +
+                "not through secondary command buffers. If missing geometry comes back, the cause is in the secondary " +
+                "buffer path or the driver's handling of it. Occlusion culling in those passes is off.",
+                "Проходы, которые игра записывает в нескольких потоках сразу, рисуются прямо в основной командный " +
+                "буфер, а не через вторичные. Если пропавшая геометрия вернулась — причина во вторичных буферах или " +
+                "в том, как их выполняет драйвер. Отсечение невидимого в этих проходах выключено.",
+                "Проходи, які гра записує в кількох потоках одночасно, малюються прямо в основний командний буфер, " +
+                "а не через вторинні. Якщо зникла геометрія повернулася — причина у вторинних буферах або в тому, " +
+                "як їх виконує драйвер. Відсікання невидимого в цих проходах вимкнене."))
         flagToggle(gpu, MachlatorJni.EXP_DRAW_BOUNDS, tr("Draw bounds check", "Проверка границ отрисовок", "Перевірка меж відмальовувань"),
             tr("Before every draw the CPU checks that vertex, index and indirect reads stay inside their buffers and " +
                 "writes DRAW BOUNDS lines to the log. Lower fps.",

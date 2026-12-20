@@ -106,6 +106,7 @@ struct AirParamMeta {
     std::string semantic;     // "air.position", "air.vertex_id", "air.buffer", "air.indirect_buffer", etc.
     std::string unknown;      // first "air.*" attribute when it is not a semantic we materialize (logged)
     uint32_t location_idx = UINT32_MAX;
+    uint32_t location_count = 1;  // array<texture2d<...>, N>: N slots from location_idx on
     bool unused = false;
     std::string type_name;    // air.arg_type_name ("float4", "uint2", "int", ...): signedness of vertex inputs
     // [[stage_in]] fragment inputs: the [[user(name)]] they link by and their interpolation qualifiers.
@@ -207,7 +208,9 @@ struct AirModule {
 };
 
 // Decodes the function's bitcode (fn.air_bitcode) into `mod`; false with the reason in out_error.
-bool decode_air_module(const MetallibFunction& fn, AirModule& mod, std::string& out_error);
+// body_fn: the function value (a definition of this module) whose body is read instead of the entry function's;
+// the module-level types and values get the same ids either way.
+bool decode_air_module(const MetallibFunction& fn, AirModule& mod, std::string& out_error, uint32_t body_fn = ~0u);
 
 // Alignment, alloc size (the stride of a GEP index) and struct field offset of an AIR type, in bytes.
 uint64_t air_type_align(const AirModule& mod, uint32_t tid, int depth = 0);
@@ -216,6 +219,19 @@ uint64_t air_struct_field_offset(const AirModule& mod, uint32_t tid, uint32_t fi
 
 // Moves the entry block's uniform constant-load chains to its top (sets mod.entry_uniform_prefix).
 void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name);
+
+// Replaces every call of a function defined in the module itself by a copy of its body (Apple's compiler leaves large
+// static functions as calls: 113 of the 499 functions of Baldur's Gate 3's Core.metallib). `k` is fn's decoded module.
+bool inline_module_functions(AirModule& k, const MetallibFunction& fn, std::string& err);
+
+// A parameter array<texture2d<...>, N> (or of samplers; AIR: a byval pointer to [N x ptr]) becomes N parameters, one
+// per slot, stored in a local array at the start of the function.
+void split_resource_array_params(AirModule& m);
+
+// air.sample_depth_2d / air.gather_depth_2d / air.read_depth_2d (and _array) become the calls of the colour texture functions: the same
+// arguments but the i32 before the coordinate, the depth in the red channel.
+// air.simd_broadcast.* is air.simd_shuffle.* (every thread names the same lane).
+void canonical_calls(AirModule& m);
 
 // Ray generation kernels: merges the linked functions into the kernel's module and inlines them; air.intersect
 // becomes mlr.rq.* ray query calls. linked_uses (optional) counts the uses of each linked function.

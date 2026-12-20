@@ -214,8 +214,10 @@ object MachlatorJni {
     /**
      * Bits of nativeRunGame's abFlags (the Debug tab); must match RunnerConfig::kExp* (runtime/game/game_runner.hpp).
      * The old-code-path A/B switches and the one-off experiments were retired on 2026-12-08 (their bits are free
-     * but not reused); DEBUG_FLAGS_KNOWN masks a saved value to what the Debug tab still offers.
+     * but not reused, except 0x800 for EXP_PARALLEL_INLINE in 0.4.27; 0x20 carried the read-back pyramid "far" in 0.4.43 - 0.4.46, a larger GPU memory budget in 0.4.47 - 0.4.48, GPU occlusion culling off in 0.4.49 - 0.4.52 and "wait for the GPU at every commit" in 0.4.53 - 0.4.58, 0x40 "wait for the GPU when the game checks it" in 0.4.54 - 0.4.58, all gone);
+     * DEBUG_FLAGS_KNOWN masks a saved value to what the Debug tab still offers.
      */
+    const val EXP_PARALLEL_INLINE = 0x800  // parallel render passes drawn without secondary command buffers (0.4.27)
     const val EXP_OLD_THREAD_PLACEMENT = 0x1000  // threads on cores and clocks as before 0.3.72
     const val EXP_OLD_WAKES = 0x2000  // a semaphore signal wakes every sleeper itself, as before 0.3.72
     const val EXP_NO_UBO_CBUFFERS = 0x4000  // Qualcomm driver: constant buffers by address, no push-descriptor UBOs
@@ -237,7 +239,7 @@ object MachlatorJni {
     const val DEBUG_FLAGS_KNOWN = EXP_RAM_8GB or EXP_SYNC_FULL_BLIT or EXP_ZERO_NEW_TEXTURES or EXP_BARRIERS_ALL or
         EXP_ROBUST_BUFFER or EXP_DRAW_BOUNDS or EXP_RT_GPU_FAMILY or EXP_CPU_COUNT_MASK or EXP_NO_UBO_CBUFFERS or
         EXP_FREE_DISPLAY_LINK or EXP_OLD_THREAD_PLACEMENT or EXP_OLD_WAKES or EXP_UNCACHED_BUFFERS or
-        EXP_RELAXED_MATH or EXP_CPU_PROFILE or EXP_APPLE_DRAW_ORDER or EXP_GAME_MOLTENVK
+        EXP_RELAXED_MATH or EXP_CPU_PROFILE or EXP_APPLE_DRAW_ORDER or EXP_GAME_MOLTENVK or EXP_PARALLEL_INLINE
 
     @JvmStatic
     external fun nativeGetPerfStats(outStats: LongArray)

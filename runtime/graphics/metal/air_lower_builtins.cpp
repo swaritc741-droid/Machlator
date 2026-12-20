@@ -1041,6 +1041,10 @@ bool AirLowering::call_convert_int(const AirInst& inst, const std::string& cname
         }
         res = spv.alloc_id();
         spv.emit_op(169 /* OpSelect */, {rt, res, a, one, zero});
+    } else if (src == 'f' && air_is_bool(inst.explicit_type)) {
+        // bool(x): x != 0. OpConvertFToU to a bool is invalid SPIR-V (Turnip stops on it: "Unhandled ALU op: f2u1").
+        res = spv.alloc_id();
+        spv.emit_op(183 /* OpFUnordNotEqual */, {rt, res, a, spv.const_null(at)});
     } else if (src == 'f') {
         res = spv.alloc_id();
         spv.emit_op(dst_signed ? 110 /* OpConvertFToS */ : 109 /* OpConvertFToU */, {rt, res, a});
@@ -1674,7 +1678,7 @@ bool AirLowering::call_llvm_memcpy(const AirInst& inst, const std::string& cname
                     path.pop_back();
                 }
             } else if (at.kind == AirType::Float || at.kind == AirType::Half || at.kind == AirType::Int ||
-                       at.kind == AirType::Bool) {
+                       at.kind == AirType::Bool || at.kind == AirType::Pointer) {
                 out.push_back({path, t, off});
             } else {
                 ok = false;
@@ -2747,12 +2751,19 @@ bool AirLowering::call_simd_prefix_exclusive_sum(const AirInst& inst, const std:
           fn.stage != ShaderStage::Vertex)) {
         return false;
     }
-    const uint32_t rt = map_type(inst.explicit_type);
+    const uint32_t ret_t = map_type(inst.explicit_type);
+    const bool narrow = ret_t == t_i16;  // 16-bit integers: the 32-bit sum, cut (the same low bits)
+    const uint32_t rt = narrow ? t_u32 : ret_t;
     if (rt != t_u32 && rt != t_f32) return false;
     const uint16_t op = rt == t_f32 ? 350 /* OpGroupNonUniformFAdd */ : 349 /* OpGroupNonUniformIAdd */;
     spv.add_capability(61 /* GroupNonUniform */);
     spv.add_capability(63 /* GroupNonUniformArithmetic */);
-    const uint32_t val = get_val(inst.args[0]);
+    uint32_t val = get_val(inst.args[0]);
+    if (narrow) {
+        const uint32_t wide = spv.alloc_id();
+        spv.emit_op(113 /* OpUConvert */, {t_u32, wide, val});
+        val = wide;
+    }
     const uint32_t zero = spv.const_null(rt);
     const uint32_t in0 = spv.alloc_id();
     spv.emit_op(176 /* OpULessThan */, {t_bool, in0, sg_wave_lane(), spv.const_u32(32)});
@@ -2763,6 +2774,13 @@ bool AirLowering::call_simd_prefix_exclusive_sum(const AirInst& inst, const std:
     spv.emit_op(op, {rt, s0, spv.const_u32(3 /* Subgroup */), 2 /* ExclusiveScan */, m0});
     spv.emit_op(op, {rt, s1, spv.const_u32(3 /* Subgroup */), 2 /* ExclusiveScan */, m1});
     spv.emit_op(169 /* OpSelect */, {rt, res, in0, s0, s1});
+    if (narrow) {
+        const uint32_t cut = spv.alloc_id();
+        spv.emit_op(113 /* OpUConvert */, {t_i16, cut, res});
+        mod.values[inst.val_idx].spv_id = cut;
+        mod.values[inst.val_idx].spv_type = t_i16;
+        return true;
+    }
     mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = rt;
     return true;

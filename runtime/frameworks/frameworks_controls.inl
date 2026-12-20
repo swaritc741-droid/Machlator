@@ -1740,6 +1740,8 @@ void set_ui_form_sink(UiFormSink sink) {
     if (sink) ui_dirty();
 }
 
+bool ui_forms_shown() { return g_ui_form_sink.load(std::memory_order_acquire) != nullptr; }
+
 void ui_form_event(int id, int kind, const char* text, double number) {
     std::string t = text ? text : "";
     on_main_queue([id, kind, t, number] { handle_form_event(id, kind, t, number); });

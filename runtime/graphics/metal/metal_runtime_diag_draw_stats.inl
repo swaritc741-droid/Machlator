@@ -53,6 +53,361 @@ void maybe_log(int64_t now_ns, uint64_t present_count) {
 }
 }  // namespace skin_stats
 
+// G-buffer draws frame by frame (0.4.45, Death Stranding: big rocks blink in and out while the player stands still;
+// occlusion culling, memory budget and synchronisation ruled out). The G-buffer passes of each game frame (depth and
+// three or more colour targets, pass_kind 1) are summed: draws, instances of the direct draws, vertex invocations,
+// indirect draws. One "GBUF" line a second lists the draws of every frame of that second and the range of the others:
+// draws that come and go while the view stays put = the game does not submit the objects in some frames (a CPU-side
+// decision); steady numbers = they are submitted and lost on the GPU.
+// 0.4.50: each frame entry also tells the draw calls the game made in those passes (recorded or not) and the parallel
+// sub-encoders: made / drawn in / with a recorded draw. Draws the game makes on a sub-encoder that no longer records
+// (after its endEncoding or its parallel encoder's) and sub-encoders made with no recording target are counted run-wide.
+namespace gbuf_log {
+std::mutex g_mtx;  // a leaf
+uint64_t g_draws = 0, g_inst = 0, g_verts = 0, g_indirect = 0, g_passes = 0;  // this frame's, under g_mtx
+uint64_t g_calls = 0, g_subs = 0, g_subs_called = 0, g_subs_drew = 0;       // this frame's, under g_mtx
+// Draws dropped this frame: made on a sub-encoder that records nothing any more, or put off (pipeline not ready) and
+// found their pass no longer recording when replayed (record_postponed).
+std::atomic<uint32_t> g_lost{0};
+std::atomic<uint32_t> g_subs_unrecorded{0};  // sub-encoders made without a recording target (this frame)
+// Top of every draw entry: one call the game made, whatever becomes of it.
+inline void note_call(MlrMTLRenderCommandEncoder* enc) {
+    if (!enc) return;
+    ++enc->prof_calls;
+    if (enc->parallel_child &&
+        (!enc->rec || enc->rec->cmd == VK_NULL_HANDLE || enc->rec->committed || !enc->in_render_pass)) {
+        g_lost.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+// 0.4.51: the G-buffer draws one by one. A frame with many more draws than the one before it (or many fewer) is
+// compared with it draw by draw ("GBUF diff" lines): which draws only the fuller frame has (shaders, mesh, instances,
+// sub-encoder and call number), whether the shorter one has draws of its own instead (another LOD), and whether the
+// same draws were missing before. Identity of a draw: kind, both shaders, index (or argument) buffer, offset, count,
+// base vertex; instance count, base instance and the argument buffer address are shown but not compared.
+struct DrawRec {
+    uint64_t vs = 0, fs = 0;    // first 8 bytes of the shaders' hashes (printed as their hex, as in "vs:" tags)
+    const void* buf = nullptr;  // index buffer (indexed kinds), argument buffer (drawIndirect), null otherwise
+    uint64_t off = 0;           // index-buffer offset / first vertex / argument offset (drawIndirect)
+    uint64_t off2 = 0;          // argument offset of drawIndexedIndirect
+    uint64_t ab = 0;            // device address bound at vertex buffer index 2 (the shader converter's top-level table)
+    uint32_t count = 0, inst = 0, base_inst = 0;
+    int32_t base_vertex = 0;
+    uint16_t sub = 0, pos = 0;  // sub-encoder (1-based, 0 = plain encoder) and the draw call's number on it
+    uint8_t kind = 0, pass = 0; // kind: 0 draw, 1 patches, 2 indexed, 3 indirect, 4 indexed indirect
+};
+std::vector<DrawRec> g_frame;  // this frame's, under g_mtx
+inline uint64_t fn_hash8(const MlrMTLFunction* fn) {
+    if (!fn) return 0;
+    uint64_t h = 0;
+    for (int i = 0; i < 8; ++i) h = (h << 8) | fn->meta.hash[i];
+    return h;
+}
+// After each recorded draw.
+inline void note_draw(MlrMTLRenderCommandEncoder* enc, uint8_t kind, const void* buf, uint64_t off, uint64_t off2,
+                      uint64_t count, uint64_t inst, int64_t base_vertex, uint64_t base_inst) {
+    const MlrMTLRenderCommandEncoder* pk = enc->parallel_child && enc->parallel_root ? enc->parallel_root : enc;
+    if (pk->pass_kind != 1) return;
+    if (!enc->gbuf_draws) enc->gbuf_draws = new std::vector<DrawRec>();
+    if (enc->gbuf_draws->size() >= 8192) return;
+    DrawRec r;
+    r.vs = fn_hash8(enc->active_pso ? enc->active_pso->vertex_fn : nullptr);
+    r.fs = fn_hash8(enc->active_pso ? enc->active_pso->fragment_fn : nullptr);
+    r.buf = buf;
+    r.off = off;
+    r.off2 = off2;
+    r.ab = enc->vs_buf_base[2];
+    r.count = static_cast<uint32_t>(count);
+    r.inst = static_cast<uint32_t>(inst);
+    r.base_inst = static_cast<uint32_t>(base_inst);
+    r.base_vertex = static_cast<int32_t>(base_vertex);
+    r.sub = static_cast<uint16_t>(enc->parallel_idx);
+    r.pos = static_cast<uint16_t>(std::min<uint32_t>(enc->prof_calls, 0xFFFFu));
+    r.kind = kind;
+    enc->gbuf_draws->push_back(r);
+}
+// Parallel encoder's endEncoding, sub-encoders in their order.
+inline void fold_sub(MlrMTLRenderCommandEncoder* root, MlrMTLRenderCommandEncoder* sub) {
+    if (!sub->gbuf_draws) return;
+    if (root) {
+        if (!root->gbuf_draws) root->gbuf_draws = new std::vector<DrawRec>();
+        root->gbuf_draws->insert(root->gbuf_draws->end(), sub->gbuf_draws->begin(), sub->gbuf_draws->end());
+    }
+    delete sub->gbuf_draws;
+    sub->gbuf_draws = nullptr;
+}
+struct DrawKey {
+    uint64_t vs, fs, off;
+    const void* buf;
+    uint32_t count;
+    int32_t base_vertex;
+    uint8_t kind;
+    bool operator==(const DrawKey& o) const {
+        return vs == o.vs && fs == o.fs && off == o.off && buf == o.buf && count == o.count &&
+               base_vertex == o.base_vertex && kind == o.kind;
+    }
+};
+struct DrawKeyHash {
+    size_t operator()(const DrawKey& k) const {
+        uint64_t h = k.vs * 0x9E3779B97F4A7C15ull;
+        h ^= k.fs + 0x632BE59BD9B4E019ull + (h << 6) + (h >> 2);
+        h ^= k.off * 0xC2B2AE3D27D4EB4Full + (h << 6) + (h >> 2);
+        h ^= reinterpret_cast<uintptr_t>(k.buf) + (h << 6) + (h >> 2);
+        h ^= (static_cast<uint64_t>(k.count) << 8 | k.kind) + (static_cast<uint64_t>(static_cast<uint32_t>(k.base_vertex)) << 40) +
+             (h << 6) + (h >> 2);
+        return static_cast<size_t>(h);
+    }
+};
+inline DrawKey key_of(const DrawRec& r) { return {r.vs, r.fs, r.off, r.buf, r.count, r.base_vertex, r.kind}; }
+constexpr const char* kKindName[5] = {"draw", "patches", "indexed", "indirect", "idx-indirect"};
+// Draws of one side grouped by shaders and kind: "kind vs:.. fs:.. xN (instances a..b)", the largest groups first.
+inline std::string group_line(const std::vector<DrawRec>& v, const std::vector<uint32_t>& idx, size_t top) {
+    struct G {
+        uint32_t n = 0, imin = ~0u, imax = 0;
+    };
+    std::map<std::tuple<uint8_t, uint64_t, uint64_t>, G> g;
+    for (uint32_t i : idx) {
+        G& e = g[{v[i].kind, v[i].vs, v[i].fs}];
+        ++e.n;
+        e.imin = std::min(e.imin, v[i].inst);
+        e.imax = std::max(e.imax, v[i].inst);
+    }
+    std::vector<std::pair<std::tuple<uint8_t, uint64_t, uint64_t>, G>> s(g.begin(), g.end());
+    std::sort(s.begin(), s.end(), [](const auto& a, const auto& b) { return a.second.n > b.second.n; });
+    std::string out;
+    for (size_t i = 0; i < s.size() && i < top; ++i) {
+        char b[112];
+        std::snprintf(b, sizeof(b), "%s%s vs:%012llx fs:%012llx x%u (inst %u..%u)", out.empty() ? "" : " | ",
+                      kKindName[std::get<0>(s[i].first) % 5],
+                      static_cast<unsigned long long>(std::get<1>(s[i].first) >> 16),
+                      static_cast<unsigned long long>(std::get<2>(s[i].first) >> 16), s[i].second.n, s[i].second.imin,
+                      s[i].second.imax);
+        out += b;
+    }
+    if (s.size() > top) out += " | ...";
+    return out;
+}
+// Per pass / sub-encoder of one side: "p0s2 110/100 @1..110" = draws there / of them only on this side, call numbers
+// of those.
+inline std::string sub_line(const std::vector<DrawRec>& v, const std::vector<uint32_t>& only) {
+    struct S {
+        uint32_t n = 0, only = 0, pmin = ~0u, pmax = 0;
+    };
+    std::map<uint32_t, S> m;
+    for (const DrawRec& r : v) ++m[static_cast<uint32_t>(r.pass) << 16 | r.sub].n;
+    for (uint32_t i : only) {
+        S& e = m[static_cast<uint32_t>(v[i].pass) << 16 | v[i].sub];
+        ++e.only;
+        e.pmin = std::min<uint32_t>(e.pmin, v[i].pos);
+        e.pmax = std::max<uint32_t>(e.pmax, v[i].pos);
+    }
+    std::string out;
+    size_t shown = 0;
+    for (const auto& [k, e] : m) {
+        if (++shown > 24) {
+            out += " ...";
+            break;
+        }
+        char b[64];
+        int n = std::snprintf(b, sizeof(b), "%sp%us%u %u/%u", out.empty() ? "" : " ", k >> 16, k & 0xFFFFu, e.n, e.only);
+        if (e.only) std::snprintf(b + n, sizeof(b) - n, " @%u..%u", e.pmin, e.pmax);
+        out += b;
+    }
+    return out;
+}
+inline std::string examples_line(const std::vector<DrawRec>& v, const std::vector<uint32_t>& idx, size_t top) {
+    std::string out;
+    for (size_t i = 0; i < idx.size() && i < top; ++i) {
+        const DrawRec& r = v[idx[i]];
+        char b[200];
+        std::snprintf(b, sizeof(b), "%sp%us%u#%u %s vs:%012llx fs:%012llx buf %p +%llu n=%u i=%u bv=%d bi=%u%s ab=0x%llx",
+                      out.empty() ? "" : " | ", r.pass, r.sub, r.pos, kKindName[r.kind % 5],
+                      static_cast<unsigned long long>(r.vs >> 16), static_cast<unsigned long long>(r.fs >> 16), r.buf,
+                      static_cast<unsigned long long>(r.off), r.count, r.inst, r.base_vertex, r.base_inst,
+                      r.kind == 4 ? (" args+" + std::to_string(r.off2)).c_str() : "",
+                      static_cast<unsigned long long>(r.ab));
+        out += b;
+    }
+    if (idx.size() > top) out += " | ...";
+    return out;
+}
+// Compares this frame's draws with the frame before's when their numbers differ by a quarter and 20 or more.
+inline void diff_frames(const std::vector<DrawRec>& cur, const std::vector<DrawRec>& prev, uint64_t fno, int64_t now_ns) {
+    static int64_t s_last_ns = 0;
+    static uint32_t s_reports = 0;
+    static std::unordered_set<DrawKey, DrawKeyHash> s_seen;  // draws found only in the fuller frame in earlier reports
+    const size_t a = cur.size(), b = prev.size();
+    const size_t hi = std::max(a, b), lo = std::min(a, b);
+    // 0.4.52: neighbours of about the same size too (within 5 %), shorter: do the instance counts change between two
+    // full (or two short) frames as well, or only between a full and a short one?
+    const bool big_change = hi >= lo + 20 && hi * 4 >= lo * 5;
+    if (!big_change) {
+        static int64_t s_same_ns = 0;
+        static uint32_t s_same = 0;
+        if (lo < 100 || hi * 20 > lo * 21 || s_same >= 60 || now_ns - s_same_ns < 2'000'000'000LL) return;
+        s_same_ns = now_ns;
+        ++s_same;
+        std::unordered_map<DrawKey, std::vector<uint32_t>, DrawKeyHash> keys;
+        keys.reserve(prev.size());
+        for (uint32_t i = 0; i < prev.size(); ++i) keys[key_of(prev[i])].push_back(i);
+        uint32_t only_cur = 0, both = 0, diff = 0, more = 0;
+        for (const DrawRec& r : cur) {
+            auto it = keys.find(key_of(r));
+            if (it == keys.end() || it->second.empty()) {
+                ++only_cur;
+                continue;
+            }
+            const DrawRec& o = prev[it->second.back()];
+            it->second.pop_back();
+            ++both;
+            if (o.inst != r.inst) ++diff;
+            if (r.inst > o.inst) ++more;
+        }
+        MLR_LOGI(kTag, "GBUF same-size #%u at frame %llu: this frame %zu draws, the one before %zu -> only in this %u, "
+                 "only in the one before %zu, in both %u (instance count differs in %u: more in this %u, fewer %u)",
+                 s_same, static_cast<unsigned long long>(fno), a, b, only_cur, b - both, both, diff, more, diff - more);
+        return;
+    }
+    if (s_reports >= 80 || now_ns - s_last_ns < 1'000'000'000LL) return;
+    s_last_ns = now_ns;
+    ++s_reports;
+    const bool cur_full = a >= b;
+    const std::vector<DrawRec>& big = cur_full ? cur : prev;
+    const std::vector<DrawRec>& small = cur_full ? prev : cur;
+    std::unordered_map<DrawKey, std::vector<uint32_t>, DrawKeyHash> by_key;
+    by_key.reserve(small.size());
+    for (uint32_t i = 0; i < small.size(); ++i) by_key[key_of(small[i])].push_back(i);
+    std::vector<uint32_t> only_big, only_small;
+    uint32_t both = 0, inst_diff = 0, inst_more = 0;
+    for (uint32_t i = 0; i < big.size(); ++i) {
+        auto it = by_key.find(key_of(big[i]));
+        if (it == by_key.end() || it->second.empty()) {
+            only_big.push_back(i);
+            continue;
+        }
+        const uint32_t j = it->second.back();
+        it->second.pop_back();
+        ++both;
+        if (small[j].inst != big[i].inst) ++inst_diff;
+        if (big[i].inst > small[j].inst) ++inst_more;
+    }
+    for (const auto& [k, v] : by_key) only_small.insert(only_small.end(), v.begin(), v.end());
+    std::sort(only_small.begin(), only_small.end());
+    uint32_t seen_before = 0;
+    for (uint32_t i : only_big) {
+        const DrawKey k = key_of(big[i]);
+        if (s_seen.count(k)) ++seen_before;
+        else if (s_seen.size() < 20000) s_seen.insert(k);
+    }
+    MLR_LOGI(kTag, "GBUF diff #%u at frame %llu: this frame %zu draws, the one before %zu -> only in the fuller (%s) %zu, "
+             "only in the shorter %zu, in both %u (instance count differs in %u: more instances in the fuller %u, fewer "
+             "%u); of the fuller's own draws %u were missing in an earlier report too | fuller by pass/sub-encoder "
+             "(draws/only there @call numbers): %s | shorter: %s", s_reports, static_cast<unsigned long long>(fno), a, b,
+             cur_full ? "this" : "before", only_big.size(), only_small.size(), both, inst_diff, inst_more,
+             inst_diff - inst_more, seen_before, sub_line(big, only_big).c_str(),
+             sub_line(small, only_small).c_str());
+    MLR_LOGI(kTag, "GBUF diff #%u only in the fuller, by shaders: %s", s_reports, group_line(big, only_big, 14).c_str());
+    MLR_LOGI(kTag, "GBUF diff #%u only in the fuller, first draws: %s", s_reports, examples_line(big, only_big, 10).c_str());
+    if (!only_small.empty()) {
+        MLR_LOGI(kTag, "GBUF diff #%u only in the shorter, by shaders: %s | first draws: %s", s_reports,
+                 group_line(small, only_small, 8).c_str(), examples_line(small, only_small, 6).c_str());
+    }
+}
+inline void add_pass(MlrMTLRenderCommandEncoder* enc) {
+    if (enc->pass_kind != 1) return;
+    std::lock_guard l(g_mtx);
+    if (enc->gbuf_draws) {
+        const uint8_t pass = static_cast<uint8_t>(std::min<uint64_t>(g_passes, 255));
+        for (DrawRec& r : *enc->gbuf_draws) r.pass = pass;
+        if (g_frame.size() < 32768) g_frame.insert(g_frame.end(), enc->gbuf_draws->begin(), enc->gbuf_draws->end());
+        delete enc->gbuf_draws;
+        enc->gbuf_draws = nullptr;
+    }
+    g_calls += enc->prof_calls;
+    g_subs += enc->par_subs;
+    g_subs_called += enc->par_subs_called;
+    g_subs_drew += enc->par_subs_drew;
+    g_draws += enc->prof_draws;
+    g_inst += enc->prof_inst;
+    g_verts += enc->prof_verts;
+    g_indirect += enc->prof_indirect;
+    ++g_passes;
+}
+// Once per game frame, from the present path (as skin_stats::maybe_log).
+void on_frame(int64_t now_ns) {
+    static int64_t s_start_ns = 0;
+    static std::string s_seq;
+    static uint32_t s_frames = 0, s_shown = 0;
+    static uint64_t s_inst_min = ~0ull, s_inst_max = 0, s_v_min = ~0ull, s_v_max = 0, s_ind_max = 0, s_pass_max = 0;
+    uint64_t d, in, v, ind, ps, calls, subs, subs_called, subs_drew;
+    static std::vector<DrawRec> s_cur, s_prev;
+    const uint64_t fno = g_present_count.load(std::memory_order_relaxed);  // as in the CULL lines
+    {
+        std::lock_guard l(g_mtx);
+        s_cur.swap(g_frame);
+        g_frame.clear();
+        d = g_draws;
+        in = g_inst;
+        v = g_verts;
+        ind = g_indirect;
+        ps = g_passes;
+        calls = g_calls;
+        subs = g_subs;
+        subs_called = g_subs_called;
+        subs_drew = g_subs_drew;
+        g_draws = g_inst = g_verts = g_indirect = g_passes = 0;
+        g_calls = g_subs = g_subs_called = g_subs_drew = 0;
+    }
+    const uint32_t lost = g_lost.exchange(0, std::memory_order_relaxed);
+    const uint32_t unrec = g_subs_unrecorded.exchange(0, std::memory_order_relaxed);
+    static uint64_t s_lost_run = 0, s_unrec_run = 0;
+    s_lost_run += lost;
+    s_unrec_run += unrec;
+    if (ps == 0 && s_frames == 0) return;  // no G-buffer pass seen (menus, other games before their first one)
+    // In the culling kernel's watch windows every frame's G-buffer draws, to set next to its CULL lines.
+    if (cull_watch::window_now()) {
+        MLR_LOGI(kTag, "GBUF frame %llu: %llu draws, %llu sub-encoders", static_cast<unsigned long long>(fno),
+                 static_cast<unsigned long long>(d), static_cast<unsigned long long>(subs));
+    }
+    if (!s_cur.empty() && !s_prev.empty()) diff_frames(s_cur, s_prev, fno, now_ns);
+    s_prev.swap(s_cur);
+    s_cur.clear();
+    if (s_start_ns == 0) s_start_ns = now_ns;
+    if (s_shown < 48) {
+        char b[96];
+        int k = std::snprintf(b, sizeof(b), "%s%llu/%llu@%llu/%llu/%llu", s_shown ? " " : "",
+                              static_cast<unsigned long long>(d), static_cast<unsigned long long>(calls),
+                              static_cast<unsigned long long>(subs), static_cast<unsigned long long>(subs_called),
+                              static_cast<unsigned long long>(subs_drew));
+        if (lost || unrec) std::snprintf(b + k, sizeof(b) - k, "!%u/%u", lost, unrec);
+        s_seq += b;
+        ++s_shown;
+    }
+    ++s_frames;
+    s_inst_min = std::min(s_inst_min, in);
+    s_inst_max = std::max(s_inst_max, in);
+    s_v_min = std::min(s_v_min, v);
+    s_v_max = std::max(s_v_max, v);
+    s_ind_max = std::max(s_ind_max, ind);
+    s_pass_max = std::max(s_pass_max, ps);
+    if (now_ns - s_start_ns < 1'000'000'000LL) return;
+    MLR_LOGI(kTag, "GBUF %u frames: draws per frame [%s%s] (recorded draws/draw calls@sub-encoders made/drawn in/with "
+             "a recorded draw[!draws dropped: on a finished sub-encoder or put off past their pass / sub-encoders "
+             "without recording]; run: %llu / %llu) | "
+             "instances %llu..%llu, vertex invocations %.0fk..%.0fk, "
+             "indirect draws up to %llu, G-buffer passes up to %llu a frame",
+             s_frames, s_seq.c_str(), s_frames > s_shown ? " ..." : "", static_cast<unsigned long long>(s_lost_run),
+             static_cast<unsigned long long>(s_unrec_run), static_cast<unsigned long long>(s_inst_min),
+             static_cast<unsigned long long>(s_inst_max), static_cast<double>(s_v_min) / 1e3,
+             static_cast<double>(s_v_max) / 1e3, static_cast<unsigned long long>(s_ind_max),
+             static_cast<unsigned long long>(s_pass_max));
+    s_start_ns = now_ns;
+    s_seq.clear();
+    s_frames = s_shown = 0;
+    s_inst_min = s_v_min = ~0ull;
+    s_inst_max = s_v_max = s_ind_max = s_pass_max = 0;
+}
+}  // namespace gbuf_log
+
 // Geometry per mesh (0.2.16, performance diagnostics only): Palworld draws ~27 M indices a frame at its Low settings
 // (13.7 M in G-buffer passes, 13.7 M depth-only) and is vertex-bound. Each indexed draw is keyed by index buffer +
 // offset + index count + vertex shader (one mesh section at one LOD: UE gives every LOD its own index range), counted

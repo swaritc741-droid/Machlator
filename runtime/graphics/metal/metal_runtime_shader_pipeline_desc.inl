@@ -390,17 +390,29 @@ void remember_function(const MlrMTLFunction* fn, const ShaderTranslateInfo& info
 // MTLFunction object for `f`: from the index, else AIR -> SPIR-V (disk cache first) + VkShaderModule. nullptr when
 // translation fails.
 MlrMTLFunction* make_function_object(const MetallibFunction& f) {
+    if (g_bg3fx_shadow_mask.load(std::memory_order_relaxed) && f.stage == ShaderStage::Fragment &&
+        f.name.rfind("DirLight_Cascaded_", 0) == 0) {
+        MetallibFunction now;  // Baldur's Gate 3's sun shadow mask (metal_runtime_bg3fx.inl)
+        if (bg3fx::replace_function(f, now)) {
+            if (auto* o = make_function_object(now)) return o;
+        }
+    }
+    const uint8_t bg3_kind = g_bg3fx_temporal.load(std::memory_order_relaxed) ? bg3fx::kind_of(f) : uint8_t{0};
     const bool a_stage = f.stage == ShaderStage::Vertex || f.stage == ShaderStage::Fragment || f.stage == ShaderStage::Compute;
     const uint64_t key = a_stage && g_fn_index.is_open() ? shader_function_key(f) : 0;
     if (key != 0) {
         const int64_t t0 = steady_now_ns();
         MlrMTLFunction* const known = known_function(f, key);
         g_shader_translate_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
-        if (known) return known;
+        if (known) {
+            known->bg3_kind = bg3_kind;
+            return known;
+        }
     }
     auto* fn_obj = objc::make_object<MlrMTLFunction>(g_cls_function);
     fn_obj->lib_key = key;
     fn_obj->meta = f;
+    fn_obj->bg3_kind = bg3_kind;
     if (!a_stage) {
         // A visible or intersection function of a ray tracing pipeline: there is nothing to translate on its own.
         fn_obj->rt_callable = true;

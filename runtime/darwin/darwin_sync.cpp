@@ -430,6 +430,30 @@ bool FutexSemaphore::wait_for_ns(int64_t ns) noexcept {
     return wait_until(d);
 }
 
+FutexSemaphore::WaitResult FutexSemaphore::wait_abortable(int64_t ns, const std::atomic<uint32_t>* abort_word,
+                                                          uint32_t abort_seen, bool (*slice)() noexcept) noexcept {
+    if (try_wait()) return WaitResult::Got;
+    if (ns == 0) return WaitResult::TimedOut;
+    timespec d{};
+    const timespec* deadline = nullptr;
+    if (ns > 0) {
+        constexpr int64_t kMaxNs = 365LL * 24 * 3600 * 1000000000LL;
+        ns = std::min(ns, kMaxNs);
+        clock_gettime(CLOCK_MONOTONIC, &d);
+        d.tv_sec += static_cast<time_t>(ns / 1000000000LL);
+        d.tv_nsec += static_cast<long>(ns % 1000000000LL);
+        if (d.tv_nsec >= 1000000000L) {
+            d.tv_sec += 1;
+            d.tv_nsec -= 1000000000L;
+        }
+        deadline = &d;
+    }
+    if (count_of(state_.fetch_sub(kCountOne, std::memory_order_acquire)) > 0) return WaitResult::Got;
+    AbortWatch w{abort_word, abort_seen, slice, false};
+    if (wait_registered(deadline, abort_word ? &w : nullptr)) return WaitResult::Got;
+    return w.aborted ? WaitResult::Aborted : WaitResult::TimedOut;
+}
+
 uint64_t FutexSemaphore::spin_budget_ns() const noexcept {
     const uint64_t avg = avg_wait_ns_.load(std::memory_order_relaxed);
     if (!detail::g_wake_chain.load(std::memory_order_relaxed)) return kSemSpinNs;
@@ -453,7 +477,7 @@ void FutexSemaphore::note_wait(uint64_t ns) noexcept {
     bump(g_sem_counters[kind()].length[k]);
 }
 
-bool FutexSemaphore::wait_registered(const timespec* deadline) noexcept {
+bool FutexSemaphore::wait_registered(const timespec* deadline, AbortWatch* abort) noexcept {
     SemCounters& st = g_sem_counters[kind()];
     bump(st.slow_waits);
 
@@ -502,12 +526,34 @@ bool FutexSemaphore::wait_registered(const timespec* deadline) noexcept {
             continue;
         }
         if (expired) break;
+        if (abort && abort->word->load(std::memory_order_seq_cst) != abort->seen) {
+            // thread_abort: ends as a timeout does; a handoff that came meanwhile is still taken (loop top).
+            abort->aborted = true;
+            expired = true;
+            continue;
+        }
         bump(st.sleeps);
+        // A thread_abort signal that lands between the look above and the sleep finds no system call to interrupt:
+        // once aborts are made in the process, an abortable wait sleeps in slices and looks again.
+        const timespec* until = deadline;
+        timespec slice_end{};
+        if (abort && abort->slice && abort->slice()) {
+            clock_gettime(CLOCK_MONOTONIC, &slice_end);
+            slice_end.tv_nsec += 50L * 1000 * 1000;
+            if (slice_end.tv_nsec >= 1000000000L) {
+                slice_end.tv_sec += 1;
+                slice_end.tv_nsec -= 1000000000L;
+            }
+            if (!deadline || slice_end.tv_sec < deadline->tv_sec ||
+                (slice_end.tv_sec == deadline->tv_sec && slice_end.tv_nsec < deadline->tv_nsec)) {
+                until = &slice_end;
+            }
+        }
         // Returns 0 when woken, -1 with EAGAIN when the word changed, EINTR on a signal, ETIMEDOUT at the deadline.
-        if (futex_wait(futex_word(), 0, deadline) == 0) {
+        if (futex_wait(futex_word(), 0, until) == 0) {
             woken = true;
             woken_arrived();
-        } else if (errno == ETIMEDOUT) {
+        } else if (errno == ETIMEDOUT && until == deadline) {
             expired = true;
         }
     }

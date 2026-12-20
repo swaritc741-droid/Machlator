@@ -232,10 +232,14 @@ void cb_commit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
 void cb_commit(MlrMTLCommandBuffer* cb, objc::SEL) {
     if (!cb || !g_vk || cb->committed.exchange(true, std::memory_order_acq_rel)) return;
     cb->commit_call_ns = mono_now_ns();
+    rb_trace::resolve_args(cb, false);  // diagnostic: kernel argument tables as the game left them at commit
     cb->status.store(2, std::memory_order_release);  // MTLCommandBufferStatusCommitted, also while it is held below
     // Behind a buffer the game enqueued earlier and has not committed yet: submitted when that one is (enqueue_order).
-    if (!enqueue_order::hold(cb)) cb_commit_now(cb);
+    const bool held = enqueue_order::hold(cb);
+    if (!held) cb_commit_now(cb);
     enqueue_order::release_ready();
+    // "GPU polls" statistics (a held buffer is counted when it is submitted on another thread: not here).
+    gpu_polls_commit(held ? nullptr : cb);
 }
 
 // The commit itself, for a buffer whose turn it is. Runs on the thread that called -commit, or, for a buffer that
@@ -496,7 +500,8 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
                 for (uint64_t a : fault_addrs) {
                     if (!describe_fault_address(a) && a >= 0x100000) wild.push_back(a);
                 }
-                scan_buffers_for_fault_pointers(std::move(wild));
+                if (!fault_addrs.empty()) scan_buffers_for_fault_pointers(std::move(wild));
+                scan_buffers_for_dangling_pointers();  // also lists the texture ids and their slot state
                 // A lost device never recovers here, and the Adreno driver crashes (SIGSEGV inside
                 // vulkan.adreno.so) a few seconds later when the game keeps using it. End the run cleanly
                 // instead: the log is complete. What the next launch changes depends on the dump above
@@ -1250,6 +1255,7 @@ void present_after_commit(const PendingPresent& pp) {
         maybe_save_pipeline_cache();
         log_frame_pacing(fnum, g_total_draw_count.load(std::memory_order_relaxed));
         skin_stats::maybe_log(now_ns, fnum);
+        gbuf_log::on_frame(now_ns);
         geo_stats::maybe_log(now_ns, fnum);
         lrz_stats::maybe_log(now_ns, fnum);
         cs_tg_stats::maybe_log(now_ns, fnum);

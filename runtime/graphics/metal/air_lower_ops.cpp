@@ -291,8 +291,38 @@ void AirLowering::lower_cast(const AirInst& inst) {
             }
             break;
         }
-        case 3: res = spv.alloc_id(); spv.emit_op(109 /* OpConvertFToU */, {rt, res, a}); break;
-        case 4: res = spv.alloc_id(); spv.emit_op(110 /* OpConvertFToS */, {rt, res, a}); break;
+        case 3: /* FPTOUI */
+        case 4: /* FPTOSI */
+            if (dst_bits == 1) {
+                // To i1 / <N x i1>: the integer part is 0 or 1 (-1 signed), anything else is undefined in LLVM. Until cache
+                // v68 an OpConvertFToU to OpTypeBool, which is not valid: Turnip has no f2u1 and crashed compiling it
+                // (Baldur's Gate 3, material switches kept as floats).
+                const uint32_t src_t = mod.values[src_vi].type_id;
+                const auto splat = [&](float v) -> uint32_t {
+                    if (dst_lanes > 1) return float_splat(src_t, v);
+                    if (src_spv == t_f32) return spv.const_f32(v);
+                    const uint32_t c = spv.alloc_id();
+                    spv.emit_op(115 /* OpFConvert */, {src_spv, c, spv.const_f32(v)});
+                    return c;
+                };
+                const uint32_t one = splat(1.0f), minus = inst.op_kind == 4 ? splat(-1.0f) : 1;
+                if (one == 0 || minus == 0) {
+                    fail_reason = "Unsupported float vector to bool conversion";
+                    break;
+                }
+                res = spv.alloc_id();
+                spv.emit_op(190 /* OpFOrdGreaterThanEqual */, {rt, res, a, one});
+                if (inst.op_kind == 4) {
+                    const uint32_t neg = spv.alloc_id(), both = spv.alloc_id();
+                    spv.emit_op(188 /* OpFOrdLessThanEqual */, {rt, neg, a, minus});
+                    spv.emit_op(166 /* OpLogicalOr */, {rt, both, res, neg});
+                    res = both;
+                }
+                break;
+            }
+            res = spv.alloc_id();
+            spv.emit_op(inst.op_kind == 3 ? 109 /* OpConvertFToU */ : 110 /* OpConvertFToS */, {rt, res, a});
+            break;
         case 5: /* UITOFP */
         case 6: /* SITOFP */ {
             uint32_t src_t = mod.values[src_vi].type_id;

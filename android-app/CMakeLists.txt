@@ -31,6 +31,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/loader/macho_unwind.cpp"
     "${RUNTIME_DIR}/loader/dyld_compat.cpp"
     "${RUNTIME_DIR}/darwin/darwin_errno_fs.cpp"
+    "${RUNTIME_DIR}/darwin/sd_reads.cpp"
     "${RUNTIME_DIR}/darwin/darwin_memory.cpp"
     "${RUNTIME_DIR}/darwin/darwin_threads.cpp"
     "${RUNTIME_DIR}/darwin/darwin_sync.cpp"
@@ -127,6 +128,8 @@ target_sources(machlator PRIVATE
     "${RUNTIME_DIR}/profiles/palworld/palworld_profile.cpp"
     "${RUNTIME_DIR}/profiles/pathofexile/poe_profile.cpp"
     "${RUNTIME_DIR}/profiles/civilization/civ_profile.cpp"
+    "${RUNTIME_DIR}/profiles/bg3/bg3_launch.cpp"
+    "${RUNTIME_DIR}/profiles/bg3/bg3_profile.cpp"
 )
 
 target_include_directories(machlator PRIVATE "${RUNTIME_DIR}")

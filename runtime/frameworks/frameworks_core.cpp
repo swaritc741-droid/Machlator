@@ -2384,6 +2384,7 @@ uint32_t g_gp_seen_seq = 0;
 std::atomic<float> g_gp_values[kSlotCount];  // state last delivered to the game (what -value reports)
 GCControllerObj* g_vctrl = nullptr;
 std::atomic<bool> g_gc_handlers_set{false};  // the game installed a value / pressed-changed handler
+std::atomic<bool> g_gc_element_handlers_set{false};  // ... on single buttons / sticks, not on the whole pad only
 std::atomic<bool> g_gc_pad_read{false};       // the game asked the controller for its profile (gc_gamepad_read_by_game)
 
 constexpr float kAnalogPressedThreshold = 0.25f;
@@ -2499,8 +2500,9 @@ using GcAxisFn = void (*)(void*, void*, float);
 using GcPadFn = void (*)(void*, void*, float, float);
 using GcGamepadFn = void (*)(void*, void*, void*);
 
-void gc_set_handler(void** slot, void* block, const char* what, const char* elem) {
+void gc_set_handler(void** slot, void* block, const char* what, const char* elem, bool whole_pad = false) {
     if (block) g_gc_handlers_set.store(true, std::memory_order_release);
+    if (block && !whole_pad) g_gc_element_handlers_set.store(true, std::memory_order_release);
     void* copy = block ? darwin_Block_copy(block) : nullptr;
     void* old = __atomic_exchange_n(slot, copy, __ATOMIC_ACQ_REL);
     if (old) darwin_Block_release(old);
@@ -2604,8 +2606,9 @@ void pump_virtual_gamepad() {
     // (main-queue block from the 0x100030aa0 waiter). Until then the state stays pending, not dropped.
     const int64_t player = g_vctrl->player_index;
     // Only value-changed handlers need the player index (Cyberpunk). A game that installs none and polls -value
-    // (UE4 / Lies of P never sets -playerIndex) gets the state at once.
-    if ((player < 0 || player >= 4) && g_gc_handlers_set.load(std::memory_order_acquire)) {
+    // (UE4 / Lies of P never sets -playerIndex) gets the state at once. So does one whose only handler is the whole
+    // pad's (Baldur's Gate 3: valueChangedHandler on extendedGamepad, no player index ever; it got no input at all).
+    if ((player < 0 || player >= 4) && g_gc_element_handlers_set.load(std::memory_order_acquire)) {
         // A plugin that installs the handlers and never sets the index (an engine module names the player:
         // set_unassigned_pad_player; Unity's Rewired, engines/unity/rewired_pad.cpp): macOS delivers input without one.
         if (const int p = g_unassigned_pad_player.load(std::memory_order_acquire); p >= 0 && p < 4) {
@@ -3017,7 +3020,7 @@ void register_virtual_game_controller() {
     objc::register_method(cls_gp, "controller", reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->controller : nullptr; }));
     objc::register_method(cls_gp, "device", reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->controller : nullptr; }));
     objc::register_method(cls_gp, "setValueChangedHandler:", reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL, void* blk) {
-        if (g) gc_set_handler(&g->value_handler, blk, "valueChangedHandler", "extendedGamepad");
+        if (g) gc_set_handler(&g->value_handler, blk, "valueChangedHandler", "extendedGamepad", true);
     }));
     objc::register_method(cls_gp, "valueChangedHandler", reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* {
         return g ? __atomic_load_n(&g->value_handler, __ATOMIC_ACQUIRE) : nullptr;

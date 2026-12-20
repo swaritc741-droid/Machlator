@@ -5,7 +5,8 @@
 // Extractor and decoders are FFmpeg's: the extractor hands out FFmpeg packets and keeps the stream's parameters in the
 // track format, so the decoder made from that format reads them as they are (an MP4's H.264 stays AVCC). Pictures come
 // out as byte buffers (I420 or NV12) and sound as float PCM; AImageReader is refused, which is the runtime's own path to
-// byte buffers. Without the libraries every source is refused and a movie ends at once, as it did before.
+// byte buffers. The package carries a decode-only build of them in lib/; without the libraries every source is refused
+// and a movie ends at once, as it did before.
 #include <dlfcn.h>
 #include <media/NdkImageReader.h>
 #include <media/NdkMediaCodec.h>
@@ -87,10 +88,26 @@ const Ff& ff() {
     static Ff f;
     static std::once_flag once;
     std::call_once(once, [] {
-        void* fmt = dlopen("libavformat.so.62", RTLD_NOW | RTLD_LOCAL);
-        void* codec = dlopen("libavcodec.so.62", RTLD_NOW | RTLD_LOCAL);
-        void* util = dlopen("libavutil.so.60", RTLD_NOW | RTLD_LOCAL);
-        void* swr = dlopen("libswresample.so.6", RTLD_NOW | RTLD_LOCAL);
+        // The package's own build in lib/ beside the runtime first (linux/build_linux.py), then the system's. They are
+        // opened dependencies first: each library's own needs are then met by the copies already loaded.
+        static const std::string shipped = [] {
+            char exe[4096];
+            const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+            if (n <= 0) return std::string();
+            const std::string path(exe, static_cast<size_t>(n));
+            const size_t slash = path.rfind('/');
+            return slash == std::string::npos ? std::string() : path.substr(0, slash) + "/lib/";
+        }();
+        auto load = [](const char* name) -> void* {
+            if (!shipped.empty()) {
+                if (void* h = dlopen((shipped + name).c_str(), RTLD_NOW | RTLD_LOCAL)) return h;
+            }
+            return dlopen(name, RTLD_NOW | RTLD_LOCAL);
+        };
+        void* util = load("libavutil.so.60");
+        void* swr = load("libswresample.so.6");
+        void* codec = load("libavcodec.so.62");
+        void* fmt = load("libavformat.so.62");
         if (!fmt || !codec || !util || !swr) {
             std::fprintf(stderr, "machlator: movies need FFmpeg 8 (libavformat.so.62, libavcodec.so.62, libavutil.so.60, "
                                  "libswresample.so.6): %s; movies are skipped\n", dlerror());
@@ -139,7 +156,7 @@ const Ff& ff() {
         sym(swr, f.swr_init, "swr_init");
         sym(swr, f.swr_convert, "swr_convert");
         sym(swr, f.swr_free, "swr_free");
-        if (void* sws = dlopen("libswscale.so.9", RTLD_NOW | RTLD_LOCAL)) {
+        if (void* sws = load("libswscale.so.9")) {
             f.sws_get = reinterpret_cast<decltype(f.sws_get)>(dlsym(sws, "sws_getCachedContext"));
             f.sws_scale = reinterpret_cast<decltype(f.sws_scale)>(dlsym(sws, "sws_scale"));
             f.sws_free = reinterpret_cast<decltype(f.sws_free)>(dlsym(sws, "sws_freeContext"));

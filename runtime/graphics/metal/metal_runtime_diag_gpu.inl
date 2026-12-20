@@ -17,6 +17,20 @@
 // state consistent, so it may change at run time.
 std::atomic<bool> g_legacy_record_paths{false};
 inline bool legacy_record_paths() { return g_legacy_record_paths.load(std::memory_order_relaxed); }
+// MetalDebugOptions::parallel_inline: parallel render encoders without secondary command buffers.
+std::atomic<bool> g_parallel_inline{false};
+// 0.4.54, "GPU polls" log line (gpu_polls_log, from cb_commit): how often the game asked the CPU-side state of GPU work
+// (shared-event values, waits, command buffer status) and what it got. Death Stranding waits for its fences with
+// -waitUntilSignaledValue:timeoutMS:UINT64_MAX and leaves objects out of a frame when the answer is NO.
+namespace gpu_polls {
+std::atomic<uint64_t> ev_reads{0}, ev_reads_behind{0};       // -signaledValue; below a value already encoded
+std::atomic<uint64_t> ev_waits{0}, ev_wait_fails{0};         // -waitUntilSignaledValue:timeoutMS:; returned NO
+std::atomic<uint64_t> ev_wait_ns{0};                         // ... time spent in it
+std::atomic<uint64_t> status_reads{0}, status_not_done{0};   // -status of a committed buffer; not completed yet
+std::atomic<uint64_t> status_uncommitted{0};                 // -status of a buffer not committed yet
+std::atomic<uint64_t> signal_cbs{0}, signals{0};             // committed buffers with a signal; signals encoded
+std::atomic<uint64_t> wait_ms[4]{};  // -waitUntilSignaledValue by the game's timeout: 0, 1-16, 17-100, more ms
+}  // namespace gpu_polls
 // Phase 3 M2 A/B switch (MetalDebugOptions::legacy_private_mapped): Private MTLBuffers mapped as up to 0.1.226.
 std::atomic<bool> g_legacy_private_mapped{false};
 // MetalDebugOptions::uncached_buffers: the memory of Shared / Managed MTLBuffers (new_mtl_buffer).

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -44,6 +45,14 @@ int mach_thread_get_state(uint32_t tid, int flavor, uint32_t* state, uint32_t* c
 // thread is suspended).
 int mach_thread_set_state(uint32_t tid, int flavor, const uint32_t* state, uint32_t count);
 int mach_thread_abort(uint32_t tid, bool safely);
+// The calling thread's count of thread_abort(_safely) calls made on it (null only when the thread table is full). A
+// Mach semaphore wait reads it when it starts and returns KERN_ABORTED when it has changed (darwin_threads.cpp): an
+// abort made before the wait began is not its own, as on Darwin.
+const std::atomic<uint32_t>* thread_abort_counter() noexcept;
+// Whether any thread_abort has been made in the process yet. A sleeping waiter then wakes now and then to look at its
+// counter: the interrupting signal may come between its last look and its sleep (most games never abort a thread, and
+// their waits sleep as before).
+bool thread_aborts_made() noexcept;
 
 // The calling thread runs the game on a stack of the runtime's own (the runner's 64 MiB stack for main()): from now
 // on pthread_get_stackaddr_np / pthread_get_stacksize_np answer that stack for this thread, not the one the thread

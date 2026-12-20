@@ -148,13 +148,22 @@ struct Entry {
     const void* heap = nullptr;
     uint64_t* used = nullptr;  // the heap's counter; the entry goes before the heap does (heap_gone)
     uint64_t bytes = 0;
+    bool outside = false;      // memory of its own although its heap has a block of the declared size (g_outside)
 };
 std::mutex g_mtx;  // a leaf
 std::unordered_map<const void*, Entry> g_entries;  // resource -> its heap
 std::atomic<bool> g_any{false};
-void add(const void* heap, uint64_t* used, const void* resource, uint64_t bytes) {
+// Bytes of live resources made from a heap that holds a block of its whole declared size (a placement heap) while they
+// have memory of their own (textures, heapmem::place_fixed_locked): on a Mac they lie inside the heap, so the game's
+// -[MTLDevice currentAllocatedSize] counts them once, with the heap. Until 0.4.44 they were counted twice (Death
+// Stranding: ~4.4 GiB answered against a 3 GiB recommendedMaxWorkingSetSize, every frame over its budget).
+std::atomic<uint64_t> g_outside{0};
+void add(const void* heap, uint64_t* used, const void* resource, uint64_t bytes, bool outside = false) {
     std::lock_guard lock(g_mtx);
-    g_entries[resource] = {heap, used, bytes};
+    auto [it, fresh] = g_entries.try_emplace(resource);
+    if (!fresh && it->second.outside) g_outside.fetch_sub(it->second.bytes, std::memory_order_relaxed);
+    it->second = {heap, used, bytes, outside};
+    if (outside) g_outside.fetch_add(bytes, std::memory_order_relaxed);
     __atomic_fetch_add(used, bytes, __ATOMIC_RELAXED);
     g_any.store(true, std::memory_order_release);
 }
@@ -164,11 +173,16 @@ void gone(const void* resource) {  // released, or made aliasable: its bytes are
     auto it = g_entries.find(resource);
     if (it == g_entries.end()) return;
     __atomic_fetch_sub(it->second.used, it->second.bytes, __ATOMIC_RELAXED);
+    if (it->second.outside) g_outside.fetch_sub(it->second.bytes, std::memory_order_relaxed);
     g_entries.erase(it);
 }
 void heap_gone(const void* heap) {
     std::lock_guard lock(g_mtx);
-    std::erase_if(g_entries, [heap](const auto& kv) { return kv.second.heap == heap; });
+    std::erase_if(g_entries, [heap](const auto& kv) {
+        if (kv.second.heap != heap) return false;
+        if (kv.second.outside) g_outside.fetch_sub(kv.second.bytes, std::memory_order_relaxed);
+        return true;
+    });
 }
 }  // namespace heap_use
 
@@ -366,10 +380,11 @@ void purge_swapchain_fb_cache_locked() MLR_REQUIRES(g_vk_cmd_mtx) {
     purge_fb_cache_views(views);
 }
 
-void unregister_buffer_range(uint64_t base, uint64_t released_frame) {
+void unregister_buffer_range(uint64_t base, uint64_t released_frame, uint64_t size) {
     std::lock_guard lock(g_buf_range_mtx);
     auto it = g_buf_ranges.find(base);
     if (it == g_buf_ranges.end()) return;
+    if (size != 0 && it->second.size != size) return;  // a buffer at offset 0 inside a larger one: not its entry
     FreedRange f{base, it->second.size, std::move(it->second.label), released_frame,
                  g_present_count.load(std::memory_order_relaxed)};
     g_buf_ranges.erase(it);
@@ -480,7 +495,7 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
         if (d.accel != VK_NULL_HANDLE) vkDestroyAccelerationStructureKHR(dev, d.accel, nullptr);  // before its buffer
         if (d.rbuf_slot != 0) rbuf_release_slot(d.rbuf_slot);  // before its buffer too
         if (d.buf.buffer != VK_NULL_HANDLE) {
-            unregister_buffer_range(d.buf.device_address, d.ticket.present);
+            unregister_buffer_range(d.buf.device_address, d.ticket.present, d.buf.size);
             g_stat_freed_buffer_bytes.fetch_add(d.buf.size, std::memory_order_relaxed);
             heapmem::Placed placed = heapmem::take(heapmem::handle_of(d.buf.buffer));
             g_vk->destroy_buffer(d.buf);
@@ -704,10 +719,16 @@ void* dev_name(MlrMTLDevice*, objc::SEL) {
 uint64_t dev_registry_id(MlrMTLDevice*, objc::SEL) { return 0x1000000ULL | device::gpu_model_code(); }
 // -[MTLDevice currentAllocatedSize]: what the device holds for this process. Until 0.1.104 this said 0, so an engine
 // that compares it with recommendedMaxWorkingSetSize always saw an empty GPU and had no reason to trim.
+// Textures of placement heaps (heap_use::g_outside) are counted with their heap, as on a Mac, not a second time.
+std::atomic<uint64_t> g_last_cur_alloc{0};  // the last answer, for the "Memory queries" line
 uint64_t dev_cur_alloc(MlrMTLDevice*, objc::SEL) {
     g_stat_q_cur_alloc.fetch_add(1, std::memory_order_relaxed);  // "Memory queries" line (M5)
     if (!g_vk) return 0;
-    return g_vk->memory_stats().device_total();  // resources + the GPU allocator's free block space (M1)
+    const uint64_t total = g_vk->memory_stats().device_total();  // resources + the GPU allocator's free block space (M1)
+    const uint64_t twice = heap_use::g_outside.load(std::memory_order_relaxed);
+    const uint64_t v = total > twice ? total - twice : 0;
+    g_last_cur_alloc.store(v, std::memory_order_relaxed);
+    return v;
 }
 // MTLDevice limits from the Vulkan device instead of the Adreno 825's values: never above what Apple GPUs report
 // (the game is tuned for those: 1 GiB buffers here, 32 KiB threadgroup memory, 1024 threads), lower where the GPU
@@ -1004,7 +1025,7 @@ constexpr int64_t kHostReadWaitNs = 500'000'000;
 bool host_read_wait_gpu(uint64_t seq, int64_t max_ns);  // metal_runtime_submit_completion.inl
 std::atomic<uint64_t> g_stat_hr_reads{0}, g_stat_hr_late{0}, g_stat_hr_wait_ns{0}, g_stat_hr_wait_max_ns{0},
     g_stat_hr_frames_behind{0}, g_stat_hr_timeouts{0}, g_stat_hr_uncommitted{0}, g_stat_hr_contents{0},
-    g_stat_hr_contents_early{0};
+    g_stat_hr_contents_early{0}, g_stat_hr_contents_uncommitted{0}, g_stat_hr_contents_wait_ns{0};
 
 // A GPU copy into `b` that the CPU will read back, recorded into `cb` (its recording lock held; the caller keeps `b`
 // alive until the command buffer completed).
@@ -1078,11 +1099,79 @@ void host_read_before_cpu_read(MlrMTLBuffer* b, uint64_t tex_id) {
 
 void* buf_contents(MlrMTLBuffer* self, objc::SEL) {
     if (!self) return nullptr;
-    if (const uint64_t s = self->gpu_write_seq.load(std::memory_order_relaxed)) {  // a copyFromTexture:toBuffer: target
+    // Buffers the game took a CPU pointer of (cull_watch "cpu=y"): once per buffer.
+    if (!self->host_ptr_taken.load(std::memory_order_relaxed) &&
+        !self->host_ptr_taken.exchange(true, std::memory_order_relaxed)) {
+        cull_watch::note_host_ptr(self->vk_buf.device_address);
+    }
+    // A copyFromTexture:toBuffer: target. Since 0.4.29 contents waits (at most kHostReadWaitNs) for the last committed
+    // copy into it, as getBytes: does since 0.2.15: Death Stranding reads its readbacks through contents ~6 times a
+    // frame and 20-25 % of them found that copy unfinished (logs 204616, 211017: our GPU runs up to a frame behind the
+    // CPU, a Mac's has long finished), so it culled with an older frame's data and the terrain and HUD blinked in and
+    // out. A copy recorded but not committed cannot be waited for (the reader may be the thread that commits it).
+    if (const uint64_t s = self->gpu_write_seq.load(std::memory_order_acquire)) {
         g_stat_hr_contents.fetch_add(1, std::memory_order_relaxed);
-        if (g_completed_seq.load(std::memory_order_acquire) < s ||
-            self->gpu_writes_uncommitted.load(std::memory_order_relaxed) > 0) {
+        const bool uncommitted = self->gpu_writes_uncommitted.load(std::memory_order_relaxed) > 0;
+        if (uncommitted) g_stat_hr_contents_uncommitted.fetch_add(1, std::memory_order_relaxed);
+        cpu_reads::g_reads.fetch_add(1, std::memory_order_relaxed);
+        if (uncommitted) cpu_reads::g_newer.fetch_add(1, std::memory_order_relaxed);
+        if (g_completed_seq.load(std::memory_order_acquire) < s) {
+            cpu_reads::g_early.fetch_add(1, std::memory_order_relaxed);
             g_stat_hr_contents_early.fetch_add(1, std::memory_order_relaxed);
+            const int64_t t0 = mono_now_ns();
+            if (!host_read_wait_gpu(s, kHostReadWaitNs)) g_stat_hr_timeouts.fetch_add(1, std::memory_order_relaxed);
+            g_stat_hr_contents_wait_ns.fetch_add(static_cast<uint64_t>(mono_now_ns() - t0), std::memory_order_relaxed);
+        }
+        // What the CPU gets from a 32-bit float readback (a depth pyramid it culls with): at most every 2 s per buffer,
+        // min / max / zeros / ones / NaN of the copied region (Death Stranding's terrain blinking, 0.4.29).
+        const bool rb_f32 = self->rb_fmt == VK_FORMAT_R32_SFLOAT, rb_u16 = self->rb_fmt == VK_FORMAT_R16_UNORM;
+        // Frame by frame (cpu_reads, GBUF lines): the non-zero texels of a 16-bit unorm readback, every read.
+        if (rb_u16 && self->vk_buf.mapped && self->rb_w && self->rb_h &&
+            static_cast<uint64_t>(self->rb_w) * self->rb_h * 2 <= self->vk_buf.size &&
+            static_cast<uint64_t>(self->rb_w) * self->rb_h <= (1u << 20)) {
+            const uint16_t* vu = static_cast<const uint16_t*>(self->vk_buf.mapped);
+            uint32_t nz = 0;
+            for (uint32_t i = 0, n = self->rb_w * self->rb_h; i < n; ++i) nz += vu[i] != 0;
+            cpu_reads::g_r16_nz.store(nz, std::memory_order_relaxed);
+        }
+        if ((rb_f32 || rb_u16) && self->vk_buf.mapped && self->rb_w && self->rb_h &&
+            static_cast<uint64_t>(self->rb_w) * self->rb_h * (rb_f32 ? 4 : 2) <= self->vk_buf.size) {
+            static std::mutex s_mtx;
+            static std::unordered_map<const void*, int64_t> s_last;
+            const int64_t now = mono_now_ns();
+            bool go = false;
+            {
+                std::lock_guard l(s_mtx);
+                int64_t& t = s_last[self];
+                if (s_last.size() < 256 && now - t > 2'000'000'000) { t = now; go = true; }
+            }
+            if (go) {
+                const float* vf = static_cast<const float*>(self->vk_buf.mapped);
+                const uint16_t* vu = static_cast<const uint16_t*>(self->vk_buf.mapped);
+                auto at = [&](uint32_t i) -> float { return rb_f32 ? vf[i] : static_cast<float>(vu[i]) / 65535.0f; };
+                const uint32_t n = self->rb_w * self->rb_h;
+                const uint32_t step = std::max<uint32_t>(1, n / 65536);  // large ones: every step-th value
+                float mn = 0, mx = 0;
+                uint32_t zeros = 0, ones = 0, nans = 0, seen = 0;
+                for (uint32_t i = 0; i < n; i += step) {
+                    const float x = at(i);
+                    if (x != x) { ++nans; continue; }
+                    if (x == 0.0f) ++zeros;
+                    if (x == 1.0f) ++ones;
+                    if (seen++ == 0) mn = mx = x;
+                    else { mn = std::min(mn, x); mx = std::max(mx, x); }
+                }
+                char row[160];
+                int k = 0;
+                for (uint32_t i = 0; i < std::min<uint32_t>(self->rb_w, 8) && k < 150; ++i)
+                    k += std::snprintf(row + k, sizeof(row) - k, " %.4g", at((self->rb_h / 2) * self->rb_w + i));
+                MLR_LOGI(kTag, "Readback values: buffer %p level %u %ux%u %s: min %.6g max %.6g, zeros %u, ones %u, NaN %u of %u "
+                         "looked at (copy #%llu, completed #%llu, newer copy uncommitted %d) | middle row:%s",
+                         static_cast<void*>(self), self->rb_level, self->rb_w, self->rb_h, rb_f32 ? "R32Float" : "R16Unorm",
+                         mn, mx, zeros, ones, nans, (n + step - 1) / step,
+                         static_cast<unsigned long long>(s), static_cast<unsigned long long>(g_completed_seq.load()),
+                         uncommitted ? 1 : 0, row);
+            }
         }
     }
     if (((self->options >> 4) & 0xF) == 2) {
@@ -2252,6 +2341,24 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         // above) are deduplicated when the image is destroyed.
         image_owner_add_view(v, {v->vk_img.view, v->array_view, v->storage_view, v->cube_view, v->r64_view});
         v->own_mask |= kTexOwnSlot;
+        // Level views of 32-bit float textures with levels (depth pyramids, written level by level through these):
+        // the first 64, with whether they can be written (Death Stranding's culling pyramid stays zero, 0.4.31).
+        if (t->vk_img.format == VK_FORMAT_R32_SFLOAT && t->vk_img.mip_levels > 1) {
+            static std::atomic<uint32_t> s_n{0};
+            if (s_n.fetch_add(1, std::memory_order_relaxed) < 64) {
+                // The sampled view's component mapping (VkComponentSwizzle: 0 identity, 1 zero, 2 one, 3 R .. 6 A).
+                char sw[40] = "none";
+                if (swz) std::snprintf(sw, sizeof(sw), "%d %d %d %d", static_cast<int>(swz->r), static_cast<int>(swz->g),
+                                       static_cast<int>(swz->b), static_cast<int>(swz->a));
+                MLR_LOGI(kTag, "Level view id=0x%llx of R32Float id=0x%llx img=%p %ux%u (%u levels, usage 0x%llx, storage %d): "
+                         "view fmt=%d levels %u+%u, view usage 0x%llx, storage view %s, swizzle %s",
+                         static_cast<unsigned long long>(v->gpu_id), static_cast<unsigned long long>(t->gpu_id),
+                         reinterpret_cast<void*>(t->vk_img.image), t->vk_img.width, t->vk_img.height,
+                         t->vk_img.mip_levels, static_cast<unsigned long long>(t->usage), t->storage ? 1 : 0,
+                         static_cast<int>(v->vk_img.format), v->view_base_mip, v->view_levels,
+                         static_cast<unsigned long long>(v->usage), v->storage_view ? "yes" : "NO", sw);
+            }
+        }
     } else if (t && t->tbuf_backing) {
         // View of a texture buffer: the same memory in the view's pixel format under the view's own slot, holding the
         // backing buffer as the parent does (the copy above took the pointer, not a reference).
@@ -2285,11 +2392,26 @@ void* tex_new_view_swizzle(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t t
         *c[i] = s <= 5 ? static_cast<VkComponentSwizzle>(s + 1) : VK_COMPONENT_SWIZZLE_IDENTITY;
         if (s != static_cast<uint32_t>(2 + i)) identity = false;
     }
-    static std::atomic<int> s_logged{0};
-    if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
-        MLR_LOGI(kTag, "newTextureViewWithPixelFormat:...swizzle: fmt %llu type %llu swizzle %02x %02x %02x %02x%s",
-                 static_cast<unsigned long long>(fmt), static_cast<unsigned long long>(type), swizzle & 0xFF,
-                 (swizzle >> 8) & 0xFF, (swizzle >> 16) & 0xFF, swizzle >> 24, identity ? " (identity)" : "");
+    // All four Zero (the value 0): a view that reads (0, 0, 0, 0) whatever the texture holds. Death Stranding makes
+    // such views (0.4.38 log 000741, RGBA8 2D arrays among them) and its depth pyramid's second kernel reads 0 from
+    // level 0 though the level holds its values: taken as "no swizzle" (the zero-filled default of the struct).
+    const bool all_zero = swizzle == 0;
+    if (all_zero) identity = true;
+    {
+        // Each format / type / swizzle once (the first 64).
+        static std::mutex s_mtx;
+        static std::unordered_set<uint64_t> s_seen;
+        bool first = false;
+        {
+            std::lock_guard lock(s_mtx);
+            if (s_seen.size() < 64) first = s_seen.insert((fmt << 40) ^ (type << 32) ^ swizzle).second;
+        }
+        if (first) {
+            MLR_LOGI(kTag, "newTextureViewWithPixelFormat:...swizzle: fmt %llu type %llu swizzle %02x %02x %02x %02x%s",
+                     static_cast<unsigned long long>(fmt), static_cast<unsigned long long>(type), swizzle & 0xFF,
+                     (swizzle >> 8) & 0xFF, (swizzle >> 16) & 0xFF, swizzle >> 24,
+                     all_zero ? " (all Zero: taken as identity)" : identity ? " (identity)" : "");
+        }
     }
     t_view_swizzle = identity ? nullptr : &m;
     void* v = tex_new_view(t, nullptr, fmt, type, levels, slices);

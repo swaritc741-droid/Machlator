@@ -5,7 +5,13 @@
 // so everything above in metal_runtime.cpp and its earlier parts is visible here (docs/runtime-audit.md,
 // phase 5: split without changing the compiled code).
 
-uint64_t cb_status(MlrMTLCommandBuffer* cb, objc::SEL) { return cb ? cb->status.load(std::memory_order_acquire) : 0; }
+uint64_t cb_status(MlrMTLCommandBuffer* cb, objc::SEL) {
+    const uint64_t s = cb ? cb->status.load(std::memory_order_acquire) : 0;
+    gpu_polls::status_reads.fetch_add(1, std::memory_order_relaxed);
+    if (s == 2 || s == 3) gpu_polls::status_not_done.fetch_add(1, std::memory_order_relaxed);  // committed / scheduled
+    else if (s < 2) gpu_polls::status_uncommitted.fetch_add(1, std::memory_order_relaxed);
+    return s;
+}
 double cb_kernel_start_time(MlrMTLCommandBuffer* cb, objc::SEL) {
     return (cb && cb->submit_ns) ? static_cast<double>(cb->submit_ns) * 1e-9 : 0.0;
 }

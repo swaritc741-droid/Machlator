@@ -101,15 +101,23 @@ struct RunnerConfig {
     static constexpr uint32_t kAbLegacyRecordPaths = 4u;       // MetalDebugOptions::legacy_record_paths (R3-R6, R10)
     static constexpr uint32_t kAbLegacyRwlock = 8u;            // MetalDebugOptions::legacy_rwlock (R1 step 5)
     static constexpr uint32_t kAbLegacyObjc = 16u;             // objc::set_legacy_paths (O4, O10)
-    static constexpr uint32_t kAbLegacyAdpfMeasure = 32u;      // perf_hint::set_legacy_measure (V2)
-    static constexpr uint32_t kAbLegacyRuntimeThreads = 64u;   // darwin::set_runtime_thread_policy(false) (D4a)
+    // 0x20 was kAbLegacyAdpfMeasure (perf_hint::set_legacy_measure, V2; retired 2026-12-08, no launcher has passed it
+    // since). 0.4.49: GPU occlusion culling off (gfx::metal::kTranslatorAbOcclusionFar: compute samples of a texture
+    // named OcclusionTexture read "farthest"). In the test builds 0.4.43 - 0.4.46 it filled read-back depth pyramids
+    // with "far", in 0.4.47 / 0.4.48 it raised the GPU memory budget, in 0.4.53 - 0.4.58 -commit waited for the GPU
+    // (Death Stranding diagnostics; all removed: the blinking was -waitUntilSignaledValue's timeout, fixed in 0.4.58).
+    // 0x40 was kAbLegacyRuntimeThreads (darwin::set_runtime_thread_policy(false), D4a; retired 2026-12-08); in 0.4.54 -
+    // 0.4.58 it waited for the GPU where the game checks a shared event (removed with the above). jni_bridge drops both.
+    static constexpr uint32_t kAbLegacyRuntimeThreads = 64u;   // retired, see above
     static constexpr uint32_t kAbLegacySpatialAudio = 128u;    // audio: 36-channel spatial output (O2)
     static constexpr uint32_t kAbLegacyVkDispatch = 256u;      // gfx::vk::set_device_dispatch(false) (R11)
     // Phase 3 (memory).
     static constexpr uint32_t kAbLegacyPrivateMapped = 512u;   // MetalDebugOptions::legacy_private_mapped (M2)
     static constexpr uint32_t kAbLegacyAllocation = 1024u;     // VkContext::set_suballocation(false): dedicated + P10 (M1/M3)
-    // 0.1.271 (DXVK / vkd3d-proton review): pipelines named by shader module identifier (old = always from SPIR-V).
-    static constexpr uint32_t kAbLegacyModuleIds = 0x800u;     // VkContext::set_module_identifiers_requested(false)
+    // 0x800 was kAbLegacyModuleIds (pipelines always from SPIR-V, retired 2026-12-08 with the other A/B switches: no
+    // launcher has passed it since, jni_bridge drops it). 0.4.27: a parallel render encoder's sub-encoders draw straight
+    // into the primary command buffer, not into secondary ones (MetalDebugOptions::parallel_inline).
+    static constexpr uint32_t kExpParallelInline = 0x800u;
     // kExp*: experiments, off by default; a set bit turns one on.
     // 0x1000 was kExpBigCoreAffinity (D4b, retired 2026-12-08; no launcher has saved it since). 0.3.72: the system
     // places the game's threads and sets their clock again (darwin::placement::set_enabled(false)).
@@ -161,7 +169,7 @@ struct RunnerConfig {
                                          kExpBarriersAll | kExpRobustBuffer | kExpDrawBounds | kExpRtGpuFamily |
                                          kExpNoUboCbuffers | kExpFreeDisplayLink | kExpOldThreadPlacement |
                                          kExpOldWakes | kExpUncachedBuffers | kExpAppleDrawOrder | kExpRelaxedMath |
-                                         kExpCpuProfile | kExpGameMoltenVk;
+                                         kExpCpuProfile | kExpGameMoltenVk | kExpParallelInline;
     uint32_t ab_flags = 0;
 };
 

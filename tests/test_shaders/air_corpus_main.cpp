@@ -40,6 +40,200 @@ namespace fs = std::filesystem;
 using machlator::gfx::metal::MetallibFunction;
 using machlator::gfx::metal::ShaderStage;
 
+// MLR_CORPUS_DOWNGRADE_V1=1: every module is rewritten into the bitcode layout from before LLVM 5 (module version 1:
+// no string table, global names in the module's VALUE_SYMTAB, metadata strings one record each, no abbreviations)
+// and translated so. The SPIR-V must come out the same as from the original module: the check of the decoder's
+// reading of old modules (Metal's AIR for macOS 10.13, Mina the Hollower, issue 56), for which no game file is here.
+namespace downgrade {
+struct BitWriter {
+    std::vector<uint8_t> bytes;
+    size_t bit = 0;
+    void emit(uint64_t v, uint32_t n) {
+        for (uint32_t i = 0; i < n; ++i, ++bit) {
+            if ((bit >> 3) >= bytes.size()) bytes.push_back(0);
+            if ((v >> i) & 1) bytes[bit >> 3] |= static_cast<uint8_t>(1u << (bit & 7));
+        }
+    }
+    void vbr(uint64_t v, uint32_t n) {
+        const uint64_t hi = 1ull << (n - 1);
+        while (v >= hi) {
+            emit((v & (hi - 1)) | hi, n);
+            v >>= n - 1;
+        }
+        emit(v, n);
+    }
+    void align32() {
+        while (bit % 32) emit(0, 1);
+    }
+};
+
+constexpr uint32_t kWidth = 3;  // abbreviation id width of every block written (ids 0..3 only)
+
+struct Writer {
+    BitWriter w;
+    std::vector<size_t> len_pos;  // byte position of each open block's length word
+    uint32_t width() const { return len_pos.empty() ? 2 : kWidth; }
+    void enter(uint32_t id) {
+        w.emit(1, width());
+        w.vbr(id, 8);
+        w.vbr(kWidth, 4);
+        w.align32();
+        len_pos.push_back(w.bit >> 3);
+        w.emit(0, 32);
+    }
+    void end() {
+        w.emit(0, width());
+        w.align32();
+        const size_t p = len_pos.back();
+        len_pos.pop_back();
+        const uint32_t words = static_cast<uint32_t>(((w.bit >> 3) - p - 4) / 4);
+        for (int i = 0; i < 4; ++i) w.bytes[p + i] = static_cast<uint8_t>(words >> (8 * i));
+    }
+    void record(uint32_t code, const std::vector<uint64_t>& ops) {
+        w.emit(3, width());
+        w.vbr(code, 6);
+        w.vbr(ops.size(), 6);
+        for (uint64_t o : ops) w.vbr(o, 6);
+    }
+};
+
+// METADATA_STRINGS [count, offsetToChars] + blob (vbr6 lengths, then the characters) -> one string each.
+bool split_strings(const std::vector<uint64_t>& ops, const std::vector<uint8_t>& blob,
+                   std::vector<std::string>& out) {
+    if (ops.size() < 2 || ops[1] > blob.size()) return false;
+    size_t bit = 0, pos = static_cast<size_t>(ops[1]);
+    auto bits = [&](uint32_t n) {
+        uint64_t v = 0;
+        for (uint32_t i = 0; i < n; ++i, ++bit) v |= static_cast<uint64_t>((blob[bit >> 3] >> (bit & 7)) & 1) << i;
+        return v;
+    };
+    for (uint64_t s = 0; s < ops[0]; ++s) {
+        uint64_t len = 0;
+        for (uint32_t sh = 0;; sh += 5) {
+            if ((bit + 6) > ops[1] * 8) return false;
+            const uint64_t p = bits(6);
+            len |= (p & 31) << sh;
+            if (!(p & 32)) break;
+        }
+        if (pos + len > blob.size()) return false;
+        out.emplace_back(reinterpret_cast<const char*>(blob.data() + pos), static_cast<size_t>(len));
+        pos += static_cast<size_t>(len);
+    }
+    return true;
+}
+
+bool to_v1(const std::vector<uint8_t>& in, std::vector<uint8_t>& out, std::string& why) {
+    using machlator::gfx::metal::BitcodeRecord;
+    std::string err, strtab;
+    machlator::gfx::metal::walk_llvm_bitcode(
+        in.data(), in.size(),
+        [&](const BitcodeRecord& r) {
+            if (r.kind == BitcodeRecord::Kind::Record && r.block_id == 23 && r.rec_code == 1 && r.blob) {
+                strtab.assign(reinterpret_cast<const char*>(r.blob->data()), r.blob->size());
+            }
+        },
+        err);
+    Writer wr;
+    wr.w.emit('B', 8);
+    wr.w.emit('C', 8);
+    wr.w.emit(0xC0, 8);
+    wr.w.emit(0xDE, 8);
+    std::vector<uint32_t> stack;  // source blocks open
+    int skip = 0;                 // depth inside a block that is left out
+    uint32_t next_global = 0;
+    std::vector<std::pair<uint32_t, std::string>> names;
+    bool version_seen = false;
+    const bool ok = machlator::gfx::metal::walk_llvm_bitcode(
+        in.data(), in.size(),
+        [&](const BitcodeRecord& r) {
+            if (!why.empty()) return;
+            if (r.kind == BitcodeRecord::Kind::EnterSubblock) {
+                const bool parent_module = !stack.empty() && stack.back() == 8;
+                stack.push_back(r.block_id);
+                if (skip) {
+                    ++skip;
+                } else if (r.block_id == 0 /* BLOCKINFO */ || r.block_id == 23 /* STRTAB */ ||
+                           r.block_id == 25 /* SYMTAB */ || (r.block_id == 14 && parent_module)) {
+                    skip = 1;
+                } else {
+                    wr.enter(r.block_id);
+                }
+                return;
+            }
+            if (r.kind == BitcodeRecord::Kind::EndBlock) {
+                if (stack.empty()) return;
+                const uint32_t b = stack.back();
+                stack.pop_back();
+                if (skip) {
+                    --skip;
+                    return;
+                }
+                if (b == 8) {  // the module's names, as LLVM 3.x/4.x wrote them
+                    wr.enter(14);
+                    for (const auto& [id, s] : names) {
+                        std::vector<uint64_t> ops{id};
+                        for (char c : s) ops.push_back(static_cast<uint8_t>(c));
+                        wr.record(1 /* VST_CODE_ENTRY */, ops);
+                    }
+                    wr.end();
+                }
+                wr.end();
+                return;
+            }
+            if (skip || stack.empty()) return;
+            const uint32_t b = r.block_id;
+            std::vector<uint64_t> ops = *r.ops;
+            if (b == 15 && r.rec_code == 35 /* METADATA_STRINGS */) {
+                std::vector<std::string> strs;
+                if (!split_strings(ops, *r.blob, strs)) {
+                    why = "bad METADATA_STRINGS";
+                    return;
+                }
+                for (const auto& s : strs) {
+                    std::vector<uint64_t> o;
+                    for (char c : s) o.push_back(static_cast<uint8_t>(c));
+                    wr.record(1 /* METADATA_STRING_OLD */, o);
+                }
+                return;
+            }
+            if (r.blob && !r.blob->empty()) {
+                why = "blob in block " + std::to_string(b) + " record " + std::to_string(r.rec_code);
+                return;
+            }
+            if (b == 8) {
+                if (r.rec_code == 1 /* VERSION */ && !ops.empty()) {
+                    if (ops[0] != 2) {
+                        why = "module version " + std::to_string(ops[0]);
+                        return;
+                    }
+                    ops[0] = 1;
+                    version_seen = true;
+                } else if (r.rec_code == 13 /* VSTOFFSET */) {
+                    return;
+                } else if (r.rec_code == 7 || r.rec_code == 8 || r.rec_code == 14 || r.rec_code == 15) {
+                    if (ops.size() < 3) {
+                        why = "short global record";
+                        return;
+                    }
+                    if (ops[1] && ops[0] + ops[1] <= strtab.size()) {
+                        names.emplace_back(next_global, strtab.substr(static_cast<size_t>(ops[0]),
+                                                                      static_cast<size_t>(ops[1])));
+                    }
+                    ++next_global;
+                    ops.erase(ops.begin(), ops.begin() + 2);
+                }
+            }
+            wr.record(r.rec_code, ops);
+        },
+        err);
+    if (!ok) why = "walk: " + err;
+    if (why.empty() && !version_seen) why = "no module version record";
+    if (!why.empty()) return false;
+    out = std::move(wr.w.bytes);
+    return true;
+}
+}  // namespace downgrade
+
 static ShaderStage stage_from_name(const std::string& n) {
     if (n.find("_vs_") != std::string::npos) return ShaderStage::Vertex;
     if (n.find("_fs_") != std::string::npos) return ShaderStage::Fragment;
@@ -156,8 +350,19 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 std::vector<uint32_t> uses;
+                MetallibFunction v1fn;
+                const MetallibFunction* use = &fn;
+                if (std::getenv("MLR_CORPUS_DOWNGRADE_V1")) {
+                    v1fn = fn;
+                    std::string why;
+                    if (downgrade::to_v1(fn.bitcode, v1fn.bitcode, why)) {
+                        use = &v1fn;
+                    } else {
+                        std::fprintf(stderr, "%s: not rewritten as version 1 (%s)\n", stem, why.c_str());
+                    }
+                }
                 try {
-                    good = machlator::gfx::metal::lower_air_bitcode_to_spirv(fn, words, err, linked.empty() ? nullptr : &linked, &uses);
+                    good = machlator::gfx::metal::lower_air_bitcode_to_spirv(*use, words, err, linked.empty() ? nullptr : &linked, &uses);
                 } catch (const std::exception& ex) {
                     err = std::string("exception: ") + ex.what();
                 }
@@ -248,6 +453,15 @@ int main(int argc, char** argv) {
         fn.name = n;
         fn.stage = stage_from_name(n);
         fn.bitcode.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        if (std::getenv("MLR_CORPUS_DOWNGRADE_V1")) {
+            std::vector<uint8_t> v1;
+            std::string why;
+            if (downgrade::to_v1(fn.bitcode, v1, why)) {
+                fn.bitcode = std::move(v1);
+            } else {
+                std::fprintf(stderr, "%s: not rewritten as version 1 (%s)\n", n.c_str(), why.c_str());
+            }
+        }
         if (fc_on) {
             MetallibFunction spec;
             machlator::gfx::metal::make_specialized_function(fn, fc_values, spec);

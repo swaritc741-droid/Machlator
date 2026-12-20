@@ -105,7 +105,12 @@ void enc_draw_indexed_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, u
 void record_postponed(MlrMTLRenderCommandEncoder* enc) {
     if (!enc->postponed) return;
     const std::unique_ptr<PostponedDraws> list(std::exchange(enc->postponed, nullptr));
-    if (!enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass) return;
+    if (!enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass) {
+        gbuf_log::g_lost.fetch_add(static_cast<uint32_t>(list->draws.size()), std::memory_order_relaxed);
+        return;
+    }
+    // Each draw below goes through its draw entry again, which counts it as a call of the game's once more.
+    enc->prof_calls -= std::min<uint32_t>(enc->prof_calls, static_cast<uint32_t>(list->draws.size()));
     std::vector<PsoPool::Slot*> lacks;
     for (const PostponedDraw& d : list->draws) {
         if (d.slot->pending() && std::find(lacks.begin(), lacks.end(), d.slot) == lacks.end()) lacks.push_back(d.slot);

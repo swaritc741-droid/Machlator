@@ -3,6 +3,7 @@
 #include "darwin_libsystem_ext.hpp"
 #include "darwin_tsd.hpp"
 #include "guest_pthread.hpp"
+#include "sd_reads.hpp"
 #include "thread_policy.hpp"
 
 #include <arpa/inet.h>
@@ -718,6 +719,7 @@ int mlr_darwin_printf(const char*, ...);
 int mlr_darwin_fprintf(FILE*, const char*, ...);
 int mlr_darwin_sprintf(char*, const char*, ...);
 int mlr_darwin_snprintf(char*, size_t, const char*, ...);
+int mlr_darwin_snprintf_l(char*, size_t, void*, const char*, ...);  // the locale is not looked at
 int mlr_darwin_sscanf(const char*, const char*, ...);
 int mlr_darwin_fscanf(FILE*, const char*, ...);
 void mlr_darwin_syslog(int, const char*, ...);
@@ -751,6 +753,11 @@ __asm__(
     "  b mlr_vsprintf_stk\n"
     ".global mlr_darwin_snprintf\n"
     "mlr_darwin_snprintf:\n"
+    "  mov x3, sp\n"
+    "  b mlr_vsnprintf_stk\n"
+    ".global mlr_darwin_snprintf_l\n"
+    "mlr_darwin_snprintf_l:\n"
+    "  mov x2, x3\n"
     "  mov x3, sp\n"
     "  b mlr_vsnprintf_stk\n"
     ".global mlr_darwin_sscanf\n"
@@ -907,6 +914,8 @@ constexpr auto errno_synced = &ErrnoSync<Fn, M>::call;
 
 // fread / fwrite report an error by a short count (errno set) and the end of file by a short count without errno.
 size_t darwin_fread(void* ptr, size_t size, size_t n, FILE* f) {
+    size_t bytes = 0;
+    if (f && !__builtin_mul_overflow(size, n, &bytes)) sd_reads_before_fread(f, bytes);
     errno = 0;
     size_t r = std::fread(ptr, size, n, f);
     if (r < n && errno != 0) sync_darwin_errno_from_host();
@@ -927,7 +936,18 @@ int darwin_fputs(const char* s, FILE* f) {
     return r;
 }
 
+int darwin_fseek(FILE* f, long off, int whence) {
+    sd_reads_before_fseek(f, off, whence);
+    return errno_synced<&std::fseek, Fails::kMinusOne>(f, off, whence);
+}
+
+int darwin_fseeko(FILE* f, off_t off, int whence) {
+    sd_reads_before_fseek(f, off, whence);
+    return errno_synced<&fseeko, Fails::kMinusOne>(f, off, whence);
+}
+
 int darwin_fclose(FILE* f) {
+    sd_reads_closed(f);
     game_log_closed(f);
     return errno_synced<&std::fclose, Fails::kMinusOne>(f);
 }
@@ -1705,7 +1725,11 @@ void register_darwin_symbols(
         return rc;
     });
     reg("_getenv", +[](const char* name) -> char* {
-        char* v = std::getenv(name);
+        // Steam's SDL_GAMECONTROLLER_IGNORE_DEVICES(_EXCEPT) lists the host's controllers. The runtime's virtual pad,
+        // an Xbox 360 one, is on it, and Rewired honoured it and ignored the only pad (Drova, Cult of the Lamb). The
+        // host's SDL still reads the list to pick Steam's pad, so it is hidden here, not removed from the environment.
+        const bool host_devices = name && std::string_view(name).starts_with("SDL_GAMECONTROLLER_IGNORE_DEVICES");
+        char* v = host_devices ? nullptr : std::getenv(name);
         if (name) {
             // Once per variable name (games ask for the same ones every frame); verbose logs keep every call.
             static std::mutex s_mtx;
@@ -1716,7 +1740,8 @@ void register_darwin_symbols(
                 first = s_seen.size() < 256 && s_seen.insert(name).second;
             }
             if (first) {
-                MLR_LOGI("MLR_CRT", "getenv('%s') -> '%s' (logged once per name)", name, v ? v : "<null>");
+                MLR_LOGI("MLR_CRT", "getenv('%s') -> '%s' (logged once per name)%s", name, v ? v : "<null>",
+                         host_devices ? ", hidden from the game" : "");
             } else {
                 MLR_LOGD("MLR_CRT", "getenv('%s') -> '%s'", name, v ? v : "<null>");
             }
@@ -1750,8 +1775,8 @@ void register_darwin_symbols(
     reg("_fclose", &darwin_fclose);
     reg("_fread", &darwin_fread);
     reg("_fwrite", &darwin_fwrite);
-    reg("_fseek", errno_synced<&std::fseek, Fails::kMinusOne>);
-    reg("_fseeko", errno_synced<&fseeko, Fails::kMinusOne>);
+    reg("_fseek", &darwin_fseek);
+    reg("_fseeko", &darwin_fseeko);
     reg("_ftell", errno_synced<&std::ftell, Fails::kMinusOne>);
     reg("_ftello", errno_synced<&ftello, Fails::kMinusOne>);
     reg("_fflush", errno_synced<&std::fflush, Fails::kMinusOne>);
@@ -1777,6 +1802,7 @@ void register_darwin_symbols(
     reg("_sprintf", &mlr_darwin_sprintf);
     reg("_vsprintf", &mlr_vsprintf_stk);
     reg("_snprintf", &mlr_darwin_snprintf);
+    reg("_snprintf_l", &mlr_darwin_snprintf_l);
     reg("_vsnprintf", &mlr_vsnprintf_stk);
     reg("_sscanf", &mlr_darwin_sscanf);
     reg("_fscanf", &mlr_darwin_fscanf);
@@ -1831,6 +1857,30 @@ void register_darwin_symbols(
     reg("_strcpy", &std::strcpy);
     reg("_strncpy", &std::strncpy);
     reg("_strdup", errno_synced<&strdup, Fails::kNull>);
+    // Baldur's Gate 3 (each was an "UNRESOLVED import").
+    reg("_strndup", errno_synced<&strndup, Fails::kNull>);
+    reg("_strsep", &strsep);
+    reg("_isspace", +[](int c) -> int { return c == ' ' || (c >= 9 && c <= 13); });
+    reg("_timingsafe_bcmp", +[](const void* a, const void* b, size_t n) -> int {
+        const auto *x = static_cast<const volatile uint8_t*>(a), *y = static_cast<const volatile uint8_t*>(b);
+        uint8_t d = 0;
+        for (size_t i = 0; i < n; ++i) d = static_cast<uint8_t>(d | (x[i] ^ y[i]));
+        return d != 0;
+    });
+    reg("_pthread_yield_np", +[]() { ::sched_yield(); });
+    reg("_sigemptyset", +[](uint32_t* set) -> int { *set = 0; return 0; });  // macOS sigset_t: 32 bits, signal n = bit n-1
+    reg("_sigaddset", +[](uint32_t* set, int sig) -> int { *set |= 1u << (static_cast<unsigned>(sig - 1) & 31); return 0; });
+    // compiler-rt's calls for atomics whose size the compiler does not handle inline: one lock for all of them.
+    static std::mutex s_atomic_mtx;
+    reg("___atomic_load", +[](size_t n, const void* from, void* to, int) {
+        std::lock_guard lock(s_atomic_mtx);
+        std::memcpy(to, from, n);
+    });
+    reg("___atomic_exchange", +[](size_t n, void* at, const void* value, void* old, int) {
+        std::lock_guard lock(s_atomic_mtx);
+        std::memcpy(old, at, n);
+        std::memcpy(at, value, n);
+    });
     reg("_strlen", &std::strlen);
     reg("_strnlen", &strnlen);
     reg("_strcspn", &std::strcspn);

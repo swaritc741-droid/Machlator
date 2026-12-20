@@ -1142,16 +1142,27 @@ uint32_t AirLowering::gep_index_u64(uint32_t idx_vid) {
 
 bool AirLowering::guarded_wg_store(uint32_t pvi, const std::vector<uint32_t>& sub_path, uint32_t elem_t, uint32_t val) {
     if (thread_inactive == 0 || elem_t == 0) return false;
-    auto lp = local_ptrs.find(pvi);
     auto pit = local_paths.find(pvi);
-    if (lp == local_ptrs.end() || lp->second.storage != kSpvStorageWorkgroup || pit == local_paths.end() ||
-        pit->second.root == 0 || pit->second.idxs.size() != pit->second.idx_types.size()) {
+    if (pit == local_paths.end()) return false;
+    return guarded_wg_store_path(pvi, pit->second.root, pit->second.idxs, pit->second.idx_types, sub_path, elem_t, val);
+}
+
+// The same with an explicit access path from `root` (the bytes after the first of a value split into a byte array,
+// whose last index is base + k: until 2026-12-16 they were stored unguarded, so threads outside a dispatchThreads grid
+// wrote bytes 1-3 of their element).
+bool AirLowering::guarded_wg_store_path(uint32_t pvi, uint32_t root, const std::vector<uint32_t>& idxs,
+                                        const std::vector<uint32_t>& idx_types, const std::vector<uint32_t>& sub_path,
+                                        uint32_t elem_t, uint32_t val) {
+    if (thread_inactive == 0 || elem_t == 0) return false;
+    auto lp = local_ptrs.find(pvi);
+    if (lp == local_ptrs.end() || lp->second.storage != kSpvStorageWorkgroup || root == 0 ||
+        idxs.size() != idx_types.size()) {
         return false;
     }
     std::vector<uint32_t> args, path, ptypes;
-    std::string key = std::to_string(pit->second.root) + ":" + std::to_string(elem_t);
-    for (size_t i = 0; i < pit->second.idxs.size(); ++i) {
-        const uint32_t id = pit->second.idxs[i], t = pit->second.idx_types[i];
+    std::string key = std::to_string(root) + ":" + std::to_string(elem_t);
+    for (size_t i = 0; i < idxs.size(); ++i) {
+        const uint32_t id = idxs[i], t = idx_types[i];
         const bool is_const = spv.result_type_of(id) == 0;  // module-level: usable inside the function
         path.push_back(is_const ? id : 0);
         key += is_const ? ",c" + std::to_string(id) : ",p" + std::to_string(t);
@@ -1167,7 +1178,7 @@ bool AirLowering::guarded_wg_store(uint32_t pvi, const std::vector<uint32_t>& su
     WgStoreFn& f = wg_store_fns[key];
     if (f.id == 0) {
         f.id = spv.alloc_id();
-        f.root = pit->second.root;
+        f.root = root;
         f.elem_t = elem_t;
         f.path = std::move(path);
         f.param_types = std::move(ptypes);
@@ -2222,6 +2233,9 @@ void AirLowering::lower_store(const AirInst& inst) {
                                          spv.const_u32(bp.last_count - 1)});
                             std::vector<uint32_t> path_k = bp.idxs;
                             path_k.back() = idx_k;
+                            std::vector<uint32_t> types_k = bp.idx_types;
+                            types_k.back() = t_u32;
+                            if (guarded_wg_store_path(pvi, bp.root, path_k, types_k, {}, dst_et, bytes[k])) continue;
                             const uint32_t sp_k = spv.alloc_id();
                             std::vector<uint32_t> ops{pt, sp_k, bp.root};
                             ops.insert(ops.end(), path_k.begin(), path_k.end());
@@ -2362,7 +2376,7 @@ void AirLowering::setup_memory_guard() {
     //   redirected = {null_lo + (lo & (kNullGuardLimit - 1)), null_hi}
     // The runtime aligns null_bda to 1 MiB (metal_runtime kNullBufAlign), so the low-word add never carries and
     // the redirected address equals null_bda + (addr & (kNullGuardLimit - 1)) exactly.
-    static_assert(kWildAddrLimit == (1ULL << 40) && kNullGuardLimit <= (1u << 20), "32-bit guard form assumptions");
+    static_assert(kWildAddrLimit == (0xFFULL << 32) && kNullGuardLimit <= (1u << 20), "32-bit guard form assumptions");
     t_v2u32 = spv.type_vector(t_u32, 2);
     // The two 32-bit words of a u64. One OpBitcast to uvec2 where the driver gets that right; Qualcomm's compiler
     // returns only 16 bits of the low word for a value loaded from a push constant or from memory (metal_runtime's

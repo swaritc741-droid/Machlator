@@ -214,9 +214,15 @@ constexpr uint32_t kTranslatorAbLegacyAddr64 = 8u;
 //     is read as three loads, each behind the wild-address guard, as up to 0.2.16 (now one read-only 16-byte load).
 constexpr uint32_t kTranslatorAbLegacyRootLoad = 16u;
 constexpr uint32_t kTranslatorAbLegacyTexBufEntry = 32u;
+//   kTranslatorAbOcclusionFar (0.4.49, launcher Debug "GPU occlusion culling off", no marker word): a diagnostic, not
+//     a fix. In compute kernels a level sample (sample_texture_2d[_array]) of a texture whose handle the shader loads
+//     from a descriptor struct named *OcclusionTexture* (Metal shader converter keeps the HLSL resource name) reads
+//     3e38 in every channel: a reverse-depth / max-depth occlusion test then lets every instance through. For telling
+//     whether a game's GPU culling hides objects it should draw (Death Stranding's blinking rocks and cliffs).
+constexpr uint32_t kTranslatorAbOcclusionFar = 64u;
 constexpr uint32_t kTranslatorAbCacheBits = kTranslatorAbLegacyVaryings | kTranslatorAbLegacySampleMaskIn |
                                             kTranslatorAbLegacyAddr64 | kTranslatorAbLegacyRootLoad |
-                                            kTranslatorAbLegacyTexBufEntry;
+                                            kTranslatorAbLegacyTexBufEntry | kTranslatorAbOcclusionFar;
 void set_translator_ab(uint32_t mask);
 uint32_t translator_ab();
 // Native texel-buffer views (default on): a texture buffer whose format the device can read as a uniform texel buffer
@@ -482,7 +488,9 @@ bool translate_linked_vertex_to_spirv(
 //      and keeps the compiled pipelines of the shaders that did not change.
 // v67 (2026-12-13): a kernel's [[stage_in]] reads 8- and 16-bit attribute formats (normalized, integer, half): Unity's
 //      hull kernels fetch the mesh's own vertex streams.
-constexpr uint32_t kShaderCacheVersion = 67;
+// v68 (2026-12-16, Baldur's Gate 3): the module's own functions are inlined, float to bool conversions are comparisons,
+//      arrays of textures as parameters, [[texture(64..127)]], varyings without [[user()]] linked by name.
+constexpr uint32_t kShaderCacheVersion = 68;
 
 // Compute [[stage_in]] (a kernel fetching through the MTLStageInputOutputDescriptor of its pipeline: UE4's and
 // Unity's hull kernels). The descriptor is pipeline state: specialization constants SpecId kStageInSpecBase +
@@ -506,6 +514,9 @@ constexpr uint32_t kPcInlineBufs = 8;
 constexpr uint32_t kPcFirstInlineView = kPcFirstInlineBuf + 2 * kPcInlineBufs;
 constexpr uint32_t kPcInlineViewOffset = kPcFirstInlineView * 8;
 constexpr uint64_t kStageArgsViewOffset = 592;
+// [[texture(64..127)]] (Baldur's Gate 3's lighting and surface-paint kernels): uploaded once a game bound one.
+constexpr uint64_t kStageArgsHighTexOffset = 720;
+constexpr uint32_t kMaxStageTextures = 128;
 // GPU-fault deny lists are carried over from cache versions >= this one. Raise it to kShaderCacheVersion when a
 // translator fix may cure shaders on the list, so they are retried once (v9 retried v8's: 85e8 hung on
 // simdgroup barriers; v10 retries 704 / 7249, whose wild pointer reads the wild-address guard now catches;

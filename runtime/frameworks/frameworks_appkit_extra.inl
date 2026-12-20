@@ -407,6 +407,13 @@ bool url_resource_value(const std::string& raw_path, const std::string& key, voi
         *value = new_number(st.st_size, double(st.st_size), false);
         return true;
     }
+    if (key == "NSURLPathKey") { *value = make_nsstring(raw_path); return true; }
+    if (key == "NSURLIsHiddenKey") {
+        const size_t slash = path.find_last_of('/');
+        const size_t at = slash == std::string::npos ? 0 : slash + 1;
+        *value = at < path.size() && path[at] == '.' ? g_cf_boolean_true_ptr : g_cf_boolean_false_ptr;
+        return true;
+    }
     if (key == "NSURLNameKey") {
         const size_t slash = path.find_last_of('/');
         *value = make_nsstring(slash == std::string::npos ? path : path.substr(slash + 1));

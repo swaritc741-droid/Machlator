@@ -573,6 +573,9 @@ struct ThreadSlot {
     bool regs_dirty = false, fp_dirty = false;
     // thread_abort / thread_abort_safely while suspended: an interrupting signal follows the resume.
     bool abort_pending = false;
+    // thread_abort / thread_abort_safely made on the thread, counted: a Mach semaphore wait it is in ends with
+    // KERN_ABORTED (thread_abort_counter).
+    std::atomic<uint32_t> aborts{0};
 };
 constexpr int kMaxSlots = 1024;
 ThreadSlot g_slots[kMaxSlots];
@@ -690,6 +693,7 @@ void install_suspend_handler() {
 // returns EINTR (Darwin's number is the same, 4), as Mono's mono_threads_suspend_abort_syscall expects; a thread that
 // is not in a system call just runs the empty handler.
 int g_abort_signal = 0;
+std::atomic<bool> g_aborts_made{false};
 void abort_handler(int, siginfo_t*, void*) {}
 void install_abort_handler() {
     static std::once_flag s_once;
@@ -914,7 +918,10 @@ int mach_thread_set_state(uint32_t port, int flavor, const uint32_t* state, uint
 }
 
 // thread_abort / thread_abort_safely: a suspended thread is interrupted when it is resumed (Mono suspends, aborts,
-// resumes); a running one at once.
+// resumes); a running one at once. A Mach semaphore wait the thread is in returns KERN_ABORTED, as on Darwin: Mono's
+// shutdown wakes its thread pool workers out of semaphore_timedwait so (mono_threads_suspend_abort_syscall), and the
+// workers then see the abort and end. Until 0.4.59 the waits took the interruption for any signal and slept on, and
+// Mono's main thread waited for them for good (Nine Sols' Exit, issue 39).
 int mach_thread_abort(uint32_t port, bool safely) {
     const auto tid = static_cast<int32_t>(port);
     if (tid <= 0) return kKernInvalidArgument;
@@ -923,19 +930,37 @@ int mach_thread_abort(uint32_t port, bool safely) {
         MLR_LOGI(kTag, "thread_abort%s(thread %d) from %s (first 4 logged)", safely ? "_safely" : "", tid,
                  caller_text(__builtin_return_address(0)).c_str());
     }
+    if (tid == static_cast<int32_t>(gettid())) return kKernSuccess;  // not in a system call right now
     {
         std::lock_guard lock(g_suspend_mtx);
-        ThreadSlot* s = slot_find(tid);
+        ThreadSlot* s = slot_get(tid);
+        if (s) {
+            // Before the signal: the interrupted wait finds the count changed.
+            g_aborts_made.store(true, std::memory_order_seq_cst);
+            s->aborts.fetch_add(1, std::memory_order_seq_cst);
+        }
         if (s && s->suspend_count > 0) {
             s->abort_pending = true;
             return kKernSuccess;
         }
     }
-    if (tid == static_cast<int32_t>(gettid())) return kKernSuccess;  // not in a system call right now
     install_abort_handler();
     if (!g_abort_signal) return kKernFailure;
     return syscall(SYS_tgkill, getpid(), tid, g_abort_signal) == 0 ? kKernSuccess : kKernInvalidArgument;
 }
+
+const std::atomic<uint32_t>* thread_abort_counter() noexcept {
+    thread_local ThreadSlot* t_slot = nullptr;  // the thread's own: a slot changes hands only when its thread is gone
+    const auto me = static_cast<int32_t>(gettid());
+    ThreadSlot* s = t_slot;
+    if (!s || s->tid.load(std::memory_order_acquire) != me) {
+        std::lock_guard lock(g_suspend_mtx);
+        s = t_slot = slot_get(me);
+    }
+    return s ? &s->aborts : nullptr;
+}
+
+bool thread_aborts_made() noexcept { return g_aborts_made.load(std::memory_order_seq_cst); }
 
 namespace {
 

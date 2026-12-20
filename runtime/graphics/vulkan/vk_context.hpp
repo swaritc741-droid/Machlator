@@ -210,7 +210,7 @@ public:
     // took get a range of a shared block instead of a vkAllocateMemory of their own, and dedicated memory is freed on
     // the allocator's thread. Set before init(); off = one allocation per resource (the launcher's A/B switch).
     void set_suballocation(bool on) { suballoc_requested_ = on; }
-    // VK_EXT_shader_module_identifier wanted (A/B bit kAbLegacyModuleIds = off); read in init().
+    // VK_EXT_shader_module_identifier wanted (its A/B bit was retired 2026-12-08); read in init().
     void set_module_identifiers_requested(bool on) { module_ids_requested_ = on; }
     // Constant buffers through push-descriptor UBOs (Qualcomm's driver only; on by default since 0.1.279, +2-3 fps measured
     // by the user; the launcher A/B switch of 0.1.272-0.1.278 is gone); read in init().
@@ -386,6 +386,7 @@ public:
 
     bool supports_dynamic_rendering() const { return has_dynamic_rendering_; }
     bool supports_bda() const { return has_bda_; }
+    bool supports_fsr_2x2() const { return has_fsr_2x2_; }
     bool supports_depth_clip_control() const { return has_depth_clip_control_; }
     bool depth_bias_clamp_enabled() const { return has_depth_bias_clamp_; }
     // dualSrcBlend: Metal [[color(0), index(1)]] outputs and MTLBlendFactorSource1* blend factors.
@@ -608,6 +609,7 @@ private:
     PFN_vkCmdPushDescriptorSetKHR push_descriptor_set_ = nullptr;
     PFN_vkGetShaderModuleIdentifierEXT get_module_identifier_ = nullptr;
     bool has_img_compression_query_ = false;
+    bool has_fsr_2x2_ = false;
     PFN_vkGetImageSubresourceLayout2EXT get_image_layout2_ = nullptr;
     bool has_buffer_marker_ = false;
     PFN_vkCmdWriteBufferMarkerAMD write_buffer_marker_ = nullptr;

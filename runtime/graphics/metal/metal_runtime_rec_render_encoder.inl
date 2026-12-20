@@ -685,6 +685,28 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
                  cube_trace::level_of(ds_tex, dsa->level), cube_trace::layer_of(ds_tex, dsa->slice), ext.width,
                  ext.height);
     }
+    if (rb_trace::on() && !enc->parallel_child) {  // readback trace: this pass's line (written at endEncoding)
+        std::string d;
+        char b[200];
+        std::snprintf(b, sizeof(b), "R cb=%p enc=%p %ux%u:", static_cast<void*>(cb), static_cast<void*>(enc), ext.width,
+                      ext.height);
+        d = b;
+        auto att = [&](const char* name, const MlrMTLRenderPassColorAttachment* a) {
+            if (!a || !a->texture) return;
+            const MlrMTLTexture* t = a->texture;
+            std::snprintf(b, sizeof(b), " %s[id=0x%llx fmt=%d %ux%u L%u/%u ld%llu st%llu%s]", name,
+                          static_cast<unsigned long long>(t->gpu_id), static_cast<int>(t->vk_img.format),
+                          t->vk_img.width, t->vk_img.height, t->view_base_mip + static_cast<uint32_t>(a->level),
+                          t->vk_img.mip_levels, static_cast<unsigned long long>(a->load_action),
+                          static_cast<unsigned long long>(a->store_action),
+                          rb_trace::watched(t->vk_img.image) ? " *W*" : "");
+            d += b;
+        };
+        static const char* const kC[] = {"c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"};
+        for (uint32_t i = 0; i < kMaxColorAttachments && i < 8; ++i) att(kC[i], catts[i]);
+        att("ds", dsa);
+        rb_trace::pass_begin(enc, std::move(d));
+    }
     if (tex_hist::on()) {  // texture write history (diagnostic a game profile turns on)
         for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
             if (!catts[i] || !catts[i]->texture) continue;
@@ -1094,6 +1116,8 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     sync_test::full_barrier(cb->cmd, sync_test::kRpBegin);
     vkCmdBeginRenderPass(cb->cmd, &rpbi, parallel ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
     enc->in_render_pass = true;
+    enc->vrs = g_vk->supports_fsr_2x2() && !parallel && n_color > 0 && vk_format_has_depth(sig.ds) && area.width > 960;
+    enc->skip_draws = area.width >= 16384;  // TEST BUILD (Pixel 9a Control DEVICE_LOST)
     if (enc->probe_pass || bc_wanted(cb)) {
         // Attachment summary for the GPU breadcrumb of this pass (PSO tags are appended by setRenderPipelineState).
         // Read only by the breadcrumb / frame probe at endEncoding, so unprofiled passes skip it.
@@ -1134,6 +1158,18 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     cb->raster_owner = enc;
     return enc;
 }
+// Pipelines declare the shading rate dynamic (GfxFixedState), so every draw needs one set: 2x2 on 3D passes, else 1x1.
+// Combiners KEEP: only the pipeline rate applies.
+static void enc_set_fsr(VkCommandBuffer cmd, const MlrMTLRenderCommandEncoder* enc) {
+    if (!g_vk->supports_fsr_2x2()) return;
+    static auto fn = reinterpret_cast<PFN_vkCmdSetFragmentShadingRateKHR>(
+        vkGetDeviceProcAddr(g_vk->device(), "vkCmdSetFragmentShadingRateKHR"));
+    const VkExtent2D sz = enc->vrs ? VkExtent2D{2, 2} : VkExtent2D{1, 1};
+    const VkFragmentShadingRateCombinerOpKHR ops[2] = {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+                                                        VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
+    if (fn) fn(cmd, &sz, ops);
+}
+
 void* cb_render_encoder(MlrMTLCommandBuffer* cb, objc::SEL, MlrMTLRenderPassDescriptor* rpd) {
     return adopt_cb_transient(cb, static_cast<objc::ObjcObject*>(cb_render_encoder_impl(cb, rpd, false)));
 }
@@ -1177,7 +1213,7 @@ void enc_set_pso(MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLRenderPipelin
     // Read first (no write while unchanged): parallel sub-encoders of one command buffer share this line.
     const bool new_trace = enc->cmd_buf->last_traced_pso.load(std::memory_order_relaxed) != pso &&
                            enc->cmd_buf->last_traced_pso.exchange(pso, std::memory_order_relaxed) != pso;
-    if (new_trace || want_pass_desc) {
+    if (new_trace || want_pass_desc || rb_trace::on()) {
         // "vs:<hash>+fs:<hash>" on the stack: this runs on every change of pipeline state, and the concatenated
         // std::string was a heap allocation each time (the two tags alone fit a small string).
         char tag_buf[96];
@@ -1185,6 +1221,9 @@ void enc_set_pso(MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLRenderPipelin
                                           trace_fn_tag(pso->fragment_fn).c_str());
         const std::string_view tag(tag_buf, static_cast<size_t>(std::clamp(tag_len, 0, static_cast<int>(sizeof(tag_buf)) - 1)));
         if (new_trace) trace_cb(enc->cmd_buf, tag);
+        if (rb_trace::on()) {
+            rb_trace::pass_pso((enc->parallel_child && enc->parallel_root) ? enc->parallel_root : enc, tag);
+        }
         if (want_pass_desc) {
             std::lock_guard lock(g_trace_mtx);
             MlrMTLRenderCommandEncoder* trace_key = (enc->parallel_child && enc->parallel_root) ? enc->parallel_root : enc;
@@ -1238,6 +1277,7 @@ void enc_set_viewport(MlrMTLRenderCommandEncoder* enc, objc::SEL, MTLViewport vp
     RecGuard rg(enc->rec);
     if (enc->rec->raster_owner == enc) {
         vkCmdSetViewport(enc->rec->cmd, 0, 1, &v);
+        enc_set_fsr(enc->rec->cmd, enc);
         hot_add(kHotDynCalls);
         enc->vp_pending = false;
     }
@@ -1331,6 +1371,7 @@ void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc) MLR_REQUIRES_SHA
         }
         vkCmdSetViewport(cmd, 0, 1, &enc->cur_vp);
         vkCmdSetScissor(cmd, 0, 1, &enc->cur_sc);
+        enc_set_fsr(cmd, enc);
         calls += 2;
         enc->pipe_pending = enc->vp_pending = enc->sc_pending = false;
     } else {
@@ -1344,6 +1385,7 @@ void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc) MLR_REQUIRES_SHA
         }
         if (enc->vp_pending) {
             vkCmdSetViewport(cmd, 0, 1, &enc->cur_vp);
+            enc_set_fsr(cmd, enc);
             ++calls;
             enc->vp_pending = false;
         }

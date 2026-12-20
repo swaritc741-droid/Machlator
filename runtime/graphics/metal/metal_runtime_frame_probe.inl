@@ -200,9 +200,9 @@ bool active() { return g_frame.load(std::memory_order_relaxed) == g_present_coun
 // --- Per-draw sample counts (0.2.13, Palworld: the player is in no attachment of the frame -- drawn and every pixel
 // lost, or never drawn?) ------------------------------------------------------------------------------------------------
 // In a probed frame every draw of a render pass at least kDpMinW wide (not while the game's own occlusion query is
-// active: queries of one type never nest; not a parallel encoder: its draws are in secondary command buffers)
-// is wrapped in a VK_QUERY_TYPE_OCCLUSION query (precise where the device can) of a pool of the pass's own, reset in
-// the pass's command buffer before the pass begins. When the frame is done, "PIXELS" lines list per pass each draw's
+// active: queries of one type never nest; since 0.4.27 also the draws of a parallel encoder's sub-encoders, listed as
+// "sub<n>", whose queries begin and end inside their secondary command buffers) is wrapped in a VK_QUERY_TYPE_OCCLUSION
+// query (precise where the device can) of a pool of the pass's own, reset in the pass's command buffer before the pass begins. When the frame is done, "PIXELS" lines list per pass each draw's
 // shaders, its vertex / index count x instances and the samples that passed the depth / stencil tests and the fragment
 // shader: 0 = the draw was issued and lost every pixel (outside the view, clipped, rejected by depth / stencil or
 // discarded); a draw that is not listed was never issued. Pools of a frame not completed in time are never destroyed.
@@ -227,7 +227,10 @@ uint32_t g_dp_leaked = 0;  // guarded by g_mtx
 void dp_pass_begin(MlrMTLRenderCommandEncoder* enc, MlrMTLCommandBuffer* cb, bool parallel, uint32_t w, uint32_t h) {
     // A pass with a visibilityResultBuffer is counted too (UE5 sets one on every pass and only ever calls Disabled):
     // its draws are skipped while the game's own query is active (dp_draw_begin), so the two never nest.
-    if (!enc->probe_pass || parallel || w < kDpMinW || !cb || cb->cmd == VK_NULL_HANDLE || !g_vk) return;
+    // A parallel encoder's pool is reset here, in the primary before the pass; its sub-encoders begin and end their
+    // queries inside their own secondary command buffers (0.4.27; left out before).
+    (void)parallel;
+    if (!enc->probe_pass || w < kDpMinW || !cb || cb->cmd == VK_NULL_HANDLE || !g_vk) return;
     std::lock_guard lock(g_mtx);
     if (!g_armed || !g_on_demand || g_dp.size() >= kDpMaxPasses) return;  // not in a diagnostic's own probes
     VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -249,18 +252,34 @@ void dp_pass_begin(MlrMTLRenderCommandEncoder* enc, MlrMTLCommandBuffer* cb, boo
 
 // Around one draw, inside the pass, under enc->rec's recording lock.
 void dp_draw_begin(MlrMTLRenderCommandEncoder* enc, const char* what, uint64_t count) {
-    if (!enc->dp_pass || enc->parallel_child || enc->vis_active || enc->dp_active || !enc->rec ||
-        enc->rec->cmd == VK_NULL_HANDLE) {
+    if (!enc->dp_pass || enc->vis_active || enc->dp_active || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE) {
         return;
     }
+    // Called after apply_raster_state_locked: dyn_sent is what this draw runs with. Depth test / write / compare
+    // (Vulkan VkCompareOp), stencil test with the front face's compare op, reference and masks, cull mode and
+    // viewport: a draw with 0 samples shows here whether a test rejected it.
+    char st[160];
+    const DynRasterValues& v = enc->dyn_sent;
+    std::snprintf(st, sizeof(st), " [d=%u%u c%u s=%u", v.depth_test, v.depth_write, v.depth_cmp, v.stencil_test);
+    std::string state = st;
+    if (v.stencil_test) {
+        std::snprintf(st, sizeof(st), " c%u r%u m%x/%x", v.st_op[0][3], v.st_ref[0], v.st_cmp_mask[0], v.st_write_mask[0]);
+        state += st;
+    }
+    std::snprintf(st, sizeof(st), " cull%u vp%.0f,%.0f %.0fx%.0f z%.2f-%.2f]", v.cull, static_cast<double>(enc->cur_vp.x),
+                  static_cast<double>(enc->cur_vp.y), static_cast<double>(enc->cur_vp.width),
+                  static_cast<double>(enc->cur_vp.height), static_cast<double>(enc->cur_vp.minDepth),
+                  static_cast<double>(enc->cur_vp.maxDepth));
+    state += st;
     std::lock_guard lock(g_mtx);
     if (enc->dp_pass > g_dp.size()) return;
     DpPass& p = g_dp[enc->dp_pass - 1];
     if (p.pool != enc->dp_pool || p.draws.size() >= kDpQueries) return;
     const uint32_t q = static_cast<uint32_t>(p.draws.size());
     DpDraw d;
-    d.what = std::string(what) + " " + (enc->active_pso ? trace_fn_tag(enc->active_pso->vertex_fn) : "vs:-") + "+" +
-             (enc->active_pso ? trace_fn_tag(enc->active_pso->fragment_fn) : "fs:-");
+    if (enc->parallel_child) d.what = "sub" + std::to_string(enc->parallel_idx) + " ";
+    d.what += std::string(what) + " " + (enc->active_pso ? trace_fn_tag(enc->active_pso->vertex_fn) : "vs:-") + "+" +
+              (enc->active_pso ? trace_fn_tag(enc->active_pso->fragment_fn) : "fs:-") + state;
     d.count = count;
     p.draws.push_back(std::move(d));
     vkCmdBeginQuery(enc->rec->cmd, p.pool, q, g_vk->occlusion_precise_enabled() ? VK_QUERY_CONTROL_PRECISE_BIT : 0);

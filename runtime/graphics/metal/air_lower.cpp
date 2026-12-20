@@ -290,8 +290,10 @@ bool AirLowering::begin() {
     }
     if (prebuilt != nullptr) {
         mod = *prebuilt;  // compiled from MSL source (msl_to_air.hpp): no bitcode to decode
-    } else if (!decode_air_module(fn, mod, out_error)) {
-        return false;
+    } else {
+        if (!decode_air_module(fn, mod, out_error)) return false;
+        split_resource_array_params(mod);
+        if (!inline_module_functions(mod, fn, out_error)) return false;
     }
     if (fn.stage == ShaderStage::Compute) {
         static const std::vector<const MetallibFunction*> kNoLinked;
@@ -300,6 +302,7 @@ bool AirLowering::begin() {
         // A Metal Shader Converter vertex function and the stage-in function its pipeline links (air_rt_link.cpp).
         if (!stage_in_link(mod, *linked, out_error, linked_uses)) return false;
     }
+    canonical_calls(mod);
     hoist_uniform_constant_loads(mod, fn.name);
     spv.add_capability(kSpvCapShader);
     spv.add_capability(kSpvCapInt64);

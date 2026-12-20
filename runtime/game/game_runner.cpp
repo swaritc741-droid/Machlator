@@ -1625,6 +1625,7 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
     mdo.legacy_rwlock = bit(RunnerConfig::kAbLegacyRwlock);
     mdo.legacy_private_mapped = bit(RunnerConfig::kAbLegacyPrivateMapped);  // M2
     mdo.uncached_buffers = bit(RunnerConfig::kExpUncachedBuffers);
+    mdo.parallel_inline = bit(RunnerConfig::kExpParallelInline);
     darwin::set_legacy_sync(bit(RunnerConfig::kAbLegacyDarwinSync));
     // Thread policy matrix (docs/runtime-audit.md D4, D2, V2): logged by the darwin layer ("Thread policy" line) and by
     // ADPF ("ADPF (P1): ... measure").
@@ -1638,7 +1639,7 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
                                                                               20.0f, 480.0f)));
     darwin::set_wake_chain(!bit(RunnerConfig::kExpOldWakes));
     darwin::set_reported_cpu_count(static_cast<int>(RunnerConfig::exp_cpu_count(f)));
-    gfx::vk::perf_hint::set_legacy_measure(bit(RunnerConfig::kAbLegacyAdpfMeasure));
+    gfx::vk::perf_hint::set_legacy_measure(false);  // V2: retired
     audio::set_legacy_spatial_output(bit(RunnerConfig::kAbLegacySpatialAudio));  // O2
     // R11: device-level entry points from vkGetDeviceProcAddr (old = loader trampolines); read when the device is made.
     gfx::vk::set_device_dispatch(!bit(RunnerConfig::kAbLegacyVkDispatch));
@@ -1663,14 +1664,15 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
     MLR_LOGW("MLR_RUN", "Debug switches (launcher, flags 0x%x): 8 GB phone simulation %s, robustBufferAccess %s, "
              "draw bounds check %s, ray tracing GPU family %s, free-running frame timer %s, old thread scheduling %s, "
              "old thread wake-ups %s, buffers in uncached memory %s, 16-bit maths in pixel shaders %s, function profiler "
-             "%s, Unity's draw order as on an Apple GPU %s, Vulkan games through their MoltenVK %s, CPU count told to the "
-             "game %s",
+             "%s, Unity's draw order as on an Apple GPU %s, Vulkan games through their MoltenVK %s, parallel passes "
+             "without secondary command buffers %s, CPU count told to the game %s",
              f, on_off(RunnerConfig::kExpRam8Gb), on_off(RunnerConfig::kExpRobustBuffer),
              on_off(RunnerConfig::kExpDrawBounds), on_off(RunnerConfig::kExpRtGpuFamily),
              on_off(RunnerConfig::kExpFreeDisplayLink), on_off(RunnerConfig::kExpOldThreadPlacement),
              on_off(RunnerConfig::kExpOldWakes), on_off(RunnerConfig::kExpUncachedBuffers),
              on_off(RunnerConfig::kExpRelaxedMath), on_off(RunnerConfig::kExpCpuProfile),
-             on_off(RunnerConfig::kExpAppleDrawOrder), on_off(RunnerConfig::kExpGameMoltenVk), cpu_text);
+             on_off(RunnerConfig::kExpAppleDrawOrder), on_off(RunnerConfig::kExpGameMoltenVk),
+             on_off(RunnerConfig::kExpParallelInline), cpu_text);
 }
 
 // Options of the Metal layer: shader dump folder, launcher switches, A/B switches, markers, the RelaxedPrecision
@@ -1737,6 +1739,8 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     mdo.depth_clamp = m.depth_clamp;
     mdo.force_shader_quirks = m.shader_quirks;
     mdo.translator_ab = m.translator_ab;
+    // Launcher Debug "GPU occlusion culling off" (0.4.49 - 0.4.52, kTranslatorAbOcclusionFar) is gone: no change seen;
+    // its bit 0x20 is "Wait for the GPU at every commit" since 0.4.53.
     // The launcher's Debug switch (Auto / Off / On); logged by the Metal layer once the GPU is known.
     mdo.split_indexed_draws = cfg.split_indexed_draws <= 2 ? cfg.split_indexed_draws : 0;
     mdo.split_indexed_threshold = m.split_indexed_threshold;
@@ -1989,8 +1993,9 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     vk_ctx.set_present_unlocked(gfx::metal::present_unlocked_requested());  // in-game setting, sent before the start
     // docs/runtime-audit.md M1/M3: buffers and images in the GPU allocator's blocks (A/B bit: own allocations + P10).
     vk_ctx.set_suballocation((cfg.ab_flags & RunnerConfig::kAbLegacyAllocation) == 0);
-    // DXVK / vkd3d-proton review item 1: pipelines named by module identifier (A/B bit: always from SPIR-V).
-    vk_ctx.set_module_identifiers_requested((cfg.ab_flags & RunnerConfig::kAbLegacyModuleIds) == 0);
+    // DXVK / vkd3d-proton review item 1: pipelines named by module identifier (its A/B bit was retired; 0x800 is now
+    // kExpParallelInline).
+    vk_ctx.set_module_identifiers_requested(true);
     vk_ctx.set_robust_image_off(false);  // its Debug bit went in 0.3.75
     vk_ctx.set_robust_buffer_on((cfg.ab_flags & RunnerConfig::kExpRobustBuffer) != 0);
     vk_ctx.set_ubo_cbuffers_requested((cfg.ab_flags & RunnerConfig::kExpNoUboCbuffers) == 0);
@@ -2346,8 +2351,8 @@ bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, c
             args.push_back(std::move(a));
         }
     }
-    // What an engine adds (its own log next to this one: Unity's -logFile, Unreal's -ABSLOG): the engine modules'
-    // launch hooks (engine_module.hpp), which recognise their engine by the bundle.
+    // What an engine adds (its own log next to this one: Unity's -logFile, Unreal's -ABSLOG) or a game needs: the
+    // launch hooks (engine_module.hpp), which recognise their engine or game by the bundle.
     {
         const size_t macos = exe_path.rfind("/MacOS/");
         LaunchArgs la;

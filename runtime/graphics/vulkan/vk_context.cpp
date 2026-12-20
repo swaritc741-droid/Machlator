@@ -91,6 +91,9 @@ bool VkContext::create_instance(const std::vector<const char*>& requested_exts, 
     std::vector<const char*> inst_exts = requested_exts;
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "Machlator";
+    // The engine's name, as DXVK and VKD3D give theirs: layers and overlays (a performance HUD) tell the translation
+    // layer the game runs on by it.
+    app.pEngineName = "Machlator";
     app.apiVersion = VK_API_VERSION_1_3;
 
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
@@ -633,6 +636,14 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         *query_tail = &as_feat;
         query_tail = &rq_feat.pNext;
     }
+    // Variable rate shading (Mali only for now): 2x2 fragments on the game's 3D passes, see enc_set_fsr.
+    const bool fsr_ext = props.vendorID == 0x13B5 && avail_set.count(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) != 0;
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR fsr_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+    if (fsr_ext) {
+        *query_tail = &fsr_feat;
+        query_tail = &fsr_feat.pNext;
+    }
     VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     feat2.pNext = &vk11;
     vkGetPhysicalDeviceFeatures2(physical_device_, &feat2);
@@ -1030,6 +1041,35 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     }
     MLR_LOGI(kTag, "Image compression query (VK_EXT_image_compression_control): %s",
              has_img_compression_query_ ? "on (log lines \"Image compression\")" : "unavailable");
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR en_fsr{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+    if (fsr_ext && fsr_feat.pipelineFragmentShadingRate) {
+        auto get_rates = reinterpret_cast<PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR>(
+            vkGetInstanceProcAddr(instance_, "vkGetPhysicalDeviceFragmentShadingRatesKHR"));
+        uint32_t n = 0;
+        VkPhysicalDeviceFragmentShadingRateKHR rates[16]{};
+        if (get_rates && get_rates(physical_device_, &n, nullptr) == VK_SUCCESS) {
+            n = n > 16 ? 16 : n;
+            for (uint32_t i = 0; i < n; ++i) rates[i].sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR;
+            get_rates(physical_device_, &n, rates);
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            MLR_LOGI(kTag, "Fragment shading rate: %ux%u (sample counts 0x%x)", rates[i].fragmentSize.width,
+                     rates[i].fragmentSize.height, rates[i].sampleCounts);
+            if (rates[i].fragmentSize.width == 2 && rates[i].fragmentSize.height == 2 &&
+                (rates[i].sampleCounts & VK_SAMPLE_COUNT_1_BIT))
+                has_fsr_2x2_ = true;
+        }
+        if (has_fsr_2x2_) {
+            en_fsr.pipelineFragmentShadingRate = VK_TRUE;
+            *enable_tail = &en_fsr;
+            enable_tail = &en_fsr.pNext;
+            dev_exts.push_back(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+        }
+    }
+    MLR_LOGI(kTag, "Fragment shading rate (VK_KHR_fragment_shading_rate): extension=%u pipelineRate=%u -> %s",
+             fsr_ext ? 1u : 0u, fsr_ext ? fsr_feat.pipelineFragmentShadingRate : 0u,
+             has_fsr_2x2_ ? "2x2 ON for 3D passes" : "off");
     VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT en_ia64{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
     {
@@ -2628,6 +2668,8 @@ bool VkContext::create_image(
         case VK_FORMAT_BC7_UNORM_BLOCK: view_formats[1] = VK_FORMAT_BC7_SRGB_BLOCK; break;
         case VK_FORMAT_ASTC_4x4_SRGB_BLOCK: view_formats[1] = VK_FORMAT_ASTC_4x4_UNORM_BLOCK; break;
         case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: view_formats[1] = VK_FORMAT_ASTC_4x4_SRGB_BLOCK; break;
+        case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK: view_formats[1] = VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK; break;  // BC1 (bcn)
+        case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK: view_formats[1] = VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK; break;
         // One-way pairs (srgb_to_unorm only): the sRGB image is MUTABLE_FORMAT, its UNORM twin stays plain.
         case VK_FORMAT_R8_SRGB: view_formats[1] = VK_FORMAT_R8_UNORM; break;
         case VK_FORMAT_R8G8_SRGB: view_formats[1] = VK_FORMAT_R8G8_UNORM; break;
@@ -2654,6 +2696,21 @@ bool VkContext::create_image(
         fmt_list.viewFormatCount = 2;
         fmt_list.pViewFormats = view_formats;
         ici.pNext = &fmt_list;
+    }
+    // Storage images with mip levels are kept uncompressed (2026-12-16, Turnip v27 A8xx): Death Stranding's depth
+    // pyramid (R32Float 208x117, 7 levels, written level by level by compute) held the right level 0 in a GPU copy,
+    // while every level built from it by sampling level 0 and writing the next through a storage view stayed zero
+    // (0.4.35 log 232155). The driver compresses R32Float storage images (UBWC); this takes that out for such chains.
+    VkImageCompressionControlEXT icc{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT};
+    if (has_img_compression_query_ && (usage & VK_IMAGE_USAGE_STORAGE_BIT) && ici.mipLevels > 1) {
+        icc.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+        icc.pNext = ici.pNext;
+        ici.pNext = &icc;
+        static std::atomic<uint32_t> s_logged{0};
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGI(kTag, "Storage image with %u mip levels (VkFormat %d %ux%u): compression off", ici.mipLevels,
+                     static_cast<int>(format), ici.extent.width, ici.extent.height);
+        }
     }
 
     if (VkResult r = vkCreateImage(device_, &ici, nullptr, &out_img.image); r != VK_SUCCESS) {

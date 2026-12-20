@@ -7,6 +7,7 @@
 #include "indexed_draw_split.hpp"
 #include "msl_to_air.hpp"
 #include "compile_governor.hpp"
+#include "metal_bg3fx.hpp"
 #include "metal_runtime_particles.hpp"
 #include "metal_runtime_pso_wait.hpp"
 #include "metal_runtime_present_pacing.hpp"
@@ -309,6 +310,8 @@ void surface_available(ANativeWindow* window) {
 
 void report_pipelines_in_flight(int crash_tid, const char* dump_dir, void (*emit)(const char*)) {
     char line[640];
+    // The driver aborts itself right after a GPU fault, so the report of the submit path is cut off: scan here.
+    if (g_gpu_device_lost.load(std::memory_order_relaxed)) scan_buffers_for_dangling_pointers(true);
     for (auto& s : g_inflight) {
         const int32_t tid = s.tid.load(std::memory_order_acquire);
         if (tid == 0) continue;
@@ -591,6 +594,20 @@ void set_debug_options(const MetalDebugOptions& opts) {
         }
     }
     {
+        static std::atomic<int> s_logged{-1};
+        const int mode = opts.parallel_inline ? 1 : 0;
+        g_parallel_inline.store(opts.parallel_inline, std::memory_order_relaxed);
+        if (s_logged.exchange(mode, std::memory_order_relaxed) != mode && mode) {
+            MLR_LOGW(kTag, "Parallel render encoders: sub-encoders draw straight into the pass's command buffer, no "
+                     "secondary command buffers (launcher Debug switch; their occlusion queries write \"visible\")");
+        }
+    }
+    if (opts.translator_ab & kTranslatorAbOcclusionFar) {
+        MLR_LOGW(kTag, "GPU occlusion culling off (launcher Debug switch): in compute kernels every level sample of a "
+                 "texture the shader names OcclusionTexture reads 3e38 (farthest), so every instance passes the "
+                 "occlusion test; shaders are translated anew (cache variant _a64)");
+    }
+    {
         // docs/runtime-audit.md M2: logged at start and whenever the value changes.
         static std::atomic<int> s_logged{-1};
         const int mode = opts.legacy_private_mapped ? 1 : 0;
@@ -812,6 +829,11 @@ void get_startup_progress(int& stage, uint32_t& done, uint32_t& total) {
 #include "metal_runtime_bcn.inl"
 // MetalFX temporal / spatial scaler: metal_runtime_mtlfx.inl
 #include "metal_runtime_mtlfx.inl"
+
+// Baldur's Gate 3: the temporal upscaler in place of FSR 1, the sun shadow mask: metal_runtime_bg3fx.inl
+namespace {
+#include "metal_runtime_bg3fx.inl"
+}  // namespace
 
 // Metal acceleration structures on VK_KHR_acceleration_structure: metal_runtime_raytracing.inl
 #include "metal_runtime_raytracing.inl"

@@ -41,6 +41,9 @@
 namespace machlator::gfx::metal::msl {
 
 std::string varying_link_name(const std::string& user_name) {
+    // [[user(generated_X)]]: the name Apple's compiler gives a varying without [[user()]], "generated(X)" with X the mangled
+    // member, so that a fragment function from source meets a metallib's vertex function.
+    if (user_name.rfind("generated_", 0) == 0) return "generated(" + user_name.substr(10) + ")";
     size_t d = user_name.size();
     while (d > 0 && user_name[d - 1] >= '0' && user_name[d - 1] <= '9') --d;
     if (d == user_name.size() || user_name.size() - d > 3) return user_name;

@@ -17,6 +17,7 @@ extern "C" void* compat_fw_arr_with_objects(void*, const char*, void*, ...);
 extern "C" void* compat_fw_predicate_with_format(void*, const char*, void*, ...);
 extern "C" void compat_fw_exc_raise_format(void*, const char*, void*, void*, ...);
 extern "C" void compat_fw_nslog(void*, ...);
+extern "C" char*** darwin_NSGetArgv();
 #define UE4_FW_VA_STUB(name, reg)                    \
     ".globl " #name "\n"                             \
     ".type " #name ", %function\n"                   \
@@ -953,7 +954,26 @@ void defaults_changed_locked() {
     }
     g_defaults_cv.notify_one();
 }
+// The argument domain: "-Key value" pairs among the program's arguments set Key for this run, over every other
+// domain, and are not stored (Baldur's Gate 3: -NoLauncher YES). A value is kept as text, which the typed getters read
+// as NSString's -boolValue / -integerValue / -doubleValue do. A Mac parses the value as a property list; a plain word
+// or number is a string there too, and only that case is handled.
+void* argument_default(const std::string& key) {
+    // The game's argv is set before any of its code runs. Each "-Key" takes the argument after it, so a flag without a
+    // value does not hide the pair that follows it. A key given twice takes its last value.
+    static const std::unordered_map<std::string, std::string> domain = [] {
+        std::unordered_map<std::string, std::string> d;
+        char** argv = *darwin_NSGetArgv();
+        for (int i = 1; argv && argv[0] && argv[i] && argv[i + 1]; ++i) {
+            if (argv[i][0] == '-' && argv[i][1]) d[argv[i] + 1] = argv[i + 1];
+        }
+        return d;
+    }();
+    auto it = domain.find(key);
+    return it == domain.end() ? nullptr : objc::autorelease_object(make_nsstring(it->second));
+}
 void* defaults_get(const std::string& key) {
+    if (void* a = argument_default(key)) return a;
     void* v = nullptr;
     {
         std::lock_guard lock(g_defaults_mtx);
@@ -1074,6 +1094,56 @@ extern "C" void* compat_fw_predicate_with_format_impl(void* cls, objc::SEL, void
     new (&p->text) std::string(ns_format(cf_string_utf8(fmt).c_str(), va));
     objc::set_object_dtor(p, +[](objc::ObjcObject* o) { static_cast<PredicateObj*>(o)->text.~basic_string(); });
     return objc::autorelease_object(p);
+}
+// "SELF <operator> <text>", the predicates a game filters file names with (Baldur's Gate 3: "SELF like %@", "*.pak").
+// LIKE knows * and ?; [c] / [cd] ignore the case of ASCII letters. false: not of this form.
+static bool self_predicate(const std::string& text, const std::string& value, bool* result) {
+    const auto lower = [](std::string t) {
+        for (char& c : t) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+        return t;
+    };
+    const size_t a = text.find_first_not_of(' ');
+    if (a == std::string::npos || lower(text.substr(a, 5)) != "self ") return false;
+    const size_t b = text.find_first_not_of(' ', a + 5);
+    if (b == std::string::npos) return false;
+    size_t e = text.find(' ', b);
+    if (e == std::string::npos) e = text.size();
+    std::string op = lower(text.substr(b, e - b)), arg = e < text.size() ? text.substr(e + 1) : std::string(), v = value;
+    if (arg.size() >= 2 && (arg.front() == '"' || arg.front() == '\'') && arg.back() == arg.front()) arg = arg.substr(1, arg.size() - 2);
+    if (const size_t m = op.find('['); m != std::string::npos) {
+        if (op.find('c', m) != std::string::npos) {
+            arg = lower(arg);
+            v = lower(v);
+        }
+        op.erase(m);
+    }
+    if (op == "==" || op == "=") *result = v == arg;
+    else if (op == "!=" || op == "<>") *result = v != arg;
+    else if (op == "contains") *result = v.find(arg) != std::string::npos;
+    else if (op == "beginswith") *result = v.rfind(arg, 0) == 0;
+    else if (op == "endswith") *result = v.size() >= arg.size() && v.compare(v.size() - arg.size(), arg.size(), arg) == 0;
+    else if (op == "like") {
+        size_t i = 0, j = 0, star = std::string::npos, from = 0;
+        while (i < v.size()) {
+            if (j < arg.size() && arg[j] == '*') {
+                star = j++;
+                from = i;
+            } else if (j < arg.size() && (arg[j] == '?' || arg[j] == v[i])) {
+                ++i;
+                ++j;
+            } else if (star != std::string::npos) {
+                j = star + 1;
+                i = ++from;
+            } else {
+                break;
+            }
+        }
+        while (j < arg.size() && arg[j] == '*') ++j;
+        *result = i == v.size() && j == arg.size();
+    } else {
+        return false;
+    }
+    return true;
 }
 extern "C" void compat_fw_nslog_impl(void* fmt, const uint64_t* va) {
     std::string s = ns_format(cf_string_utf8(fmt).c_str(), va);
@@ -1326,6 +1396,13 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(nsobj, "zone", +[](ObjcObject*, SEL) -> void* { return nullptr; });
     M(nsobj, "isMemberOfClass:", +[](ObjcObject* self, SEL, ObjcClass* c) -> bool { return self && self->isa == c; });
     M(nsobj, "conformsToProtocol:", +[](ObjcObject*, SEL, void*) -> bool { return false; });
+    // NSComparisonMethods.
+    static bool (*const same)(void*, void*) = +[](void* x, void* y) -> bool {
+        if (x && y && objc::object_class(x) == g_cls_nsurl && objc::object_class(y) == g_cls_nsurl) return cf_string_utf8(x) == cf_string_utf8(y);
+        return objects_equal(x, y);
+    };
+    M(nsobj, "isEqualTo:", +[](void* self, SEL, void* o) -> bool { return same(self, o); });
+    M(nsobj, "isNotEqualTo:", +[](void* self, SEL, void* o) -> bool { return !same(self, o); });
     M(nsobj, "performSelector:", +[](ObjcObject* self, SEL, SEL s) -> void* {
         using Fn = void* (*)(void*, SEL);
         return reinterpret_cast<Fn>(&objc::mlr_objc_msgSend)(self, s);
@@ -2692,13 +2769,18 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     // Key-value coding on the defaults is objectForKey: (Unity's player reads a default with -valueForKey:).
     M(ud, "valueForKey:", +[](void*, SEL, void* k) -> void* { return k ? ud_get(k) : nullptr; });
     M(ud, "stringForKey:", +[](void*, SEL, void* k) -> void* { void* v = ud_get(k); return cf_is_string(v) ? v : nullptr; });
+    // A string default is read as NSString reads itself (-boolValue: YES, true, a non-zero number).
     M(ud, "boolForKey:", +[](void*, SEL, void* k) -> bool {
+        void* o = ud_get(k);
+        if (cf_is_string(o)) return fw_msg<bool>(o, "boolValue");
         CfNumberValue v;
-        return cf_number_value(ud_get(k), &v) && (v.is_float ? v.f != 0 : v.i != 0);
+        return cf_number_value(o, &v) && (v.is_float ? v.f != 0 : v.i != 0);
     });
     M(ud, "integerForKey:", +[](void*, SEL, void* k) -> int64_t {
+        void* o = ud_get(k);
+        if (cf_is_string(o)) return fw_msg<int64_t>(o, "integerValue");
         CfNumberValue v;
-        return cf_number_value(ud_get(k), &v) ? (v.is_float ? int64_t(v.f) : v.i) : 0;
+        return cf_number_value(o, &v) ? (v.is_float ? int64_t(v.f) : v.i) : 0;
     });
     M(ud, "setObject:forKey:", +[](void*, SEL, void* v, void* k) {
         if (k) defaults_put(cf_string_utf8(k), v ? pref_keep(v) : nullptr);
@@ -2733,14 +2815,14 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         defaults_put(cf_string_utf8(k), new_number(int64_t(v), v, true));
 
     });
-    M(ud, "floatForKey:", +[](void*, SEL, void* k) -> float {
+    static double (*const ud_double)(void*) = +[](void* k) -> double {
+        void* o = ud_get(k);
+        if (cf_is_string(o)) return fw_msg<double>(o, "doubleValue");
         CfNumberValue v;
-        return cf_number_value(ud_get(k), &v) ? static_cast<float>(v.is_float ? v.f : double(v.i)) : 0.0f;
-    });
-    M(ud, "doubleForKey:", +[](void*, SEL, void* k) -> double {
-        CfNumberValue v;
-        return cf_number_value(ud_get(k), &v) ? (v.is_float ? v.f : double(v.i)) : 0.0;
-    });
+        return cf_number_value(o, &v) ? (v.is_float ? v.f : double(v.i)) : 0.0;
+    };
+    M(ud, "floatForKey:", +[](void*, SEL, void* k) -> float { return static_cast<float>(ud_double(k)); });
+    M(ud, "doubleForKey:", +[](void*, SEL, void* k) -> double { return ud_double(k); });
     M(ud, "dictionaryRepresentation", +[](void*, SEL) -> void* {
         CFDictObj* d = new_dict();
         std::lock_guard lock(g_defaults_mtx);
@@ -3459,33 +3541,185 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         M(s_gk, "registerListener:", +[](void*, SEL, void*) {});
         M(s_gk, "unregisterListener:", +[](void*, SEL, void*) {});
         M(s_gk, "unregisterAllListeners", +[](void*, SEL) {});
+        // Game Center saved games (GKSavedGame), kept on this device: one file per save name in
+        // <data dir>/game_center_saves/ (the name percent-encoded). Up to 0.4.28 every call failed with "not
+        // authenticated", so a game that keeps its saves only there (Death Stranding's Mac App Store build: "gksave",
+        // 0.4.28 log 211017) saved nothing and found nothing. Completion handlers run on the main queue.
+        struct SavedGameObj : ObjcObject {
+            void* name;      // NSString, retained
+            void* device;    // NSString, retained
+            double mtime;    // seconds since 1970
+        };
+        static ObjcClass* s_sg = cls_or_new("GKSavedGame", nsobj, sizeof(SavedGameObj));
+        s_sg->instance_size = sizeof(SavedGameObj);
+        static std::mutex s_sg_mtx;
+        static auto sg_dir = +[]() -> std::string {
+            const std::string d = g_docs_dir + "/game_center_saves";
+            ::mkdir(d.c_str(), 0755);
+            return d;
+        };
+        static auto sg_file_of = +[](const std::string& name) -> std::string {
+            std::string f;
+            static const char* const hex = "0123456789ABCDEF";
+            for (unsigned char c : name) {
+                if (std::isalnum(c) || c == '-' || c == '_' || c == '.') f += static_cast<char>(c);
+                else { f += '%'; f += hex[c >> 4]; f += hex[c & 15]; }
+            }
+            if (f.empty() || f == "." || f == "..") f = "%00" + f;
+            return f + ".gksave";
+        };
+        static auto sg_name_of = +[](const std::string& file) -> std::string {
+            std::string base = file.substr(0, file.size() - 7), n;  // without ".gksave"
+            for (size_t i = 0; i < base.size(); ++i) {
+                if (base[i] == '%' && i + 2 < base.size()) {
+                    n += static_cast<char>(std::stoi(base.substr(i + 1, 2), nullptr, 16));
+                    i += 2;
+                } else {
+                    n += base[i];
+                }
+            }
+            return n == std::string(1, '\0') ? std::string() : n;
+        };
+        static auto make_sg = +[](const std::string& name, double mtime) -> void* {
+            auto* g = static_cast<SavedGameObj*>(objc::alloc_object(s_sg, sizeof(SavedGameObj)));
+            g->name = make_nsstring(name);
+            g->device = make_nsstring("Machlator");
+            g->mtime = mtime;
+            objc::set_object_dtor(g, +[](ObjcObject* o) {
+                auto* s = static_cast<SavedGameObj*>(o);
+                if (s->name) objc::release_object(static_cast<ObjcObject*>(s->name));
+                if (s->device) objc::release_object(static_cast<ObjcObject*>(s->device));
+            });
+            return g;
+        };
+        // Calls blk(arg, nil) or, with two_args false, blk(nil) on the main queue; arg is released afterwards.
+        static auto sg_complete = +[](void* blk, void* arg, bool two_args) {
+            if (!blk) {
+                if (arg) objc::release_object(static_cast<ObjcObject*>(arg));
+                return;
+            }
+            struct Call { void* blk; void* arg; bool two; };
+            auto* c = new Call{darwin_Block_copy(blk), arg, two_args};
+            darwin_dispatch_async_f(darwin_dispatch_main_q, c, +[](void* p) {
+                auto* call = static_cast<Call*>(p);
+                void* invoke = static_cast<GuestBlock*>(call->blk)->invoke;
+                if (call->two) reinterpret_cast<void (*)(void*, void*, void*)>(invoke)(call->blk, call->arg, nullptr);
+                else reinterpret_cast<void (*)(void*, void*)>(invoke)(call->blk, nullptr);
+                darwin_Block_release(call->blk);
+                if (call->arg) objc::release_object(static_cast<ObjcObject*>(call->arg));
+                delete call;
+            });
+        };
+        static auto sg_list = +[]() -> void* {
+            std::vector<const void*> items;
+            {
+                std::lock_guard l(s_sg_mtx);
+                const std::string dir = sg_dir();
+                if (DIR* d = ::opendir(dir.c_str())) {
+                    while (dirent* e = ::readdir(d)) {
+                        const std::string f = e->d_name;
+                        if (f.size() <= 7 || f.compare(f.size() - 7, 7, ".gksave") != 0) continue;
+                        struct stat st{};
+                        if (::stat((dir + "/" + f).c_str(), &st) != 0) continue;
+                        items.push_back(make_sg(sg_name_of(f), static_cast<double>(st.st_mtime)));
+                    }
+                    ::closedir(d);
+                }
+            }
+            // No callbacks: the array takes the items' own references.
+            return cf_array_create(nullptr, items.data(), static_cast<long>(items.size()), nullptr);
+        };
+        M(s_sg, "name", +[](SavedGameObj* g, SEL) -> void* { return g ? g->name : nullptr; });
+        M(s_sg, "deviceName", +[](SavedGameObj* g, SEL) -> void* { return g ? g->device : nullptr; });
+        M(s_sg, "modificationDate", +[](SavedGameObj* g, SEL) -> void* {
+            return reinterpret_cast<void* (*)(void*, SEL, double)>(&objc::mlr_objc_msgSend)(
+                objc::lookup_class("NSDate"), objc::register_selector("dateWithTimeIntervalSince1970:"), g ? g->mtime : 0.0);
+        });
+        M(s_sg, "loadDataWithCompletionHandler:", +[](SavedGameObj* g, SEL, void* blk) {
+            const std::string name = g ? cf_string_utf8(g->name) : std::string();
+            std::vector<uint8_t> bytes;
+            {
+                std::lock_guard l(s_sg_mtx);
+                std::ifstream in(sg_dir() + "/" + sg_file_of(name), std::ios::binary);
+                bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            }
+            MLR_LOGI(kTag, "GKSavedGame '%s': %zu bytes loaded from this device", name.c_str(), bytes.size());
+            sg_complete(blk, new_data(bytes.data(), bytes.size()), true);
+        });
         M(s_gk, "fetchSavedGamesWithCompletionHandler:", +[](void*, SEL, void* blk) {
-            if (!blk) return;
-            MLR_LOGW(kTag, "GKLocalPlayer: fetchSavedGamesWithCompletionHandler: no Game Center here, answering not authenticated");
-            void* copy = darwin_Block_copy(blk);
-            darwin_dispatch_async_f(darwin_dispatch_main_q, copy, +[](void* b) {
-                using Fn = void (*)(void*, void*, void*);
-                reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke)(b, nullptr, gk_error());
-                darwin_Block_release(b);
-            });
+            void* arr = sg_list();
+            const uint64_t n = reinterpret_cast<uint64_t (*)(void*, SEL)>(&objc::mlr_objc_msgSend)(arr, objc::register_selector("count"));
+            MLR_LOGI(kTag, "GKLocalPlayer fetchSavedGames: %llu saved game(s) on this device (%s)", static_cast<unsigned long long>(n),
+                     sg_dir().c_str());
+            sg_complete(blk, arr, true);
         });
-        M(s_gk, "saveGameData:withName:completionHandler:", +[](void*, SEL, void*, void*, void* blk) {
-            if (!blk) return;
-            void* copy = darwin_Block_copy(blk);
-            darwin_dispatch_async_f(darwin_dispatch_main_q, copy, +[](void* b) {
-                using Fn = void (*)(void*, void*, void*);
-                reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke)(b, nullptr, gk_error());
-                darwin_Block_release(b);
-            });
+        M(s_gk, "saveGameData:withName:completionHandler:", +[](void*, SEL, void* data, void* name_s, void* blk) {
+            const std::string name = name_s ? cf_string_utf8(name_s) : std::string();
+            const auto* bytes = data ? static_cast<const char*>(reinterpret_cast<void* (*)(void*, SEL)>(&objc::mlr_objc_msgSend)(
+                                           data, objc::register_selector("bytes")))
+                                     : nullptr;
+            const uint64_t len = data ? reinterpret_cast<uint64_t (*)(void*, SEL)>(&objc::mlr_objc_msgSend)(data, objc::register_selector("length")) : 0;
+            bool ok = false;
+            {
+                std::lock_guard l(s_sg_mtx);
+                const std::string path = sg_dir() + "/" + sg_file_of(name), tmp = path + ".tmp";
+                {
+                    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+                    if (len && bytes) out.write(bytes, static_cast<std::streamsize>(len));
+                    out.flush();
+                    ok = static_cast<bool>(out);
+                }
+                ok = ok && std::rename(tmp.c_str(), path.c_str()) == 0;
+                if (!ok) ::unlink(tmp.c_str());
+            }
+            if (ok) MLR_LOGI(kTag, "GKLocalPlayer saveGameData '%s': %llu bytes kept on this device", name.c_str(), static_cast<unsigned long long>(len));
+            else MLR_LOGW(kTag, "GKLocalPlayer saveGameData '%s': %llu bytes could not be written: %s", name.c_str(),
+                          static_cast<unsigned long long>(len), std::strerror(errno));
+            if (!ok) {
+                if (!blk) return;
+                void* copy = darwin_Block_copy(blk);
+                darwin_dispatch_async_f(darwin_dispatch_main_q, copy, +[](void* b) {
+                    reinterpret_cast<void (*)(void*, void*, void*)>(static_cast<GuestBlock*>(b)->invoke)(b, nullptr, gk_error());
+                    darwin_Block_release(b);
+                });
+                return;
+            }
+            sg_complete(blk, make_sg(name, static_cast<double>(std::time(nullptr))), true);
         });
-        M(s_gk, "deleteSavedGamesWithName:completionHandler:", +[](void*, SEL, void*, void* blk) {
-            if (!blk) return;
-            void* copy = darwin_Block_copy(blk);
-            darwin_dispatch_async_f(darwin_dispatch_main_q, copy, +[](void* b) {
-                using Fn = void (*)(void*, void*);
-                reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke)(b, gk_error());
-                darwin_Block_release(b);
-            });
+        M(s_gk, "deleteSavedGamesWithName:completionHandler:", +[](void*, SEL, void* name_s, void* blk) {
+            const std::string name = name_s ? cf_string_utf8(name_s) : std::string();
+            {
+                std::lock_guard l(s_sg_mtx);
+                ::unlink((sg_dir() + "/" + sg_file_of(name)).c_str());
+            }
+            MLR_LOGI(kTag, "GKLocalPlayer deleteSavedGames '%s'", name.c_str());
+            sg_complete(blk, nullptr, false);
+        });
+        // One copy per name here, so there is never a conflict: the given data becomes the save of that name.
+        M(s_gk, "resolveConflictingSavedGames:withData:completionHandler:", +[](void* self, SEL, void* games, void* data, void* blk) {
+            std::string name;
+            if (games && cf_kind_of(games) == CfKind::kArray &&
+                reinterpret_cast<uint64_t (*)(void*, SEL)>(&objc::mlr_objc_msgSend)(games, objc::register_selector("count")) > 0) {
+                auto* g = static_cast<SavedGameObj*>(reinterpret_cast<void* (*)(void*, SEL, uint64_t)>(&objc::mlr_objc_msgSend)(
+                    games, objc::register_selector("objectAtIndex:"), 0));
+                if (g && instance_of(g, s_sg)) name = cf_string_utf8(g->name);
+            }
+            MLR_LOGI(kTag, "GKLocalPlayer resolveConflictingSavedGames '%s'", name.c_str());
+            (void)self;
+            void* arr = nullptr;
+            {
+                std::lock_guard l(s_sg_mtx);
+                const std::string path = sg_dir() + "/" + sg_file_of(name);
+                std::ofstream out(path, std::ios::binary | std::ios::trunc);
+                const auto* bytes = data ? static_cast<const char*>(reinterpret_cast<void* (*)(void*, SEL)>(&objc::mlr_objc_msgSend)(
+                                               data, objc::register_selector("bytes")))
+                                         : nullptr;
+                const uint64_t len = data ? reinterpret_cast<uint64_t (*)(void*, SEL)>(&objc::mlr_objc_msgSend)(data, objc::register_selector("length")) : 0;
+                if (bytes && len) out.write(bytes, static_cast<std::streamsize>(len));
+            }
+            const void* one = make_sg(name, static_cast<double>(std::time(nullptr)));
+            arr = cf_array_create(nullptr, &one, 1, nullptr);  // takes `one`'s reference
+            sg_complete(blk, arr, true);
         });
     }
 
@@ -3913,16 +4147,65 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     }
     // --- Local iCloud container, KVS, NSMetadataQuery, NSFileVersion & NSFileCoordinator ------------------------
     // Local storage in $HOME/Library/Mobile Documents so macOS App Store titles requiring iCloud Drive run offline.
+    // The folder is named as macOS names it: container "iCloud.com.505games.deathstranding" (or nil: the app's first
+    // container, iCloud.<bundle id>) is "iCloud~com~505games~deathstranding", every '.' a '~'. Up to 0.4.27 nil gave
+    // "iCloud~com.505games.deathstranding" and a named container its identifier as it was, two folders for one
+    // container: what a game wrote through one call was not found through the other. Those folders are moved once.
     static std::string (*const ubiquity_root)(void*) = +[](void* ident) -> std::string {
         const char* h = std::getenv("HOME");
         const std::string base = std::string(h ? h : "/data/local/tmp") + "/Library/Mobile Documents";
-        std::string sub = ident ? cf_string_utf8(ident) : std::string();
-        if (sub.empty()) sub = g_bundle_id.empty() ? "com~apple~CloudDocs" : ("iCloud~" + g_bundle_id);
+        const std::string asked = ident ? cf_string_utf8(ident) : std::string();
+        std::string id = asked;
+        if (id.empty()) id = g_bundle_id.empty() ? std::string() : ("iCloud." + g_bundle_id);
+        std::string sub = id.empty() ? "com~apple~CloudDocs" : id;
         for (char& ch : sub) {
-            if (ch == '/' || ch == '\\') ch = '~';
+            if (ch == '/' || ch == '\\' || ch == '.') ch = '~';
         }
         const std::string dir = base + "/" + sub;
-        make_dirs(dir, true);
+        static std::mutex s_mtx;
+        static std::unordered_set<std::string> s_done;
+        std::lock_guard l(s_mtx);
+        if (s_done.insert(dir).second) {
+            std::vector<std::string> old_names;
+            if (!id.empty()) {
+                old_names.push_back(id);  // a named container, kept as named
+                if (!g_bundle_id.empty() && id == "iCloud." + g_bundle_id) old_names.push_back("iCloud~" + g_bundle_id);  // nil
+            }
+            struct stat st{};
+            const std::string to = darwin::remap_darwin_path(dir.c_str());
+            for (std::string old : old_names) {
+                for (char& ch : old) {
+                    if (ch == '/' || ch == '\\') ch = '~';
+                }
+                const std::string from = darwin::remap_darwin_path((base + "/" + old).c_str());
+                if (old == sub || ::stat(from.c_str(), &st) != 0) continue;
+                if (::stat(to.c_str(), &st) != 0) {
+                    if (std::rename(from.c_str(), to.c_str()) == 0) {
+                        MLR_LOGI(kTag, "iCloud container: %s moved to %s (the folder name macOS uses)", from.c_str(), to.c_str());
+                    } else {
+                        MLR_LOGW(kTag, "iCloud container: %s could not be moved to %s: %s", from.c_str(), to.c_str(), std::strerror(errno));
+                    }
+                    continue;
+                }
+                // Both exist: what the new folder lacks is moved in, what both hold stays where it is (and is said).
+                uint32_t moved = 0, kept = 0;
+                if (DIR* d = ::opendir(from.c_str())) {
+                    while (dirent* e = ::readdir(d)) {
+                        const std::string n = e->d_name;
+                        if (n == "." || n == "..") continue;
+                        const std::string src = from + "/" + n, dst = to + "/" + n;
+                        if (::stat(dst.c_str(), &st) != 0 && std::rename(src.c_str(), dst.c_str()) == 0) ++moved;
+                        else ++kept;
+                    }
+                    ::closedir(d);
+                }
+                if (kept == 0) ::rmdir(from.c_str());
+                MLR_LOGI(kTag, "iCloud container: %u entries of %s moved into %s, %u left there (in both folders)", moved, from.c_str(),
+                         to.c_str(), kept);
+            }
+            make_dirs(dir, true);
+            MLR_LOGI(kTag, "iCloud container %s -> %s (kept on this device)", asked.empty() ? "(default)" : asked.c_str(), dir.c_str());
+        }
         return dir;
     };
     static bool (*const wildcard_match)(const char*, const char*) = +[](const char* pat, const char* str) -> bool {
@@ -4424,10 +4707,23 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                     const std::string full = cur + "/" + nm;
                     darwin::DarwinStat st{};
                     if (darwin_stat(full.c_str(), &st) != 0) continue;
+                    // The pattern is matched with the file's name (NSMetadataItemFSNameKey, the usual key) and with its
+                    // path (NSMetadataItemPathKey): up to 0.4.27 only with the path, so "%K == 'savegame.dat'" or
+                    // "%K LIKE 'save*'" never found a file.
                     if ((st.st_mode & 0170000) == 0040000) stack.push_back(full);
-                    else if (pattern.empty() || wildcard_match(pattern.c_str(), full.c_str())) found.push_back(full);
+                    else if (pattern.empty() || wildcard_match(pattern.c_str(), nm.c_str()) || wildcard_match(pattern.c_str(), full.c_str()))
+                        found.push_back(full);
                 }
                 darwin_closedir(dir);
+            }
+            {
+                static std::atomic<uint32_t> s_logged{0};
+                if (s_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+                    std::lock_guard l(self->mtx);
+                    MLR_LOGI(kTag, "NSMetadataQuery: predicate '%s' (matched: '%s') in %s: %zu files%s%s",
+                             self->predicate ? static_cast<PredicateObj*>(self->predicate)->text.c_str() : "", pattern.c_str(),
+                             root.c_str(), found.size(), found.empty() ? "" : ", first ", found.empty() ? "" : found.front().c_str());
+                }
             }
             {
                 std::lock_guard l(self->mtx);
@@ -4595,6 +4891,28 @@ void register_foundation_extras(loader::SymbolResolver& resolver) {
     auto reg_cf = [&](const char* name, auto ptr) {
         resolver.register_host_library_symbol("CoreFoundation", name, reinterpret_cast<void*>(ptr));
     };
+    // The text is copied; bytes the caller hands over with a deallocator are not freed.
+    reg_cf("_CFStringCreateWithBytesNoCopy", +[](void* a, const uint8_t* b, long n, uint32_t enc, bool ext, void*) -> void* {
+        return cf_string_create_bytes(a, b, n, enc, ext);
+    });
+    reg_cf("_CFStringCreateWithCStringNoCopy", +[](void* a, const char* t, uint32_t enc, void*) -> void* {
+        return cf_string_create_cstr(a, t, enc);
+    });
+    // MultitouchSupport (private; dlopen'ed by Baldur's Gate 3 for trackpad gestures, its functions called unchecked):
+    // a machine without a trackpad, the list of devices is empty.
+    const auto reg_mt = [&](const char* name, auto ptr) {
+        resolver.register_host_library_symbol("MultitouchSupport", name, reinterpret_cast<void*>(ptr));
+    };
+    reg_mt("_MTDeviceCreateList", +[]() -> void* { return new_array(); });
+    for (const char* n : {"_MTDeviceStart", "_MTDeviceStop", "_MTDeviceIsBuiltIn", "_MTDeviceIsRunning", "_MTDeviceCreateDefault",
+                          "_MTDeviceRelease", "_MTRegisterContactFrameCallback", "_MTRegisterContactFrameCallbackWithRefcon",
+                          "_MTUnregisterContactFrameCallback"}) {
+        reg_mt(n, +[]() -> uint64_t { return 0; });
+    }
+    resolver.register_host_library_symbol("Security", "_SecRandomCopyBytes", reinterpret_cast<void*>(+[](void*, size_t n, void* out) -> int {
+        arc4random_buf(out, n);
+        return 0;
+    }));
     reg_cf("_CFDictionaryCreateMutable", &cf_dict_create_mutable);
     reg_cf("_CFDictionaryCreateMutableCopy", &cf_dict_create_mutable_copy);
     reg_cf("_CFAbsoluteTimeGetCurrent", &reference_date_now);

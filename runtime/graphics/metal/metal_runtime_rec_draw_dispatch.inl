@@ -303,8 +303,10 @@ void enc_draw_primitives_impl(
     uint64_t vcount,
     uint64_t inst_count,
     uint64_t base_inst) {
-    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass) return;
+    gbuf_log::note_call(enc);
+    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass || enc->skip_draws) return;
     if (vcount == 0 || inst_count == 0) return;  // draws nothing (up to 0.3.7: one instance)
+    if (bg3fx::skip_draw(enc)) return;
     if (!draw_pipeline(enc, {.kind = DrawCall::kDirect, .prim = prim, .first = vstart, .count = vcount, .instances = inst_count,
                              .base_instance = base_inst})) return;
     bool ready = ensure_bindless_infra();
@@ -334,6 +336,8 @@ void enc_draw_primitives_impl(
     }
     ++enc->prof_draws;  // added to g_total_draw_count when the pass ends (enc_end_encoding)
     enc->prof_verts += vcount * std::max<uint64_t>(1, inst_count);
+    enc->prof_inst += std::max<uint64_t>(1, inst_count);
+    gbuf_log::note_draw(enc, 0, nullptr, vstart, 0, vcount, std::max<uint64_t>(1, inst_count), 0, base_inst);
     skin_stats::count_draw(enc, vcount * std::max<uint64_t>(1, inst_count));
     count_vertex_source(enc, vcount * std::max<uint64_t>(1, inst_count));
     lrz_stats::count_draw(enc);
@@ -373,7 +377,8 @@ void enc_draw_primitives(MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t pr
 void enc_draw_patches_impl(MlrMTLRenderCommandEncoder* enc, uint64_t ncp, uint64_t start, uint64_t count,
                            MlrMTLBuffer* patch_idx_buf, MlrMTLBuffer* cp_idx_buf, uint64_t cp_idx_off,
                            uint64_t inst_count, uint64_t base_inst) {
-    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass || count == 0 || inst_count == 0) return;
+    gbuf_log::note_call(enc);
+    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass || enc->skip_draws || count == 0 || inst_count == 0) return;
     MlrMTLRenderPipelineState* pso = enc->active_pso;
     static std::atomic<uint32_t> s_warn{0};
     auto drop = [&](const char* why) {
@@ -433,6 +438,7 @@ void enc_draw_patches_impl(MlrMTLRenderCommandEncoder* enc, uint64_t ncp, uint64
     }
     ++enc->prof_draws;
     enc->prof_verts += static_cast<uint64_t>(n) * inst;
+    gbuf_log::note_draw(enc, 1, cp_idx_buf, cp_idx_buf ? cp_idx_off : first, 0, n, inst, 0, base_inst);
     // The first draws, and a few much later ones: what the draw is given. The factors are what the CPU sees in the
     // buffer while the draw is encoded, i.e. what an earlier frame's kernel left there (this frame's kernel has not
     // run yet): zeros in the later lines mean the kernel's results never reach the buffers the draws read, sane
@@ -549,8 +555,10 @@ void enc_draw_indexed_impl(
     uint64_t inst_count,
     int64_t base_vertex,
     uint64_t base_inst) {
-    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
+    gbuf_log::note_call(enc);
+    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass || enc->skip_draws ||
         !idx_buf || idx_buf->vk_buf.buffer == VK_NULL_HANDLE || idx_count == 0 || inst_count == 0) return;
+    if (bg3fx::skip_draw(enc)) return;
     if (!draw_pipeline(enc, {.kind = DrawCall::kIndexed, .prim = prim, .count = idx_count, .instances = inst_count,
                              .base_instance = base_inst, .base_vertex = base_vertex, .indices = idx_buf, .index_type = idx_type,
                              .indices_at = idx_off})) return;
@@ -592,6 +600,8 @@ void enc_draw_indexed_impl(
     }
     ++enc->prof_draws;  // added to g_total_draw_count when the pass ends (enc_end_encoding)
     enc->prof_verts += idx_count * std::max<uint64_t>(1, inst_count);
+    enc->prof_inst += std::max<uint64_t>(1, inst_count);
+    gbuf_log::note_draw(enc, 2, idx_buf, idx_off, 0, idx_count, std::max<uint64_t>(1, inst_count), base_vertex, base_inst);
     skin_stats::count_draw(enc, idx_count * std::max<uint64_t>(1, inst_count));
     geo_stats::count_indexed(enc, idx_buf, idx_off, idx_count, inst_count);
     count_vertex_source(enc, idx_count * std::max<uint64_t>(1, inst_count));
@@ -623,7 +633,8 @@ void enc_draw_indexed_impl(
 
 // drawPrimitives:indirectBuffer:indirectBufferOffset:
 void enc_draw_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuffer* ibuf, uint64_t ioff) {
-    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
+    gbuf_log::note_call(enc);
+    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass || enc->skip_draws ||
         !ibuf || ibuf->vk_buf.buffer == VK_NULL_HANDLE) return;
     if (!draw_pipeline(enc, {.kind = DrawCall::kIndirect, .prim = prim, .args = ibuf, .args_at = ioff})) return;
     bool ready = ensure_bindless_infra();
@@ -648,12 +659,15 @@ void enc_draw_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuf
     frame_probe::dp_draw_end(enc);
     draw_breadcrumb_locked(enc, "drawIndirect", 0, 0, 0, 0, nullptr, 0, 0, ibuf->vk_buf.device_address + ioff);
     ++enc->prof_draws;
+    ++enc->prof_indirect;
+    gbuf_log::note_draw(enc, 3, ibuf, ioff, 0, 0, 0, 0, 0);
 }
 
 // drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:
 void enc_draw_indexed_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, uint64_t itype, MlrMTLBuffer* ibuf, uint64_t ioff,
                                MlrMTLBuffer* indbuf, uint64_t indoff) {
-    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
+    gbuf_log::note_call(enc);
+    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass || enc->skip_draws ||
         !ibuf || ibuf->vk_buf.buffer == VK_NULL_HANDLE ||
         !indbuf || indbuf->vk_buf.buffer == VK_NULL_HANDLE) return;
     if (!draw_pipeline(enc, {.kind = DrawCall::kIndexedIndirect, .prim = prim, .indices = ibuf, .index_type = itype,
@@ -698,6 +712,8 @@ void enc_draw_indexed_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, u
     draw_breadcrumb_locked(enc, "drawIndexedIndirect", 0, 0, 0, 0, ibuf, ioff,
                            vk_it == VK_INDEX_TYPE_UINT16 ? 2u : 4u, indbuf->vk_buf.device_address + indoff);
     ++enc->prof_draws;
+    ++enc->prof_indirect;
+    gbuf_log::note_draw(enc, 4, ibuf, ioff, indoff, 0, 0, 0, 0);
 }
 
 // Occlusion queries. Metal: draws after setVisibilityResultMode:(Boolean 1 | Counting 2) offset: accumulate into the
@@ -785,7 +801,11 @@ void enc_set_visibility_result_mode(MlrMTLRenderCommandEncoder* enc, objc::SEL, 
     {
         // Counted even without a reservation: the next pass with these attachments reserves this many.
         const uint32_t i = owner->vis_next.fetch_add(1, std::memory_order_relaxed);
-        if (owner->vis_pool && i < owner->vis_reset) q = owner->vis_base + i;
+        // A sub-encoder drawing straight into the primary (parallel_inline) begins no query: the draws of its siblings
+        // on other threads land in between, and two queries of one type must never be active together. Its slot is
+        // written "visible", which only costs culling.
+        const bool shared_target = enc->parallel_child && enc->rec == enc->cmd_buf;
+        if (owner->vis_pool && i < owner->vis_reset && !shared_target) q = owner->vis_base + i;
     }
     if (q != kVisNoQuery) {
         const VkQueryControlFlags fl =
@@ -973,6 +993,7 @@ void vis_stats_line(double secs) {
 }
 
 void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
+    const bg3fx::PassEnd bg3_end{enc};
     if (enc && enc->cmd_buf && enc->in_render_pass) {
         record_postponed(enc);
         flush_vertex_source(enc);
@@ -1001,7 +1022,9 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
             // Run-wide draw counter (HUD, frame probe): one add per pass instead of one per draw. A parallel
             // encoder's root carries the draws of its sub-encoders (added above when each of them ended).
             g_total_draw_count.fetch_add(enc->prof_draws, std::memory_order_relaxed);
+            if (rb_trace::on()) rb_trace::pass_end(enc, static_cast<uint32_t>(enc->prof_draws));
             skin_stats::add_pass(enc);
+            gbuf_log::add_pass(enc);
             lrz_stats::add_pass(enc);
             ui_audit::on_pass_end(enc);  // interface audit: the pass's line (returns at once outside its frames)
             if (enc->fg_color0) {
@@ -1436,10 +1459,13 @@ bool probe_log_draw(MlrMTLRenderCommandEncoder* enc, const char* what) {
     if (enc && enc->active_pso && enc->probe_pass && enc->probe_draws < 2 && frame_probe::active() &&
         (enc->is_swapchain_pass || (enc->probe_tex[0] && enc->probe_tex[0]->vk_img.width >= 480))) {
         ++enc->probe_draws;
-        MLR_LOGI(kTag, "PROBEBIND f=%llu pass#%u %s %u %s+%s%s fs textures:%s | vs textures:%s",
+        char where[48] = "";
+        if (enc->parallel_child) std::snprintf(where, sizeof(where), " (parallel sub-encoder %u)", enc->parallel_idx);
+        MLR_LOGI(kTag, "PROBEBIND f=%llu pass#%u %s %u %s+%s%s%s fs textures:%s | vs textures:%s",
                  static_cast<unsigned long long>(g_present_count.load(std::memory_order_relaxed)), enc->probe_pass, what,
                  enc->probe_draws, trace_fn_tag(enc->active_pso->vertex_fn).c_str(),
                  trace_fn_tag(enc->active_pso->fragment_fn).c_str(), enc->is_swapchain_pass ? " (swapchain pass)" : "",
+                 where,
                  frame_probe::bound_textures(enc->fs_args).c_str(), frame_probe::bound_textures(enc->vs_args).c_str());
     }
     return false;
@@ -1613,13 +1639,46 @@ std::vector<BcRes> cenc_bc_resources(const MlrMTLComputeCommandEncoder* enc) {
 }
 
 // dispatchThreadgroups:threadsPerThreadgroup:
+// Readback trace (rb_trace): one line per dispatch of the traced frames, also those dropped.
+void rbt_dispatch(const MlrMTLComputeCommandEncoder* enc, uint64_t gx, uint64_t gy, uint64_t gz, MTLSize tg,
+                  const char* what) {
+    char b[240];
+    std::snprintf(b, sizeof(b), "C cb=%p enc=%p %s %s groups=%llux%llux%llu tg=%llux%llux%llu",
+                  enc ? static_cast<const void*>(enc->cmd_buf) : nullptr, static_cast<const void*>(enc),
+                  (enc && enc->active_pso) ? trace_fn_tag(enc->active_pso->fn).c_str() : "(no pipeline state)", what,
+                  static_cast<unsigned long long>(gx), static_cast<unsigned long long>(gy),
+                  static_cast<unsigned long long>(gz), static_cast<unsigned long long>(tg.width),
+                  static_cast<unsigned long long>(tg.height), static_cast<unsigned long long>(tg.depth));
+    rb_trace::add(b);
+    // The kernels of the first traced frame go to the shader dump folder (.spv + .air.bc, once each): Death Stranding's
+    // pyramid kernels (cs:95f58d39b2f7 level 0, cs:7b1641cd6610 levels 1-6, 0.4.31 log 221815) run and leave zeros.
+    if (enc && enc->active_pso && enc->active_pso->fn && rb_trace::first_window()) {
+        {
+            std::lock_guard lock(g_dump_mtx);
+            dump_function_locked(enc->active_pso->fn, "readback trace: dispatched in the traced frame");
+        }
+        // The kernel's argument table now (encode time), again at commit and at completion (rb_trace::resolve_args).
+        const uint64_t ab = enc->cs_args.buffers[16];
+        rb_trace::add("  args at encode: " + rb_trace::describe_args(ab));
+        rb_trace::note_args(enc->cmd_buf, trace_fn_tag(enc->active_pso->fn), ab);
+    }
+}
+
 void cenc_dispatch(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, MTLSize tg) {
     if (groups.width == 0 || groups.height == 0 || groups.depth == 0) return;  // nothing to run (up to 0.3.7: one group)
-    if (!dispatch_groups_plausible(enc, groups.width, groups.height, groups.depth, tg)) return;
+    const bool rbt = rb_trace::on();
+    if (!dispatch_groups_plausible(enc, groups.width, groups.height, groups.depth, tg)) {
+        if (rbt) rbt_dispatch(enc, groups.width, groups.height, groups.depth, tg, "DROPPED (implausible groups)");
+        return;
+    }
     uint32_t gx = static_cast<uint32_t>(std::max<uint64_t>(1, groups.width));
     uint32_t gy = static_cast<uint32_t>(std::max<uint64_t>(1, groups.height));
     uint32_t gz = static_cast<uint32_t>(std::max<uint64_t>(1, groups.depth));
-    if (!dispatch_guard_allows(enc)) return;
+    if (!dispatch_guard_allows(enc)) {
+        if (rbt) rbt_dispatch(enc, gx, gy, gz, tg, "DROPPED (dispatch guard)");
+        return;
+    }
+    if (bg3fx::skip_dispatch(enc)) return;
     static const uint32_t no_grid[3] = {0, 0, 0};
     // A kernel with [[stage_in]] (a hull kernel) is given its vertices for the threads of the stage-in region only;
     // whole threadgroups are dispatched over it (Unity: ceil(patches / G) groups of G * N threads for patches * N
@@ -1630,16 +1689,29 @@ void cenc_dispatch(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, 
     const bool region = enc && enc->active_pso && enc->active_pso->has_stage_in && enc->stage_in_grid[0] != 0;
     PushConstantsData pc{};
     const VkPipeline pipe = cenc_prepare_dispatch_args(enc, tg, region ? enc->stage_in_grid : no_grid, pc);
-    if (pipe == VK_NULL_HANDLE) return;
+    if (pipe == VK_NULL_HANDLE) {
+        if (rbt) rbt_dispatch(enc, gx, gy, gz, tg, "DROPPED (no pipeline)");
+        return;
+    }
     const bool legacy = legacy_record_paths();
     if (legacy) {  // legacy_record_paths: the prologue under a recording lock of its own, as up to 0.1.224
         RecGuard rg(enc->cmd_buf);
         if (!cenc_dispatch_prologue_locked(enc, pipe, pc, false)) return;
     }
     RecGuard rg(enc->cmd_buf);
-    if (!legacy && !cenc_dispatch_prologue_locked(enc, pipe, pc, false)) return;
+    if (!legacy && !cenc_dispatch_prologue_locked(enc, pipe, pc, false)) {
+        if (rbt) rbt_dispatch(enc, gx, gy, gz, tg, "DROPPED (prologue)");
+        return;
+    }
     cs_tg_stats::count_direct(gx, gy, gz, tg);
     vkCmdDispatch(enc->cmd_buf->cmd, gx, gy, gz);
+    if (enc->active_pso) {
+        cull_watch::note_dispatch(gbuf_log::fn_hash8(enc->active_pso->fn), enc->cmd_buf, enc->cs_args.buffers[16], gx, gy, gz);
+    }
+    if (rbt) rbt_dispatch(enc, gx, gy, gz, tg, "ran");
+    if (rb_trace::g_any_level_kernel.load(std::memory_order_relaxed) && enc->active_pso) {
+        rb_trace::post_after_dispatch(enc->cmd_buf->cmd, enc->cmd_buf, trace_fn_tag(enc->active_pso->fn));
+    }
     enc->cmd_buf->compute_finish_pending = true;
     diag_watch::after_dispatch(enc, gx, gy, gz);  // a game profile's scheduled watch (returns at once outside its windows)
     if (g_bc_forensic) flush_compute_writes_locked(enc->cmd_buf);  // forensic breadcrumbs read results right away
@@ -1681,6 +1753,7 @@ void cenc_dispatch(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, 
 // dispatchThreads:threadsPerThreadgroup: (non-uniform grid; the shader clips threads >= grid).
 void cenc_dispatch_threads(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize threads, MTLSize tg) {
     if (threads.width == 0 || threads.height == 0 || threads.depth == 0) return;
+    if (bg3fx::skip_dispatch(enc)) return;
     {
         const auto groups_of = [](uint64_t n, uint64_t t) { return (n + std::max<uint64_t>(1, t) - 1) / std::max<uint64_t>(1, t); };
         if (!dispatch_groups_plausible(enc, groups_of(threads.width, tg.width), groups_of(threads.height, tg.height),
@@ -1691,8 +1764,12 @@ void cenc_dispatch_threads(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize 
     const uint32_t grid[3] = {static_cast<uint32_t>(threads.width), static_cast<uint32_t>(threads.height),
                               static_cast<uint32_t>(threads.depth)};
     PushConstantsData pc{};
+    const bool rbt = rb_trace::on();
     const VkPipeline pipe = cenc_prepare_dispatch_args(enc, tg, grid, pc);
-    if (pipe == VK_NULL_HANDLE) return;
+    if (pipe == VK_NULL_HANDLE) {
+        if (rbt) rbt_dispatch(enc, threads.width, threads.height, threads.depth, tg, "threads DROPPED (no pipeline)");
+        return;
+    }
     const bool legacy = legacy_record_paths();
     if (legacy) {  // see cenc_dispatch
         RecGuard rg(enc->cmd_buf);
@@ -1709,6 +1786,13 @@ void cenc_dispatch_threads(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize 
     if (!legacy && !cenc_dispatch_prologue_locked(enc, pipe, pc, false)) return;
     cs_tg_stats::count_direct(gx, gy, gz, tg);
     vkCmdDispatch(enc->cmd_buf->cmd, gx, gy, gz);
+    if (enc->active_pso) {
+        cull_watch::note_dispatch(gbuf_log::fn_hash8(enc->active_pso->fn), enc->cmd_buf, enc->cs_args.buffers[16], gx, gy, gz);
+    }
+    if (rbt) rbt_dispatch(enc, threads.width, threads.height, threads.depth, tg, "threads ran (groups = threads)");
+    if (rb_trace::g_any_level_kernel.load(std::memory_order_relaxed) && enc->active_pso) {
+        rb_trace::post_after_dispatch(enc->cmd_buf->cmd, enc->cmd_buf, trace_fn_tag(enc->active_pso->fn));
+    }
     enc->cmd_buf->compute_finish_pending = true;
     diag_watch::after_dispatch(enc, gx, gy, gz);
     if (g_bc_forensic) flush_compute_writes_locked(enc->cmd_buf);
@@ -1737,6 +1821,7 @@ void cenc_dispatch_threads(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize 
 }
 void cenc_end_encoding(MlrMTLComputeCommandEncoder* enc, objc::SEL) {
     if (!enc || !enc->cmd_buf) return;
+    const bg3fx::ComputeEnd bg3_end{enc};
     ui_audit::on_compute_end(enc);  // interface audit (returns at once outside its frames)
     if (enc->probe_ndisp == 0) {  // only this command buffer: recording mode
         RecGuard rg(enc->cmd_buf);

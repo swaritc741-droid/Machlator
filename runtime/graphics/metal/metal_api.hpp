@@ -279,6 +279,12 @@ struct MetalDebugOptions {
     // (IO-coherent). Unity and others keep all their meshes in such buffers: whether the snooping costs vertex fetch
     // speed shows in the "GPU top" lines (ms against verts of the depth-only passes). Buffers created afterwards.
     bool uncached_buffers = false;
+    // Launcher Debug "Parallel passes without secondary buffers" (0.4.27): the sub-encoders of a parallel render encoder
+    // record their draws straight into the command buffer of the pass (interleaved draw by draw when the game encodes
+    // them on several threads at once; their occlusion queries then write "visible"), instead of each into a secondary
+    // command buffer run by vkCmdExecuteCommands. For telling whether a pass drawn that way loses its draws in the
+    // secondary path (Death Stranding's G-buffer on Turnip, 2026-12-16). Takes effect at the next parallel encoder.
+    bool parallel_inline = false;
 };
 void set_debug_options(const MetalDebugOptions& opts);
 

@@ -134,8 +134,8 @@ class SteamDownload(private val session: SteamSession, private val log: (String)
      * Reads the file lists and lays the download out. Throws with the reason when it cannot be made. [only] names the
      * depots to take instead of the macOS ones (the PC test downloads a depot of another platform with it).
      */
-    /** A depot's key and file list, or why there are none ([note]). */
-    private class Read(val part: Part, val app: Int, val key: ByteArray?, val manifest: DepotManifest?, val note: String?)
+    /** A depot's key and file list, or why there are none ([note]). [manifest] is cleared as soon as it is laid out. */
+    private class Read(val part: Part, val app: Int, val key: ByteArray?, var manifest: DepotManifest?, val note: String?)
 
     /**
      * One depot: its key, then its file list - from [cacheDir] when this exact list (depot and manifest id) was read
@@ -181,7 +181,7 @@ class SteamDownload(private val session: SteamSession, private val log: (String)
 
     fun plan(game: SteamSession.Game, dest: File, journalDir: File, servers: List<Server>, only: List<SteamSession.Depot>? = null,
              choice: Choice = Choice(), cacheDir: File? = null, prep: StorePrep? = null,
-             reconnect: (() -> Pair<SteamSession, List<Server>>)? = null): Prepared {
+             reconnect: (() -> Pair<SteamSession, List<Server>>)? = null, depotThreads: Int = 4): Prepared {
         if (servers.isEmpty()) throw IllegalStateException("no content server")
         val (depots, skipped) = if (only != null) only.map { Part(it, game.appId, game.appId) } to emptyList() else depotsOf(game, choice)
         if (depots.isEmpty()) throw IllegalStateException("no macOS depot to download for ${game.name}")
@@ -192,47 +192,64 @@ class SteamDownload(private val session: SteamSession, private val log: (String)
         val linkItems = ArrayList<ImageFs.Item>()
         val notes = ArrayList(skipped)
         val used = ArrayList<SteamSession.Depot>()
-        // The depots are read together, a few at a time: one after another, each key and file list waited for the last.
-        val started = System.nanoTime()
-        prep?.progress(0, depots.size.toLong())
-        val got = java.util.concurrent.atomic.AtomicInteger(0)
-        val pool = java.util.concurrent.Executors.newFixedThreadPool(depots.size.coerceIn(1, 4)) { r -> Thread(r, "mlr-steam-depot").apply { isDaemon = true } }
-        val reads = try {
-            depots.map { part -> pool.submit<Read> { readDepot(part, servers, cacheDir).also { prep?.progress(got.incrementAndGet().toLong(), depots.size.toLong()) } } }
-                .map { GogSession.awaitOrCancel(it, prep) }
-        } finally {
-            pool.shutdownNow()
-        }
-        log("steam: ${depots.size} depots read in ${(System.nanoTime() - started) / 1_000_000} ms")
-        for (r in reads) {
+        val addOnIds = LinkedHashSet<String>()
+        // Lays a depot's file list into the plan and lets go of the manifest at once: several large lists held together
+        // exhaust the Java heap (a 195 game processor check read up to 12 of them at a time and crashed on OOM).
+        fun consume(r: Read) {
             val d = r.part.depot
-            if (r.note != null || r.key == null || r.manifest == null) { notes += r.note ?: "${d.id}: ?"; continue }
             val manifest = r.manifest
+            if (r.note != null || r.key == null || manifest == null) { notes += r.note ?: "${d.id}: ?"; return }
             keys[d.id.toString()] = r.key
             apps[d.id.toString()] = r.app
             used += d
-            for (f in manifest.files) {
-                val path = StoreDownload.cleanPath(f.fileName) ?: throw IllegalStateException("depot ${d.id}: a path that leaves the folder: ${f.fileName}")
-                val flags = f.flags
-                when {
-                    flags.contains(EDepotFileFlag.Directory) -> folders += path
-                    flags.contains(EDepotFileFlag.Symlink) || !f.linkTarget.isNullOrEmpty() ->
-                        linkItems += ImageFs.Item(path, false, true, 0, false, 0, Unit, linkTarget = f.linkTarget ?: "")
-                    else -> byPath[path] = StoreDownload.Item(path, f.totalSize,
-                        // A file Steam lists without a hash carries zeros there: nothing to compare the whole file with.
-                        f.fileHash.takeUnless { h -> h.all { it == 0.toByte() } } ?: ByteArray(0), d.id.toString(),
-                        f.chunks.sortedBy { it.offset }.map { StoreDownload.Chunk(it.chunkID ?: throw IllegalStateException("$path: a chunk without an id"), it.offset, it.uncompressedLength, it) },
-                        flags.contains(EDepotFileFlag.Executable))
+            listOf(d.dlcAppId, r.part.appId, r.part.fallbackAppId).firstOrNull { it != 0 && it != game.appId }?.let { addOnIds += it.toString() }
+            try {
+                for (f in manifest.files) {
+                    val path = StoreDownload.cleanPath(f.fileName) ?: throw IllegalStateException("depot ${d.id}: a path that leaves the folder: ${f.fileName}")
+                    val flags = f.flags
+                    when {
+                        flags.contains(EDepotFileFlag.Directory) -> folders += path
+                        flags.contains(EDepotFileFlag.Symlink) || !f.linkTarget.isNullOrEmpty() ->
+                            linkItems += ImageFs.Item(path, false, true, 0, false, 0, Unit, linkTarget = f.linkTarget ?: "")
+                        else -> byPath[path] = StoreDownload.Item(path, f.totalSize,
+                            // A file Steam lists without a hash carries zeros there: nothing to compare the whole file with.
+                            f.fileHash.takeUnless { h -> h.all { it == 0.toByte() } } ?: ByteArray(0), d.id.toString(),
+                            f.chunks.sortedBy { it.offset }.map { StoreDownload.Chunk(it.chunkID ?: throw IllegalStateException("$path: a chunk without an id"), it.offset, it.uncompressedLength, it) },
+                            flags.contains(EDepotFileFlag.Executable))
+                    }
                 }
+            } finally {
+                r.manifest = null
             }
         }
+        val started = System.nanoTime()
+        prep?.progress(0, depots.size.toLong())
+        val got = java.util.concurrent.atomic.AtomicInteger(0)
+        if (depotThreads <= 1) {
+            // One depot at a time, laid out before the next is read: the lightest way to look at a game's files.
+            for (part in depots) {
+                prep?.check()
+                consume(readDepot(part, servers, cacheDir).also {
+                    prep?.progress(got.incrementAndGet().toLong(), depots.size.toLong())
+                })
+            }
+        } else {
+            // The depots are read together, a few at a time: one after another, each key and file list waited for the last.
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(depots.size.coerceIn(1, depotThreads.coerceAtLeast(1))) { r -> Thread(r, "mlr-steam-depot").apply { isDaemon = true } }
+            val reads = try {
+                depots.map { part -> pool.submit<Read> { readDepot(part, servers, cacheDir).also { prep?.progress(got.incrementAndGet().toLong(), depots.size.toLong()) } } }
+                    .map { GogSession.awaitOrCancel(it, prep) }
+            } finally {
+                pool.shutdownNow()
+            }
+            for (r in reads) consume(r)
+        }
+        log("steam: ${depots.size} depots read in ${(System.nanoTime() - started) / 1_000_000} ms")
         val content = "steam ${game.appId} " + used.joinToString(",") { "${it.id}:${it.manifestId}" }
         val plan = StoreDownload.layOut(game.name, dest, journalDir, byPath.values, folders, linkItems, notes, content)
         plan.launchApps = game.macLaunch.map { it.app to it.description }
         // The add-ons whose depots were read with a key (Steam gave it: the account owns them) and are part of the plan.
-        plan.addOnIds = reads.filter { it.note == null && it.key != null && it.manifest != null }
-            .mapNotNull { r -> listOf(r.part.depot.dlcAppId, r.part.appId, r.part.fallbackAppId).firstOrNull { it != 0 && it != game.appId } }
-            .distinct().map { it.toString() }
+        plan.addOnIds = addOnIds.toList()
         log("steam: add-ons in this plan: " + plan.addOnIds.joinToString().ifEmpty { "none" })
         log("steam: launch options for macOS: " + game.macLaunch.joinToString("; ") { "${it.app} '${it.description}' (${it.type})" }.ifEmpty { "none" })
         log("steam: plan for ${game.name}: ${plan.files.size} files, ${plan.bytes} bytes, $content; left out: $notes; " +

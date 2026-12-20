@@ -15,6 +15,7 @@ struct CmdBufDesc : objc::ObjcObject {
 void* queue_command_buffer(MlrMTLCommandQueue* queue, objc::SEL) {
     auto* cb = static_cast<MlrMTLCommandBuffer*>(objc::alloc_object(g_cls_cmd_buf, sizeof(MlrMTLCommandBuffer)));
     cb->created_ns = mono_now_ns();
+    cb->signals_event = false;
     cb->queue = queue;
     // +0 like -[MTLCommandQueue commandBuffer]: the caller's pool owns the creation reference; from commit to
     // completion the completion queue holds one of its own (enqueue_completion).

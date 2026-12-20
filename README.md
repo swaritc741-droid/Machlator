@@ -24,10 +24,10 @@ Experimental, and tested on one phone: **Pixel 9a** (Tensor G4, Mali-G715 MP7, 8
 Test game so far: **Control**. It runs, but crashes after a minute or two with a GPU fault that is not fixed yet.
 Expect crashes, low frame rates and long first starts while shaders compile.
 
-## Where the work is
+## Build
 
-The changes live on the branch **[`g4-shadow-test`](../../tree/g4-shadow-test)**, not on `main` (`main` follows
-upstream). The CI workflow `G4 build` builds an APK ("Machlator LD") from it.
+The CI workflow `G4 build` (Actions tab) builds the APK "Machlator LD" from this branch. Download the `apk` artifact of
+the latest run and install it over the previous one.
 
 ## What this fork changes
 

@@ -624,7 +624,7 @@ private:
     // nil. Valid addresses are [kNullGuardLimit, kWildAddrLimit) (one unsigned compare after the subtract);
     // anything else reads the null buffer at (addr & (kNullGuardLimit - 1)). The runtime warns if Vulkan
     // ever hands out a buffer address at or above kWildAddrLimit (metal_runtime kMaxGuardedBda).
-    static constexpr uint64_t kWildAddrLimit = 1ULL << 40;
+    static constexpr uint64_t kWildAddrLimit = 0xFFULL << 32;  // was 1 << 40: Control reads 0xffffffff00 (+0x180) as a pointer and it slipped under (Pixel 9a log 085813)
     uint32_t t_v2u32{};
     bool split_by_bitcast{};
     // Unguarded address arithmetic (texture-buffer elements, generic consumers of a guarded root + dynamic offset)
@@ -862,6 +862,9 @@ private:
     };
     std::map<std::string, WgStoreFn> wg_store_fns{};
     bool guarded_wg_store(uint32_t pvi, const std::vector<uint32_t>& sub_path, uint32_t elem_t, uint32_t val);
+    bool guarded_wg_store_path(uint32_t pvi, uint32_t root, const std::vector<uint32_t>& idxs,
+                               const std::vector<uint32_t>& idx_types, const std::vector<uint32_t>& sub_path,
+                               uint32_t elem_t, uint32_t val);
     void emit_wg_store_fns();
     uint32_t wg_atomic_operand(uint16_t spv_op, uint32_t rt, uint32_t val);
     void resolve_ce(uint32_t vid);
@@ -911,6 +914,7 @@ private:
     bool call_sample_texture_3d_cube(const AirInst& inst, const std::string& cname);
     bool call_sample_compare_depth(const AirInst& inst, const std::string& cname);
     bool call_sample_compare_depth_cube(const AirInst& inst, const std::string& cname);
+    uint32_t texel_coord(uint32_t vid);
     bool call_sample_depth_cube(const AirInst& inst, const std::string& cname);
     bool call_gather_compare_depth(const AirInst& inst, const std::string& cname);
     bool call_llvm_memcpy(const AirInst& inst, const std::string& cname);

@@ -3430,7 +3430,9 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
                           "_NSURLIsUbiquitousItemKey", "_NSURLUbiquitousItemDownloadingStatusKey",
                           "_NSURLUbiquitousItemDownloadingStatusNotDownloaded", "_NSURLUbiquitousItemDownloadingStatusCurrent",
                           "_NSURLUbiquitousItemDownloadingStatusDownloaded", "_NSURLUbiquitousItemDownloadRequestedKey",
-                          "_NSURLUbiquitousItemDownloadingErrorKey"}) {
+                          "_NSURLUbiquitousItemDownloadingErrorKey", "_NSURLIsDirectoryKey", "_NSURLNameKey", "_NSURLPathKey",
+                          "_NSURLIsHiddenKey", "_NSURLEffectiveIconKey", "_NSURLUbiquitousItemIsDownloadedKey",
+                          "_NSURLUbiquitousItemIsUploadedKey", "_kCFRunLoopCommonModes"}) {
         reg_str_named("CoreFoundation", s);
     }
     {
@@ -3798,6 +3800,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         if (response) *response = v;
         return 0;
     });
+    reg("CoreGraphics", "_CGRectGetHeight", +[](double, double, double, double h) -> double { return h < 0 ? -h : h; });
+    reg("CoreGraphics", "_CGRectGetMaxY", +[](double, double y, double, double h) -> double { return h < 0 ? y : y + h; });
     reg("CoreGraphics", "_CGRectGetMidX", +[](double x, double, double w, double) -> double { return x + w / 2; });
     reg("CoreGraphics", "_CGRectGetMidY", +[](double, double y, double, double h) -> double { return y + h / 2; });
     // IL2CPP's GameAssembly.dylib (imports no runtime source named before 0.1.89; each with its macOS meaning).
@@ -4417,6 +4421,11 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "__Block_release", &darwin_Block_release);
     reg(sys, "_dispatch_retain", &compat_dispatch_retain);
     reg(sys, "_dispatch_time", &compat_dispatch_time);
+    reg(sys, "_dispatch_walltime", +[](const timespec* at, int64_t delta) -> uint64_t {
+        if (!at) return compat_dispatch_time(~1ULL, delta);
+        const int64_t ns = static_cast<int64_t>(at->tv_sec) * 1000000000LL + at->tv_nsec + delta;
+        return ns <= 1 ? ~1ULL : static_cast<uint64_t>(-ns);
+    });
     reg(sys, "_os_unfair_lock_lock", &compat_os_unfair_lock_lock);
     reg(sys, "__os_log_internal", &compat_os_log_internal);
     reg(sys, "__os_log_default", &g_os_log_default);

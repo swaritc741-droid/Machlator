@@ -1,4 +1,5 @@
 #include "darwin_abi.hpp"
+#include "sd_reads.hpp"
 
 #include <dirent.h>
 #include <errno.h>
@@ -1012,6 +1013,7 @@ extern "C" FILE* darwin_fopen(const char* path, const char* mode) {
         MLR_LOGI(kTag, "fopen ok: '%s' (%s)", mapped.c_str(), mode ? mode : "");
         guest_fd_stdio_seen(::fileno(f));  // the game's FILE: its descriptor is not a closed number of the game's
         darwin_note_opened_file(f, mapped.c_str(), mode);  // darwin_crt.cpp: the game's own log is copied
+        sd_reads_opened(f, mode);
     }
     return f;
 }

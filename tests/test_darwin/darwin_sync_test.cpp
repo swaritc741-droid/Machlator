@@ -28,6 +28,10 @@ int* darwin_errno_ptr() {
     return &e;
 }
 void sync_darwin_errno_from_host() {}
+// thread_abort's count lives in darwin_libsystem_ext.cpp (not linked): a per-thread word the test bumps itself.
+thread_local std::atomic<uint32_t> t_test_aborts{0};
+const std::atomic<uint32_t>* thread_abort_counter() noexcept { return &t_test_aborts; }
+bool thread_aborts_made() noexcept { return true; }
 }  // namespace machlator::darwin
 
 extern "C" {
@@ -35,6 +39,7 @@ int darwin_mach_semaphore_create(uint32_t task, uint32_t* out_sem, int policy, i
 int darwin_mach_semaphore_destroy(uint32_t task, uint32_t sem);
 int darwin_mach_semaphore_signal(uint32_t sem);
 int darwin_mach_semaphore_wait(uint32_t sem);
+int darwin_mach_semaphore_timedwait(uint32_t sem, uint64_t wait_time);
 void darwin_os_unfair_lock_lock_with_flags(uint32_t* lock, uint32_t flags);
 bool darwin_os_unfair_lock_trylock(uint32_t* lock);
 void darwin_os_unfair_lock_unlock(uint32_t* lock);
@@ -487,6 +492,35 @@ TEST(MachSemaphore, DestroyReleasesWaitersWithKernTerminated) {
     EXPECT_EQ(darwin_mach_semaphore_signal(sem2), kKernSuccess);
     EXPECT_EQ(darwin_mach_semaphore_wait(sem2), kKernSuccess);
     EXPECT_EQ(darwin_mach_semaphore_destroy(0, sem2), kKernSuccess);
+}
+
+// thread_abort on a waiting thread: its count goes up (and its signal interrupts the sleep); semaphore_wait and
+// semaphore_timedwait return KERN_ABORTED and take no count (issue 39). The waiter here bumps its own word from a
+// helper thread through a pointer, as the runtime's mach_thread_abort does with the thread's slot.
+TEST(MachSemaphore, ThreadAbortEndsTheWaitWithKernAborted) {
+    Watchdog wd("MachSemaphore.ThreadAbort", 30);
+    constexpr int kKernAborted = 14;
+    uint32_t sem = 0;
+    ASSERT_EQ(darwin_mach_semaphore_create(0, &sem, 0, 0), kKernSuccess);
+    for (int timed = 0; timed < 2; ++timed) {
+        std::atomic<std::atomic<uint32_t>*> word{nullptr};
+        std::atomic<int> rc{-1};
+        std::thread t([&] {
+            word = const_cast<std::atomic<uint32_t>*>(machlator::darwin::thread_abort_counter());
+            // mach_timespec_t {5 s, 0} in one register.
+            rc = timed ? darwin_mach_semaphore_timedwait(sem, 5) : darwin_mach_semaphore_wait(sem);
+        });
+        while (!word.load()) std::this_thread::yield();
+        std::this_thread::sleep_for(100ms);
+        EXPECT_EQ(rc.load(), -1);
+        word.load()->fetch_add(1);  // no signal: the waiter's 50 ms slices find it
+        t.join();
+        EXPECT_EQ(rc.load(), kKernAborted);
+    }
+    // No count was taken by the aborted waits.
+    EXPECT_EQ(darwin_mach_semaphore_signal(sem), kKernSuccess);
+    EXPECT_EQ(darwin_mach_semaphore_wait(sem), kKernSuccess);
+    EXPECT_EQ(darwin_mach_semaphore_destroy(0, sem), kKernSuccess);
 }
 
 TEST(MachSemaphore, LegacyModeKeepsTheBionicPath) {

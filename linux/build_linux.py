@@ -25,6 +25,8 @@ ANDROID_ONLY = {"jni_bridge.cpp", "vk_driver_loader.cpp"}
 GRADLE_KTS = ROOT / "android-app" / "build.gradle.kts"
 STEAM_DIR = ROOT / "linux" / "steam"
 PACKAGE = "machlator-linux-arm64.tar.gz"
+FFMPEG_LIB = Path("/opt/ffmpeg8/lib")
+FFMPEG_SONAMES = ("libavutil.so.60", "libswresample.so.6", "libswscale.so.9", "libavcodec.so.62", "libavformat.so.62")
 
 
 def apk_version() -> str:
@@ -46,6 +48,14 @@ def package(exe: Path, version: str) -> Path:
         shutil.copy2(STEAM_DIR / name, stage / name)
     for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
         shutil.copy2(ROOT / name, stage / name)
+    # FFmpeg for movies (linux/docker/Dockerfile builds it), by soname: linux/host/android_media.cpp opens lib/ first.
+    if all((FFMPEG_LIB / name).exists() for name in FFMPEG_SONAMES):
+        (stage / "lib").mkdir()
+        for name in FFMPEG_SONAMES:
+            subprocess.check_call(["llvm-strip", "-o", str(stage / "lib" / name), str((FFMPEG_LIB / name).resolve())])
+        shutil.copy2(FFMPEG_LIB.parent / "COPYING.LGPLv2.1", stage / "lib" / "COPYING.LGPLv2.1")
+    else:
+        print(f"no FFmpeg in {FFMPEG_LIB}: the package plays movies only with the system's FFmpeg 8")
 
     def normalize(info: tarfile.TarInfo) -> tarfile.TarInfo:
         info.uid = info.gid = 0

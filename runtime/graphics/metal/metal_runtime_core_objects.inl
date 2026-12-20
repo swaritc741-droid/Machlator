@@ -44,6 +44,10 @@ struct MlrMTLBuffer : objc::ObjcObject {
     // command buffer with one, and how many are recorded but not committed yet (host_read_* in mem_resources).
     std::atomic<uint64_t> gpu_write_seq{0}, gpu_write_frame{0};
     std::atomic<uint32_t> gpu_writes_uncommitted{0};
+    // The last copyFromTexture:toBuffer: into it: VkFormat and size of the copied region (readback value log).
+    uint32_t rb_fmt = 0, rb_w = 0, rb_h = 0, rb_level = 0;
+    // The game called -contents on it (cull_watch, 0.4.52).
+    std::atomic<bool> host_ptr_taken{false};
 };
 inline constexpr uint32_t kRbufNone = UINT32_MAX;
 
@@ -120,6 +124,9 @@ struct MlrMTLTexture : objc::ObjcObject {
     // The MTLBuffer whose memory the texture buffer uses (Metal's texture.buffer, a strong reference): the one
     // -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:] was called on, or the one newTexture created for it.
     MlrMTLBuffer* tbuf_backing = nullptr;
+    // -[MTLTexture heapOffset]: the offset given to -[MTLHeap newTextureWithDescriptor:offset:] (0 otherwise). The
+    // texture may have memory of its own (heapmem::place_fixed_locked), the game still gets the offset it chose.
+    uint64_t heap_offset = 0;
     // CPU copy of level 0 / layer 0 of a Shared or Managed texture (Metal: the CPU reads it with getBytes:): filled in
     // the command buffer of every blit copy into the texture, tightly packed rows of cpu_shadow_bpp-byte texels. Created
     // at the first such copy (under g_cpu_shadow_mtx: copies are recorded on several threads), released with the
@@ -147,6 +154,7 @@ void forget_fn_trace_tag(MlrMTLFunction* fn);  // metal_runtime_diag_gpu.inl: dr
 // Created with objc::make_object (game functions) or std::make_unique (PSO warm-up): the destructor runs in both
 // cases. Until 0.1.95 a released function was freed without it, leaking its bitcode, SPIR-V and shader module.
 struct MlrMTLFunction : objc::ObjcObject, ShaderFacts {
+    uint8_t bg3_kind = 0;   // bg3fx::Kind (metal_runtime_bg3fx.inl); 0 for every other function
     MetallibFunction meta;  // meta.bitcode is dropped once the PSO library holds it (drop_fn_sources)
     std::vector<uint32_t> spirv;  // dropped once the module exists and the SPIR-V disk cache holds it
     VkShaderModule module = VK_NULL_HANDLE;
@@ -519,7 +527,9 @@ struct MlrMTLCommandQueue : objc::ObjcObject {};
 
 struct VisQueryPool;  // occlusion queries (metal_runtime_rec_encoder_types.inl)
 
+struct Bg3Frame;  // metal_runtime_bg3fx.inl
 struct MlrMTLCommandBuffer : objc::ObjcObject {
+    Bg3Frame* bg3 = nullptr;  // the passes of Baldur's Gate 3 followed in this command buffer (bg3fx); null otherwise
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkSemaphore acquire_sem = VK_NULL_HANDLE;
     VkSemaphore render_done_sem = VK_NULL_HANDLE;
@@ -629,6 +639,7 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // and called commit, from which thread, the recording-lock waits of all threads by then, and whether it presents.
     int64_t created_ns = 0;
     int64_t commit_call_ns = 0;      // top of cb_commit
+    bool signals_event = false;      // encodeSignalEvent:value: of a shared event was encoded ("GPU polls", gpu_polls_commit)
     int64_t commit_unlocked_ns = 0;  // after the frame-generation plan, before the recording lock
     uint64_t lock_wait_at_commit_ns = 0;
     int32_t commit_tid = 0;
@@ -691,7 +702,16 @@ struct StageArgs {
     // Read-only buffer view words of buffers[] (rbuf_views(): render stages only; 0 = no view). Uploaded only when
     // the feature is on (stage_args_bytes).
     uint32_t buf_views[32]{};
+    uint32_t textures_hi[64]{};  // [[texture(64..127)]]; uploaded only once the game bound one (g_high_textures)
+    uint32_t& texture(uint64_t idx) { return idx < 64 ? textures[idx] : textures_hi[idx - 64]; }
 };
+static_assert(offsetof(StageArgs, textures_hi) == kStageArgsHighTexOffset, "StageArgs layout must match the translator");
+inline std::atomic<bool> g_high_textures{false};
+inline void note_high_texture(uint64_t idx, uint32_t slot) {
+    if (idx >= 64 && slot != 0 && !g_high_textures.load(std::memory_order_relaxed)) {
+        g_high_textures.store(true, std::memory_order_release);
+    }
+}
 static_assert(offsetof(StageArgs, grid_size) == 576 && offsetof(StageArgs, buf_views) == kStageArgsViewOffset,
               "StageArgs layout must match the AIR->SPIR-V translator");
 // Since shader cache v38 the shaders take buffers[0 .. kPcInlineBufs) from the push constants (PushConstantsData

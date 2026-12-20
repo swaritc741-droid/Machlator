@@ -61,7 +61,8 @@ struct ImageHookRegistration {
 };
 
 // What an engine family adds to the game's command line (its own log written next to the runtime's), whatever the
-// bundle looks like: called once the game's arguments are known, before main(). The hook recognises its engine by itself.
+// bundle looks like, or what one game needs there: called once the game's arguments are known, before main(). The hook
+// recognises its engine or game by itself.
 struct LaunchArgs {
     std::string contents_dir;         // the bundle's Contents folder; "" when the program is not inside one
     std::string log_base;             // the runtime's log file without ".log"; "" when there is none

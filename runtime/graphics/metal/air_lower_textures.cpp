@@ -41,6 +41,18 @@ uint32_t AirLowering::emit_slot32(uint32_t handle, uint64_t base) {
     return dst;  // callers add NonUniform where the index feeds a descriptor access chain
 }
 
+// A texel coordinate as 32-bit unsigned integers: Metal also takes ushort ones (air.read_texture_2d.i16.*).
+uint32_t AirLowering::texel_coord(uint32_t vid) {
+    const uint32_t id = get_val(vid);
+    const AirType* t = mod.values[vid].type_id < mod.types.size() ? &mod.types[mod.values[vid].type_id] : nullptr;
+    const bool vec = t && t->kind == AirType::Vector && !t->elems.empty() && t->elems[0] < mod.types.size();
+    const AirType* e = vec ? &mod.types[t->elems[0]] : t;
+    if (!e || e->kind != AirType::Int || e->bits != 16) return id;
+    const uint32_t wide = spv.alloc_id();
+    spv.emit_op(113 /* OpUConvert */, {vec ? spv.type_vector(t_u32, t->count) : t_u32, wide, id});
+    return wide;
+}
+
 bool AirLowering::is_rw_tex_read_2d(const AirInst& ins, const std::string& n) {
     // 1D textures are 2D images of height 1 with the same argument layout (tex, coord, [layer,] lod, access): a
     // read_write one is read through its storage image too (until 2026-12-09 it went through OpImageFetch of the
@@ -785,6 +797,14 @@ bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string&
                             m0_val = spv.alloc_id();
                             spv.emit_op(124 /* OpBitcast */, {m0_spv, m0_val, c_v4f});
                         }
+                    } else if (m0t.kind == AirType::Float || m0t.kind == AirType::Half) {  // a depth: the red channel
+                        m0_val = spv.alloc_id();
+                        spv.emit_op(81 /* OpCompositeExtract */, {t_f32, m0_val, c_v4f, 0});
+                        if (m0t.kind == AirType::Half) {
+                            const uint32_t h = spv.alloc_id();
+                            spv.emit_op(115 /* OpFConvert */, {m0_spv, h, m0_val});
+                            m0_val = h;
+                        }
                     } else {
                         m0_val = spv.const_null(m0_spv);
                     }
@@ -802,6 +822,32 @@ bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string&
             set_tex_vector_result(inst, c_v4f);
         }
     };
+    // Launcher Debug "GPU occlusion culling off" (kTranslatorAbOcclusionFar): a compute kernel's sample of the texture
+    // it names OcclusionTexture (handle = load of a field of struct *OcclusionTexture_desc*) reads 3e38 = farthest.
+    if ((translator_ab() & kTranslatorAbOcclusionFar) && fn.stage == ShaderStage::Compute) {
+        bool occlusion = false;
+        uint32_t vid = inst.args[0];
+        for (int hop = 0; hop < 6 && vid < mod.values.size(); ++hop) {
+            const AirInst* d = def_of(vid);
+            if (d == nullptr) break;
+            if (d->rec_code == 43 /* GEP */) {
+                occlusion = d->explicit_type < mod.types.size() &&
+                            mod.types[d->explicit_type].name.find("OcclusionTexture") != std::string::npos;
+                break;
+            }
+            if (d->args.empty()) break;
+            vid = d->args[0];  // load / cast: follow the pointer or value it reads
+        }
+        if (occlusion) {
+            const uint32_t far = spv.const_f32(3.0e38f);
+            const uint32_t far4 = spv.alloc_id();
+            spv.emit_op(80 /* OpCompositeConstruct */, {t_v4f32, far4, far, far, far, far});
+            MLR_LOGW("AIR2SPV", "%s: %s of OcclusionTexture reads 3e38 (GPU occlusion culling off, Debug switch)",
+                     fn.name.c_str(), cname.c_str());
+            pack_tex_ret(far4);
+            return true;
+        }
+    }
     pack_tex_ret(col);
     return true;
 }
@@ -1004,7 +1050,7 @@ bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& c
         return false;
     }
     uint32_t tex_h = get_val(inst.args[0]);
-    uint32_t xy = get_val(inst.args[1]);
+    uint32_t xy = texel_coord(inst.args[1]);
     uint32_t tid32 = emit_slot32(tex_h, kTexGpuIdBase);
     spv.add_decorate(tid32, kSpvDecNonUniform);
     // air.read_texture_1d (Global cs Main_000045d4, CACAO's texture1d<uint> g_LoadCounter): a scalar coordinate; 1D
@@ -1026,7 +1072,7 @@ bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& c
     if (cname.find("array") != std::string::npos && inst.args.size() > 2) {
         uint32_t zt = mod.values[inst.args[2]].type_id;
         if (zt < mod.types.size() && mod.types[zt].kind == AirType::Int) {
-            z0 = get_val(inst.args[2]);
+            z0 = texel_coord(inst.args[2]);
         }
     }
     uint32_t xyz = spv.alloc_id();
@@ -1064,7 +1110,7 @@ bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& c
         if (inst.args.size() > lod_arg && !is_ms) {
             uint32_t lt = mod.values[inst.args[lod_arg]].type_id;
             if (lt < mod.types.size() && mod.types[lt].kind == AirType::Int) {
-                lod = get_val(inst.args[lod_arg]);
+                lod = texel_coord(inst.args[lod_arg]);
             }
         }
         if (view.is_int) {
@@ -1095,6 +1141,14 @@ bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& c
                         } else if (mod.types[m0t.elems[0]].kind == AirType::Int) {
                             m0_val = spv.alloc_id();
                             spv.emit_op(124 /* OpBitcast */, {m0_spv, m0_val, c_v4f});
+                        }
+                    } else if (m0t.kind == AirType::Float || m0t.kind == AirType::Half) {  // a depth: the red channel
+                        m0_val = spv.alloc_id();
+                        spv.emit_op(81 /* OpCompositeExtract */, {t_f32, m0_val, c_v4f, 0});
+                        if (m0t.kind == AirType::Half) {
+                            const uint32_t h = spv.alloc_id();
+                            spv.emit_op(115 /* OpFConvert */, {m0_spv, h, m0_val});
+                            m0_val = h;
                         }
                     } else {
                         m0_val = spv.const_null(m0_spv);
@@ -1160,20 +1214,20 @@ bool AirLowering::call_write_texture(const AirInst& inst, const std::string& cna
     spv.add_decorate(img, kSpvDecNonUniform);
     uint32_t xyz = 0;
     if (is_3d) {
-        xyz = get_val(inst.args[1]);
+        xyz = texel_coord(inst.args[1]);
     } else {
         uint32_t x = 0, y = 0;
         if (is_1d) {
-            x = get_val(inst.args[1]);
+            x = texel_coord(inst.args[1]);
             y = spv.const_u32(0);
         } else {
-            uint32_t xy = get_val(inst.args[1]);
+            uint32_t xy = texel_coord(inst.args[1]);
             x = spv.alloc_id();
             y = spv.alloc_id();
             spv.emit_op(81 /* OpCompositeExtract */, {t_u32, x, xy, 0});
             spv.emit_op(81 /* OpCompositeExtract */, {t_u32, y, xy, 1});
         }
-        uint32_t layer = is_arr ? get_val(inst.args[2]) : spv.const_u32(0);
+        uint32_t layer = is_arr ? texel_coord(inst.args[2]) : spv.const_u32(0);
         xyz = spv.alloc_id();
         spv.emit_op(80 /* OpCompositeConstruct */, {t_v3u32, xyz, x, y, layer});
     }
@@ -1209,6 +1263,7 @@ bool AirLowering::call_write_texture(const AirInst& inst, const std::string& cna
 bool AirLowering::call_gather_texture_2d(const AirInst& inst, const std::string& cname) {
     const bool is_arr = cname.rfind("air.gather_texture_2d_array.", 0) == 0;
     if (!((cname.rfind("air.gather_texture_2d_array.v4f32", 0) == 0 ||
+        cname.rfind("air.gather_texture_2d_array.v4f16", 0) == 0 || cname.rfind("air.gather_texture_2d.v4f16", 0) == 0 ||
         cname.rfind("air.gather_texture_2d_array.u.v4i32", 0) == 0 ||
         cname.rfind("air.gather_texture_2d_array.s.v4i32", 0) == 0 ||
         cname.rfind("air.gather_texture_2d.v4f32", 0) == 0 || cname.rfind("air.gather_texture_2d.u.v4i32", 0) == 0 ||
@@ -2060,8 +2115,14 @@ void AirLowering::emit_tb_read_fn() {
         spv.emit_op(80 /* OpCompositeConstruct */, {t_v4u32, r, a, b, c, d});
         return r;
     };
+    // The element address must also lie in the guarded range [kNullGuardLimit, kWildAddrLimit): a texture buffer whose
+    // base is nil or garbage (Control on a Pixel 9a faulted reading 0x80) is in bounds by element count alone.
+    const uint32_t valid = op2(176 /* OpULessThan */, t_bool,
+                               op2(130 /* OpISub */, t_u64, waddr, spv.const_u64(kNullGuardLimit)),
+                               spv.const_u64(kWildAddrLimit - kNullGuardLimit));
+    const uint32_t inbg = op2(167 /* OpLogicalAnd */, t_bool, inb, valid);
     uint32_t raddr = spv.alloc_id();
-    spv.emit_op(169 /* OpSelect */, {t_u64, raddr, inb, waddr, nullp});
+    spv.emit_op(169 /* OpSelect */, {t_u64, raddr, inbg, waddr, nullp});
     const uint32_t word = load_u32(raddr);
     const uint32_t z = u32c(0);
     const uint32_t fast = op2(166 /* OpLogicalOr */, t_bool, op2(170 /* OpIEqual */, t_bool, kind, u32c(1)),
@@ -2110,7 +2171,7 @@ void AirLowering::emit_tb_read_fn() {
         // Multi-word kinds (bpp 8 / 16, element-aligned so the shift is 0): word k is read only when
         // 4k < bpp and the element is in range, so 4-byte formats never touch memory past their element.
         auto word_k = [&](uint32_t k) {
-            uint32_t ok = op2(167 /* OpLogicalAnd */, t_bool, inb, op2(176 /* OpULessThan */, t_bool, u32c(4 * k), bpp));
+            uint32_t ok = op2(167 /* OpLogicalAnd */, t_bool, inbg, op2(176 /* OpULessThan */, t_bool, u32c(4 * k), bpp));
             uint32_t a = spv.alloc_id();
             spv.emit_op(169 /* OpSelect */, {t_u64, a, ok, op2(128, t_u64, waddr, spv.const_u64(4 * k)), nullp});
             return load_u32(a);

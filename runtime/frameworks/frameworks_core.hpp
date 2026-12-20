@@ -150,6 +150,8 @@ void set_open_url_sink(OpenUrlSink sink);
 // window is on screen. Called on the game's main thread; nullptr (the default) = such windows are not shown.
 using UiFormSink = void (*)(const char* json);
 void set_ui_form_sink(UiFormSink sink);
+// Whether such windows are shown (a sink is set).
+bool ui_forms_shown();
 // What the player did in the form: kind 1 click, 2 text typed, 3 text entered (Return), 4 an item chosen (number = its
 // index), 5 a slider moved (number = its value), 6 a slider let go. Any thread; acted on in the game's main thread.
 void ui_form_event(int id, int kind, const char* text, double number);

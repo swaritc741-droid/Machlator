@@ -4,10 +4,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 #include "../core/logger.hpp"
+#include "../darwin/darwin_abi.hpp"
 
 namespace machlator::frameworks {
 namespace {
@@ -38,6 +41,9 @@ struct StubEntry {
 
 constexpr StubEntry kTable[] = {
 #include "discord_stub_table.inl"
+    // Not in the discordpp.h the table was generated from: newer SDKs. Bloons TD 6 v58 (issue 44) looks it up with
+    // dlsym in Discord.Sdk.NativeMethods' type initializer; not found, Unity ended the game (exit 1) while loading.
+    {"_Discord_ResetCallbacks", StubKind::kVoid, 0, 0},
 };
 constexpr size_t kCount = sizeof(kTable) / sizeof(kTable[0]);
 
@@ -114,6 +120,26 @@ void register_all(loader::SymbolResolver& resolver, std::index_sequence<I...>) {
     for (size_t i = 0; i < kCount; ++i) resolver.register_host_library_symbol(kLib, kTable[i].name, fns[i]);
 }
 
+// A C API function the table does not know (an SDK newer than the table): nothing to answer, 0 in x0.
+uint64_t unknown_entry() { return 0; }
+
+// dlsym of a Discord_* name the table lacks. A Unity game resolves its P/Invokes with dlsym when a class is first used,
+// all of them at once: one missing name throws EntryPointNotFoundException and the game goes no further. Bound
+// imports of such names already go to the logging trampoline (report_discord_stub_unknown); this is the dlsym side.
+void* dlsym_fallback(const char* symbol) {
+    if (!symbol || std::strncmp(symbol, "Discord_", 8) != 0) return nullptr;
+    static std::mutex s_mtx;
+    static std::unordered_set<std::string> s_seen;
+    {
+        std::lock_guard lock(s_mtx);
+        if (s_seen.size() < 64 && s_seen.emplace(symbol).second) {
+            MLR_LOGW(kTag, "Discord stub: %s is not in the stub's table (newer SDK): dlsym answers a function that "
+                     "does nothing and returns 0", symbol);
+        }
+    }
+    return reinterpret_cast<void*>(&unknown_entry);
+}
+
 }  // namespace
 
 size_t register_discord_stub(loader::SymbolResolver& resolver, loader::DyldRuntime& dyld, bool on) {
@@ -123,6 +149,7 @@ size_t register_discord_stub(loader::SymbolResolver& resolver, loader::DyldRunti
     }
     dyld.add_host_provided_dylib(kLib);
     register_all(resolver, std::make_index_sequence<kCount>{});
+    darwin::set_dlsym_fallback(&dlsym_fallback);
     MLR_LOGI(kTag, "Discord SDK replaced by stub (%zu symbols) for %s, if the game uses it: offline, no threads, "
              "callbacks never called", kCount, kLib);
     return kCount;

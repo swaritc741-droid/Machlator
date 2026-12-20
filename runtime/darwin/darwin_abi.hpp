@@ -306,6 +306,11 @@ void set_dlsym_override(const std::string& image_basename, DlsymOverrideFn fn);
 using DlsymHookFn = void* (*)(const char* symbol, void* real);
 void set_dlsym_hook(const std::string& image_basename, DlsymHookFn fn);
 
+// dlsym on the runtime's own libraries (the pseudo handle of a host-provided library, RTLD_DEFAULT) that found nothing
+// asks `fn` last (the C name without '_'; null = no such symbol). For a stand-in that answers a whole family of names
+// (discord_stub.cpp: Discord_* functions an SDK newer than the stub's table has). Before the game starts.
+void set_dlsym_fallback(DlsymOverrideFn fn);
+
 // File I/O journal (darwin_errno_fs.cpp): failed and short reads of the game's files, and the files it opened last.
 // write_file_io_report: one summary line ("File reads: N failed, M short in K file(s)"); with `details` (a crash on
 // the game's own check) also the last read problems, the files opened last and a conclusion. Async-signal-tolerant:

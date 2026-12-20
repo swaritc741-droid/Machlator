@@ -719,7 +719,7 @@ void register_buffer_range(uint64_t base, uint64_t size, std::string label, cons
     if (!base || !size) return;
     // The translator's pointer guard (air_lower_memory.cpp) treats addresses >= 1 TiB as wild (reads go to the null
     // buffer).
-    constexpr uint64_t kMaxGuardedBda = 1ULL << 40;
+    constexpr uint64_t kMaxGuardedBda = 0xFFULL << 32;
     if (base + size > kMaxGuardedBda) {
         static std::atomic<uint32_t> s_warn{0};
         if (s_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
@@ -730,6 +730,9 @@ void register_buffer_range(uint64_t base, uint64_t size, std::string label, cons
         }
     }
     std::lock_guard lock(g_buf_range_mtx);
+    // A buffer placed at offset 0 of a placement heap starts where the buffer over the whole heap does: the larger one
+    // keeps the entry (lookups by address then name the whole-heap buffer for both).
+    if (auto it = g_buf_ranges.find(base); it != g_buf_ranges.end() && it->second.size > size) return;
     g_buf_ranges[base] = {size, std::move(label), mapped, vkb};
 }
 // "args=(x,y,z) in <buffer>": the threadgroup counts at a dispatchIndirect argument address, read through the
@@ -947,6 +950,95 @@ void scan_buffers_for_fault_pointers(std::vector<uint64_t> addrs) {
     if (!hit_addrs.empty() && g_draw_bc_info && g_draw_bc_record_only) {  // Mali only for now (no Adreno change)
         MLR_LOGE("MLR_MTL", "  draws given those bad pointers (newest per-draw records whose bound buffers hold them; "
                  "+offset = the argument-buffer field):");
+        for (uint64_t h : hit_addrs) name_draws_holding(h);
+    }
+}
+
+// DEVICE_LOST with no fault address (Mali: "TRANSLATION_FAULT ... addresses=0"): list the 64-bit values in mapped buffers
+// that look like GPU pointers (same high 32 bits as a live buffer) but lie in no live buffer. Each is tagged FREED when it
+// points into a buffer the runtime destroyed, else WILD. The draws holding them are named like the fault-pointer scan.
+// crash: called from the SIGABRT handler (the Mali driver aborts ~3 ms after a fault, before the normal report gets here):
+// no blocking lock, no per-draw naming.
+void scan_buffers_for_dangling_pointers(bool crash = false) {
+    std::vector<uint64_t> hit_addrs;
+    std::unique_lock lock(g_buf_range_mtx, std::defer_lock);
+    if (crash) {
+        if (!lock.try_lock()) return;
+    } else {
+        lock.lock();
+    }
+    if (g_buf_ranges.empty()) return;
+    const uint64_t hi_lo = g_buf_ranges.begin()->first >> 32;
+    const auto& last = *g_buf_ranges.rbegin();
+    const uint64_t hi_hi = (last.first + last.second.size) >> 32;
+    auto live = [&](uint64_t v) {
+        auto it = g_buf_ranges.upper_bound(v);
+        if (it == g_buf_ranges.begin()) return false;
+        --it;
+        return v < it->first + it->second.size;
+    };
+    struct TexIdHit { uint64_t id; std::string label; uint64_t off; };
+    std::vector<TexIdHit> tex_ids;
+    uint32_t freed = 0, wild = 0, logged = 0;
+    uint64_t scanned = 0;
+    for (const auto& [base, r] : g_buf_ranges) {
+        if (!r.mapped || r.size < 8) continue;
+        const auto* q = static_cast<const uint64_t*>(r.mapped);
+        const size_t n = static_cast<size_t>(r.size / 8);
+        scanned += r.size;
+        for (size_t i = 0; i < n; ++i) {
+            const uint64_t v = q[i];
+            if (v >= 0x10000001ULL && v - 0x10000001ULL < kMaxBindlessTextures && tex_ids.size() < 4096) {
+                tex_ids.push_back({v, r.label, i * 8});  // a bindless texture id held in a game buffer
+                continue;
+            }
+            const uint64_t hi = v >> 32;
+            if (v < 0x100000 || hi < hi_lo || hi > hi_hi || live(v)) continue;
+            const FreedRange* fr = nullptr;
+            for (const FreedRange& f : g_freed_ranges) {
+                if (f.base && v >= f.base && v < f.base + f.size) { fr = &f; break; }
+            }
+            (fr ? freed : wild)++;
+            if (logged < 24 && (fr || wild <= 8)) {
+                ++logged;
+                MLR_LOGE("MLR_MTL", "  dangling pointer 0x%llx (%s%s) stored in %s [0x%llx] at +0x%llx",
+                         static_cast<unsigned long long>(v), fr ? "FREED buffer " : "WILD: in no live or recently freed buffer",
+                         fr ? fr->label.c_str() : "", r.label.c_str(), static_cast<unsigned long long>(base),
+                         static_cast<unsigned long long>(i * 8));
+                if (hit_addrs.size() < 8) hit_addrs.push_back(base + i * 8);
+            }
+        }
+    }
+    MLR_LOGE("MLR_MTL", "  dangling-pointer scan: %u pointing into freed buffers, %u wild, in %llu MiB of mapped buffers",
+             freed, wild, static_cast<unsigned long long>(scanned >> 20));
+    lock.unlock();
+    {
+        // Texture ids (0x10000001 + bindless slot) the game's buffers hold, by what their slot says now: a faulting
+        // texture-unit read (Mali "tmu ... read" at an unmapped VA) needs a texture whose slot is released or reset.
+        std::unique_lock bl(g_bindless_mtx, std::defer_lock);
+        if (crash ? bl.try_lock() : (bl.lock(), true)) {
+            uint32_t by_state[4] = {0, 0, 0, 0}, shown = 0;
+            for (const TexIdHit& h : tex_ids) {
+                const SlotDiag* d = slot_diag_locked(h.id);
+                if (!d) continue;
+                ++by_state[d->state & 3];
+                if (d->state != 1 && shown < 12) {
+                    ++shown;
+                    MLR_LOGE("MLR_MTL", "  texture id 0x%llx in %s +0x%llx: slot %s (%ux%u fmt %u, generation %u, live frame %llu, "
+                             "released frame %llu, now frame %llu)",
+                             static_cast<unsigned long long>(h.id), h.label.c_str(), static_cast<unsigned long long>(h.off),
+                             d->state == 0 ? "NEVER REGISTERED" : d->state == 2 ? "RELEASED by the game" : "RESET",
+                             d->w, d->h, d->mtl_fmt, d->generation, static_cast<unsigned long long>(d->live_frame),
+                             static_cast<unsigned long long>(d->released_frame),
+                             static_cast<unsigned long long>(g_present_count.load(std::memory_order_relaxed)));
+                }
+            }
+            MLR_LOGE("MLR_MTL", "  texture-id scan: %zu ids in game buffers: %u live, %u never registered, %u released, %u reset",
+                     tex_ids.size(), by_state[1], by_state[0], by_state[2], by_state[3]);
+        }
+    }
+    if (!crash && !hit_addrs.empty() && g_draw_bc_info && g_draw_bc_record_only) {
+        MLR_LOGE("MLR_MTL", "  draws holding those pointers (+offset = the argument-buffer field):");
         for (uint64_t h : hit_addrs) name_draws_holding(h);
     }
 }

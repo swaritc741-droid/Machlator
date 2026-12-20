@@ -548,13 +548,22 @@ object SteamStore {
                 val threads = (1..PARALLEL).map { n ->
                     Thread({
                         while (!archStop) {
+                            // An active download keeps the heap busy with chunks: wait until it ends before probing.
+                            if (StoreJob.active != null) {
+                                try { Thread.sleep(500) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); break }
+                                continue
+                            }
                             val g = todo.getOrNull(next.getAndIncrement()) ?: break
                             try {
-                                val steam = SteamDownload(session(app), ::log).plan(g, File(app.cacheDir, "steam_probe"), File(app.cacheDir, "steam_probe.journal"),
-                                    servers, cacheDir = manifestCache(app))
-                                val look = StoreDownload(steam, ::log).look(steam.plan)
+                                val look = probeGame(app, g, servers)
                                 remember(app, g, look)
                                 log("processor: ${g.appId} ${g.name}: ${look.describe()}")
+                            } catch (e: OutOfMemoryError) {
+                                // Do not swallow OOM and carry on allocating: stop the check, the rest is tried next time.
+                                archStop = true
+                                failures[g.appId] = e.toString()
+                                failed.incrementAndGet()
+                                log("processor: stopped: out of memory at ${g.appId} ${g.name}: $e")
                             } catch (e: Throwable) {
                                 if (definitive(e)) {
                                     remember(app, g, NO_EXECUTABLE, null, e.message ?: e.toString(), "")
@@ -588,6 +597,13 @@ object SteamStore {
     }
 
     fun stopProcessorCheck() { archStop = true }
+
+    /** Looks at one game's files in the lightest way: one depot at a time, each manifest let go before the next. */
+    private fun probeGame(app: Context, g: SteamSession.Game, servers: List<Server>): StoreDownload.Look {
+        val steam = SteamDownload(session(app), ::log).plan(g, File(app.cacheDir, "steam_probe"), File(app.cacheDir, "steam_probe.journal"),
+            servers, cacheDir = manifestCache(app), depotThreads = 1)
+        return StoreDownload(steam, ::log).look(steam.plan)
+    }
 
     // ---------------------------------------------------------------- installing
 
@@ -723,6 +739,6 @@ object SteamStore {
         }
     }
 
-    /** Games whose processor is looked at together in the background. */
-    private const val PARALLEL = 3
+    /** Games whose processor is looked at together in the background: one, to keep the Java heap in bounds. */
+    private const val PARALLEL = 1
 }

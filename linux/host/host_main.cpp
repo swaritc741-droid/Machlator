@@ -186,6 +186,7 @@ void on_quit_signal(int) {
     // Steam's Stop (SIGTERM through the reaper) and Ctrl+C: the game is asked to quit like Cmd+Q would. A second
     // signal, or a game that has not quit 10 s after the first, ends the process.
     if (g_quit_signals.fetch_add(1) == 0) {
+        machlator::linux_host::cloud_quit_requested();
         machlator::frameworks::request_app_quit();
         std::thread([] {
             std::this_thread::sleep_for(std::chrono::seconds(10));
@@ -308,7 +309,7 @@ int main(int argc, char** argv) {
 
     window.start_input_thread();
     start_gamepad_thread();
-    machlator::linux_host::cloud_pull(data_dir, id);
+    machlator::linux_host::cloud_pull(data_dir);
     machlator::game::set_game_end_hook(&machlator::linux_host::cloud_push);
     const int rc = machlator::game::run_game(cfg);
     std::fprintf(stderr, "machlator: game returned %d\n", rc);

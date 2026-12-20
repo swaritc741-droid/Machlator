@@ -710,9 +710,12 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
     }
 
     // unfinished and waited for it (how long, how many frames after its commit), timed out, or found one uncommitted;
-    // contents of copyFromTexture:toBuffer: targets while a copy into them was unfinished (counted only).
+    // contents of copyFromTexture:toBuffer: targets: found the last committed copy unfinished (and waited, since 0.4.29),
+    // or with a newer copy recorded but not committed.
     {
-        static uint64_t s_r = 0, s_l = 0, s_w = 0, s_fb = 0, s_to = 0, s_u = 0, s_c = 0, s_ce = 0;
+        static uint64_t s_r = 0, s_l = 0, s_w = 0, s_fb = 0, s_to = 0, s_u = 0, s_c = 0, s_ce = 0, s_cw = 0, s_cu = 0;
+        const uint64_t cw = g_stat_hr_contents_wait_ns.load(std::memory_order_relaxed);
+        const uint64_t cu = g_stat_hr_contents_uncommitted.load(std::memory_order_relaxed);
         const uint64_t r = g_stat_hr_reads.load(std::memory_order_relaxed);
         const uint64_t l = g_stat_hr_late.load(std::memory_order_relaxed);
         const uint64_t w = g_stat_hr_wait_ns.load(std::memory_order_relaxed);
@@ -727,14 +730,16 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
             MLR_LOGI(kTag, "CPU read-backs %.1fs: getBytes from CPU copies %llu (%.1f/frame), %llu found the GPU copy "
                      "unfinished and waited %.2f ms/frame (avg %.1f ms, max %.1f ms; copy committed %.1f frames before), "
                      "%llu timed out, %llu found a copy not committed yet | contents of readback buffers %llu, %llu "
-                     "while a copy into them was unfinished", secs, static_cast<unsigned long long>(r - s_r),
+                     "found the last committed copy unfinished and waited %.2f ms/frame, %llu with a newer copy not "
+                     "committed yet", secs, static_cast<unsigned long long>(r - s_r),
                      static_cast<double>(r - s_r) / f, static_cast<unsigned long long>(dl),
                      static_cast<double>(w - s_w) / 1e6 / f, dl ? static_cast<double>(w - s_w) / 1e6 / dl : 0.0,
                      static_cast<double>(mx) / 1e6, dl ? static_cast<double>(fb - s_fb) / dl : 0.0,
                      static_cast<unsigned long long>(to - s_to), static_cast<unsigned long long>(u - s_u),
-                     static_cast<unsigned long long>(c - s_c), static_cast<unsigned long long>(ce - s_ce));
+                     static_cast<unsigned long long>(c - s_c), static_cast<unsigned long long>(ce - s_ce),
+                     static_cast<double>(cw - s_cw) / 1e6 / f, static_cast<unsigned long long>(cu - s_cu));
         }
-        s_r = r, s_l = l, s_w = w, s_fb = fb, s_to = to, s_u = u, s_c = c, s_ce = ce;
+        s_r = r, s_l = l, s_w = w, s_fb = fb, s_to = to, s_u = u, s_c = c, s_ce = ce, s_cw = cw, s_cu = cu;
     }
 
     // Copies of a StageArgs table written to the args ring: one per stage of a draw, or per dispatch, whose table
@@ -1191,12 +1196,19 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         pst(0, pb, sizeof(pb));
         pst(1, pt, sizeof(pt));
         pst(2, ph, sizeof(ph));
+        // What the game was told (0.4.44): the last currentAllocatedSize answer, the budget, and the placement-heap
+        // textures counted with their heap instead of a second time.
+        const uint64_t mib = 1024ull * 1024;
         MLR_LOGI(kTag, "Memory queries (run): currentAllocatedSize %llu, recommendedMaxWorkingSetSize %llu, contents of "
-                 "Private buffers %llu | setPurgeableState KeepCurrent/NonVolatile/Volatile/Empty/other: buffers %s, "
-                 "textures %s, heaps %s",
+                 "Private buffers %llu | answered: allocated %llu MiB of %llu MiB recommended (placement heap textures "
+                 "%llu MiB counted inside their heaps) | setPurgeableState KeepCurrent/NonVolatile/Volatile/Empty/other: "
+                 "buffers %s, textures %s, heaps %s",
                  static_cast<unsigned long long>(g_stat_q_cur_alloc.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_q_working_set.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_stat_q_private_contents.load(std::memory_order_relaxed)), pb, pt, ph);
+                 static_cast<unsigned long long>(g_stat_q_private_contents.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_last_cur_alloc.load(std::memory_order_relaxed) / mib),
+                 static_cast<unsigned long long>(dev_max_working_set(nullptr, nullptr) / mib),
+                 static_cast<unsigned long long>(heap_use::g_outside.load(std::memory_order_relaxed) / mib), pb, pt, ph);
     }
     // Host objects by class and autorelease pool activity (audit 3, A1): a class whose live count grows by its
     // creation rate is leaking.

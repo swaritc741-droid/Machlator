@@ -544,6 +544,9 @@ struct DlsymHook {
     DlsymHookFn fn = nullptr;
 };
 std::vector<DlsymHook> g_dlsym_hooks;
+// Asked last when dlsym on the runtime's own libraries found nothing (set_dlsym_fallback). Written before the game
+// starts, read without a lock.
+std::vector<DlsymOverrideFn> g_dlsym_fallbacks;
 
 // --- Epic sign-in for EOS SDK games that call the SDK through dlsym (Unity: PlayEveryWare's EOS plugin) ---
 // A game the Epic store tab installed is started with Epic's launcher arguments: -AUTH_TYPE=exchangecode and a fresh
@@ -651,6 +654,12 @@ void set_dlsym_hook(const std::string& image_basename, DlsymHookFn fn) {
         }
     }
     g_dlsym_hooks.push_back({image_basename, fn});
+}
+
+void set_dlsym_fallback(DlsymOverrideFn fn) {
+    if (fn && std::find(g_dlsym_fallbacks.begin(), g_dlsym_fallbacks.end(), fn) == g_dlsym_fallbacks.end()) {
+        g_dlsym_fallbacks.push_back(fn);
+    }
 }
 
 namespace {
@@ -776,6 +785,11 @@ extern "C" void* darwin_dlopen(const char* path, int /*mode*/) {
         MLR_LOGI(kTag, "dlopen(%s) -> /usr/lib/%s: the runtime's libSystem (dlsym searches its shims)", path, path);
         return reinterpret_cast<void*>(1);
     }
+    if (std::strcmp(path, "/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport") == 0 ||
+        std::strcmp(path, "/System/Library/PrivateFrameworks/MultitouchSupport.framework/Versions/A/MultitouchSupport") == 0) {
+        MLR_LOGI(kTag, "dlopen(%s) -> the runtime's stand-in (no trackpad)", path);
+        return reinterpret_cast<void*>(1);
+    }
     if (is_system_framework_binary(path)) {
         // A macOS framework by its install path: its functions are the runtime's framework shims. Saleblazers (Unity
         // IL2CPP, 0.2.20): [DllImport("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")] failed
@@ -864,6 +878,9 @@ extern "C" void* darwin_dlsym(void* handle, const char* symbol) {
             // made under the C name.
             res = g_dyld->resolver().resolve("", std::string("_") + symbol, true);
             if (!res) res = g_dyld->resolver().resolve("", symbol, true);
+        }
+        for (size_t i = 0; !res && i < g_dlsym_fallbacks.size(); ++i) {
+            res = g_dlsym_fallbacks[i](symbol[0] == '_' ? symbol + 1 : symbol);
         }
     } else {
         auto* img = static_cast<loader::LoadedImage*>(handle);

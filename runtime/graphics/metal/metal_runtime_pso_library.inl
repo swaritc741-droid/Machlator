@@ -335,7 +335,7 @@ uint32_t note_varying_gap(MlrMTLFunction* vs, MlrMTLFunction* fs) {
 // VK_EXT_shader_module_identifier (DXVK / vkd3d-proton): a function whose module lives on disk names its stage by the
 // identifier the driver gave the module before it was destroyed (drop_fn_sources). Such a create call carries
 // FAIL_ON_PIPELINE_COMPILE_REQUIRED: a pipeline-cache hit needs no SPIR-V, a miss returns VK_PIPELINE_COMPILE_REQUIRED
-// and the caller compiles again from the module (fn_module_for_compile). A/B bit kAbLegacyModuleIds = always modules.
+// and the caller compiles again from the module (fn_module_for_compile). Its A/B bit was retired (2026-12-08).
 std::atomic<uint64_t> g_stat_fn_id_hits{0}, g_stat_fn_id_misses{0};
 bool fn_has_identifier(const MlrMTLFunction* fn) {
     return fn && fn->module == VK_NULL_HANDLE && fn->module_on_disk && fn->module_id_size != 0 && g_vk &&
@@ -576,6 +576,7 @@ struct GfxFixedState {
                 dyn_states[n_dyn++] = VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT;
             }
         }
+        if (g_vk->supports_fsr_2x2()) dyn_states[n_dyn++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
         dyn.dynamicStateCount = n_dyn;
         dyn.pDynamicStates = dyn_states;
 

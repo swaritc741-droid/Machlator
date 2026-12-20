@@ -1423,7 +1423,7 @@ constexpr size_t kArgsSpareChunks = 2;  // idle chunks kept for the next burst b
 constexpr uint64_t kArgsTrimIdleFrames = 64;  // presents a chunk must have been out of use before it may be freed
 constexpr VkDeviceSize kArgsBlockMin = 16ULL * 1024;   // first block of a recording target
 constexpr VkDeviceSize kArgsBlockMax = 256ULL * 1024;  // blocks double up to this size
-void unregister_buffer_range(uint64_t base, uint64_t released_frame);  // with the resource lifetime code below
+void unregister_buffer_range(uint64_t base, uint64_t released_frame, uint64_t size = 0);  // resource lifetime code below
 struct ArgsChunk {
     vk::VkAllocatedBuffer buf{};
     RetireTicket ticket{};
@@ -1689,7 +1689,8 @@ uint64_t alloc_args_ring(MlrMTLCommandBuffer* target, MlrMTLCommandBuffer* owner
 uint64_t alloc_stage_args(MlrMTLCommandBuffer* target, MlrMTLCommandBuffer* owner, const StageArgs* args) {
     hot_add(kHotStageArgsUploads);
     // The view words at the end only where shaders read them (rbuf_views): 592 bytes otherwise, as before 0.1.58.
-    const size_t bytes = g_rbuf_on ? sizeof(StageArgs) : offsetof(StageArgs, buf_views);
+    const size_t bytes = g_high_textures.load(std::memory_order_acquire) ? sizeof(StageArgs)
+                         : g_rbuf_on ? offsetof(StageArgs, textures_hi) : offsetof(StageArgs, buf_views);
     uint64_t bda = alloc_args_ring(target, owner, args, bytes);
     if (bda) return bda;
     static std::atomic<bool> warned{false};

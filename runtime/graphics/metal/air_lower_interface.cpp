@@ -1581,11 +1581,20 @@ void AirLowering::bind_parameters() {
                 rbuf_roots[v.guarded_root] =
                     rbuf_view_word(static_cast<uint32_t>(pm.location_idx), fn.stage == ShaderStage::Fragment);
             }
-        } else if (pm.semantic == "air.texture" && pm.location_idx < 64) {
-            uint32_t off_id = spv.const_u64(256ULL + static_cast<uint64_t>(pm.location_idx) * 4ULL);
+        } else if (pm.semantic == "air.texture" && pm.location_idx < kMaxStageTextures) {
+            const bool high = pm.location_idx >= 64;
+            uint32_t off_id = spv.const_u64(high ? kStageArgsHighTexOffset + (pm.location_idx - 64ULL) * 4ULL
+                                                 : 256ULL + static_cast<uint64_t>(pm.location_idx) * 4ULL);
             uint32_t slot_addr = spv.alloc_id();
             spv.emit_op(128 /* OpIAdd */, {t_u64, slot_addr, stage_args_bda, off_id});
             uint32_t idx32 = emit_stage_args_load(t_u32, 4, slot_addr);
+            if (high) {
+                // A table uploaded before the game bound its first high texture ends early: never past the descriptors.
+                const uint32_t lim = spv.alloc_id();
+                spv.emit_op(12 /* OpExtInst */, {t_u32, lim, glsl_ext, 38 /* UMin */, idx32,
+                                                 spv.const_u32(static_cast<uint32_t>(kBindlessTextureSlots - 1))});
+                idx32 = lim;
+            }
             uint32_t idx64 = spv.alloc_id();
             spv.emit_op(113 /* OpUConvert */, {t_u64, idx64, idx32});
             uint32_t handle = spv.alloc_id();

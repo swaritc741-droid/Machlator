@@ -74,6 +74,13 @@ public:
     bool wait_until(const timespec& deadline) noexcept;
     // Relative timeout in nanoseconds (<= 0: try_wait).
     bool wait_for_ns(int64_t ns) noexcept;
+    // A wait that thread_abort can end (Mach semaphore_wait / semaphore_timedwait): ends without a count, as a timeout
+    // does, once *abort_word differs from abort_seen (null: never). ns < 0: no time limit; 0: try_wait.
+    // `slice()` true: sleep at most 50 ms at a time, looking at the word between (see thread_aborts_made); asked before
+    // every sleep.
+    enum class WaitResult : uint8_t { Got, TimedOut, Aborted };
+    WaitResult wait_abortable(int64_t ns, const std::atomic<uint32_t>* abort_word, uint32_t abort_seen,
+                              bool (*slice)() noexcept) noexcept;
 
     // Diagnostics. count(): > 0 free counts, < 0 minus the waiters still owed a count.
     int32_t count() const noexcept;
@@ -83,7 +90,13 @@ public:
 private:
     static constexpr uint32_t kAvgWaitStart = 200'000;  // a new one: no long spin until its waits prove short
     static constexpr int32_t kInPlaceGainStart = -15'000;
-    bool wait_registered(const timespec* deadline) noexcept;
+    struct AbortWatch {
+        const std::atomic<uint32_t>* word;
+        uint32_t seen;
+        bool (*slice)() noexcept;
+        bool aborted;  // out
+    };
+    bool wait_registered(const timespec* deadline, AbortWatch* abort = nullptr) noexcept;
     uint64_t spin_budget_ns() const noexcept;
     void note_wait(uint64_t ns) noexcept;
     void wake_sleepers(uint32_t on_the_way, int count, bool by_woken) noexcept;

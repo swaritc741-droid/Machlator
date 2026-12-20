@@ -1,0 +1,49 @@
+# Builds the Ludashi APK of this branch. No release, no secrets.
+name: G4 build
+on:
+  workflow_dispatch:
+  push:
+    branches: [g4-shadow-test]
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain cache
+        uses: actions/cache@v4
+        with:
+          path: .deps
+          key: apk-toolchain-${{ hashFiles('tools/toolchain.py') }}
+
+      # The BC decode shader changed (etc2_encode.glsl): compile it with the NDK's glslc, as its header says.
+      - name: Compile the BC decode shader
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, "tools")
+          import toolchain
+          glslc = toolchain.ensure(accept_licenses=True).shader_tool("glslc")
+          d = "runtime/graphics/metal/shaders/"
+          subprocess.run([str(glslc), "--target-env=vulkan1.1", "-O", "-mfmt=num", d + "bcn_decode.comp",
+                          "-o", d + "bcn_decode.spv.inc"], check=True)
+          PY
+          wc -c runtime/graphics/metal/shaders/bcn_decode.spv.inc
+
+      # Same key on every run, so a newer build installs over the older one.
+      - name: Signing key cache
+        uses: actions/cache@v4
+        with:
+          path: work/debug.keystore
+          key: g4-debug-key
+
+      - name: Build
+        env:
+          MACHLATOR_FULL_SPEED: "1"
+        run: python3 tools/build_apk.py --keep-version --ludashi --accept-licenses
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Machlator-ludashi
+          path: work/Machlator-ludashi.apk
+          if-no-files-found: error
