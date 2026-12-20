@@ -45,6 +45,7 @@ const uint kAstcOut = 0x100u;
 const uint kEtcOut = 0x200u;
 // Added to kModeBC4U / kModeBC5U: write EAC R11 / RG11 blocks (8 / 16 bytes, as the BC data) instead of texels.
 const uint kEacOut = 0x400u;
+const uint kE5Out = 0x800u;   // BC6H unsigned only: texels packed as RGB9E5 (4 bytes) instead of RGBA16F (8)
 
 #include "bcn_decode_tables.glsl"
 
@@ -306,6 +307,7 @@ void decode_bc6(bool is_signed) {
 #include "astc_encode.glsl"
 #include "etc2_encode.glsl"
 #include "eac_encode.glsl"
+#include "rgb9e5.glsl"
 
 // --- main -----------------------------------------------------------------------------------------------------------
 void main() {
@@ -346,6 +348,10 @@ void main() {
     } else if (mode == kModeBC6U || mode == kModeBC6S) {
         decode_bc6(mode == kModeBC6S);
         texel_bytes = 8u;
+        if ((pc.mode & kE5Out) != 0u) {
+            for (uint t = 0u; t < 16u; ++t) g_tex[t] = uvec2(rgb9e5(g_tex[t]), 0u);
+            texel_bytes = 4u;
+        }
     } else {
         decode_bc7();
     }
