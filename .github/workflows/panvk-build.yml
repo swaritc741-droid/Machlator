@@ -1,0 +1,50 @@
+name: PanVK build
+# Builds zenithblue-oss/panvk-kbase-android (patched Mesa PanVK on mali_kbase) for the Pixel 9a's Mali-G715.
+# The repo is cloned in the job; nothing of it is stored here. Profile g615-v11-csf is Valhall v11 (G615/G715).
+on:
+  push:
+    branches: [panvk-build]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      PROFILE: g615-v11-csf
+    steps:
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential meson ninja-build pkg-config ccache \
+            python3-mako python3-yaml python3-ply python3-packaging python3-setuptools bison flex glslang-tools cmake \
+            libclang-18-dev llvm-18-dev libllvmspirvlib-18-dev libclc-18-dev libclc-18 clang-18 spirv-tools \
+            zlib1g-dev libexpat1-dev libdrm-dev libzstd-dev libelf-dev rustc cargo rust-bindgen cbindgen
+      - name: Get the PanVK sources
+        run: git clone --depth 1 https://github.com/zenithblue-oss/panvk-kbase-android.git panvk
+      - name: Fetch pinned Mesa
+        working-directory: panvk
+        run: ./scripts/fetch-mesa.sh
+      - name: Apply patches
+        working-directory: panvk
+        run: ./scripts/apply-patches.sh --profile "$PROFILE"
+      - name: Build for Android (arm64, API 29)
+        working-directory: panvk
+        env:
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_NDK_LATEST_HOME }}
+          PANVK_JOBS: 4
+        run: ./scripts/build-android.sh --profile "$PROFILE"
+      - name: Package
+        working-directory: panvk
+        run: |
+          ./scripts/package-android-adpkg.sh --profile "$PROFILE" --version v0.0.0-pixel9a || true
+          ls -l dist dist/android-$PROFILE
+          strings -a dist/android-$PROFILE/libvulkan_panfrost.so | grep -E "Mesa 26|G715" | sort -u | head
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panvk-${{ env.PROFILE }}
+          path: |
+            panvk/dist/android-${{ env.PROFILE }}/
+            panvk/dist/*.zip
+      - name: Build log on failure
+        if: failure()
+        run: tail -n 80 panvk/build/android-bionic.log panvk/build/host-tools*/meson-logs/meson-log.txt 2>/dev/null || true
