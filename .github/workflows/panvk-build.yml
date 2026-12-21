@@ -18,7 +18,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential meson ninja-build pkg-config ccache \
             python3-mako python3-yaml python3-ply python3-packaging python3-setuptools bison flex glslang-tools cmake \
             libclang-18-dev llvm-18-dev libllvmspirvlib-18-dev libclc-18-dev libclc-18 clang-18 spirv-tools \
-            zlib1g-dev libexpat1-dev libdrm-dev libzstd-dev libelf-dev rustc cargo rust-bindgen cbindgen
+            zlib1g-dev libexpat1-dev libdrm-dev libzstd-dev libelf-dev rustc cargo bindgen cbindgen
       - name: Get the PanVK sources
         run: git clone --depth 1 https://github.com/zenithblue-oss/panvk-kbase-android.git panvk
       - name: Fetch pinned Mesa
