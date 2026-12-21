@@ -66,7 +66,44 @@ uint32_t AirLowering::addr_valid(uint32_t lo, uint32_t hi) {
     const uint32_t top = op(194 /* OpShiftRightLogical */, t_u32, {lo, spv.const_u32(24)});
     const uint32_t t = op(197 /* OpBitwiseOr */, t_u32, {hi, top});
     const uint32_t t1 = op(130 /* OpISub */, t_u32, {t, spv.const_u32(1)});
-    return op(176 /* OpULessThan */, t_bool, {t1, spv.const_u32(255)});
+    const uint32_t in_range = op(176 /* OpULessThan */, t_bool, {t1, spv.const_u32(255)});
+    return op(167 /* OpLogicalAnd */, t_bool, {in_range, in_va_region(hi)});
+}
+
+// The null buffer sits in the same GPU VA region as every other device buffer (Mali: all live buffers were in one
+// 64 GiB-aligned region, 0x5e00000000-0x5ff2000000 in logs). An address in another region cannot be a buffer:
+// a root that is fine plus a wild 32-bit offset ended at 0x60b578cf00 (Resident Evil Village, TRANSLATION_FAULT).
+// shortcut: assumes one 64 GiB region; the runtime logs a warning if a buffer lands outside it (kVaRegionShift).
+uint32_t AirLowering::in_va_region(uint32_t hi) {
+    auto op = [&](uint32_t opcode, uint32_t type, std::initializer_list<uint32_t> args) {
+        uint32_t id = spv.alloc_id();
+        Words w{type, id};
+        w.insert(w.end(), args.begin(), args.end());
+        spv.emit_op(opcode, w);
+        return id;
+    };
+    const uint32_t x = op(198 /* OpBitwiseXor */, t_u32, {hi, null_hi});
+    return op(176 /* OpULessThan */, t_bool, {x, spv.const_u32(1u << (kVaRegionShift - 32))});
+}
+
+// An address derived from a guarded root (root + offsets) that left the buffer VA region: into the null buffer.
+uint32_t AirLowering::region_guard(uint32_t addr_u64) {
+    auto op = [&](uint32_t opcode, uint32_t type, std::initializer_list<uint32_t> args) {
+        uint32_t id = spv.alloc_id();
+        Words w{type, id};
+        w.insert(w.end(), args.begin(), args.end());
+        spv.emit_op(opcode, w);
+        return id;
+    };
+    uint32_t lo = 0, hi = 0;
+    split_u64(addr_u64, lo, hi);
+    const uint32_t ok = in_va_region(hi);
+    const uint32_t low = op(199 /* OpBitwiseAnd */, t_u32, {lo, spv.const_u32(static_cast<uint32_t>(kNullGuardLimit - 1))});
+    const uint32_t red_lo = op(128 /* OpIAdd */, t_u32, {null_lo, low});
+    const uint32_t g_lo = op(169 /* OpSelect */, t_u32, {ok, lo, red_lo});
+    const uint32_t g_hi = op(169 /* OpSelect */, t_u32, {ok, hi, null_hi});
+    const uint32_t gv = op(80 /* OpCompositeConstruct */, t_v2u32, {g_lo, g_hi});
+    return op(124 /* OpBitcast */, t_u64, {gv});
 }
 
 uint32_t AirLowering::guard_addr(uint32_t addr_u64, uint32_t* mask_out) {
@@ -187,10 +224,11 @@ uint32_t AirLowering::store_addr_of(uint32_t pvi) {
         spv.emit_op(opcode, w);
         return id;
     };
-    uint32_t sink = op(171 /* OpINotEqual */, t_bool, {mask, spv.const_u32(0xFFFFFFFFu)});
-    if (thread_inactive != 0) sink = op(166 /* OpLogicalOr */, t_bool, {sink, thread_inactive});
     uint32_t lo = 0, hi = 0;
     split_u64(addr, lo, hi);
+    uint32_t sink = op(171 /* OpINotEqual */, t_bool, {mask, spv.const_u32(0xFFFFFFFFu)});
+    sink = op(166 /* OpLogicalOr */, t_bool, {sink, op(168 /* OpLogicalNot */, t_bool, {in_va_region(hi)})});
+    if (thread_inactive != 0) sink = op(166 /* OpLogicalOr */, t_bool, {sink, thread_inactive});
     const uint32_t sink_lo = op(128 /* OpIAdd */, t_u32, {null_lo, spv.const_u32(static_cast<uint32_t>(kWriteSinkOffset))});
     const uint32_t g_lo = op(169 /* OpSelect */, t_u32, {sink, sink_lo, lo});
     const uint32_t g_hi = op(169 /* OpSelect */, t_u32, {sink, null_hi, hi});
@@ -241,7 +279,7 @@ uint32_t AirLowering::psb_ptr_of(uint32_t ptr_t, uint32_t addr_u64) {
 }
 
 uint32_t AirLowering::emit_phys_load(uint32_t spv_val_type, uint64_t align, uint32_t addr_u64, bool already_guarded, bool read_only) {
-    uint32_t eff_addr = already_guarded ? addr_u64 : guard_addr(addr_u64);
+    uint32_t eff_addr = already_guarded ? region_guard(addr_u64) : guard_addr(addr_u64);
     uint32_t ptr_ty = spv.type_pointer(kSpvStoragePhysicalStorageBuffer, spv_val_type);
     uint32_t ptr_id = spv.alloc_id();
     if (read_only && spv.numeric_type_bits(spv_val_type) != 0) {

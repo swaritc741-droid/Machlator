@@ -781,6 +781,16 @@ void register_buffer_range(uint64_t base, uint64_t size, std::string label, cons
                      static_cast<unsigned long long>(kMaxGuardedBda));
         }
     }
+    // Shaders also treat an address outside the null buffer's 2^kVaRegionShift region as wild (air_lower.hpp).
+    if (g_null_bda != 0 && (((base + size - 1) ^ g_null_bda) >> 36) != 0) {
+        static std::atomic<uint32_t> s_region_warn{0};
+        if (s_region_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
+            MLR_LOGE("MLR_MTL", "Buffer '%s' at 0x%llx (+%llu) is outside the null buffer's 64 GiB VA region (0x%llx): "
+                     "shaders will read zeros from it (raise kVaRegionShift in air_lower.hpp)",
+                     label.c_str(), static_cast<unsigned long long>(base), static_cast<unsigned long long>(size),
+                     static_cast<unsigned long long>(g_null_bda));
+        }
+    }
     constexpr uint64_t kMinGuardedBda = 1ULL << 24;
     if (base < kMinGuardedBda) {
         static std::atomic<uint32_t> s_low_warn{0};

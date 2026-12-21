@@ -641,6 +641,8 @@ private:
     // anything else reads the null buffer at (addr & (kNullGuardLimit - 1)). The runtime warns if Vulkan
     // ever hands out a buffer address outside these limits (metal_runtime kMinGuardedBda / kMaxGuardedBda; Turnip's
     // start at 4 GiB).
+    // GPU buffer VAs share one region of 2^kVaRegionShift bytes (see AirLowering::in_va_region).
+    static constexpr uint32_t kVaRegionShift = 36;
     static constexpr uint64_t kWildAddrLimit = 1ULL << 40;
     static constexpr uint64_t kMinValidAddr = 1ULL << 24;
     uint32_t t_v2u32{};
@@ -867,6 +869,8 @@ private:
     uint32_t write_coord(uint32_t xyz_v3u32);
     uint32_t ro_block_ptr_type(uint32_t member_t);
     uint32_t ro_member_ptr(uint32_t member_t, uint32_t addr_u64);
+    uint32_t in_va_region(uint32_t hi);
+    uint32_t region_guard(uint32_t addr_u64);
     uint32_t emit_phys_load(uint32_t spv_val_type, uint64_t align, uint32_t addr_u64, bool already_guarded = false, bool read_only = false);
     uint32_t emit_stage_args_load(uint32_t spv_val_type, uint64_t align, uint32_t addr_u64);
     uint32_t emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t root, uint32_t off, uint32_t dyn = 0, bool read_only = false,
