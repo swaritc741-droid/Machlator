@@ -3,7 +3,7 @@ name: G4 build
 on:
   workflow_dispatch:
   push:
-    branches: [g5-re8]
+    branches: [g6-latest]
 jobs:
   apk:
     runs-on: ubuntu-24.04
