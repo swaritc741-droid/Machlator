@@ -18,7 +18,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential meson ninja-build pkg-config ccache \
             python3-mako python3-yaml python3-ply python3-packaging python3-setuptools bison flex glslang-tools cmake \
             libclang-18-dev llvm-18-dev libllvmspirvlib-18-dev libclc-18-dev libclc-18 clang-18 spirv-tools \
-            zlib1g-dev libexpat1-dev libdrm-dev libzstd-dev libelf-dev rustc cargo bindgen cbindgen
+            libxcb1-dev libx11-dev libxshmfence-dev libx11-xcb-dev libxcb-dri3-dev libxcb-present-dev libxcb-sync-dev libxcb-xfixes-dev libxcb-randr-dev libxcb-shm0-dev zlib1g-dev libexpat1-dev libdrm-dev libzstd-dev libelf-dev rustc cargo bindgen cbindgen
       - name: Newer meson (Mesa 26 needs 1.4+)
         run: sudo pip install --break-system-packages 'meson>=1.5'
       - name: Get the PanVK sources
