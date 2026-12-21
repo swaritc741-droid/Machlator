@@ -19,6 +19,8 @@ jobs:
             python3-mako python3-yaml python3-ply python3-packaging python3-setuptools bison flex glslang-tools cmake \
             libclang-18-dev llvm-18-dev libllvmspirvlib-18-dev libclc-18-dev libclc-18 clang-18 spirv-tools \
             zlib1g-dev libexpat1-dev libdrm-dev libzstd-dev libelf-dev rustc cargo bindgen cbindgen
+      - name: Newer meson (Mesa 26 needs 1.4+)
+        run: sudo pip install --break-system-packages 'meson>=1.5'
       - name: Get the PanVK sources
         run: git clone --depth 1 https://github.com/zenithblue-oss/panvk-kbase-android.git panvk
       - name: Fetch pinned Mesa
@@ -30,9 +32,11 @@ jobs:
       - name: Build for Android (arm64, API 29)
         working-directory: panvk
         env:
-          ANDROID_NDK_ROOT: ${{ env.ANDROID_NDK_LATEST_HOME }}
           PANVK_JOBS: 4
-        run: ./scripts/build-android.sh --profile "$PROFILE"
+        run: |
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
+          echo "NDK: $ANDROID_NDK_ROOT"
+          ./scripts/build-android.sh --profile "$PROFILE"
       - name: Package
         working-directory: panvk
         run: |
