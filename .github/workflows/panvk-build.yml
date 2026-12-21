@@ -26,9 +26,12 @@ jobs:
       - name: Fetch pinned Mesa
         working-directory: panvk
         run: ./scripts/fetch-mesa.sh
-      - name: Apply patches
+      - name: Build the full universal tree (base series + jm-v7-wip, as the repo's own recipe)
         working-directory: panvk
-        run: ./scripts/apply-patches.sh --profile "$PROFILE"
+        run: |
+          git config --global user.email ci@example.invalid
+          git config --global user.name ci
+          ./scripts/prepare-rc5-tree.sh --mesa work/mesa
       - name: Build for Android (arm64, API 29)
         working-directory: panvk
         env:
