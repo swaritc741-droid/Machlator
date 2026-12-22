@@ -1974,6 +1974,16 @@ void cenc_end_encoding(MlrMTLComputeCommandEncoder* enc, objc::SEL) {
     ui_audit::on_compute_end(enc);  // interface audit (returns at once outside its frames)
     if (enc->probe_ndisp == 0) {  // only this command buffer: recording mode
         RecGuard rg(enc->cmd_buf);
+        // RE Village runs one dispatch per compute encoder (~630 a frame): flushing here costs a compute -> ALL_COMMANDS
+        // barrier and the next encoder's first dispatch then a full one (fragment / transfer / host sources too). With
+        // only dispatches pending, leave the flag set: the next dispatch takes the narrow compute -> compute barrier,
+        // and every non-compute command (render / blit encoder start, commit) flushes as before.
+        // shortcut: MACHLATOR_CS_FINISH_DEFER=0 turns it off; drop the switch once a Mali run confirms the gain.
+        static const bool defer = [] {
+            const char* v = std::getenv("MACHLATOR_CS_FINISH_DEFER");
+            return !(v && v[0] == '0');
+        }();
+        if (defer && enc->cmd_buf->compute_finish_pending && !enc->cmd_buf->xfer_pending && !g_bc_forensic) return;
         flush_compute_writes_locked(enc->cmd_buf);
         return;
     }
