@@ -56,7 +56,12 @@ bool match_locked(const MlrMTLFunction* fn, std::string& hit) {
     if (!fn) return false;
     const std::string tag = trace_fn_tag(fn);
     for (const std::string& w : g_words) {
-        if (fn->meta.name == w || tag.rfind(w, 0) == 0) {
+        // "half:<word>" drops the match on every second frame only (the pass runs at half rate; its output stays
+        // from the frame before). shortcut: odd/even by present count, no per-pass history; upgrade if a pass needs 1-in-3.
+        const bool half = w.compare(0, 5, "half:") == 0;
+        const char* key = w.c_str() + (half ? 5 : 0);
+        if (half && (g_present_count.load(std::memory_order_relaxed) & 1) == 0) continue;
+        if (fn->meta.name == key || tag.rfind(key, 0) == 0) {
             hit = w;
             return true;
         }
