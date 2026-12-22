@@ -101,18 +101,21 @@ void poll(const std::string& dir) {
     } else if (st.st_mtime != g_mtime || st.st_size != g_size) {
         g_mtime = st.st_mtime;
         g_size = st.st_size;
-        std::vector<std::string> words;
+        std::vector<std::string> words, dumps;
         if (FILE* f = std::fopen(g_path.c_str(), "r")) {
             char line[512];
             while (std::fgets(line, sizeof(line), f)) {
                 if (char* c = std::strchr(line, '#')) *c = '\0';
                 char* save = nullptr;
                 for (char* tok = strtok_r(line, " \t\r\n,;", &save); tok; tok = strtok_r(nullptr, " \t\r\n,;", &save)) {
-                    if (words.size() < 64) words.emplace_back(tok);
+                    // "dump:cs:<tag>" = write that shader's AIR / SPIR-V to the dump folder (compute shaders too), skip nothing.
+                    if (std::strncmp(tok, "dump:", 5) == 0) dumps.emplace_back(tok + 5);
+                    else if (words.size() < 64) words.emplace_back(tok);
                 }
             }
             std::fclose(f);
         }
+        for (const auto& t : dumps) dump_shader_by_tag(t, "machlator_skip_passes dump: word");
         std::string list;
         for (const auto& w : words) list += (list.empty() ? "" : " ") + w;
         std::lock_guard lock(g_mtx);
