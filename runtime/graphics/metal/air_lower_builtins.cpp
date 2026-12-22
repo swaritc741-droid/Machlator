@@ -886,12 +886,24 @@ bool AirLowering::call_fast_fract(const AirInst& inst, const std::string& cname)
     return true;
 }
 
+// air.fast_fmin / fast_fmax: Metal's min/max return the other operand when one is NaN (a NaN comes out of a screen-space
+// bound of an object the camera is next to, w ~ 0). GLSL FMin / FMax leave that undefined and Mali answers NaN, which the
+// culling kernels then read as "outside the screen"; NMin / NMax (79 / 80) are defined as Metal's.
+// shortcut: on for every fast min/max (a NaN test costs a couple of ops); MACHLATOR_FAST_MINMAX=legacy restores FMin / FMax.
+static uint32_t minmax_id(uint32_t fmin_fmax, uint32_t nmin_nmax) {
+    static const bool legacy = [] {
+        const char* v = std::getenv("MACHLATOR_FAST_MINMAX");
+        return v && std::strcmp(v, "legacy") == 0;
+    }();
+    return legacy ? fmin_fmax : nmin_nmax;
+}
+
 // air.fast_fmin
 bool AirLowering::call_fast_fmin(const AirInst& inst, const std::string& cname) {
     if (!(cname.find("air.fast_fmin") != std::string::npos && inst.args.size() >= 2)) return false;
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
-    spv.emit_op(12, {rt, res, glsl_ext, 37 /* FMin */, get_val(inst.args[0]), get_val(inst.args[1])});
+    spv.emit_op(12, {rt, res, glsl_ext, minmax_id(37, 79), get_val(inst.args[0]), get_val(inst.args[1])});
     mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = rt;
     return true;
@@ -902,7 +914,7 @@ bool AirLowering::call_fast_fmax(const AirInst& inst, const std::string& cname) 
     if (!(cname.find("air.fast_fmax") != std::string::npos && inst.args.size() >= 2)) return false;
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
-    spv.emit_op(12, {rt, res, glsl_ext, 40 /* FMax */, get_val(inst.args[0]), get_val(inst.args[1])});
+    spv.emit_op(12, {rt, res, glsl_ext, minmax_id(40, 80), get_val(inst.args[0]), get_val(inst.args[1])});
     mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = rt;
     return true;
