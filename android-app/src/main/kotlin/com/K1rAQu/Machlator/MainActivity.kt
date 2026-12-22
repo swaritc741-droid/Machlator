@@ -86,7 +86,7 @@ class MainActivity : Activity() {
          * 8 GB phone (~7.4 GiB managed) is not offered "8 GB", which would be more than it has.
          */
         private val GAME_RAM_OPTIONS_MB: List<Int>
-            get() = listOf(0) + listOf(8192, 6144, 4096).filter { DEVICE_RAM_MB == 0 || it < DEVICE_RAM_MB }
+            get() = listOf(0) + listOf(8192, 6144, 4096, 3072, 2048).filter { DEVICE_RAM_MB == 0 || it < DEVICE_RAM_MB }
         private val GAME_RAM_LABELS: List<String>
             get() = GAME_RAM_OPTIONS_MB.map { if (it == 0) tr("Auto", "Авто", "Авто") else tr("${it / 1024} GB", "${it / 1024} ГБ", "${it / 1024} ГБ") }
     }
