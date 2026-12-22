@@ -1635,7 +1635,9 @@ uint32_t texture_max_side() {
 }
 uint32_t texture_mip_skip(const MlrMTLTextureDescriptor* d) {
     const uint32_t side = texture_max_side();
-    if (!side || !d || (d->texture_type != 2 && d->texture_type != 3) || d->sample_count > 1 || t_tbuf_backing) return 0;
+    // Cube maps too (RE8's reflection probes: 55 BC6H cubes of 256x256, 113 MiB at limit 64 before this): a face is a layer.
+    const bool cube = d && (d->texture_type == 5 || d->texture_type == 6);
+    if (!side || !d || (d->texture_type != 2 && d->texture_type != 3 && !cube) || d->sample_count > 1 || t_tbuf_backing) return 0;
     // The canvas a game bakes such a texture on (bake_skip.hpp): RGBA8, ShaderRead | RenderTarget [| PixelFormatView].
     const bool canvas = g_spare_bakes.load(std::memory_order_relaxed) && d->texture_type == 2 &&
                         (d->pixel_format == 70 || d->pixel_format == 71) && (d->usage & ~0x10ULL) == 0x5 &&
@@ -1788,7 +1790,7 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
             vk_format_block_info(vk_fmt, bb, bd);
             uint64_t bytes = 0;
             for (uint32_t m = 0; m < tex->mip_skip; ++m) {
-                bytes += ((tex->width >> m) + bd - 1) / bd * (((tex->height >> m) + bd - 1) / bd) * bb * layers;
+                bytes += ((tex->width >> m) + bd - 1) / bd * (((tex->height >> m) + bd - 1) / bd) * bb * layers * (tex->texture_type == 5 || tex->texture_type == 6 ? 6 : 1);
             }
             tex->mip_skip_bytes = bytes;
             g_stat_tex_cap.fetch_add(1, std::memory_order_relaxed);
