@@ -1627,7 +1627,7 @@ uint32_t texture_max_side() {
         const long n = v ? std::strtol(v, nullptr, 10) : 0;
         if (n <= 0) return 0u;
         const uint32_t s = static_cast<uint32_t>(std::clamp<long>(n, 64, 16384));
-        MLR_LOGI(kTag, "Texture size limit: block-compressed textures with levels are made at most %u texels a side "
+        MLR_LOGI(kTag, "Texture size limit: block-compressed textures with levels (cubes and BC6H too) are made at most %u texels a side "
                  "(MACHLATOR_TEXTURE_MAX)", s);
         return s;
     }();
@@ -1650,7 +1650,10 @@ uint32_t texture_mip_skip(const MlrMTLTextureDescriptor* d) {
     if (skip == 0 || skip >= d->mipmap_level_count || ((d->width | d->height) & ((1ULL << skip) - 1))) return 0;
     uint32_t blk_bytes = 4, blk_dim = 1;
     vk_format_block_info(mtl_pixel_format_to_vk(d->pixel_format), blk_bytes, blk_dim);
-    return blk_dim > 1 || canvas ? skip : 0;
+    // The game's format decides, not the image's: BC6H is stored as RGB9E5 / RGBA16F (block 1), which left every BC6H
+    // texture out of the limit (log 080806: 55 cubes, 113 MiB). Metal BC1..BC7 are 130..153.
+    const bool game_bc = d->pixel_format >= 130 && d->pixel_format <= 153;
+    return blk_dim > 1 || game_bc || canvas ? skip : 0;
 }
 // The game's level `level` of `t` as the image's, relative to the view; false: the image goes without it.
 bool tex_level_there(const MlrMTLTexture* t, uint64_t& level) {
