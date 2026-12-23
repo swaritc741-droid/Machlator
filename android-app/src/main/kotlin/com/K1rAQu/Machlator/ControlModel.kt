@@ -1185,33 +1185,34 @@ object ControlTemplates {
     ) + services(GP)
 
     /**
-     * The layout of the screenshot the owner chose (2026-12-23, RE8 on a 2424 x 1080 screen), measured in pixels and turned into
-     * units (1 unit = 10.8 px there): the clusters hang on their own edges, so a narrower screen keeps every distance.
-     * shortcut: the view / menu buttons hang on the side edges, so a screen narrower than about 1.45 : 1 would put them on the
-     * d-pad / ABXY; give them their own anchors then.
+     * The game's own pad layout as the owner's screenshot of it shows (2026-12-23, RE8 on iPhone, 2796 x 1290 px), measured in
+     * pixels and turned into units (1 unit = 12.9 px there). Every control hangs on the edge it is nearest to, so a screen of
+     * another shape keeps the distances to its edges.
+     * shortcut: the L3 / R3 pair hangs on the right edge 80 units in, so a screen narrower than about 1.55 : 1 would put it on the
+     * view button's side of the d-pad; give them their own anchors then.
      */
     private fun console(): List<ControlElement> {
         fun ControlElement.look(): ControlElement = apply { console = true }
-        fun icon(id: String, code: Int, ax: Float, dx: Float, dy: Float, ay: Float = 0f): ControlElement =
-            pad(id, code, ax, ay, dx, dy, 5.46f, label = "").apply { sub = ""; console = true }
+        fun icon(id: String, code: Int, ax: Float, ay: Float, dx: Float, dy: Float): ControlElement =
+            pad(id, code, ax, ay, dx, dy, 5.43f, label = "").apply { sub = ""; console = true }
         return listOf(
-            ControlElement("lstick", S, ControlElement.Bind.PAD_STICK_LEFT, ax = 0f, ay = 1f, dx = 22.5f, dy = -14.8f, hw = 12.5f, hh = 12.5f,
+            ControlElement("lstick", S, ControlElement.Bind.PAD_STICK_LEFT, ax = 0f, ay = 0f, dx = 27.1f, dy = 51.2f, hw = 18.8f, hh = 18.8f,
                 label = "L").apply { edge = ControlAction.pad(PadButtons.L3); console = true },
-            ControlElement("rstick", S, ControlElement.Bind.PAD_STICK_RIGHT, ax = 1f, ay = 1f, dx = -60.4f, dy = -14.8f, hw = 12.5f, hh = 12.5f,
+            ControlElement("rstick", S, ControlElement.Bind.PAD_STICK_RIGHT, ax = 1f, ay = 1f, dx = -56.3f, dy = -14.8f, hw = 12.4f, hh = 12.4f,
                 label = "R").look(),
-            dpad("dpad", ControlElement.Bind.PAD_DPAD, intArrayOf()).apply { ax = 0f; ay = 1f; dx = 51.1f; dy = -37.8f; hw = 11.8f; hh = 11.8f; console = true },
-            pad("y", PadButtons.Y, 1f, 1f, -25.6f, -33.3f, 5.4f).look(),
-            pad("a", PadButtons.A, 1f, 1f, -25.6f, -15.6f, 5.4f).look(),
-            pad("x", PadButtons.X, 1f, 1f, -36.3f, -24.4f, 5.4f).look(),
-            pad("b", PadButtons.B, 1f, 1f, -14.9f, -24.4f, 5.4f).look(),
-            icon("l3", PadButtons.L3, 0f, 46.4f, -10.6f, 1f),
-            icon("r3", PadButtons.R3, 1f, -84.4f, -10.6f, 1f),
-            pad("lt", PadButtons.LT, 0f, 0f, 46f, 32.9f, 9f, 9f, ControlElement.Shape.TRIGGER).look(),
-            pad("rt", PadButtons.RT, 1f, 0f, -46.4f, 32.9f, 9f, 9f, ControlElement.Shape.TRIGGER).look(),
-            pad("lb", PadButtons.LB, 0f, 0f, 22.8f, 49.8f, 7f, 4.9f, ROUNDED).look(),
-            pad("rb", PadButtons.RB, 1f, 0f, -22.9f, 49.8f, 7f, 4.9f, ROUNDED).look(),
-            icon("options", PadButtons.OPTIONS, 0f, 68f, 43.6f),
-            icon("menu", PadButtons.MENU, 1f, -65.8f, 43.6f),
+            dpad("dpad", ControlElement.Bind.PAD_DPAD, intArrayOf()).apply { ax = 0f; ay = 1f; dx = 47.3f; dy = -18.5f; hw = 11.8f; hh = 11.8f; console = true },
+            pad("y", PadButtons.Y, 1f, 1f, -21.6f, -33.3f, 5.43f).look(),
+            pad("a", PadButtons.A, 1f, 1f, -21.6f, -15.7f, 5.43f).look(),
+            pad("x", PadButtons.X, 1f, 1f, -32.3f, -24.4f, 5.43f).look(),
+            pad("b", PadButtons.B, 1f, 1f, -10.9f, -24.4f, 5.43f).look(),
+            icon("l3", PadButtons.L3, 1f, 1f, -80.3f, -20.9f),
+            icon("r3", PadButtons.R3, 1f, 1f, -80.3f, -8.5f),
+            pad("lt", PadButtons.LT, 1f, 0f, -35.7f, 31.4f, 8.95f, 8.95f, ControlElement.Shape.TRIGGER).look(),
+            pad("rt", PadButtons.RT, 1f, 0f, -15.1f, 31.4f, 8.95f, 8.95f, ControlElement.Shape.TRIGGER).look(),
+            pad("lb", PadButtons.LB, 1f, 0f, -37.3f, 49.8f, 7f, 5f, ROUNDED).look(),
+            pad("rb", PadButtons.RB, 1f, 0f, -13.3f, 49.8f, 7f, 5f, ROUNDED).look(),
+            icon("options", PadButtons.OPTIONS, 0f, 0f, 64.1f, 43.6f),
+            icon("menu", PadButtons.MENU, 1f, 0f, -61.9f, 43.6f),
         ) + services(GP)
     }
 

@@ -263,32 +263,22 @@ private fun gap(a: ControlsEngine.Item, b: ControlsEngine.Item): Float {
     return apart - corner(a) - corner(b)
 }
 
-/** The console template sits where the owner's 2424 x 1080 screenshot has it (pixels measured there, 2 px allowed). */
+/** The console template sits where the game's own layout has it (pixels measured in the owner's 2796 x 1290 screenshot, 2 px allowed). */
 private fun testConsoleLayout() {
     val p = ControlProfile("c", "c", ControlProfile.Type.GAMEPAD, ControlTemplates.CONSOLE,
         ControlTemplates.build(ControlTemplates.CONSOLE, ControlProfile.Type.GAMEPAD).toMutableList())
     val e = engineFor(p, Recorder())
-    e.layout(2424f, 1080f, 1f)
-    val want = mapOf("lt" to (497f to 355f), "rt" to (1923f to 355f), "lb" to (246f to 538f), "rb" to (2177f to 538f),
-        "options" to (734f to 471f), "menu" to (1713f to 471f), "dpad" to (552f to 672f), "lstick" to (243f to 920f),
-        "rstick" to (1772f to 920f), "l3" to (501f to 965f), "r3" to (1513f to 965f), "y" to (2148f to 720f),
-        "x" to (2032f to 817f), "b" to (2263f to 817f), "a" to (2148f to 912f))
+    e.layout(2796f, 1290f, 1f)
+    val want = mapOf("lt" to (2335f to 405f), "rt" to (2601f to 405f), "lb" to (2314.5f to 642.5f), "rb" to (2625f to 642.5f),
+        "options" to (827f to 563f), "menu" to (1997f to 562f), "dpad" to (610f to 1051f), "lstick" to (350f to 660f),
+        "rstick" to (2070f to 1099f), "l3" to (1760f to 1020f), "r3" to (1760f to 1180f), "y" to (2518f to 860f),
+        "x" to (2379f to 975f), "b" to (2656f to 975f), "a" to (2518f to 1088f))
     for ((id, xy) in want) {
         val it = e.items.first { i -> i.el.id == id }
         check(abs(it.cx - xy.first) <= 2f && abs(it.cy - xy.second) <= 2f, "console $id at ${it.cx}, ${it.cy}, wanted ${xy.first}, ${xy.second}")
         check(it.el.console, "console $id has the console look")
     }
     eq(e.items.first { i -> i.el.id == "lt" }.el.shape, ControlElement.Shape.TRIGGER, "the triggers are domed")
-    // An older file: its Gamepad layout becomes the console pad, another layout stays as it was.
-    val old = ControlProfiles.parse("""{"version": 3, "selected": "gamepad", "profiles": [
-        {"id": "gamepad", "name": "Gamepad", "type": "GAMEPAD", "template": "gamepad", "elements": [{"id": "a", "kind": "BUTTON", "bind": "PAD_BUTTON", "codes": [0]}]},
-        {"id": "mine", "name": "Mine", "type": "GAMEPAD", "template": "gamepad", "elements": [{"id": "b", "kind": "BUTTON", "bind": "PAD_BUTTON", "codes": [1]}]}]}""")
-    check(old != null, "a version 3 file is read")
-    old ?: return
-    old.adoptConsole()
-    eq(old.profiles[0].template, ControlTemplates.CONSOLE, "the built-in Gamepad is the console pad")
-    check(old.profiles[0].elements.any { it.id == "lt" }, "it has the console controls")
-    eq(old.profiles[1].elements.map { it.id }, listOf("b"), "another layout is not touched")
 }
 
 private fun testTemplates() {

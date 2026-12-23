@@ -72,7 +72,8 @@ class ControlPainter {
 
     private fun c(color: Int, alpha: Int): Int = Ui.alpha(color, (alpha * am).toInt().coerceIn(0, 255))
 
-    private fun accentOf(el: ControlElement): Int = if (el.color == ControlColors.NEUTRAL) ControlColors.ACCENT else el.color
+    /** What a touched control lights up with: the accent; in the console look white, so a press only brightens the outline. */
+    private fun accentOf(el: ControlElement): Int = if (el.console) WHITE else if (el.color == ControlColors.NEUTRAL) ControlColors.ACCENT else el.color
     private fun rimOf(el: ControlElement, alpha: Int): Int =
         if (el.color == ControlColors.NEUTRAL) c(WHITE, alpha * 2 / 3) else c(el.color, alpha)
 
@@ -97,7 +98,8 @@ class ControlPainter {
         val m = min(it.hw, it.hh)
         return when (it.el.shape) {
             ControlElement.Shape.CIRCLE, ControlElement.Shape.PILL -> m
-            ControlElement.Shape.ROUNDED, ControlElement.Shape.TRIGGER -> m * 0.42f
+            ControlElement.Shape.ROUNDED -> m * (if (it.el.console) 0.6f else 0.42f)
+            ControlElement.Shape.TRIGGER -> m * 0.42f
             ControlElement.Shape.SQUARE -> m * 0.14f
         }
     }
@@ -114,11 +116,11 @@ class ControlPainter {
 
     private val domed = FloatArray(8)
 
-    /** A rounded box; a TRIGGER has a domed top (radius 0.38 of its width) and small lower corners (0.15). */
+    /** A rounded box; a TRIGGER has a domed top (radius half its width) and small lower corners (0.17). */
     private fun drawOutline(canvas: Canvas, it: ControlsEngine.Item, box: RectF, r: Float, paint: Paint) {
         if (it.el.shape != ControlElement.Shape.TRIGGER) return canvas.drawRoundRect(box, r, r, paint)
-        val top = box.width() * 0.38f
-        val low = box.width() * 0.15f
+        val top = box.width() * 0.5f
+        val low = box.width() * 0.17f
         for (i in 0 until 4) { domed[i] = top; domed[4 + i] = low }
         path.reset()
         path.addRoundRect(box, domed, Path.Direction.CW)
@@ -140,7 +142,7 @@ class ControlPainter {
             drawOutline(canvas, it, inner, r + g, stroke)
         }
         fill.color = when {
-            touched -> c(accent, 0xEB)
+            touched -> c(accent, if (el.console) 0x59 else 0xEB)
             active -> c(accent, 0x4D)
             preview -> if (el.color == ControlColors.NEUTRAL) c(WHITE, 0x2B) else c(el.color, 0x66)
             else -> c(GLASS, if (el.console) 0x2E else 0x73)
@@ -150,8 +152,8 @@ class ControlPainter {
         stroke.color = if (active) c(accent, 0xFF) else rimOf(el, if (preview) 0xD0 else if (el.console) 0xDC else 0x7A)
         drawOutline(canvas, it, rect, r, stroke)
         return when {
-            touched -> Ui.alpha(Ui.onColor(accent), (255 * am).toInt())
-            el.color == ControlColors.NEUTRAL -> c(ControlColors.NEUTRAL, 0xF2)
+            touched && !el.console -> Ui.alpha(Ui.onColor(accent), (255 * am).toInt())
+            el.color == ControlColors.NEUTRAL || el.console -> c(ControlColors.NEUTRAL, 0xF2)
             else -> c(el.color, 0xFF)
         }
     }
@@ -192,7 +194,7 @@ class ControlPainter {
         stroke.strokeWidth = max(r * 0.075f, 1.5f)
         fill.color = fg
         when (code) {
-            PadButtons.MENU -> for (i in -1..1) canvas.drawLine(x - r * 0.48f, y + i * r * 0.37f, x + r * 0.48f, y + i * r * 0.37f, stroke)
+            PadButtons.MENU -> for (i in -1..1) canvas.drawLine(x - r * 0.48f, y + i * r * 0.26f, x + r * 0.48f, y + i * r * 0.26f, stroke)
             PadButtons.OPTIONS -> {
                 // Two windows: the back one shows its top and left edge, the front one is whole.
                 path.reset()
@@ -516,13 +518,13 @@ class ControlPainter {
         canvas.drawCircle(ox, oy, radius, stroke)
         if (el.console && el.edge != null) {
             // The run arc above the ring: the knob pushed up into it holds the edge action.
-            stroke.strokeWidth = 0.4f * unit
-            stroke.color = if (atEdge) c(accent, 0xFF) else c(WHITE, 0xD0)
-            val ra = radius * 1.245f
+            stroke.strokeWidth = 0.5f * unit
+            stroke.color = if (atEdge) c(accent, 0xFF) else c(WHITE, 0xE6)
+            val ra = radius * 1.083f
             rect.set(ox - ra, oy - ra, ox + ra, oy + ra)
-            canvas.drawArc(rect, -122f, 64f, false, stroke)
+            canvas.drawArc(rect, -126f, 72f, false, stroke)
         }
-        val knob = radius * (if (el.console) 0.28f else 0.42f)
+        val knob = radius * (if (el.console) 0.285f else 0.42f)
         val kx = ox + s.nx * (radius - knob * 0.45f)
         val ky = oy - s.ny * (radius - knob * 0.45f)
         if (held) {
@@ -530,7 +532,7 @@ class ControlPainter {
             stroke.color = c(accent, 0x40)
             canvas.drawCircle(kx, ky, knob + 0.7f * unit, stroke)
         }
-        fill.color = if (held) c(accent, 0xEB) else if (preview) c(WHITE, 0x2B) else c(GLASS, if (el.console) 0x30 else 0x99)
+        fill.color = if (held) c(accent, if (el.console) 0x59 else 0xEB) else if (preview) c(WHITE, 0x2B) else c(GLASS, if (el.console) 0x30 else 0x99)
         canvas.drawCircle(kx, ky, knob, fill)
         stroke.strokeWidth = hairline()
         stroke.color = if (held) c(accent, 0xFF) else rimOf(el, if (el.console) 0xDC else 0xB4)
@@ -558,7 +560,7 @@ class ControlPainter {
         path.lineTo(d.cx + a, d.cy + r); path.lineTo(d.cx - a, d.cy + r); path.lineTo(d.cx - a, d.cy + a)
         path.lineTo(d.cx - r, d.cy + a); path.lineTo(d.cx - r, d.cy - a); path.lineTo(d.cx - a, d.cy - a)
         path.close()
-        val round = CornerPathEffect(a * (if (el.console) 0.85f else 0.5f))
+        val round = CornerPathEffect(a * (if (el.console) 0.9f else 0.5f))
         fill.pathEffect = round
         stroke.pathEffect = round
         fill.color = if (preview) c(WHITE, 0x2B) else c(GLASS, if (el.console) 0x2E else 0x73)
@@ -569,7 +571,7 @@ class ControlPainter {
             Triple(0f, -1f, d.ny > 0.5f), Triple(0f, 1f, d.ny < -0.5f), Triple(-1f, 0f, d.nx < -0.5f), Triple(1f, 0f, d.nx > 0.5f))
         for ((ux, uy, on) in arms) {
             if (!on) continue
-            fill.color = c(accent, 0xEB)
+            fill.color = c(accent, if (el.console) 0x59 else 0xEB)
             val x0 = d.cx + ux * a
             val y0 = d.cy + uy * a
             val x1 = d.cx + ux * r
