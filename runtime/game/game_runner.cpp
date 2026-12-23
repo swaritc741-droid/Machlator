@@ -1178,6 +1178,71 @@ void start_stall_sampler(bool short_pauses) {
 }
 
 // The function profiler's knowledge of an image of the game (launcher Debug, kExpCpuProfile).
+// Resident Evil Village (Mac 1.1.x), from the Gato fork's measurement: via.Application (a pointer in the global at vm 0x10d074d68)
+// keeps MaxDeltaTime as a float at +0x270, in frames of 60 Hz. The game sets it to 2 (1/30 s) when gameplay starts, so below 30 fps
+// every frame advances the game by 1/30 s only: it runs in slow motion while audio keeps real time. Kept at 4 here (full speed down
+// to 15 fps); "re8maxdelta N" in <game folder>/machlator_dispatch_skip.txt chooses another value, 0 leaves the game's own.
+// shortcut: the build is recognised by one getter's bytes and one global, so another build of the game is left alone (logged);
+// find its offsets then.
+namespace re8 {
+std::atomic<uintptr_t*> g_global{nullptr};
+std::atomic<float> g_max_delta{4.0f};
+std::atomic<uint64_t> g_maxd_rewrites{0};
+
+void on_present(uint64_t) {
+    const float md = g_max_delta.load(std::memory_order_relaxed);
+    if (md <= 0.0f) return;
+    const uintptr_t* gp = g_global.load(std::memory_order_relaxed);
+    if (!gp) return;
+    const uintptr_t app = __atomic_load_n(gp, __ATOMIC_ACQUIRE);
+    if (app <= 0x10000 || (app & 3)) return;
+    auto* m = reinterpret_cast<volatile float*>(app + 0x270);
+    if (*m != md) {
+        *m = md;
+        g_maxd_rewrites.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+}  // namespace re8
+
+void start_re8_max_delta_fix(const RunnerConfig& cfg, const loader::LoadedImage& img) {
+    static const uint8_t kGetter[16] = {0x68, 0x74, 0x06, 0x90, 0x1f, 0x20, 0x03, 0xd5,
+                                        0x08, 0xb5, 0x46, 0xf9, 0x00, 0x71, 0x42, 0xbd};
+    const auto* getter = static_cast<const uint8_t*>(img.vm_to_host(0x1001e8a74ULL));
+    auto* global = static_cast<uintptr_t*>(img.vm_to_host(0x10d074d68ULL));
+    if (!getter || !global) return;  // not a Mac Resident Evil Village image at all
+    if (std::memcmp(getter, kGetter, sizeof(kGetter)) != 0) {
+        MLR_LOGI(kTag, "RE Village MaxDeltaTime: this build of the game is not the one measured, left alone");
+        return;
+    }
+    re8::g_global.store(global, std::memory_order_relaxed);
+    gfx::metal::add_present_observer(&re8::on_present);
+    const std::string file = cfg.game_root + "/machlator_dispatch_skip.txt";
+    std::thread([file]() {
+        float last = -1.0f;
+        for (int tick = 1;; ++tick) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+            float maxd = 4.0f;
+            if (FILE* f = std::fopen(file.c_str(), "r")) {
+                char line[256];
+                float x = 0.0f;
+                while (std::fgets(line, sizeof(line), f)) {
+                    if (std::sscanf(line, " re8maxdelta %f", &x) == 1 && x >= 0.0f && x <= 8.0f) maxd = x;
+                }
+                std::fclose(f);
+            }
+            re8::g_max_delta.store(maxd, std::memory_order_relaxed);
+            if (maxd != last) {
+                last = maxd;
+                if (maxd > 0.0f) MLR_LOGI(kTag, "RE Village MaxDeltaTime: kept at %.2f frames of 60 Hz (full speed down to %.1f fps)", maxd, 60.0f / maxd);
+                else MLR_LOGI(kTag, "RE Village MaxDeltaTime: the game's own");
+            }
+            if (tick % 5 == 0 && maxd > 0.0f)
+                MLR_LOGI(kTag, "RE Village MaxDeltaTime 10s: the game set it back %llu time(s)",
+                         static_cast<unsigned long long>(re8::g_maxd_rewrites.exchange(0)));
+        }
+    }).detach();
+}
+
 void profile_image(const RunnerConfig& cfg, const loader::LoadedImage& img) {
     if (!(cfg.ab_flags & RunnerConfig::kExpCpuProfile)) return;
     cpu_profiler::Image p;
@@ -1843,6 +1908,21 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
         // The bundle's launch script (launcher.sh, Launch.sh), read by the launcher as data: its variables, working
         // folder and arguments. Variables are set in this process (the game's own); of the DYLD_* ones the runtime's loader
         // takes DYLD_LIBRARY_PATH, the others are logged only.
+        // "env NAME=value" lines in <game folder>/machlator_dispatch_skip.txt (the file of the Gato fork) are set here, before the
+        // Vulkan driver loads: the way to give the runtime a setting without a launcher page (e.g. env MACHLATOR_VRAM_MIB=2048).
+        if (FILE* f = std::fopen((cfg.game_root + "/machlator_dispatch_skip.txt").c_str(), "r")) {
+            char line[512];
+            while (std::fgets(line, sizeof(line), f)) {
+                char kv[480] = {};
+                if (std::sscanf(line, " env %479s", kv) != 1) continue;
+                const char* eq = std::strchr(kv, '=');
+                if (!eq || eq == kv) continue;
+                const std::string k(kv, static_cast<size_t>(eq - kv));
+                setenv(k.c_str(), eq + 1, 1);
+                MLR_LOGI(kTag, "machlator_dispatch_skip.txt: %s=%s", k.c_str(), eq + 1);
+            }
+            std::fclose(f);
+        }
         LaunchScriptSettings ls = take_launch_script();
         for (const auto& [k, v] : ls.env) {
             if (k == "DYLD_LIBRARY_PATH") {
@@ -2727,6 +2807,7 @@ loader::LoadedImage* load_game_image(const std::string& exe_path, loader::DyldRu
     gfx::mvk::patch_image(*main_img);
     run_image_hooks(*main_img, cfg);
     profile_image(cfg, *main_img);
+    start_re8_max_delta_fix(cfg, *main_img);
     GameImage gi;
     gi.image = main_img;
     gi.cfg = &cfg;

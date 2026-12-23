@@ -760,6 +760,16 @@ uint64_t dev_max_working_set(MlrMTLDevice*, objc::SEL) {
     constexpr uint64_t kCap = 3ULL * 1024 * 1024 * 1024;  // 3 GiB cap so heaps stay <= 850 MiB (< Adreno 1 GiB maxAlloc)
     // With a reduced machine size the GPU share shrinks with it (3/8 of it, as 3 GiB is of an 8 GiB machine); the same
     // rule for a phone with less RAM than that (a 6 GB phone gets ~2.1 GiB; 12 GB phones keep the 3 GiB cap).
+    // MACHLATOR_VRAM_MIB (1024..6144; "env MACHLATOR_VRAM_MIB=2048" in <game folder>/machlator_dispatch_skip.txt): the video memory the
+    // game is told it has, in place of the share below. A game sizes its texture pool and caches from it (idea of the Gato fork).
+    static const uint64_t s_vram_mib = [] {
+        const char* v = std::getenv("MACHLATOR_VRAM_MIB");
+        const unsigned long long mib = v ? std::strtoull(v, nullptr, 10) : 0;
+        const uint64_t bytes = (mib >= 1024 && mib <= 6144) ? mib * 1024ULL * 1024ULL : 0;
+        if (bytes) MLR_LOGI(kTag, "recommendedMaxWorkingSetSize forced to %llu MiB (MACHLATOR_VRAM_MIB)", mib);
+        return bytes;
+    }();
+    if (s_vram_mib) return s_vram_mib;
     if (const uint64_t forced = darwin_reported_memory_override()) return std::min(kCap, forced / 8 * 3);
     if (const uint64_t ram = device::info().ram_bytes) return std::min(kCap, ram / 8 * 3);
     return kCap;
