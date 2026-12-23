@@ -451,9 +451,18 @@ void AirLowering::declare_stage_interface() {
         }
         out_pos = spv.add_variable(spv.type_pointer(kSpvStorageOutput, t_v4f32), kSpvStorageOutput);
         spv.add_decorate(out_pos, kSpvDecBuiltIn, {kSpvBuiltInPosition});
+        // RE Village (Mali): ground and wall pieces blink out where a G-buffer pass tests depth against the pre-pass.
+        // The game's shaders do not say [[invariant]], and Apple GPUs happen to compute one position the same way in
+        // every variant; Mali schedules each variant on its own. So every vertex position is invariant here.
+        // shortcut: all vertex shaders (a small cost where the driver would fuse more); MACHLATOR_INVARIANT_POS=0 restores
+        // the game's own flag, drop the switch once a Mali run confirms.
+        static const bool force_invariant = [] {
+            const char* v = std::getenv("MACHLATOR_INVARIANT_POS");
+            return !(v && v[0] == '0');
+        }();
         for (const auto& om : mod.output_meta) {
             // [[position, invariant]]: the same position math in every pipeline that uses it (depth pre-pass).
-            if (om.semantic == "air.position" && om.invariant) {
+            if (om.semantic == "air.position" && (om.invariant || force_invariant)) {
                 spv.add_decorate(out_pos, 18 /* Invariant */);
                 break;
             }
