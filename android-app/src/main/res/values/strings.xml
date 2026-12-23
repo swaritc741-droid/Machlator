@@ -545,6 +545,7 @@
     <string name="gamepad">Gamepad</string>
     <string name="gamepad_buttons">Gamepad buttons</string>
     <string name="gamepad_in_the_game">Gamepad in the game</string>
+    <string name="console_pad_outline_look">Console pad: domed triggers, outline look</string>
     <string name="gamepad_sticks_d_pad_all_buttons">Gamepad: sticks, d-pad, all buttons</string>
     <string name="games">Games</string>
     <plurals name="games_can_be_updated">

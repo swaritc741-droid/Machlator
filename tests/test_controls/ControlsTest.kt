@@ -263,6 +263,24 @@ private fun gap(a: ControlsEngine.Item, b: ControlsEngine.Item): Float {
     return apart - corner(a) - corner(b)
 }
 
+/** The console template sits where the owner's 2424 x 1080 screenshot has it (pixels measured there, 2 px allowed). */
+private fun testConsoleLayout() {
+    val p = ControlProfile("c", "c", ControlProfile.Type.GAMEPAD, ControlTemplates.CONSOLE,
+        ControlTemplates.build(ControlTemplates.CONSOLE, ControlProfile.Type.GAMEPAD).toMutableList())
+    val e = engineFor(p, Recorder())
+    e.layout(2424f, 1080f, 1f)
+    val want = mapOf("lt" to (497f to 355f), "rt" to (1923f to 355f), "lb" to (246f to 538f), "rb" to (2177f to 538f),
+        "options" to (734f to 471f), "menu" to (1713f to 471f), "dpad" to (552f to 672f), "lstick" to (243f to 920f),
+        "rstick" to (1772f to 920f), "l3" to (501f to 965f), "r3" to (1513f to 965f), "y" to (2148f to 720f),
+        "x" to (2032f to 817f), "b" to (2263f to 817f), "a" to (2148f to 912f))
+    for ((id, xy) in want) {
+        val it = e.items.first { i -> i.el.id == id }
+        check(abs(it.cx - xy.first) <= 2f && abs(it.cy - xy.second) <= 2f, "console $id at ${it.cx}, ${it.cy}, wanted ${xy.first}, ${xy.second}")
+        check(it.el.console, "console $id has the console look")
+    }
+    eq(e.items.first { i -> i.el.id == "lt" }.el.shape, ControlElement.Shape.TRIGGER, "the triggers are domed")
+}
+
 private fun testTemplates() {
     for (type in ControlProfile.Type.values()) {
         val offered = ControlTemplates.choices(type, "").map { it.first }
@@ -1587,6 +1605,7 @@ fun main() {
     testV2()
     testBroken()
     testTemplates()
+    testConsoleLayout()
     testImportExport()
     testHistory()
     testMath()

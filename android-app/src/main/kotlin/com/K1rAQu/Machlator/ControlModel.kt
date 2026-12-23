@@ -493,7 +493,8 @@ class ControlElement(
         label = if (bind == Bind.PAD_BUTTON && code != null && shown == PadButtons.sign(code)) PadButtons.name(code) else shown
     }
 
-    enum class Shape { CIRCLE, ROUNDED, SQUARE, PILL }
+    /** TRIGGER: a tab with a domed top and small lower corners (LT / RT of the console layout; not offered in the editor). */
+    enum class Shape { CIRCLE, ROUNDED, SQUARE, PILL, TRIGGER }
 
     enum class Mode { GAME, MENU, BOTH }
 
@@ -523,6 +524,11 @@ class ControlElement(
     var stepMs = 60
     /** A macro: every step is held together while the button is (Ctrl+C) instead of one after another. */
     var chord = false
+    /**
+     * The console look (the CONSOLE template): outline-only controls with a brighter rim, a small knob and a run arc on a stick
+     * that has an [edge], a d-pad without arrows, and icons for the view / menu / L3 / R3 buttons when their label is empty.
+     */
+    var console = false
     /** A stick: its centre is where the finger lands inside the element's box. */
     var floating = false
     /** A stick: dead zone, percent of the range, and the response exponent x100 (100 = linear, 200 = precise near the centre). */
@@ -568,6 +574,7 @@ class ControlElement(
         if (stepMs != 60) o.put("stepMs", stepMs)
         if (chord) o.put("chord", true)
         if (floating) o.put("floating", true)
+        if (console) o.put("console", true)
         if (dead != 0) o.put("dead", dead)
         if (curve != 100) o.put("curve", curve)
         edge?.let { o.put("edge", it.toJson()) }
@@ -615,6 +622,7 @@ class ControlElement(
             e.stepMs = o.int("stepMs", 60).coerceIn(20, 1000)
             e.chord = o.bool("chord")
             e.floating = o.bool("floating")
+            e.console = o.bool("console")
             e.dead = o.int("dead", 0).coerceIn(0, 50)
             e.curve = o.int("curve", 100).coerceIn(50, 300)
             e.edge = o.obj("edge")?.let { ControlAction.fromJson(it) }
@@ -982,6 +990,8 @@ object ControlTemplates {
     const val KBM = "kbm"
     const val KBM_CP2077 = "kbm_cp2077"
     const val SHOOTER = "shooter"
+    /** The pad of Resident Evil Village on iPhone: round buttons, domed triggers, outline look. */
+    const val CONSOLE = "console"
     const val SHOOTER_KBM = "shooter_kbm"
     const val MINIMAL = "minimal"
     const val MINIMAL_KBM = "minimal_kbm"
@@ -1007,6 +1017,7 @@ object ControlTemplates {
      * unlike the others (the test compares them); a game with keys of its own gets them in place of the general ones.
      */
     fun choices(type: ControlProfile.Type, profileId: String): List<Pair<String, String>> = if (type == GP) listOf(
+        CONSOLE to str(R.string.console_pad_outline_look),
         GAMEPAD to str(R.string.gamepad_sticks_d_pad_all_buttons),
         SHOOTER to str(R.string.shooter_two_fire_buttons),
         MINIMAL to str(R.string.minimal_stick_camera_six_buttons),
@@ -1019,6 +1030,7 @@ object ControlTemplates {
 
     fun build(template: String, type: ControlProfile.Type): List<ControlElement> = when (template) {
         GAMEPAD -> gamepad()
+        CONSOLE -> console()
         KBM -> kbm()
         KBM_CP2077 -> kbmCp2077()
         SHOOTER -> shooter()
@@ -1159,6 +1171,37 @@ object ControlTemplates {
         pad("options", PadButtons.OPTIONS, 0.5f, 1f, -9f, -5.5f, 4.8f, 3.2f, PILL),
         pad("menu", PadButtons.MENU, 0.5f, 1f, 7f, -5.5f, 4.8f, 3.2f, PILL),
     ) + services(GP)
+
+    /**
+     * The layout of the screenshot the owner chose (2026-12-23, RE8 on a 2424 x 1080 screen), measured in pixels and turned into
+     * units (1 unit = 10.8 px there): the clusters hang on their own edges, so a narrower screen keeps every distance.
+     * shortcut: the view / menu buttons hang on the side edges, so a screen narrower than about 1.45 : 1 would put them on the
+     * d-pad / ABXY; give them their own anchors then.
+     */
+    private fun console(): List<ControlElement> {
+        fun ControlElement.look(): ControlElement = apply { console = true }
+        fun icon(id: String, code: Int, ax: Float, dx: Float, dy: Float, ay: Float = 0f): ControlElement =
+            pad(id, code, ax, ay, dx, dy, 5.46f, label = "").apply { sub = ""; console = true }
+        return listOf(
+            ControlElement("lstick", S, ControlElement.Bind.PAD_STICK_LEFT, ax = 0f, ay = 1f, dx = 22.5f, dy = -14.8f, hw = 12.5f, hh = 12.5f,
+                label = "L").apply { edge = ControlAction.pad(PadButtons.L3); console = true },
+            ControlElement("rstick", S, ControlElement.Bind.PAD_STICK_RIGHT, ax = 1f, ay = 1f, dx = -60.4f, dy = -14.8f, hw = 12.5f, hh = 12.5f,
+                label = "R").look(),
+            dpad("dpad", ControlElement.Bind.PAD_DPAD, intArrayOf()).apply { ax = 0f; ay = 1f; dx = 51.1f; dy = -37.8f; hw = 11.8f; hh = 11.8f; console = true },
+            pad("y", PadButtons.Y, 1f, 1f, -25.6f, -33.3f, 5.4f).look(),
+            pad("a", PadButtons.A, 1f, 1f, -25.6f, -15.6f, 5.4f).look(),
+            pad("x", PadButtons.X, 1f, 1f, -36.3f, -24.4f, 5.4f).look(),
+            pad("b", PadButtons.B, 1f, 1f, -14.9f, -24.4f, 5.4f).look(),
+            icon("l3", PadButtons.L3, 0f, 46.4f, -10.6f, 1f),
+            icon("r3", PadButtons.R3, 1f, -84.4f, -10.6f, 1f),
+            pad("lt", PadButtons.LT, 0f, 0f, 46f, 32.9f, 9f, 9f, ControlElement.Shape.TRIGGER).look(),
+            pad("rt", PadButtons.RT, 1f, 0f, -46.4f, 32.9f, 9f, 9f, ControlElement.Shape.TRIGGER).look(),
+            pad("lb", PadButtons.LB, 0f, 0f, 22.8f, 49.8f, 7f, 4.9f, ROUNDED).look(),
+            pad("rb", PadButtons.RB, 1f, 0f, -22.9f, 49.8f, 7f, 4.9f, ROUNDED).look(),
+            icon("options", PadButtons.OPTIONS, 0f, 68f, 43.6f),
+            icon("menu", PadButtons.MENU, 1f, -65.8f, 43.6f),
+        ) + services(GP)
+    }
 
     /** The second fire button of the shooters: the left forefinger shoots while the right thumb looks. */
     private fun ControlElement.secondFire(): ControlElement = apply { id = "fire2"; ax = 0f; ay = 0f; dx = 14f; dy = 42f; hw = 7.5f; hh = 7.5f }

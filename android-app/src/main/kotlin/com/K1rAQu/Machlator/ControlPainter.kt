@@ -97,7 +97,7 @@ class ControlPainter {
         val m = min(it.hw, it.hh)
         return when (it.el.shape) {
             ControlElement.Shape.CIRCLE, ControlElement.Shape.PILL -> m
-            ControlElement.Shape.ROUNDED -> m * 0.42f
+            ControlElement.Shape.ROUNDED, ControlElement.Shape.TRIGGER -> m * 0.42f
             ControlElement.Shape.SQUARE -> m * 0.14f
         }
     }
@@ -112,6 +112,19 @@ class ControlPainter {
         }
     }
 
+    private val domed = FloatArray(8)
+
+    /** A rounded box; a TRIGGER has a domed top (radius 0.38 of its width) and small lower corners (0.15). */
+    private fun drawOutline(canvas: Canvas, it: ControlsEngine.Item, box: RectF, r: Float, paint: Paint) {
+        if (it.el.shape != ControlElement.Shape.TRIGGER) return canvas.drawRoundRect(box, r, r, paint)
+        val top = box.width() * 0.38f
+        val low = box.width() * 0.15f
+        for (i in 0 until 4) { domed[i] = top; domed[4 + i] = low }
+        path.reset()
+        path.addRoundRect(box, domed, Path.Direction.CW)
+        canvas.drawPath(path, paint)
+    }
+
     private fun drawBody(canvas: Canvas, it: ControlsEngine.Item, active: Boolean): Int {
         val el = it.el
         val accent = accentOf(el)
@@ -124,18 +137,18 @@ class ControlPainter {
             inner.set(rect.left - g, rect.top - g, rect.right + g, rect.bottom + g)
             stroke.strokeWidth = 1.3f * unit
             stroke.color = c(accent, 0x44)
-            canvas.drawRoundRect(inner, r + g, r + g, stroke)
+            drawOutline(canvas, it, inner, r + g, stroke)
         }
         fill.color = when {
             touched -> c(accent, 0xEB)
             active -> c(accent, 0x4D)
             preview -> if (el.color == ControlColors.NEUTRAL) c(WHITE, 0x2B) else c(el.color, 0x66)
-            else -> c(GLASS, 0x73)
+            else -> c(GLASS, if (el.console) 0x2E else 0x73)
         }
-        canvas.drawRoundRect(rect, r, r, fill)
+        drawOutline(canvas, it, rect, r, fill)
         stroke.strokeWidth = if (active && !touched) 0.55f * unit else hairline()
-        stroke.color = if (active) c(accent, 0xFF) else rimOf(el, if (preview) 0xD0 else 0x7A)
-        canvas.drawRoundRect(rect, r, r, stroke)
+        stroke.color = if (active) c(accent, 0xFF) else rimOf(el, if (preview) 0xD0 else if (el.console) 0xDC else 0x7A)
+        drawOutline(canvas, it, rect, r, stroke)
         return when {
             touched -> Ui.alpha(Ui.onColor(accent), (255 * am).toInt())
             el.color == ControlColors.NEUTRAL -> c(ControlColors.NEUTRAL, 0xF2)
@@ -170,10 +183,49 @@ class ControlPainter {
         }
     }
 
+    /** The pictures on the view, menu, L3 and R3 buttons of the console look (an empty label), drawn: fonts differ per device. */
+    private fun drawPadIcon(canvas: Canvas, it: ControlsEngine.Item, code: Int, fg: Int) {
+        val r = min(it.hw, it.hh)
+        val x = it.cx
+        val y = it.cy
+        stroke.color = fg
+        stroke.strokeWidth = max(r * 0.075f, 1.5f)
+        fill.color = fg
+        when (code) {
+            PadButtons.MENU -> for (i in -1..1) canvas.drawLine(x - r * 0.48f, y + i * r * 0.37f, x + r * 0.48f, y + i * r * 0.37f, stroke)
+            PadButtons.OPTIONS -> {
+                // Two windows: the back one shows its top and left edge, the front one is whole.
+                path.reset()
+                path.moveTo(x - r * 0.15f, y - r * 0.31f); path.lineTo(x - r * 0.51f, y - r * 0.31f); path.lineTo(x - r * 0.51f, y + r * 0.15f)
+                canvas.drawPath(path, stroke)
+                canvas.drawRect(x - r * 0.14f, y - r * 0.12f, x + r * 0.58f, y + r * 0.36f, stroke)
+            }
+            PadButtons.L3, PadButtons.R3 -> {
+                // An arrow pressing down on a stick top (a bar on two legs) that carries the letter.
+                path.reset()
+                path.moveTo(x - r * 0.16f, y - r * 0.58f); path.lineTo(x + r * 0.16f, y - r * 0.58f); path.lineTo(x + r * 0.16f, y - r * 0.45f)
+                path.lineTo(x + r * 0.36f, y - r * 0.45f); path.lineTo(x, y - r * 0.2f); path.lineTo(x - r * 0.36f, y - r * 0.45f)
+                path.lineTo(x - r * 0.16f, y - r * 0.45f); path.close()
+                canvas.drawPath(path, fill)
+                inner.set(x - r * 0.6f, y - r * 0.12f, x + r * 0.6f, y + r * 0.12f)
+                canvas.drawRoundRect(inner, r * 0.1f, r * 0.1f, stroke)
+                canvas.drawLine(x - r * 0.45f, y + r * 0.12f, x - r * 0.45f, y + r * 0.58f, stroke)
+                canvas.drawLine(x + r * 0.45f, y + r * 0.12f, x + r * 0.45f, y + r * 0.58f, stroke)
+                text.textSize = r * 0.42f
+                text.color = fg
+                canvas.drawText(if (code == PadButtons.L3) "L" else "R", x, y + r * 0.4f - (text.ascent() + text.descent()) / 2f, text)
+            }
+        }
+    }
+
     private fun drawButton(canvas: Canvas, it: ControlsEngine.Item, active: Boolean) {
         val el = it.el
         val fg = drawBody(canvas, it, active)
         val m = min(it.hw, it.hh)
+        if (el.console && el.bind == ControlElement.Bind.PAD_BUTTON && el.label.isEmpty()) {
+            drawPadIcon(canvas, it, el.codes.firstOrNull() ?: -1, fg)
+            return
+        }
         val alt = el.alt
         val showAlt = layerOn && alt != null && el.bind != ControlElement.Bind.MACRO
         val label = if (showAlt) alt.name else el.shownLabel
@@ -456,13 +508,21 @@ class ControlPainter {
         am *= quiet
         val ox = if (held) s.ox else s.cx
         val oy = if (held) s.oy else s.cy
-        fill.color = if (preview) c(WHITE, 0x1A) else c(GLASS, 0x52)
+        fill.color = if (preview) c(WHITE, 0x1A) else c(GLASS, if (el.console) 0x0F else 0x52)
         canvas.drawCircle(ox, oy, radius, fill)
         val atEdge = s.edgeHeld != null
         stroke.strokeWidth = if (atEdge) 0.7f * unit else hairline()
-        stroke.color = if (atEdge) c(accent, 0xFF) else rimOf(el, if (held) 0xD0 else 0x70)
+        stroke.color = if (atEdge) c(accent, 0xFF) else rimOf(el, if (held) 0xD0 else if (el.console) 0x38 else 0x70)
         canvas.drawCircle(ox, oy, radius, stroke)
-        val knob = radius * 0.42f
+        if (el.console && el.edge != null) {
+            // The run arc above the ring: the knob pushed up into it holds the edge action.
+            stroke.strokeWidth = 0.4f * unit
+            stroke.color = if (atEdge) c(accent, 0xFF) else c(WHITE, 0xD0)
+            val ra = radius * 1.245f
+            rect.set(ox - ra, oy - ra, ox + ra, oy + ra)
+            canvas.drawArc(rect, -122f, 64f, false, stroke)
+        }
+        val knob = radius * (if (el.console) 0.28f else 0.42f)
         val kx = ox + s.nx * (radius - knob * 0.45f)
         val ky = oy - s.ny * (radius - knob * 0.45f)
         if (held) {
@@ -470,10 +530,10 @@ class ControlPainter {
             stroke.color = c(accent, 0x40)
             canvas.drawCircle(kx, ky, knob + 0.7f * unit, stroke)
         }
-        fill.color = if (held) c(accent, 0xEB) else if (preview) c(WHITE, 0x2B) else c(GLASS, 0x99)
+        fill.color = if (held) c(accent, 0xEB) else if (preview) c(WHITE, 0x2B) else c(GLASS, if (el.console) 0x30 else 0x99)
         canvas.drawCircle(kx, ky, knob, fill)
         stroke.strokeWidth = hairline()
-        stroke.color = if (held) c(accent, 0xFF) else rimOf(el, 0xB4)
+        stroke.color = if (held) c(accent, 0xFF) else rimOf(el, if (el.console) 0xDC else 0xB4)
         canvas.drawCircle(kx, ky, knob, stroke)
         if (el.label.isNotEmpty() && (editing || !held)) {
             text.textSize = (knob * 0.5f).coerceIn(1.8f * unit, 3.4f * unit)
@@ -498,10 +558,10 @@ class ControlPainter {
         path.lineTo(d.cx + a, d.cy + r); path.lineTo(d.cx - a, d.cy + r); path.lineTo(d.cx - a, d.cy + a)
         path.lineTo(d.cx - r, d.cy + a); path.lineTo(d.cx - r, d.cy - a); path.lineTo(d.cx - a, d.cy - a)
         path.close()
-        val round = CornerPathEffect(a * 0.5f)
+        val round = CornerPathEffect(a * (if (el.console) 0.85f else 0.5f))
         fill.pathEffect = round
         stroke.pathEffect = round
-        fill.color = if (preview) c(WHITE, 0x2B) else c(GLASS, 0x73)
+        fill.color = if (preview) c(WHITE, 0x2B) else c(GLASS, if (el.console) 0x2E else 0x73)
         canvas.drawPath(path, fill)
         fill.pathEffect = null
         // Arms: up, down, left, right as (direction x, direction y on screen, pressed).
@@ -518,9 +578,10 @@ class ControlPainter {
             canvas.drawRoundRect(rect, a * 0.5f, a * 0.5f, fill)
         }
         stroke.strokeWidth = hairline()
-        stroke.color = rimOf(el, if (d.pointer >= 0) 0xD0 else 0x7A)
+        stroke.color = rimOf(el, if (d.pointer >= 0) 0xD0 else if (el.console) 0xDC else 0x7A)
         canvas.drawPath(path, stroke)
         stroke.pathEffect = null
+        if (el.console) return  // the console look has no arrows
         // The arrow of each arm.
         val t = a * 0.46f
         for ((ux, uy, on) in arms) {
