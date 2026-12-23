@@ -966,7 +966,7 @@ void log_gpu_timing_window(double secs, uint64_t frames) {
     std::vector<std::pair<std::string, ProfileAgg>> rows(agg.begin(), agg.end());
     std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.sum_ms > b.second.sum_ms; });
     const double total = cat_ms[0] + cat_ms[1] + cat_ms[2];
-    for (size_t i = 0; i < std::min<size_t>(16, rows.size()); ++i) {
+    for (size_t i = 0; i < std::min<size_t>(48, rows.size()); ++i) {
         const ProfileAgg& a = rows[i].second;
         char dv[96] = "";
         if (a.draws) {
