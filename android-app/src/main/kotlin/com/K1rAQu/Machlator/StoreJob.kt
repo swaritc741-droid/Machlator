@@ -43,6 +43,8 @@ object StoreJob {
         /** While what the folder held before is looked at: files looked at, files to look at. */
         @Volatile var checkDone = 0L; internal set
         @Volatile var checkTotal = 0L; internal set
+        /** Files of the folder have been written to: an installed game in it is neither the old build nor the new one. */
+        @Volatile var touched = false; internal set
         // What the store prepared for this download; gone after a restart of the app, then asked for again.
         internal var plan: StoreDownload.Plan? = null
         internal var source: StoreDownload.Source? = null
@@ -69,8 +71,6 @@ object StoreJob {
         val share: Float get() = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
     }
     @Volatile var cleanups: List<Cleanup> = emptyList(); private set
-    /** What the player should read after a download ended (installed, or installed with a remark). */
-    @Volatile var notice: String? = null
 
     /** Called on any thread: [onChange] when the set of downloads or a state changed, [onProgress] when only numbers did. */
     @Volatile var onChange: (() -> Unit)? = null
@@ -102,7 +102,10 @@ object StoreJob {
         val list = ArrayList<Job>()
         fun add(store: String, id: String, name: String, dest: String, total: Long, done: Long) {
             if (id.isEmpty() || dest.isEmpty() || list.any { it.store == store && it.id == id }) return
-            list += Job(store, id, name, dest).also { it.total = total; it.done = done.coerceAtMost(total) }
+            list += Job(store, id, name, dest).also {
+                it.total = total; it.done = done.coerceAtMost(total)
+                it.touched = File(journalDir(ctx, store, id), TOUCHED).exists()
+            }
         }
         runCatching {
             val f = descriptor(ctx)
@@ -167,7 +170,6 @@ object StoreJob {
             save(app)
             markDest(app, job)
         }
-        notice = null
         onChange?.invoke()
         pump(app)
         DownloadService.sync(app)
@@ -252,6 +254,15 @@ object StoreJob {
         onChange?.invoke()
     }
 
+    /** One that waits its turn changes places with the one before it. */
+    fun sooner(ctx: Context, job: Job) {
+        synchronized(this) {
+            jobs = DownloadControl.sooner(jobs, job) { it.state == State.QUEUED }
+            save(ctx.applicationContext)
+        }
+        onChange?.invoke()
+    }
+
     /** Pauses everything that is at work or waits, with [why] shown beside each (the system's doing, not the player's). */
     fun pauseAll(ctx: Context, why: String?) {
         for (j in jobs) if (j.state == State.RUNNING || j.state == State.PREPARING || j.state == State.QUEUED) {
@@ -267,10 +278,18 @@ object StoreJob {
     fun pauseForGame(ctx: Context) {
         for (j in jobs) if (j.state == State.RUNNING || j.state == State.PREPARING || j.state == State.QUEUED) {
             j.afterGame = true
-            j.pauseNote = tr("Paused while a game runs; continues when you are back in the launcher.", "На паузе, пока запущена игра; продолжится, когда вернётесь в лаунчер.",
-                "На паузі, поки запущено гру; продовжиться, коли повернетеся в лаунчер.")
+            j.pauseNote = str(R.string.paused_while_a_game_runs_continues)
             pause(ctx, j)
         }
+    }
+
+    /** The downloads that go on by themselves now or later (at work, in the queue, waiting for Wi-Fi or the servers), as "store_id". */
+    fun goingOn(): Set<String> = jobs.filter { j -> !j.discarding && (j.state == State.RUNNING || j.state == State.PREPARING || j.state == State.QUEUED ||
+        j.state == State.PAUSED && (j.waitWifi || j.retryAt != 0L || j.afterGame)) }.mapTo(HashSet()) { "${it.store}_${it.id}" }
+
+    /** Lets the downloads named in [keys] ([goingOn]) go on, if they are paused. */
+    fun resumeOnly(ctx: Context, keys: Set<String>) {
+        for (j in jobs) if ("${j.store}_${j.id}" in keys) resumeWhenStopped(ctx, j)
     }
 
     /** The player is back in the launcher and no game runs: what [pauseForGame] paused goes on. */
@@ -302,9 +321,7 @@ object StoreJob {
         val folders = job.plan?.folders ?: kept?.second.orEmpty()
         if (delete && which != null && which.isEmpty() && job.done > 0 && File(job.dest).exists()) {
             log("download: ${job.dest} was there before the download and what the download put there is not known: nothing deleted")
-            notice = tr("${job.name}: the folder ${job.dest} was there before the download, so its files were not deleted.",
-                "${job.name}: папка ${job.dest} была до загрузки, поэтому её файлы не удалены.",
-                "${job.name}: папка ${job.dest} була до завантаження, тому її файли не видалено.")
+            Finished.add(Finished.Item(job.name, null, str(R.string.the_folder_was_there_before_the, job.name, job.dest), ok = false))
         }
         journalDir(app, job.store, job.id).deleteRecursively()
         job.discarding = false
@@ -358,9 +375,7 @@ object StoreJob {
     }
 
     /** What a download waiting for Wi-Fi shows. */
-    fun waitWifiNote(): String = tr("Waiting for Wi‑Fi: downloading over a mobile or metered network is off in Settings.",
-        "Ждёт Wi‑Fi: загрузка через мобильную или лимитную сеть выключена в настройках.",
-        "Чекає Wi‑Fi: завантаження через мобільну або лімітну мережу вимкнено в налаштуваннях.")
+    fun waitWifiNote(): String = str(R.string.waiting_for_wi_fi_downloading_over)
 
     /**
      * The network changed ([StoreNet] calls this on its own thread): on a mobile or metered network with that not
@@ -401,14 +416,12 @@ object StoreJob {
 
     private fun storeName(job: Job) = when (job.store) { "steam" -> "Steam"; "gog" -> "GOG"; "epic" -> "Epic"; else -> job.store }
 
-    private fun driveAway(): String = tr("The drive this game is downloaded to is not connected. Connect it and continue: what is downloaded stays.",
-        "Накопитель, на который скачивается игра, не подключён. Подключите его и продолжите: скачанное останется.",
-        "Накопичувач, на який завантажується гра, не підключено. Підключіть його та продовжіть: завантажене залишиться.")
+    private fun driveAway(): String = str(R.string.the_drive_this_game_is_downloaded)
 
     /** " (file: name.ext)" when the error [m] names the file that failed ("<path> could not be written: ..."), else "". */
     private fun fileOf(m: String): String {
         val name = m.substringBefore(" could not be written", "").substringAfterLast('/').trim()
-        return if (name.isEmpty()) "" else tr(" (file: $name)", " (файл: $name)", " (файл: $name)")
+        return if (name.isEmpty()) "" else str(R.string.file_2, name)
     }
 
     /** A download's error in a few words for its card; the whole text is in the store log. */
@@ -417,53 +430,23 @@ object StoreJob {
         val shop = storeName(job)
         return when {
             m.contains(StoragePaths.NOT_CONNECTED) -> driveAway()
-            m.contains("not enough room") || m.contains("ENOSPC") || m.contains("No space left") -> tr("Not enough free space on the storage.", "Не хватает свободного места в памяти.",
-                "Не вистачає вільного місця в пам'яті.")
-            e is OutOfMemoryError -> tr("The launcher ran out of memory. Close other apps and continue: what is downloaded stays.",
-                "Лаунчеру не хватило памяти. Закройте другие приложения и продолжите: скачанное останется.",
-                "Лаунчеру не вистачило пам'яті. Закрийте інші застосунки й продовжіть: завантажене залишиться.")
+            m.contains("not enough room") || m.contains("ENOSPC") || m.contains("No space left") -> str(R.string.not_enough_free_space_on_the)
+            e is OutOfMemoryError -> str(R.string.the_launcher_ran_out_of_memory)
             // The drive's own answer for a file (errno EIO at open, write or sync): its file system, not the network or
             // the store. User's log, 2026-12-13: an NTFS SSD refused one file, and "could not be written to" told the
             // player nothing to act on. A single file like that is removed and downloaded again (StoreDownload.cannotOpen);
             // this is what is left when the drive does not let that be done either.
-            m.contains("EIO (") -> tr("The drive reported an input/output error${fileOf(m)}. Its file system is probably damaged (a drive " +
-                "unplugged without ejecting, a write cut short). Check the drive on a computer (in Windows: chkdsk with /f), then continue: " +
-                "what is downloaded stays.",
-                "Накопитель вернул ошибку ввода-вывода${fileOf(m)}. Скорее всего, повреждена его файловая система (накопитель вынули без " +
-                    "«извлечения», запись оборвалась). Проверьте его на компьютере (в Windows: chkdsk с ключом /f) и продолжите: скачанное останется.",
-                "Накопичувач повернув помилку введення-виведення${fileOf(m)}. Найімовірніше, пошкоджено його файлову систему (накопичувач " +
-                    "витягли без «вилучення», запис обірвався). Перевірте його на комп'ютері (у Windows: chkdsk із ключем /f) і продовжіть: " +
-                    "завантажене залишиться.")
-            m.contains("EROFS (") -> tr("The drive is open for reading only: a phone opens it that way when its file system needs checking. " +
-                "Check the drive on a computer, then continue: what is downloaded stays.",
-                "Накопитель открыт только для чтения: телефон подключает его так, когда файловую систему нужно проверить. Проверьте " +
-                    "накопитель на компьютере и продолжите: скачанное останется.",
-                "Накопичувач відкрито лише для читання: телефон підключає його так, коли файлову систему треба перевірити. Перевірте " +
-                    "накопичувач на комп'ютері й продовжіть: завантажене залишиться.")
+            m.contains("EIO (") -> str(R.string.the_drive_reported_an_input_output, fileOf(m))
+            m.contains("EROFS (") -> str(R.string.the_drive_is_open_for_reading)
             // What was written in this run reads back different (StoreDownload.verifyFiles; every chunk is checked
             // before it is written, so the data was right when it went to the drive). User's log, 2026-12-13: Disco
             // Elysium on a USB SSD whose file system had already refused a file, 12018 of 12447 chunks, and the same
             // again after a second download of 10 GB: "try again later" sent the player round in circles.
-            m.contains(StoreDownload.DRIVE_UNRELIABLE) -> tr("The drive gives back other data than was written to it, so downloading " +
-                "again will not help. Its file system is damaged, or the drive or its cable is faulty. Check the drive on a computer " +
-                "(in Windows: chkdsk with /f) or format it, then continue; or download the game to the phone's memory.",
-                "Накопитель возвращает не те данные, что на него записаны, поэтому повторная загрузка не поможет. Повреждена его " +
-                    "файловая система либо неисправен сам накопитель или кабель. Проверьте накопитель на компьютере (в Windows: " +
-                    "chkdsk с ключом /f) или отформатируйте его и продолжите; либо скачайте игру в память телефона.",
-                "Накопичувач повертає не ті дані, що на нього записано, тому повторне завантаження не допоможе. Пошкоджено його " +
-                    "файлову систему або несправний сам накопичувач чи кабель. Перевірте накопичувач на комп'ютері (у Windows: " +
-                    "chkdsk із ключем /f) або відформатуйте його та продовжіть; або завантажте гру в пам'ять телефона.")
-            m.contains("could not be written") -> tr("The game's folder could not be written to${fileOf(m)}.", "Не удалось записать в папку игры${fileOf(m)}.",
-                "Не вдалося записати в папку гри${fileOf(m)}.")
-            m.contains("refuse") -> tr("$shop's servers refuse part of the game's files, also after asking for them again. Try later or sign in again.",
-                "Серверы $shop отказывают в части файлов игры, даже после повторного запроса. Попробуйте позже или войдите заново.",
-                "Сервери $shop відмовляють у частині файлів гри, навіть після повторного запиту. Спробуйте пізніше або " +
-                "увійдіть заново.")
-            m.contains("checksum") || m.contains("do not match") -> tr("Downloaded data came damaged again and again; nothing damaged was kept. Try again later.",
-                "Загруженные данные снова и снова приходили повреждёнными; повреждённое не сохранено. Попробуйте позже.",
-                "Завантажені дані знову і знову приходили пошкодженими; пошкоджене не збережено. Спробуйте пізніше.")
-            m.contains("no content server") -> tr("$shop named no server to download from.", "$shop не назвал серверов для загрузки.",
-                "$shop не назвав серверів для завантаження.")
+            m.contains(StoreDownload.DRIVE_UNRELIABLE) -> str(R.string.the_drive_gives_back_other_data)
+            m.contains("could not be written") -> str(R.string.the_game_s_folder_could_not, fileOf(m))
+            m.contains("refuse") -> str(R.string.s_servers_refuse_part_of_the, shop)
+            m.contains("checksum") || m.contains("do not match") -> str(R.string.downloaded_data_came_damaged_again_and)
+            m.contains("no content server") -> str(R.string.named_no_server_to_download_from, shop)
             else -> if (m.length > 160) m.take(157) + "…" else m
         }
     }
@@ -575,6 +558,13 @@ object StoreJob {
     private const val PLAN_LIST = "files.txt"
     private const val DEST_CREATED = "dest_created"
     private const val DEST_EXISTED = "dest_existed"
+    private const val TOUCHED = "touched"
+
+    /** The download that is changing the files of the installed game [appDir] and has not finished; null when they are whole. */
+    fun changing(ctx: Context, appDir: String): Job? {
+        load(ctx)
+        return jobs.firstOrNull { it.touched && StoreDownload.holdsInstalled(it.dest, listOf(appDir)) }
+    }
 
     private fun run(app: Context, job: Job, plan: StoreDownload.Plan, source: StoreDownload.Source) {
         markDest(app, job)
@@ -591,11 +581,8 @@ object StoreJob {
                 down.onStatus = { s ->
                     job.note = s?.let {
                         val shop = storeName(job)
-                        if (it.retryInSec > 0) tr("$shop servers are not answering (${it.reason}); retrying in ${it.retryInSec} s",
-                            "Серверы $shop не отвечают (${it.reason}); повтор через ${it.retryInSec} с",
-                            "Сервери $shop не відповідають (${it.reason}); повтор через ${it.retryInSec} с")
-                        else tr("$shop servers are not answering (${it.reason}); retrying", "Серверы $shop не отвечают (${it.reason}); повторяю",
-                            "Сервери $shop не відповідають (${it.reason}); повторюю")
+                        if (it.retryInSec > 0) str(R.string.servers_are_not_answering_retrying_in, shop, it.reason, it.retryInSec)
+                        else str(R.string.servers_are_not_answering_retrying, shop, it.reason)
                     }
                     onProgress?.invoke()
                 }
@@ -606,6 +593,10 @@ object StoreJob {
                     job.phase = ph
                     if (ph == StoreDownload.PHASE_ADOPT) { job.checkDone = d; job.checkTotal = t; onProgress?.invoke(); return@progress }
                     job.done = d; job.total = t
+                    if (ph == StoreDownload.PHASE_DOWNLOAD && !job.touched && d < t) {
+                        runCatching { File(journalDir(app, job.store, job.id), TOUCHED).writeText("1") }
+                        job.touched = true
+                    }
                     val now = System.nanoTime()
                     if (lastBytes < 0) lastBytes = d
                     if (now - lastTick >= 1_000_000_000L) {
@@ -616,9 +607,7 @@ object StoreJob {
                     onProgress?.invoke()
                 }) { job.stop }
                 if (outcome == StoreDownload.Outcome.UNREACHABLE) {
-                    job.pauseNote = tr("${storeName(job)} servers have not answered for 30 minutes; the download tries again by itself in 10 minutes.",
-                        "Серверы ${storeName(job)} не отвечают 30 минут; загрузка сама попробует снова через 10 минут.",
-                        "Сервери ${storeName(job)} не відповідають 30 хвилин; завантаження саме спробує знову через 10 хвилин.")
+                    job.pauseNote = str(R.string.servers_have_not_answered_for_30, storeName(job))
                     scheduleRetry(app, job)
                     log("download: ${job.store} ${job.id}: the servers do not answer; trying again in ${RETRY_AFTER_OUTAGE_MS / 60000} min")
                 }
@@ -640,27 +629,26 @@ object StoreJob {
                     // Named as the store names it ("Doki Doki Literature Club Plus!", not the bundle's "DDLC").
                     // Each bundle stays, also two with one bundle id (The Long Dark and its Episode 5 build): up to 0.3.58
                     // the second took the first one's tile (issue 13).
-                    for (b in found) GameLibrary.add(app, b, job.store, plan.dest.absolutePath, if (found.size == 1) job.name else "",
-                        storeAppId = job.id, beside = found.map { it.appDir })
+                    val added = found.map { b -> GameLibrary.add(app, b, job.store, plan.dest.absolutePath, if (found.size == 1) job.name else "",
+                        storeAppId = job.id, beside = found.map { it.appDir }) }
+                    GameSizes.forget(app, added.map { it.id })
                     GameLibrary.applyStoreTitles(app)
                     // What a game started with Steam is told about its add-ons (GameActivity.setSteamEnv).
                     if (job.store == "steam") runCatching { SteamStore.noteInstalledAddOns(app, job.id, plan.addOnIds) }
                         .onFailure { log("download: the add-ons of ${job.id} were not kept: $it") }
+                    // Which version this is, for the look for updates; what only the version before had goes.
+                    if (job.store == "steam") job.id.toIntOrNull()?.let { id ->
+                        runCatching { SteamUpdates.installed(app, id, plan) }.onFailure { log("download: the version of ${job.id} was not kept: $it") }
+                    }
                     log("download: done, ${found.size} bundle(s) added to the library from ${plan.dest}")
-                    notice = if (found.isEmpty()) tr("${plan.name}: downloaded, but no .app was found in ${plan.dest}; nothing was added to Games.",
-                        "${plan.name}: загружено, но в ${plan.dest} не нашлось .app; в «Игры» ничего не добавлено.",
-                        "${plan.name}: завантажено, але в ${plan.dest} не знайшлося .app; до «Ігор» нічого не додано.")
-                    else tr("${plan.name} is installed and added to Games.", "${plan.name} установлена и добавлена в «Игры».",
-                        "${plan.name} встановлено й додано до «Ігор».")
                     // The download went round entries the drive refused (StoreDownload.remake): the game is whole, but
                     // the drive is not, and the player should know before more is lost on it.
-                    if (down.setAside > 0) notice += tr(
-                        " The drive refused to open ${filesText(down.setAside)}: the damaged entries were moved to the folder " +
-                            "${StoreDownload.ASIDE_DIR} in the game's folder and the files downloaded again. Check the drive on a computer when you can.",
-                        " Накопитель отказался открыть ${filesText(down.setAside)}: повреждённые записи перенесены в папку " +
-                            "${StoreDownload.ASIDE_DIR} в папке игры, а файлы скачаны заново. При случае проверьте накопитель на компьютере.",
-                        " Накопичувач відмовився відкрити ${filesText(down.setAside)}: пошкоджені записи перенесено до папки " +
-                            "${StoreDownload.ASIDE_DIR} у папці гри, а файли завантажено заново. За нагоди перевірте накопичувач на комп'ютері.")
+                    Finished.add(Finished.Item(plan.name, added.firstOrNull()?.id, when {
+                        found.isEmpty() -> str(R.string.downloaded_but_no_app_was_found, plan.name, plan.dest)
+                        down.setAside > 0 -> str(R.string.is_installed_and_added_to_games, plan.name) +
+                            str(R.string.the_drive_refused_to_open_the, filesText(down.setAside), StoreDownload.ASIDE_DIR)
+                        else -> ""
+                    }, ok = found.isNotEmpty()))
                     // Its own record goes, and any other record of the same folder with it.
                     synchronized(this) { jobs = jobs.filter { it !== job && it.dest != job.dest } }
                     journalDir(app, job.store, job.id).deleteRecursively()

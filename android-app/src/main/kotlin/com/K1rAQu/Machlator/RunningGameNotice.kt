@@ -4,7 +4,7 @@ package com.K1rAQu.Machlator
  * Words of the ongoing "game running" notification (GameKeepAliveService), without Android classes so that a PC test
  * (tests/test_library/run_launcher_logic_test.py) can check them. The title is the running game's own name from the
  * library (its bundle's display name); nothing here names a particular game (0.2.26: Frostpunk 2 was shown as
- * "Cyberpunk 2077"). [t] is the UI's tr(en, ru, uk).
+ * "Cyberpunk 2077"). The texts are R.string notice_* (strings.xml; the test compiles its own R and str()).
  */
 object RunningGameNotice {
     /** Longest title shown; a longer name is cut with an ellipsis. */
@@ -22,7 +22,6 @@ object RunningGameNotice {
     fun title(name: String?): String = cleanName(name).ifEmpty { APP_NAME }
 
     /** Second line: says the game runs in the app, or that "a game" runs when its name is unknown. */
-    fun text(name: String?, t: (String, String, String) -> String): String =
-        if (cleanName(name).isEmpty()) t("A game is running", "Игра запущена", "Гру запущено")
-        else t("Running in $APP_NAME", "Запущена в $APP_NAME", "Запущено в $APP_NAME")
+    fun text(name: String?): String =
+        if (cleanName(name).isEmpty()) str(R.string.notice_game_running) else str(R.string.notice_running_in, APP_NAME)
 }

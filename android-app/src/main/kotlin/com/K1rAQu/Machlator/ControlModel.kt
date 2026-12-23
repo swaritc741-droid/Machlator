@@ -4,7 +4,8 @@ import kotlin.math.abs
 
 // The on-screen controls as data: what a layout file holds, how it is read (old versions included) and written, and
 // the built-in layouts. Nothing here uses an Android class, so the PC test (tests/test_controls) runs this file as it
-// is; the only outside name is tr() (L10n.kt; the test brings its own).
+// is; the only outside names are str() and R.string (strings.xml; the test compiles them from
+// tools/launcher_strings.py).
 
 /** A JSON object in the order its keys were written. */
 class JsonObj(val map: LinkedHashMap<String, Any?> = LinkedHashMap()) {
@@ -238,6 +239,7 @@ object MacKeys {
     const val S = 1
     const val D = 2
     const val F = 3
+    const val G = 5
     const val X = 7
     const val C = 8
     const val V = 9
@@ -312,7 +314,82 @@ object PadButtons {
         UP to "▲", DOWN to "▼", LEFT to "◀", RIGHT to "▶", MENU to "≡", OPTIONS to "⧉",
     )
 
+    /** What a button is called in the layouts' files, whatever the game. */
     fun name(code: Int): String = ALL.firstOrNull { it.first == code }?.second ?: "?"
+
+    /**
+     * The game is a console's, whose pad has other letters on the same places (owner, 2026-12-22: "A and B change places"
+     * in Mario Kart 8). Such a game takes the buttons by their place: the lower one is its B. So only what is written on them
+     * changes ([sign]), not what they send, and a layout made before is right as well.
+     */
+    @Volatile var nintendo = false
+
+    private val NINTENDO = mapOf(A to "B", B to "A", X to "Y", Y to "X", LB to "L", RB to "R", LT to "ZL", RT to "ZR", MENU to "+", OPTIONS to "−")
+
+    /** What is written on a button. */
+    fun sign(code: Int): String = (if (nintendo) NINTENDO[code] else null) ?: name(code)
+}
+
+/** The keyboard, the gamepad and the mouse as pictures to press on: where each of their buttons lies. */
+object PressMaps {
+    class Spot(val action: ControlAction, private val name: String, val x: Float, val y: Float, val w: Float, val h: Float, val round: Boolean = false) {
+        val text: String get() = if (action.type == ControlAction.Type.PAD) PadButtons.sign(action.code) else name
+    }
+    class Picture(val w: Float, val h: Float, val spots: List<Spot>)
+
+    private val SHORT = mapOf(60 to "Shift", 62 to "Ctrl", 61 to "Alt", 57 to "Caps", 116 to "PgUp", 121 to "PgDn", 117 to "Del")
+
+    /** A full keyboard, its rows as they lie on a desk. A key is one unit wide. */
+    val keyboard: Picture by lazy {
+        val spots = ArrayList<Spot>()
+        fun row(y: Float, h: Float, vararg keys: Pair<Int, Float>, from: Float = 0f) {
+            var x = from
+            for ((code, w) in keys) {
+                spots += Spot(ControlAction.key(code), SHORT[code] ?: MacKeys.name(code), x, y, w, h)
+                x += w
+            }
+        }
+        fun keys(codes: String): Array<Pair<Int, Float>> =
+            codes.map { c -> MacKeys.ALL.first { it.second == c.toString() }.first to 1f }.toTypedArray()
+        row(0f, 0.8f, MacKeys.ESCAPE to 1.5f, *listOf(122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111).map { it to 1f }.toTypedArray(), 117 to 1.5f)
+        row(0.95f, 1f, *keys("`1234567890-="), MacKeys.BACKSPACE to 2f)
+        row(1.95f, 1f, MacKeys.TAB to 1.5f, *keys("QWERTYUIOP[]"), 42 to 1.5f)
+        row(2.95f, 1f, 57 to 1.75f, *keys("ASDFGHJKL;'"), MacKeys.ENTER to 2.25f)
+        row(3.95f, 1f, MacKeys.SHIFT to 2.25f, *keys("ZXCVBNM,./"), 60 to 2.75f)
+        row(4.95f, 1f, MacKeys.CONTROL to 1.5f, 58 to 1.25f, 55 to 1.25f, MacKeys.SPACE to 8.25f, 61 to 1.25f, 62 to 1.5f)
+        row(0.95f, 1f, 115 to 1.5f, 116 to 1.5f, from = 15.4f)
+        row(1.95f, 1f, 119 to 1.5f, 121 to 1.5f, from = 15.4f)
+        row(3.95f, 1f, MacKeys.UP to 1f, from = 16.4f)
+        row(4.95f, 1f, MacKeys.LEFT to 1f, MacKeys.DOWN to 1f, MacKeys.RIGHT to 1f, from = 15.4f)
+        Picture(18.4f, 5.95f, spots)
+    }
+
+    /** A controller seen from the front, its shoulders above it. */
+    val gamepad: Picture by lazy {
+        fun spot(code: Int, cx: Float, cy: Float, w: Float, h: Float = w, round: Boolean = false) =
+            Spot(ControlAction.pad(code), PadButtons.name(code), cx - w / 2f, cy - h / 2f, w, h, round)
+        Picture(100f, 58f, listOf(
+            spot(PadButtons.LT, 20f, 4.5f, 18f, 8f), spot(PadButtons.LB, 20f, 13.5f, 18f, 7f),
+            spot(PadButtons.RT, 80f, 4.5f, 18f, 8f), spot(PadButtons.RB, 80f, 13.5f, 18f, 7f),
+            spot(PadButtons.L3, 21f, 31f, 13f, round = true), spot(PadButtons.R3, 63f, 46f, 13f, round = true),
+            spot(PadButtons.UP, 37f, 38.5f, 7.4f), spot(PadButtons.DOWN, 37f, 53.3f, 7.4f),
+            spot(PadButtons.LEFT, 29.6f, 45.9f, 7.4f), spot(PadButtons.RIGHT, 44.4f, 45.9f, 7.4f),
+            spot(PadButtons.Y, 80f, 23.2f, 8.4f, round = true), spot(PadButtons.A, 80f, 38.8f, 8.4f, round = true),
+            spot(PadButtons.X, 72.2f, 31f, 8.4f, round = true), spot(PadButtons.B, 87.8f, 31f, 8.4f, round = true),
+            spot(PadButtons.OPTIONS, 44f, 26f, 9f, 6f), spot(PadButtons.MENU, 56f, 26f, 9f, 6f),
+        ))
+    }
+
+    /** A mouse from above: its two buttons and the wheel, which turns both ways and is pressed. */
+    val mouse: Picture by lazy {
+        Picture(100f, 58f, listOf(
+            Spot(ControlAction.mouse(0), ControlTemplates.mouseButtonName(0), 27f, 2f, 16.5f, 30f),
+            Spot(ControlAction(ControlAction.Type.WHEEL_UP), "▲", 44.5f, 2f, 11f, 9f),
+            Spot(ControlAction.mouse(2), ControlTemplates.mouseButtonName(2), 44.5f, 12f, 11f, 10f),
+            Spot(ControlAction(ControlAction.Type.WHEEL_DOWN), "▼", 44.5f, 23f, 11f, 9f),
+            Spot(ControlAction.mouse(1), ControlTemplates.mouseButtonName(1), 56.5f, 2f, 16.5f, 30f),
+        ))
+    }
 }
 
 /**
@@ -330,9 +407,9 @@ class ControlAction(var type: Type = Type.KEY, var code: Int = 0, var label: Str
         get() = when (type) {
             Type.KEY -> MacKeys.name(code)
             Type.MOUSE -> ControlTemplates.mouseButtonName(code)
-            Type.PAD -> PadButtons.name(code)
-            Type.WHEEL_UP -> tr("Wheel ↑", "Колесо ↑", "Колесо ↑")
-            Type.WHEEL_DOWN -> tr("Wheel ↓", "Колесо ↓", "Колесо ↓")
+            Type.PAD -> PadButtons.sign(code)
+            Type.WHEEL_UP -> str(R.string.wheel)
+            Type.WHEEL_DOWN -> str(R.string.wheel_2)
         }
 
     /** What the player named it, or [autoName]. */
@@ -400,6 +477,20 @@ class ControlElement(
         HIDE_CONTROLS,                                 // hides every control but the service buttons, and shows them again
         SWITCH_LAYOUT,                                 // the next layout of the game
         POINTER_MODE,                                  // a free cursor: under the finger (touch), or a pointer the finger steers (mouse)
+    }
+
+    /** [label] and [sub] as they are shown: a pad button without a name of the player's has the sign of the game's pad. */
+    val shownLabel: String get() = signed(label)
+    val shownSub: String get() = signed(sub)
+    private fun signed(text: String): String {
+        val code = codes.firstOrNull() ?: return text
+        return if (bind == Bind.PAD_BUTTON && text == PadButtons.name(code)) PadButtons.sign(code) else text
+    }
+
+    /** The other way: [shown] typed as the name of this control. */
+    fun rename(shown: String) {
+        val code = codes.firstOrNull()
+        label = if (bind == Bind.PAD_BUTTON && code != null && shown == PadButtons.sign(code)) PadButtons.name(code) else shown
     }
 
     enum class Shape { CIRCLE, ROUNDED, SQUARE, PILL }
@@ -549,13 +640,13 @@ object ControlColors {
     const val PINK = 0xFFFF7AC6.toInt()
     val PALETTE: List<Pair<Int, String>>
         get() = listOf(
-            NEUTRAL to tr("White", "Белый", "Білий"),
-            ACCENT to tr("Violet", "Фиолетовый", "Фіолетовий"),
-            BLUE to tr("Blue", "Голубой", "Блакитний"),
-            GREEN to tr("Green", "Зелёный", "Зелений"),
-            AMBER to tr("Amber", "Янтарный", "Бурштиновий"),
-            RED to tr("Red", "Красный", "Червоний"),
-            PINK to tr("Pink", "Розовый", "Рожевий"),
+            NEUTRAL to str(R.string.white),
+            ACCENT to str(R.string.violet),
+            BLUE to str(R.string.blue),
+            GREEN to str(R.string.green),
+            AMBER to str(R.string.amber),
+            RED to str(R.string.red),
+            PINK to str(R.string.pink),
         )
 }
 
@@ -610,6 +701,7 @@ class ControlProfile(
             for (j in o.objects("elements")) {
                 val e = try { ControlElement.fromJson(j) } catch (_: Exception) { continue }
                 if (version < 2) ControlMigration.fromV1(e, type, template)
+                if (version < 3) ControlMigration.fromV2(e, type, template)
                 // Ids are what the editor's undo and selection go by: two controls never share one.
                 if (!seen.add(e.id)) {
                     var n = 2
@@ -670,6 +762,17 @@ object ControlMigration {
             ControlTemplates.keyboardButton(type).let { n -> e.ax = n.ax; e.ay = n.ay; e.dx = n.dx; e.dy = n.dy; e.hw = n.hw; e.hh = n.hh }
         }
     }
+
+    /**
+     * Version 2 (up to 0.5.57): the templates for keyboard and mouse kept their buttons to gameplay, so nothing was on screen
+     * until the game itself began (owner, 2026-12-22). A control the player added has an id of its own ("c1"): it stays as it is.
+     */
+    fun fromV2(e: ControlElement, type: ControlProfile.Type, template: String) {
+        if (type != ControlProfile.Type.KBM || template.isEmpty() || template == ControlTemplates.EMPTY) return
+        if (e.mode == ControlElement.Mode.GAME && !e.isZone && !OWN_ID.matches(e.id)) e.mode = ControlElement.Mode.BOTH
+    }
+
+    private val OWN_ID = Regex("c\\d+(_\\d+)?")
 }
 
 /**
@@ -724,6 +827,14 @@ class ControlProfiles(val profiles: MutableList<ControlProfile>, var selectedId:
 
     fun isBuiltIn(p: ControlProfile): Boolean = p.id == ID_GAMEPAD || p.id == ID_KBM
 
+    /** [name], with a number behind it when another layout is called so already. */
+    fun freeName(name: String): String {
+        if (profiles.none { it.name == name }) return name
+        var n = 2
+        while (profiles.any { it.name == "$name $n" }) n++
+        return "$name $n"
+    }
+
     /** Back to the template the layout started from: every move, size, binding and look the player changed is dropped. */
     fun reset(p: ControlProfile) {
         p.elements.clear()
@@ -755,7 +866,7 @@ class ControlProfiles(val profiles: MutableList<ControlProfile>, var selectedId:
             // A layout without a single control is not one (every layout read gets its gear, so the text is asked).
             if (j.objects("elements").isEmpty()) continue
             val read = try { ControlProfile.fromJson(j, version) } catch (_: Exception) { continue }
-            var name = read.name.ifEmpty { tr("Imported", "Импорт", "Імпорт") }
+            var name = read.name.ifEmpty { str(R.string.imported) }
             if (profiles.any { it.name == name }) {
                 var n = 2
                 while (profiles.any { it.name == "$name ($n)" }) n++
@@ -769,8 +880,11 @@ class ControlProfiles(val profiles: MutableList<ControlProfile>, var selectedId:
     }
 
     companion object {
-        /** 1: up to 0.1.19 (no "version" key). 2: press modes, aim, touchpads, radial menus, per-control options. */
-        const val VERSION = 2
+        /**
+         * 1: up to 0.1.19 (no "version" key). 2: press modes, aim, touchpads, radial menus, per-control options. 3: the buttons of
+         * the built-in keyboard-and-mouse layouts are shown in menus too.
+         */
+        const val VERSION = 3
         const val ID_GAMEPAD = "gamepad"
         const val ID_KBM = "kbm"
 
@@ -796,9 +910,9 @@ class ControlProfiles(val profiles: MutableList<ControlProfile>, var selectedId:
         /** The two layouts a game starts with: "Gamepad", and "Keyboard and mouse" from [kbmTemplate]. */
         fun defaults(kbmTemplate: String, touchFirst: Boolean): ControlProfiles {
             val list = mutableListOf(
-                ControlProfile(ID_GAMEPAD, tr("Gamepad", "Геймпад", "Геймпад"), ControlProfile.Type.GAMEPAD, ControlTemplates.GAMEPAD,
+                ControlProfile(ID_GAMEPAD, str(R.string.gamepad), ControlProfile.Type.GAMEPAD, ControlTemplates.GAMEPAD,
                     ControlTemplates.build(ControlTemplates.GAMEPAD, ControlProfile.Type.GAMEPAD).toMutableList()),
-                ControlProfile(ID_KBM, tr("Keyboard and mouse", "Клавиатура и мышь", "Клавіатура і миша"), ControlProfile.Type.KBM, kbmTemplate,
+                ControlProfile(ID_KBM, str(R.string.keyboard_and_mouse), ControlProfile.Type.KBM, kbmTemplate,
                     ControlTemplates.build(kbmTemplate, ControlProfile.Type.KBM).toMutableList()),
             )
             return ControlProfiles(list, if (touchFirst) ID_KBM else ID_GAMEPAD)
@@ -872,13 +986,13 @@ object ControlTemplates {
     const val MINIMAL = "minimal"
     const val MINIMAL_KBM = "minimal_kbm"
     const val RTS = "rts"
+    /** Up to 0.5.57: the shooter with every button shown in menus too, as all of them are now. */
     const val FPS = "fps"
     const val EMPTY = "empty"
 
     private val B = ControlElement.Kind.BUTTON
     private val S = ControlElement.Kind.STICK
     private val GAME = ControlElement.Mode.GAME
-    private val BOTH = ControlElement.Mode.BOTH
     private val PILL = ControlElement.Shape.PILL
     private val ROUNDED = ControlElement.Shape.ROUNDED
     private val TOGGLE = ControlElement.Press.TOGGLE
@@ -888,44 +1002,30 @@ object ControlTemplates {
     /** The keyboard-and-mouse template a game profile brings, or the general one. */
     fun kbmTemplateFor(profileId: String): String = if (GameProfiles.hasOwnKeyboardLayout(profileId)) KBM_CP2077 else KBM
 
-    /** What a new layout of [type] can start from: template id and its name, in the order they are offered. */
-    fun choices(type: ControlProfile.Type, profileId: String): List<Pair<String, String>> {
-        val list = ArrayList<Pair<String, String>>()
-        if (type == GP) {
-            list += GAMEPAD to tr("Gamepad: sticks, d-pad, all buttons", "Геймпад: стики, крестовина, все кнопки",
-                "Геймпад: стіки, хрестовина, усі кнопки")
-            list += SHOOTER to tr("Shooter: fire with aim, touch camera", "Шутер: огонь с прицелом, тач-камера",
-                "Шутер: вогонь із прицілом, тач-камера")
-            list += MINIMAL to tr("Minimal: stick, camera, six buttons", "Минимальный: стик, камера, шесть кнопок",
-                "Мінімальний: стік, камера, шість кнопок")
-        } else {
-            list += RTS to tr("Strategy: all keys always on screen, touch / mouse button",
-                "Стратегия: все клавиши всегда на экране, кнопка «тач / мышь»",
-                "Стратегія: усі клавіші завжди на екрані, кнопка «тач / миша»")
-            list += FPS to tr("FPS: the shooter layout, every control shown in menus too",
-                "FPS: как «Шутер», но все кнопки видны и в меню",
-                "FPS: як «Шутер», але всі кнопки видно і в меню")
-            list += KBM to tr("Keyboard and mouse: WASD, common keys", "Клавиатура и мышь: WASD, частые клавиши",
-                "Клавіатура і миша: WASD, часті клавіші")
-            list += SHOOTER_KBM to tr("Shooter: fire with aim, touch camera", "Шутер: огонь с прицелом, тач-камера",
-                "Шутер: вогонь із прицілом, тач-камера")
-            list += MINIMAL_KBM to tr("Minimal: WASD, mouse, four keys", "Минимальный: WASD, мышь, четыре клавиши",
-                "Мінімальний: WASD, миша, чотири клавіші")
-            if (GameProfiles.hasOwnKeyboardLayout(profileId)) list += KBM_CP2077 to "Cyberpunk 2077"
-        }
-        return list
-    }
+    /**
+     * What a new layout of [type] can start from: template id and its name, in the order they are offered. Each looks and plays
+     * unlike the others (the test compares them); a game with keys of its own gets them in place of the general ones.
+     */
+    fun choices(type: ControlProfile.Type, profileId: String): List<Pair<String, String>> = if (type == GP) listOf(
+        GAMEPAD to str(R.string.gamepad_sticks_d_pad_all_buttons),
+        SHOOTER to str(R.string.shooter_two_fire_buttons),
+        MINIMAL to str(R.string.minimal_stick_camera_six_buttons),
+    ) else listOf(
+        if (GameProfiles.hasOwnKeyboardLayout(profileId)) KBM_CP2077 to "Cyberpunk 2077" else KBM to str(R.string.keyboard_and_mouse_wasd_common_keys),
+        SHOOTER_KBM to str(R.string.shooter_two_fire_buttons_weapons),
+        RTS to str(R.string.strategy_map_zoom_number_keys),
+        MINIMAL_KBM to str(R.string.minimal_wasd_mouse_four_keys),
+    )
 
     fun build(template: String, type: ControlProfile.Type): List<ControlElement> = when (template) {
         GAMEPAD -> gamepad()
         KBM -> kbm()
         KBM_CP2077 -> kbmCp2077()
         SHOOTER -> shooter()
-        SHOOTER_KBM -> shooterKbm()
+        SHOOTER_KBM, FPS -> shooterKbm()
         MINIMAL -> minimal()
         MINIMAL_KBM -> minimalKbm()
         RTS -> rts()
-        FPS -> shooterKbm().onEach { it.mode = BOTH }
         else -> if (type == GP && template != EMPTY) gamepad() else listOf(keyboardButton(type), gear(type))
     }
 
@@ -961,43 +1061,43 @@ object ControlTemplates {
 
     fun key(id: String, code: Int, label: String, ax: Float, ay: Float, dx: Float, dy: Float, hw: Float, hh: Float = hw,
             shape: ControlElement.Shape = ControlElement.Shape.CIRCLE, color: Int = ControlColors.NEUTRAL,
-            press: ControlElement.Press = ControlElement.Press.HOLD, mode: ControlElement.Mode = GAME): ControlElement =
+            press: ControlElement.Press = ControlElement.Press.HOLD): ControlElement =
         ControlElement(id, B, ControlElement.Bind.KEY, intArrayOf(code), ax, ay, dx, dy, hw, hh, label, MacKeys.name(code),
-            shape, color, press, mode)
+            shape, color, press)
 
     fun mouse(id: String, button: Int, label: String, ax: Float, ay: Float, dx: Float, dy: Float, hw: Float,
               color: Int = ControlColors.NEUTRAL, press: ControlElement.Press = ControlElement.Press.HOLD): ControlElement =
         ControlElement(id, B, ControlElement.Bind.MOUSE_BUTTON, intArrayOf(button), ax, ay, dx, dy, hw, hw, label,
-            mouseButtonName(button), ControlElement.Shape.CIRCLE, color, press, GAME)
+            mouseButtonName(button), ControlElement.Shape.CIRCLE, color, press)
 
     /** What a control is called when the player gave it no name of their own: the key, the button, the stick. */
     fun autoLabel(bind: ControlElement.Bind, codes: IntArray): String = when (bind) {
         ControlElement.Bind.KEY -> MacKeys.name(codes.firstOrNull() ?: -1)
         ControlElement.Bind.MOUSE_BUTTON -> mouseButtonName(codes.firstOrNull() ?: 0)
-        ControlElement.Bind.WHEEL_UP -> tr("Wheel ↑", "Колесо ↑", "Колесо ↑")
-        ControlElement.Bind.WHEEL_DOWN -> tr("Wheel ↓", "Колесо ↓", "Колесо ↓")
+        ControlElement.Bind.WHEEL_UP -> str(R.string.wheel)
+        ControlElement.Bind.WHEEL_DOWN -> str(R.string.wheel_2)
         ControlElement.Bind.PAD_BUTTON -> PadButtons.name(codes.firstOrNull() ?: -1)
-        ControlElement.Bind.RIGHT_CLICK_NEXT -> tr("Right click", "Правый клик", "Правий клік")
+        ControlElement.Bind.RIGHT_CLICK_NEXT -> str(R.string.right_click)
         ControlElement.Bind.KEYS_STICK -> when {
             codes.contentEquals(intArrayOf(MacKeys.W, MacKeys.S, MacKeys.A, MacKeys.D)) -> "WASD"
             codes.contentEquals(intArrayOf(MacKeys.UP, MacKeys.DOWN, MacKeys.LEFT, MacKeys.RIGHT)) -> "↑↓←→"
             else -> codes.take(4).joinToString(" ") { MacKeys.name(it) }
         }
-        ControlElement.Bind.MOUSE_STICK -> tr("Mouse", "Мышь", "Миша")
+        ControlElement.Bind.MOUSE_STICK -> str(R.string.mouse)
         ControlElement.Bind.PAD_DPAD -> ""
         ControlElement.Bind.PAD_STICK_LEFT -> "L"
         ControlElement.Bind.PAD_STICK_RIGHT -> "R"
-        ControlElement.Bind.LAYER -> tr("Shift", "Слой", "Шар")
-        ControlElement.Bind.MACRO -> tr("Macro", "Макрос", "Макрос")
-        ControlElement.Bind.RADIAL -> tr("Wheel", "Колесо", "Колесо")
+        ControlElement.Bind.LAYER -> str(R.string.shift)
+        ControlElement.Bind.MACRO -> str(R.string.macro)
+        ControlElement.Bind.RADIAL -> str(R.string.wheel_3)
         ControlElement.Bind.SETTINGS, ControlElement.Bind.KEYBOARD, ControlElement.Bind.HIDE_CONTROLS,
         ControlElement.Bind.SWITCH_LAYOUT, ControlElement.Bind.POINTER_MODE -> ""
     }
 
     fun mouseButtonName(button: Int): String = when (button) {
-        0 -> tr("LMB", "ЛКМ", "ЛКМ")
-        1 -> tr("RMB", "ПКМ", "ПКМ")
-        else -> tr("MMB", "СКМ", "СКМ")
+        0 -> str(R.string.lmb)
+        1 -> str(R.string.rmb)
+        else -> str(R.string.mmb)
     }
 
     /** A d-pad: one cross that presses the controller's d-pad ([ControlElement.Bind.PAD_DPAD]) or four keys. */
@@ -1005,15 +1105,18 @@ object ControlTemplates {
         ControlElement(id, ControlElement.Kind.DPAD, bind, codes, hw = 10f, hh = 10f)
 
     fun wasdStick(id: String = "move"): ControlElement = ControlElement(id, S, ControlElement.Bind.KEYS_STICK,
-        intArrayOf(MacKeys.W, MacKeys.S, MacKeys.A, MacKeys.D), 0f, 1f, 22f, -30f, 14f, 14f, "WASD", mode = GAME)
+        intArrayOf(MacKeys.W, MacKeys.S, MacKeys.A, MacKeys.D), 0f, 1f, 22f, -30f, 14f, 14f, "WASD")
 
     fun arrowsStick(id: String): ControlElement = ControlElement(id, S, ControlElement.Bind.KEYS_STICK,
-        intArrayOf(MacKeys.UP, MacKeys.DOWN, MacKeys.LEFT, MacKeys.RIGHT), 0f, 1f, 22f, -30f, 14f, 14f, "↑↓←→", mode = GAME)
+        intArrayOf(MacKeys.UP, MacKeys.DOWN, MacKeys.LEFT, MacKeys.RIGHT), 0f, 1f, 22f, -30f, 14f, 14f, "↑↓←→")
 
     fun mouseStick(id: String): ControlElement = ControlElement(id, S, ControlElement.Bind.MOUSE_STICK, ax = 1f, ay = 1f,
-        dx = -30f, dy = -30f, hw = 13f, hh = 13f, label = tr("Mouse", "Мышь", "Миша"), mode = GAME)
+        dx = -30f, dy = -30f, hw = 13f, hh = 13f, label = str(R.string.mouse))
 
-    /** A stick whose centre is where the thumb lands in the lower left of the screen. */
+    /**
+     * A stick whose centre is where the thumb lands in the lower left of the screen. An area, like the camera: in menus, where
+     * a finger is the cursor, it would take the touches, so areas alone keep to gameplay; buttons are always there.
+     */
     fun floatingStick(id: String, bind: ControlElement.Bind, codes: IntArray, label: String, edge: ControlAction?): ControlElement =
         ControlElement(id, S, bind, codes, 0f, 1f, 36f, -34f, 36f, 34f, label, mode = GAME).apply {
             floating = true
@@ -1024,16 +1127,16 @@ object ControlTemplates {
     /** The touch camera: swipes inside it turn the camera (the mouse, or a stick of the controller). */
     fun touchpad(id: String, bind: ControlElement.Bind): ControlElement =
         ControlElement(id, ControlElement.Kind.TOUCHPAD, bind, ax = 1f, ay = 0.5f, dx = -52f, dy = 2f, hw = 52f, hh = 40f,
-            label = tr("Camera", "Камера", "Камера"), shape = ROUNDED, mode = GAME)
+            label = str(R.string.camera), shape = ROUNDED, mode = GAME)
 
     /** A radial menu of keys: hold, slide to a sector, let go. */
     fun radial(id: String, label: String, keys: List<Int>): ControlElement =
-        ControlElement(id, ControlElement.Kind.WHEEL, ControlElement.Bind.RADIAL, hw = 5.5f, hh = 5.5f, label = label, mode = GAME).apply {
+        ControlElement(id, ControlElement.Kind.WHEEL, ControlElement.Bind.RADIAL, hw = 5.5f, hh = 5.5f, label = label).apply {
             for (k in keys) steps += ControlAction.key(k)
         }
 
     private fun rightClickNext(): ControlElement = ControlElement("rmb", B, ControlElement.Bind.RIGHT_CLICK_NEXT, ax = 1f, ay = 0f,
-        dx = -10f, dy = 17f, hw = 6.5f, hh = 3.6f, label = tr("Right click", "Правый клик", "Правий клік"), shape = PILL,
+        dx = -10f, dy = 17f, hw = 6.5f, hh = 3.6f, label = str(R.string.right_click), shape = PILL,
         mode = ControlElement.Mode.MENU)
 
     // ---- layouts ----
@@ -1041,32 +1144,36 @@ object ControlTemplates {
     /** An Xbox-layout controller: left stick and d-pad, face buttons and right stick, shoulders above. */
     private fun gamepad(): List<ControlElement> = listOf(
         ControlElement("lstick", S, ControlElement.Bind.PAD_STICK_LEFT, ax = 0f, ay = 1f, dx = 24f, dy = -33f, hw = 14f, hh = 14f),
-        ControlElement("rstick", S, ControlElement.Bind.PAD_STICK_RIGHT, ax = 1f, ay = 1f, dx = -60f, dy = -18f, hw = 12.5f, hh = 12.5f),
-        dpad("dpad", ControlElement.Bind.PAD_DPAD, intArrayOf()).apply { ax = 0f; ay = 1f; dx = 54f; dy = -15f },
+        ControlElement("rstick", S, ControlElement.Bind.PAD_STICK_RIGHT, ax = 1f, ay = 1f, dx = -59f, dy = -18f, hw = 12.5f, hh = 12.5f),
+        dpad("dpad", ControlElement.Bind.PAD_DPAD, intArrayOf()).apply { ax = 0f; ay = 1f; dx = 53f; dy = -15f },
         pad("y", PadButtons.Y, 1f, 1f, -24f, -46.5f, 5.6f),
         pad("a", PadButtons.A, 1f, 1f, -24f, -25.5f, 5.6f),
         pad("x", PadButtons.X, 1f, 1f, -34.5f, -36f, 5.6f),
         pad("b", PadButtons.B, 1f, 1f, -13.5f, -36f, 5.6f),
         pad("l3", PadButtons.L3, 0f, 1f, 44f, -51f, 4f),
-        pad("r3", PadButtons.R3, 1f, 1f, -60f, -39f, 4f),
+        pad("r3", PadButtons.R3, 1f, 1f, -59f, -39f, 4f),
         pad("lt", PadButtons.LT, 0f, 0f, 11f, 38f, 7.2f, 4.4f, ROUNDED),
         pad("lb", PadButtons.LB, 0f, 0f, 28f, 38f, 7.2f, 4.4f, ROUNDED),
         pad("rb", PadButtons.RB, 1f, 0f, -28f, 38f, 7.2f, 4.4f, ROUNDED),
         pad("rt", PadButtons.RT, 1f, 0f, -11f, 38f, 7.2f, 4.4f, ROUNDED),
-        pad("options", PadButtons.OPTIONS, 0.5f, 1f, -8f, -5.5f, 4.8f, 3.2f, PILL),
-        pad("menu", PadButtons.MENU, 0.5f, 1f, 8f, -5.5f, 4.8f, 3.2f, PILL),
+        pad("options", PadButtons.OPTIONS, 0.5f, 1f, -9f, -5.5f, 4.8f, 3.2f, PILL),
+        pad("menu", PadButtons.MENU, 0.5f, 1f, 7f, -5.5f, 4.8f, 3.2f, PILL),
     ) + services(GP)
+
+    /** The second fire button of the shooters: the left forefinger shoots while the right thumb looks. */
+    private fun ControlElement.secondFire(): ControlElement = apply { id = "fire2"; ax = 0f; ay = 0f; dx = 14f; dy = 42f; hw = 7.5f; hh = 7.5f }
 
     /**
      * A shooter on the controller: the left thumb moves (a floating stick; pushed to the edge it holds L3 to run), the
      * right thumb looks by swiping anywhere on the right, and the fire button keeps turning the camera while it is
-     * held, so shooting and aiming take one thumb.
+     * held, so shooting and aiming take one thumb; a second one is under the left forefinger.
      */
     private fun shooter(): List<ControlElement> = listOf(
         floatingStick("move", ControlElement.Bind.PAD_STICK_LEFT, intArrayOf(), "", ControlAction.pad(PadButtons.L3)),
         touchpad("look", ControlElement.Bind.PAD_STICK_RIGHT),
-        pad("fire", PadButtons.RT, 1f, 1f, -21f, -27f, 9f, color = ControlColors.ACCENT, label = tr("Fire", "Огонь", "Вогонь")).apply { aim = true },
-        pad("aim", PadButtons.LT, 1f, 1f, -42f, -14f, 6.5f, label = tr("Aim", "Прицел", "Приціл"), press = TOGGLE).apply { gyro = true },
+        pad("fire", PadButtons.RT, 1f, 1f, -21f, -27f, 9f, color = ControlColors.ACCENT, label = str(R.string.fire)).apply { aim = true },
+        pad("fire2", PadButtons.RT, 0f, 0f, 0f, 0f, 1f, color = ControlColors.ACCENT, label = str(R.string.fire)).secondFire(),
+        pad("aim", PadButtons.LT, 1f, 1f, -42f, -14f, 6.5f, label = str(R.string.aim), press = TOGGLE).apply { gyro = true },
         pad("jump", PadButtons.A, 1f, 1f, -9f, -47f, 5.6f),
         pad("crouch", PadButtons.B, 1f, 1f, -27f, -47f, 5.2f),
         pad("reload", PadButtons.X, 1f, 1f, -44f, -33f, 5.2f),
@@ -1074,21 +1181,21 @@ object ControlTemplates {
         pad("melee", PadButtons.R3, 1f, 1f, -9f, -65f, 4.4f),
         pad("lb", PadButtons.LB, 0f, 0f, 12f, 22f, 7.2f, 4.4f, ROUNDED),
         pad("rb", PadButtons.RB, 1f, 0f, -12f, 22f, 7.2f, 4.4f, ROUNDED),
-        dpad("dpad", ControlElement.Bind.PAD_DPAD, intArrayOf()).apply { ax = 0f; ay = 0f; dx = 14f; dy = 52f; hw = 8f; hh = 8f },
-        pad("options", PadButtons.OPTIONS, 0.5f, 1f, -8f, -5.5f, 4.8f, 3.2f, PILL),
-        pad("menu", PadButtons.MENU, 0.5f, 1f, 8f, -5.5f, 4.8f, 3.2f, PILL),
+        dpad("dpad", ControlElement.Bind.PAD_DPAD, intArrayOf()).apply { ax = 0.5f; ay = 1f; dx = -10f; dy = -11f; hw = 8f; hh = 8f },
+        pad("options", PadButtons.OPTIONS, 0.5f, 0f, -19f, 5.5f, 4.8f, 3.2f, PILL),
+        pad("menu", PadButtons.MENU, 0.5f, 0f, 19f, 5.5f, 4.8f, 3.2f, PILL),
     ) + services(GP)
 
-    /** The least that plays a third-person game on the controller. */
+    /** The least that plays a third-person game on the controller: a stick that stays in its place, few and large buttons. */
     private fun minimal(): List<ControlElement> = listOf(
-        floatingStick("move", ControlElement.Bind.PAD_STICK_LEFT, intArrayOf(), "", null),
+        ControlElement("move", S, ControlElement.Bind.PAD_STICK_LEFT, ax = 0f, ay = 1f, dx = 25f, dy = -31f, hw = 16f, hh = 16f),
         touchpad("look", ControlElement.Bind.PAD_STICK_RIGHT),
-        pad("a", PadButtons.A, 1f, 1f, -14f, -20f, 6.4f, color = ControlColors.ACCENT),
-        pad("b", PadButtons.B, 1f, 1f, -9f, -38f, 5.4f),
-        pad("x", PadButtons.X, 1f, 1f, -31f, -12f, 5.4f),
-        pad("y", PadButtons.Y, 1f, 1f, -26f, -32f, 5.4f),
-        pad("rt", PadButtons.RT, 1f, 0f, -11f, 34f, 7.2f, 4.4f, ROUNDED),
-        pad("lt", PadButtons.LT, 0f, 0f, 11f, 34f, 7.2f, 4.4f, ROUNDED),
+        pad("a", PadButtons.A, 1f, 1f, -17f, -20f, 8.5f, color = ControlColors.ACCENT),
+        pad("b", PadButtons.B, 1f, 1f, -10f, -41f, 6.5f),
+        pad("x", PadButtons.X, 1f, 1f, -38f, -13f, 6.5f),
+        pad("y", PadButtons.Y, 1f, 1f, -31f, -35f, 6.5f),
+        pad("rt", PadButtons.RT, 1f, 0f, -13f, 34f, 9f, 5.4f, ROUNDED),
+        pad("lt", PadButtons.LT, 0f, 0f, 13f, 34f, 9f, 5.4f, ROUNDED),
         pad("menu", PadButtons.MENU, 0.5f, 1f, 0f, -5.5f, 4.8f, 3.2f, PILL),
     ) + services(GP)
 
@@ -1098,109 +1205,111 @@ object ControlTemplates {
      */
     private fun kbm(): List<ControlElement> = listOf(
         wasdStick(),
-        key("shift", MacKeys.SHIFT, tr("Run", "Бег", "Біг"), 0f, 1f, 44f, -51f, 5.4f, press = TOGGLE),
-        mouse("lmb", 0, tr("Attack", "Атака", "Атака"), 1f, 1f, -20f, -24f, 9.5f, ControlColors.ACCENT),
-        mouse("rmbtn", 1, tr("Aim", "Прицел", "Приціл"), 1f, 1f, -42f, -14f, 6.8f, press = TOGGLE),
-        key("space", MacKeys.SPACE, tr("Jump", "Прыжок", "Стрибок"), 1f, 1f, -10f, -46f, 5.8f),
-        key("ctrl", MacKeys.CONTROL, tr("Crouch", "Присед", "Присід"), 1f, 1f, -30f, -44f, 5.8f),
-        key("e", MacKeys.E, tr("Use", "Действие", "Дія"), 1f, 1f, -50f, -32f, 5.4f),
+        key("shift", MacKeys.SHIFT, str(R.string.run), 0f, 1f, 44f, -51f, 5.4f, press = TOGGLE),
+        mouse("lmb", 0, str(R.string.attack), 1f, 1f, -20f, -24f, 9.5f, ControlColors.ACCENT),
+        mouse("rmbtn", 1, str(R.string.aim), 1f, 1f, -42f, -14f, 6.8f, press = TOGGLE),
+        key("space", MacKeys.SPACE, str(R.string.jump), 1f, 1f, -10f, -46f, 5.8f),
+        key("ctrl", MacKeys.CONTROL, str(R.string.crouch), 1f, 1f, -30f, -44f, 5.8f),
+        key("e", MacKeys.E, str(R.string.use), 1f, 1f, -50f, -32f, 5.4f),
         key("r", MacKeys.R, "R", 1f, 1f, -66f, -12f, 5.4f),
-        key("q", MacKeys.Q, "Q", 0.5f, 1f, -8f, -6f, 6f, 3.6f, PILL),
-        key("f", MacKeys.F, "F", 0.5f, 1f, 6f, -6f, 6f, 3.6f, PILL),
+        key("q", MacKeys.Q, "Q", 0.5f, 1f, -22f, -6f, 6f, 3.6f, PILL),
+        key("f", MacKeys.F, "F", 0.5f, 1f, -8f, -6f, 6f, 3.6f, PILL),
         key("tab", MacKeys.TAB, "Tab", 0.5f, 0f, -18f, 6.5f, 6f, 3.6f, PILL),
         key("m", MacKeys.M, "M", 0.5f, 0f, -3f, 6.5f, 6f, 3.6f, PILL),
         key("i", MacKeys.I, "I", 0.5f, 0f, 12f, 6.5f, 6f, 3.6f, PILL),
-        key("esc", MacKeys.ESCAPE, "Esc", 1f, 0f, -10f, 6.5f, 6f, 3.6f, PILL, mode = BOTH),
+        key("esc", MacKeys.ESCAPE, "Esc", 1f, 0f, -10f, 6.5f, 6f, 3.6f, PILL),
         rightClickNext(),
     ) + services(KM)
 
     /**
-     * A strategy game (Civilization VI, RTS): every control is shown in menus and on the map alike (mode BOTH), the
-     * finger is the cursor (a tap clicks) or steers a mouse pointer (the button under Esc switches), the arrows pan the
-     * map, the wheel zooms, and the keys such games use most sit along the edges: number keys and Tab at the top,
-     * Shift / Ctrl / Space / Enter / Backspace at the bottom.
+     * A strategy game (Civilization VI, RTS): the finger is the cursor (a tap clicks) or steers a mouse pointer (the button
+     * under Esc switches), the arrows pan the map, the wheel zooms, and the keys such games use most sit along the edges:
+     * number keys and Tab at the top, Shift / Ctrl / Space / Enter / Backspace at the bottom.
      */
     private fun rts(): List<ControlElement> = listOf(
-        arrowsStick("pan").apply { mode = BOTH; label = tr("Map", "Карта", "Карта") },
-        mouse("lmb", 0, tr("LMB", "ЛКМ", "ЛКМ"), 1f, 1f, -20f, -24f, 9f, ControlColors.ACCENT).apply { mode = BOTH },
-        mouse("rmbtn", 1, tr("RMB", "ПКМ", "ПКМ"), 1f, 1f, -42f, -14f, 6.8f).apply { mode = BOTH },
-        ControlElement("wheel_up", B, ControlElement.Bind.WHEEL_UP, ax = 1f, ay = 1f, dx = -10f, dy = -46f, hw = 5.4f,
-            hh = 5.4f, label = tr("Zoom +", "Ближе", "Ближче"), mode = BOTH),
-        ControlElement("wheel_down", B, ControlElement.Bind.WHEEL_DOWN, ax = 1f, ay = 1f, dx = -30f, dy = -45f, hw = 5.4f,
-            hh = 5.4f, label = tr("Zoom −", "Дальше", "Далі"), mode = BOTH),
-        key("k1", MacKeys.K1, "1", 0.5f, 0f, -63f, 6.5f, 6f, 3.6f, PILL, mode = BOTH),
-        key("k2", MacKeys.K2, "2", 0.5f, 0f, -49f, 6.5f, 6f, 3.6f, PILL, mode = BOTH),
-        key("k3", MacKeys.K3, "3", 0.5f, 0f, -35f, 6.5f, 6f, 3.6f, PILL, mode = BOTH),
-        key("k4", MacKeys.K4, "4", 0.5f, 0f, -21f, 6.5f, 6f, 3.6f, PILL, mode = BOTH),
-        key("k5", MacKeys.K5, "5", 0.5f, 0f, -7f, 6.5f, 6f, 3.6f, PILL, mode = BOTH),
-        key("tab", MacKeys.TAB, "Tab", 0.5f, 0f, 9f, 6.5f, 6f, 3.6f, PILL, mode = BOTH),
-        key("shift", MacKeys.SHIFT, "Shift", 0.5f, 1f, -35f, -6f, 6f, 3.6f, PILL, mode = BOTH),
-        key("ctrl", MacKeys.CONTROL, "Ctrl", 0.5f, 1f, -21f, -6f, 6f, 3.6f, PILL, mode = BOTH),
-        key("space", MacKeys.SPACE, "Space", 0.5f, 1f, -7f, -6f, 6f, 3.6f, PILL, mode = BOTH),
-        key("enter", MacKeys.ENTER, "Enter", 0.5f, 1f, 7f, -6f, 6f, 3.6f, PILL, color = ControlColors.ACCENT, mode = BOTH),
-        key("backspace", MacKeys.BACKSPACE, "⌫", 0.5f, 1f, 21f, -6f, 6f, 3.6f, PILL, mode = BOTH),
-        key("esc", MacKeys.ESCAPE, "Esc", 1f, 0f, -10f, 6.5f, 6f, 3.6f, PILL, mode = BOTH),
+        arrowsStick("pan").apply { label = str(R.string.map) },
+        // The right hand is a mouse: its two buttons side by side, the wheel above them.
+        mouse("lmb", 0, str(R.string.lmb), 1f, 1f, -32f, -17f, 9.4f, ControlColors.ACCENT).apply { shape = ROUNDED; hh = 11f },
+        mouse("rmbtn", 1, str(R.string.rmb), 1f, 1f, -11.5f, -17f, 9.4f).apply { shape = ROUNDED; hh = 11f },
+        ControlElement("wheel_down", B, ControlElement.Bind.WHEEL_DOWN, ax = 1f, ay = 1f, dx = -32f, dy = -34.5f, hw = 9.4f,
+            hh = 4.8f, label = str(R.string.zoom_2), shape = ROUNDED),
+        ControlElement("wheel_up", B, ControlElement.Bind.WHEEL_UP, ax = 1f, ay = 1f, dx = -11.5f, dy = -34.5f, hw = 9.4f,
+            hh = 4.8f, label = str(R.string.zoom), shape = ROUNDED),
+        key("k1", MacKeys.K1, "1", 0.5f, 0f, -63f, 6.5f, 6f, 3.6f, PILL),
+        key("k2", MacKeys.K2, "2", 0.5f, 0f, -49f, 6.5f, 6f, 3.6f, PILL),
+        key("k3", MacKeys.K3, "3", 0.5f, 0f, -35f, 6.5f, 6f, 3.6f, PILL),
+        key("k4", MacKeys.K4, "4", 0.5f, 0f, -21f, 6.5f, 6f, 3.6f, PILL),
+        key("k5", MacKeys.K5, "5", 0.5f, 0f, -7f, 6.5f, 6f, 3.6f, PILL),
+        key("tab", MacKeys.TAB, "Tab", 0.5f, 0f, 9f, 6.5f, 6f, 3.6f, PILL),
+        key("shift", MacKeys.SHIFT, "Shift", 0.5f, 1f, -35f, -6f, 6f, 3.6f, PILL),
+        key("ctrl", MacKeys.CONTROL, "Ctrl", 0.5f, 1f, -21f, -6f, 6f, 3.6f, PILL),
+        key("space", MacKeys.SPACE, "Space", 0.5f, 1f, -7f, -6f, 6f, 3.6f, PILL),
+        key("enter", MacKeys.ENTER, "Enter", 0.5f, 1f, 7f, -6f, 6f, 3.6f, PILL, color = ControlColors.ACCENT),
+        key("backspace", MacKeys.BACKSPACE, "⌫", 0.5f, 1f, 21f, -6f, 6f, 3.6f, PILL),
+        key("esc", MacKeys.ESCAPE, "Esc", 1f, 0f, -10f, 6.5f, 6f, 3.6f, PILL),
         pointerButton().apply { ax = 1f; dx = -10f; dy = 16f },
     ) + services(KM)
 
     /**
      * A shooter on keyboard and mouse: WASD on a floating stick that holds Shift at its edge, the camera on the right
-     * half, a fire button that aims while it is held, a tap-on aim button (the gyroscope works with it when that is
-     * switched on), and the number keys as a radial menu.
+     * half, a fire button that aims while it is held and a second one on the left, a tap-on aim button (the gyroscope works
+     * with it when that is switched on), and the weapons 1-4 in a row at the bottom.
      */
     private fun shooterKbm(): List<ControlElement> = listOf(
         floatingStick("move", ControlElement.Bind.KEYS_STICK, intArrayOf(MacKeys.W, MacKeys.S, MacKeys.A, MacKeys.D), "WASD",
             ControlAction.key(MacKeys.SHIFT)),
         touchpad("look", ControlElement.Bind.MOUSE_STICK),
-        mouse("fire", 0, tr("Fire", "Огонь", "Вогонь"), 1f, 1f, -21f, -27f, 9f, ControlColors.ACCENT).apply { aim = true },
-        mouse("aim", 1, tr("Aim", "Прицел", "Приціл"), 1f, 1f, -42f, -14f, 6.5f, press = TOGGLE).apply { gyro = true },
-        key("jump", MacKeys.SPACE, tr("Jump", "Прыжок", "Стрибок"), 1f, 1f, -9f, -47f, 5.6f),
-        key("crouch", MacKeys.CONTROL, tr("Crouch", "Присед", "Присід"), 1f, 1f, -27f, -47f, 5.2f, press = TOGGLE),
-        key("reload", MacKeys.R, tr("Reload", "Перезар.", "Перезар."), 1f, 1f, -44f, -33f, 5.2f),
-        key("use", MacKeys.E, tr("Use", "Действие", "Дія"), 1f, 1f, -60f, -12f, 5.2f),
-        radial("weapons", tr("Weapon", "Оружие", "Зброя"), listOf(MacKeys.K1, MacKeys.K2, MacKeys.K3, MacKeys.K4)).apply {
-            ax = 1f; ay = 1f; dx = -9f; dy = -65f
-        },
-        key("q", MacKeys.Q, "Q", 0.5f, 1f, -8f, -6f, 6f, 3.6f, PILL),
-        key("f", MacKeys.F, "F", 0.5f, 1f, 6f, -6f, 6f, 3.6f, PILL),
-        key("tab", MacKeys.TAB, "Tab", 0.5f, 0f, -18f, 6.5f, 6f, 3.6f, PILL),
-        key("m", MacKeys.M, "M", 0.5f, 0f, -3f, 6.5f, 6f, 3.6f, PILL),
-        key("i", MacKeys.I, "I", 0.5f, 0f, 12f, 6.5f, 6f, 3.6f, PILL),
-        key("esc", MacKeys.ESCAPE, "Esc", 1f, 0f, -10f, 6.5f, 6f, 3.6f, PILL, mode = BOTH),
+        mouse("fire", 0, str(R.string.fire), 1f, 1f, -21f, -27f, 9f, ControlColors.ACCENT).apply { aim = true },
+        mouse("fire2", 0, str(R.string.fire), 0f, 0f, 0f, 0f, 1f, ControlColors.ACCENT).secondFire(),
+        mouse("aim", 1, str(R.string.aim), 1f, 1f, -42f, -14f, 6.5f, press = TOGGLE).apply { gyro = true },
+        key("jump", MacKeys.SPACE, str(R.string.jump), 1f, 1f, -9f, -47f, 5.6f),
+        key("crouch", MacKeys.CONTROL, str(R.string.crouch), 1f, 1f, -27f, -47f, 5.2f, press = TOGGLE),
+        key("reload", MacKeys.R, str(R.string.reload), 1f, 1f, -44f, -33f, 5.2f),
+        key("use", MacKeys.E, str(R.string.use), 1f, 1f, -60f, -12f, 5.2f),
+        key("grenade", MacKeys.G, str(R.string.grenade), 1f, 1f, -9f, -65f, 4.8f),
+        key("k1", MacKeys.K1, "1", 0.5f, 1f, -22f, -6f, 3.8f, shape = ROUNDED),
+        key("k2", MacKeys.K2, "2", 0.5f, 1f, -13.5f, -6f, 3.8f, shape = ROUNDED),
+        key("k3", MacKeys.K3, "3", 0.5f, 1f, -5f, -6f, 3.8f, shape = ROUNDED),
+        key("k4", MacKeys.K4, "4", 0.5f, 1f, 3.5f, -6f, 3.8f, shape = ROUNDED),
+        key("tab", MacKeys.TAB, "Tab", 0.5f, 0f, -30f, 6.5f, 6f, 3.6f, PILL),
+        key("m", MacKeys.M, "M", 0.5f, 0f, -16f, 6.5f, 6f, 3.6f, PILL),
+        key("q", MacKeys.Q, "Q", 0.5f, 0f, -2f, 6.5f, 6f, 3.6f, PILL),
+        key("f", MacKeys.F, "F", 0.5f, 0f, 12f, 6.5f, 6f, 3.6f, PILL),
+        key("esc", MacKeys.ESCAPE, "Esc", 1f, 0f, -10f, 6.5f, 6f, 3.6f, PILL),
         rightClickNext(),
     ) + services(KM)
 
+    /** A stick, two mouse buttons and two keys, all of them large. A swipe on the free part of the screen looks around. */
     private fun minimalKbm(): List<ControlElement> = listOf(
-        floatingStick("move", ControlElement.Bind.KEYS_STICK, intArrayOf(MacKeys.W, MacKeys.S, MacKeys.A, MacKeys.D), "WASD", null),
-        touchpad("look", ControlElement.Bind.MOUSE_STICK),
-        mouse("lmb", 0, tr("LMB", "ЛКМ", "ЛКМ"), 1f, 1f, -14f, -20f, 6.4f, ControlColors.ACCENT).apply { aim = true },
-        mouse("rmbtn", 1, tr("RMB", "ПКМ", "ПКМ"), 1f, 1f, -31f, -12f, 5.4f),
-        key("space", MacKeys.SPACE, tr("Jump", "Прыжок", "Стрибок"), 1f, 1f, -9f, -38f, 5.4f),
-        key("e", MacKeys.E, tr("Use", "Действие", "Дія"), 1f, 1f, -26f, -32f, 5.4f),
-        key("esc", MacKeys.ESCAPE, "Esc", 1f, 0f, -10f, 6.5f, 6f, 3.6f, PILL, mode = BOTH),
+        wasdStick().apply { dx = 25f; dy = -31f; hw = 16f; hh = 16f },
+        mouse("lmb", 0, str(R.string.lmb), 1f, 1f, -17f, -20f, 8.5f, ControlColors.ACCENT).apply { aim = true },
+        mouse("rmbtn", 1, str(R.string.rmb), 1f, 1f, -38f, -13f, 6.5f),
+        key("space", MacKeys.SPACE, str(R.string.jump), 1f, 1f, -10f, -41f, 6.5f),
+        key("e", MacKeys.E, str(R.string.use), 1f, 1f, -31f, -35f, 6.5f),
+        key("esc", MacKeys.ESCAPE, "Esc", 1f, 0f, -10f, 6.5f, 6f, 3.6f, PILL),
         rightClickNext(),
     ) + services(KM)
 
     /** Cyberpunk 2077's keys (its default keyboard bindings), the layout of the earlier touch scheme. */
     private fun kbmCp2077(): List<ControlElement> = listOf(
         wasdStick(),
-        key("sprint", MacKeys.SHIFT, tr("Sprint", "Бег", "Біг"), 0f, 1f, 44f, -51f, 5.4f, press = TOGGLE),
-        mouse("fire", 0, tr("Fire", "Огонь", "Вогонь"), 1f, 1f, -20f, -24f, 9.5f, ControlColors.ACCENT),
-        mouse("aim", 1, tr("Aim", "Прицел", "Приціл"), 1f, 1f, -42f, -14f, 6.8f, press = TOGGLE),
-        key("jump", MacKeys.SPACE, tr("Jump", "Прыжок", "Стрибок"), 1f, 1f, -10f, -46f, 5.8f),
-        key("crouch", MacKeys.C, tr("Crouch", "Присед", "Присід"), 1f, 1f, -30f, -44f, 5.8f),
-        key("reload", MacKeys.R, tr("Reload", "Перезар.", "Перезар."), 1f, 1f, -50f, -32f, 5.4f),
-        key("use", MacKeys.F, tr("Action", "Действие", "Дія"), 1f, 1f, -66f, -12f, 7.5f, 4.4f, PILL),
-        key("scan", MacKeys.TAB, tr("Scanner", "Сканер", "Сканер"), 0.5f, 1f, -8f, -6f, 6f, 3.6f, PILL),
-        ControlElement("weapon", B, ControlElement.Bind.WHEEL_DOWN, ax = 0.5f, ay = 1f, dx = 6f, dy = -6f, hw = 6f, hh = 3.6f,
-            label = tr("Weapon", "Оружие", "Зброя"), sub = tr("Wheel", "Колесо", "Колесо"), shape = PILL, mode = GAME),
-        key("heal", MacKeys.X, tr("Heal", "Лечение", "Лікування"), 0.5f, 1f, -8f, -15f, 6f, 3.6f, PILL),
-        key("gadget", MacKeys.Q, tr("Grenade", "Граната", "Граната"), 0.5f, 1f, 6f, -15f, 6f, 3.6f, PILL),
-        key("map", MacKeys.M, tr("Map", "Карта", "Карта"), 0.5f, 0f, -33f, 6.5f, 6f, 3.6f, PILL),
-        key("inv", MacKeys.I, tr("Items", "Вещи", "Речі"), 0.5f, 0f, -18f, 6.5f, 6f, 3.6f, PILL),
-        key("phone", MacKeys.T, tr("Phone", "Телефон", "Телефон"), 0.5f, 0f, -3f, 6.5f, 6f, 3.6f, PILL),
-        key("car", MacKeys.V, tr("Car", "Машина", "Авто"), 0.5f, 0f, 12f, 6.5f, 6f, 3.6f, PILL),
-        key("esc", MacKeys.ESCAPE, tr("Menu", "Меню", "Меню"), 1f, 0f, -10f, 6.5f, 6f, 3.6f, PILL, mode = BOTH),
+        key("sprint", MacKeys.SHIFT, str(R.string.sprint), 0f, 1f, 44f, -51f, 5.4f, press = TOGGLE),
+        mouse("fire", 0, str(R.string.fire), 1f, 1f, -20f, -24f, 9.5f, ControlColors.ACCENT),
+        mouse("aim", 1, str(R.string.aim), 1f, 1f, -42f, -14f, 6.8f, press = TOGGLE),
+        key("jump", MacKeys.SPACE, str(R.string.jump), 1f, 1f, -10f, -46f, 5.8f),
+        key("crouch", MacKeys.C, str(R.string.crouch), 1f, 1f, -30f, -44f, 5.8f),
+        key("reload", MacKeys.R, str(R.string.reload), 1f, 1f, -50f, -32f, 5.4f),
+        key("use", MacKeys.F, str(R.string.action), 1f, 1f, -66f, -12f, 7.5f, 4.4f, PILL),
+        key("scan", MacKeys.TAB, str(R.string.scanner), 0.5f, 1f, -22f, -6f, 6f, 3.6f, PILL),
+        ControlElement("weapon", B, ControlElement.Bind.WHEEL_DOWN, ax = 0.5f, ay = 1f, dx = -8f, dy = -6f, hw = 6f, hh = 3.6f,
+            label = str(R.string.weapon), sub = str(R.string.wheel_3), shape = PILL),
+        key("heal", MacKeys.X, str(R.string.heal), 0.5f, 1f, -22f, -15f, 6f, 3.6f, PILL),
+        key("gadget", MacKeys.Q, str(R.string.grenade), 0.5f, 1f, -8f, -15f, 6f, 3.6f, PILL),
+        key("map", MacKeys.M, str(R.string.map), 0.5f, 0f, -33f, 6.5f, 6f, 3.6f, PILL),
+        key("inv", MacKeys.I, str(R.string.items), 0.5f, 0f, -18f, 6.5f, 6f, 3.6f, PILL),
+        key("phone", MacKeys.T, str(R.string.phone), 0.5f, 0f, -3f, 6.5f, 6f, 3.6f, PILL),
+        key("car", MacKeys.V, str(R.string.car), 0.5f, 0f, 12f, 6.5f, 6f, 3.6f, PILL),
+        key("esc", MacKeys.ESCAPE, str(R.string.menu), 1f, 0f, -10f, 6.5f, 6f, 3.6f, PILL),
         rightClickNext(),
     ) + services(KM)
 }

@@ -584,6 +584,8 @@ private:
 
 void set_enabled(bool on) { g_enabled.store(on, std::memory_order_relaxed); }
 
+int main_tid() noexcept { return g_main_tid.load(std::memory_order_relaxed); }
+
 void start() {
     static std::atomic<bool> s_started{false};
     if (s_started.exchange(true)) return;

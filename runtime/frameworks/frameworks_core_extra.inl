@@ -17,6 +17,7 @@ extern "C" void* compat_fw_arr_with_objects(void*, const char*, void*, ...);
 extern "C" void* compat_fw_predicate_with_format(void*, const char*, void*, ...);
 extern "C" void compat_fw_exc_raise_format(void*, const char*, void*, void*, ...);
 extern "C" void compat_fw_nslog(void*, ...);
+extern "C" void* compat_fw_cf_str_with_format(void*, void*, void*, ...);
 extern "C" char*** darwin_NSGetArgv();
 #define UE4_FW_VA_STUB(name, reg)                    \
     ".globl " #name "\n"                             \
@@ -34,7 +35,8 @@ __asm__(".text\n"
         UE4_FW_VA_STUB(compat_fw_arr_with_objects, x3)
         UE4_FW_VA_STUB(compat_fw_predicate_with_format, x3)
         UE4_FW_VA_STUB(compat_fw_exc_raise_format, x4)
-        UE4_FW_VA_STUB(compat_fw_nslog, x1));
+        UE4_FW_VA_STUB(compat_fw_nslog, x1)
+        UE4_FW_VA_STUB(compat_fw_cf_str_with_format, x3));
 #undef UE4_FW_VA_STUB
 
 extern "C" int darwin_stat(const char*, machlator::darwin::DarwinStat*);
@@ -71,7 +73,7 @@ void* cf_dict_create_mutable(void*, long, const void* key_callbacks, const void*
     } else {
         objc::set_object_dtor(d, &cf_dict_obj_dtor);
     }
-    (void)key_callbacks;
+    if (!key_callbacks) d->keys = CfKeys::kUndecided;
     return d;
 }
 bool cf_dict_retains(const CFDictObj* d) {
@@ -84,6 +86,7 @@ void* cf_dict_create_mutable_copy(void*, long, const void* source) {
     const auto* s = static_cast<const CFDictObj*>(source);
     const bool retains = s->owns_values || cf_dict_retains(s);
     auto* d = static_cast<CFDictObj*>(cf_dict_create_mutable(nullptr, 0, nullptr, retains ? source : nullptr));
+    d->keys = s->keys;
     d->kv = s->kv;
     if (retains) {
         for (auto& kv : d->kv) {
@@ -103,14 +106,16 @@ int32_t cf_user_notification_display_alert(double, uint64_t flags, void*, void*,
     if (response) *response = 0;  // kCFUserNotificationDefaultResponse
     return 0;
 }
+void* key_object(const DictStore& kv, const std::string& k);
 void cf_dict_put(void* dict, const void* key, const void* value, bool replace) {
-    if (!dict || !key) return;
+    if (!dict) return;
     if (cf_kind_of(dict) != CfKind::kDictionary) {
         cf_log_once_per_class("CFDictionarySetValue on a non-dictionary (ignored)", dict, __builtin_return_address(0));
         return;
     }
     auto* d = static_cast<CFDictObj*>(dict);
-    const std::string k = cf_dictionary_key(key);
+    if (!key && d->keys == CfKeys::kObjects) return;
+    const std::string k = cf_key_to_put(d, key);
     auto it = d->kv.find(k);
     if (it != d->kv.end() && !replace) return;
     const bool retains = d->owns_values || cf_dict_retains(d);
@@ -120,20 +125,47 @@ void cf_dict_put(void* dict, const void* key, const void* value, bool replace) {
         it->second = const_cast<void*>(value);
     } else {
         d->kv.emplace(k, const_cast<void*>(value));
+        if (retains) d->kv.hold_key(k, const_cast<void*>(key));
     }
 }
 void cf_dict_set_value(void* d, const void* k, const void* v) { cf_dict_put(d, k, v, true); }
 void cf_dict_add_value(void* d, const void* k, const void* v) { cf_dict_put(d, k, v, false); }
 bool cf_dict_contains_key(void* dict, const void* key) {
-    if (!dict || !key || cf_kind_of(dict) != CfKind::kDictionary) return false;
-    return static_cast<CFDictObj*>(dict)->kv.count(cf_dictionary_key(key)) != 0;
+    if (!dict || cf_kind_of(dict) != CfKind::kDictionary) return false;
+    if (!key && static_cast<CFDictObj*>(dict)->keys == CfKeys::kObjects) return false;
+    return static_cast<CFDictObj*>(dict)->kv.count(cf_key_in(dict, key)) != 0;
 }
-// The applier gets each key as a new string (the shim keeps key contents, not key objects); kept alive for good.
+void cf_dict_remove_value(void* dict, const void* key) {
+    if (!dict || cf_kind_of(dict) != CfKind::kDictionary) return;
+    auto* d = static_cast<CFDictObj*>(dict);
+    if (!key && d->keys == CfKeys::kObjects) return;
+    const auto it = d->kv.find(cf_key_in(d, key));
+    if (it == d->kv.end()) return;
+    void* const old = it->second;
+    d->kv.erase(it);
+    if (d->owns_values || cf_dict_retains(d)) objc::release_object(static_cast<objc::ObjcObject*>(old));
+}
+void cf_dict_remove_all(void* dict) {
+    if (!dict || cf_kind_of(dict) != CfKind::kDictionary) return;
+    auto* d = static_cast<CFDictObj*>(dict);
+    std::vector<void*> gone;
+    if (d->owns_values || cf_dict_retains(d)) {
+        for (auto& kv : d->kv) gone.push_back(kv.second);
+    }
+    d->kv.clear();
+    for (void* v : gone) objc::release_object(static_cast<objc::ObjcObject*>(v));
+}
+// The applier gets a key that is a string, a number or data as a new object (the store has their contents); kept alive
+// for good.
 void cf_dict_apply(void* dict, void (*applier)(const void*, const void*, void*), void* ctx) {
     if (!dict || !applier || cf_kind_of(dict) != CfKind::kDictionary) return;
-    std::vector<std::pair<std::string, void*>> items;
-    for (auto& kv : static_cast<CFDictObj*>(dict)->kv) items.emplace_back(kv.first, kv.second);
-    for (auto& it : items) applier(make_nsstring(it.first), it.second, ctx);
+    std::vector<std::pair<void*, void*>> items;
+    const DictStore& store = static_cast<CFDictObj*>(dict)->kv;
+    for (const auto& kv : store) {
+        void* plain = nullptr;
+        items.emplace_back(cf_plain_key_value(kv.first, &plain) ? plain : key_object(store, kv.first), kv.second);
+    }
+    for (const auto& [key, value] : items) applier(key, value, ctx);
 }
 // CFNumberType: 1..4 SInt8/16/32/64, 5 Float32, 6 Float64, 7 char, 8 short, 9 int, 10 long, 11 long long, 12 float,
 // 13 double, 14 CFIndex, 15 NSInteger, 16 CGFloat.
@@ -501,6 +533,16 @@ CFDictObj* new_dict(objc::ObjcClass* cls = nullptr) {
 // A container a creator made for the game: an NSMutableArray / NSMutableDictionary itself retains its values (and
 // those added later, make_owning_*), and since 0.3.8 so does an NSArray / NSDictionary ([NSArray arrayWithObjects:],
 // @[...], @{...}: the game drops its own references after making one). Subclasses keep the old behaviour.
+// at_plus_0: a creator whose name promises no reference (+arrayWithArray:, -allValues). It has always handed one out, which
+// stays for good; in an ARC program the pool has it (objc::autorelease_made).
+template <typename T>
+T* own_if_mutable(T* r);
+template <typename T>
+T* at_plus_0(T* r) {
+    own_if_mutable(r);
+    if (r && objc::arc_program()) objc::autorelease_made(r);
+    return r;
+}
 template <typename T>
 T* own_if_mutable(T* r) {
     if constexpr (std::is_same_v<T, CFArrayObj>) {
@@ -517,16 +559,30 @@ CFNumberObj* new_number(int64_t i, double f, bool is_float) {
     n->is_float = is_float;
     return n;
 }
-// The key object of a stored dictionary key (strings are kept as text, numbers as "\x02<value>").
-void* key_object(const std::string& k) {
+// The key object of a stored dictionary key: strings, numbers and data (kept as their contents, see cf_dictionary_key)
+// are made again, +1 (key_is_made); any other is the object the dictionary holds.
+void* key_object(const DictStore& kv, const std::string& k) {
     if (!k.empty() && k[0] == '\x02') {
         const char* t = k.c_str() + 1;
         if (std::strpbrk(t, ".eEn")) { const double d = std::strtod(t, nullptr); return new_number(int64_t(d), d, true); }
         const long long v = std::strtoll(t, nullptr, 10);
         return new_number(v, double(v), false);
     }
-    if (!k.empty() && k[0] == '\x01') return reinterpret_cast<void*>(std::strtoull(k.c_str() + 1, nullptr, 16));
+    if (!k.empty() && k[0] == '\x04') {
+        auto* d = static_cast<CFDataObj*>(objc::alloc_object(g_cls_nsdata, sizeof(CFDataObj)));
+        new (&d->bytes) std::vector<uint8_t>(k.begin() + 1, k.end());
+        objc::set_object_dtor(d, &cf_data_obj_dtor);
+        return d;
+    }
+    if (cf_key_needs_object(k)) {
+        if (void* held = kv.held_key(k)) return held;
+        return k[0] == '\x01' ? reinterpret_cast<void*>(std::strtoull(k.c_str() + 1, nullptr, 16)) : nullptr;
+    }
     return make_nsstring(k);
+}
+bool key_is_made(const void* key) {
+    const CfKind kind = key ? cf_kind_of(key) : CfKind::kNull;
+    return kind == CfKind::kString || kind == CfKind::kNumber || kind == CfKind::kData;
 }
 
 bool objects_equal(const void* a, const void* b) {
@@ -1029,6 +1085,10 @@ bool is_mutable_string(void* self) { return self && static_cast<objc::ObjcObject
 extern "C" void* compat_fw_str_with_format_impl(void* cls, objc::SEL, void* fmt, const uint64_t* va) {
     return objc::autorelease_owed(make_string_of_class(cls, ns_format(cf_string_utf8(fmt).c_str(), va)));
 }
+// CFStringCreateWithFormat(allocator, formatOptions, format, ...): the caller owns the string.
+extern "C" void* compat_fw_cf_str_with_format_impl(void*, void*, void* fmt, const uint64_t* va) {
+    return fmt ? make_string_of_class(g_cls_nsstring, ns_format(cf_string_utf8(fmt).c_str(), va)) : nullptr;
+}
 // -[NSMutableString appendFormat:] (Project Zomboid's JavaAppLauncher builds the JVM's class path with it).
 extern "C" void compat_fw_mstr_append_format(void*, objc::SEL, void*, ...);
 extern "C" void compat_fw_mstr_append_format_impl(void* self, objc::SEL, void* fmt, const uint64_t* va) {
@@ -1056,7 +1116,7 @@ void dict_fill_objects_and_keys(CFDictObj* d, void* first, const uint64_t* va) {
     for (size_t i = 0; obj && i < 4096; i += 2) {
         void* key = reinterpret_cast<void*>(va[i]);
         if (!key) break;
-        d->kv[cf_dictionary_key(key)] = obj;
+        dict_fill(d, key, obj);
         obj = reinterpret_cast<void*>(va[i + 1]);
     }
 }
@@ -1397,7 +1457,9 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(nsobj, "dealloc", +[](ObjcObject*, SEL) {});  // [super dealloc] of the game's classes; memory is freed by release
     M(nsobj, "zone", +[](ObjcObject*, SEL) -> void* { return nullptr; });
     M(nsobj, "isMemberOfClass:", +[](ObjcObject* self, SEL, ObjcClass* c) -> bool { return self && self->isa == c; });
-    M(nsobj, "conformsToProtocol:", +[](ObjcObject*, SEL, void*) -> bool { return false; });
+    // Up to 0.5.63 nothing conformed to anything. A program that keeps textures, buffers and pipelines in one table and
+    // tells them apart by [object conformsToProtocol:@protocol(MTLTexture)] took none of them for a texture.
+    M(nsobj, "conformsToProtocol:", +[](ObjcObject* self, SEL, void* p) -> bool { return self && objc::class_conforms(objc::object_class(self), p); });
     // NSComparisonMethods.
     static bool (*const same)(void*, void*) = +[](void* x, void* y) -> bool {
         if (x && y && objc::object_class(x) == g_cls_nsurl && objc::object_class(y) == g_cls_nsurl) return cf_string_utf8(x) == cf_string_utf8(y);
@@ -1423,7 +1485,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return fw_msg(c, "alloc");
     });
     CM(nsobj, "initialize", +[](ObjcClass*, SEL) {});
-    CM(nsobj, "conformsToProtocol:", +[](ObjcClass*, SEL, void*) -> bool { return false; });
+    CM(nsobj, "conformsToProtocol:", +[](ObjcClass* c, SEL, void* p) -> bool { return objc::class_conforms(c, p); });
 
     // --- NSString ------------------------------------------------------------------------------------------------
     ObjcClass* s = g_cls_nsstring;
@@ -1852,7 +1914,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     CM(a, "arrayWithObject:", +[](ObjcClass* c, SEL, void* o) -> void* {
         auto* r = new_array(c);
         if (o) r->items.push_back(o);
-        return own_if_mutable(r);
+        return at_plus_0(r);
     });
     CM(a, "arrayWithObjects:", &compat_fw_arr_with_objects);
     CM(a, "arrayWithObjects:count:", +[](ObjcClass* c, SEL, void* const* objs, uint64_t cnt) -> void* {
@@ -1863,7 +1925,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     CM(a, "arrayWithArray:", +[](ObjcClass* c, SEL, CFArrayObj* o) -> void* {
         auto* r = new_array(c);
         if (o && cf_kind_of(o) == CfKind::kArray) r->items = o->items;
-        return own_if_mutable(r);
+        return at_plus_0(r);
     });
     M(a, "initWithObjects:count:", +[](CFArrayObj* self, SEL, void* const* objs, uint64_t cnt) -> void* {
         nsarr_init(self, nullptr);
@@ -1959,17 +2021,19 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         if (!blk || !blk->invoke || v.size() < 2) return;
         std::stable_sort(v.begin(), v.end(), [blk](void* x, void* y) { return blk->invoke(blk, x, y) < 0; });
     };
+    // The sorted array retains its values (Foundation), like -copy above: until 2026-12-21 it kept them by plain
+    // pointer, so a value the game then took out of the array it had sorted was gone in the sorted one.
     M(a, "sortedArrayUsingComparator:", +[](CFArrayObj* self, SEL, void* cmp) -> void* {
         auto* r = new_array();
         if (self) r->items = self->items;
         sort_items(r->items, cmp);
-        return r;
+        return own_if_mutable(r);
     });
     M(a, "sortedArrayWithOptions:usingComparator:", +[](CFArrayObj* self, SEL, uint64_t, void* cmp) -> void* {
         auto* r = new_array();
         if (self) r->items = self->items;
         sort_items(r->items, cmp);
-        return r;
+        return own_if_mutable(r);
     });
     ObjcClass* ma = g_cls_nsmutable_array;
     M(ma, "sortUsingComparator:", +[](CFArrayObj* self, SEL, void* cmp) {
@@ -2009,39 +2073,42 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     ObjcClass* d = g_cls_nsdict;
     CM(d, "dictionaryWithObject:forKey:", +[](ObjcClass* c, SEL, void* v, void* k) -> void* {
         auto* r = new_dict(c);
-        if (v && k) r->kv[cf_dictionary_key(k)] = v;
-        return own_if_mutable(r);
+        if (v && k) dict_fill(r, k, v);
+        return at_plus_0(r);
     });
     CM(d, "dictionaryWithObjects:forKeys:", +[](ObjcClass* c, SEL, CFArrayObj* vals, CFArrayObj* keys) -> void* {
         auto* r = new_dict(c);
         for (size_t i = 0; vals && keys && i < vals->items.size() && i < keys->items.size(); ++i) {
-            if (keys->items[i] && vals->items[i]) r->kv[cf_dictionary_key(keys->items[i])] = vals->items[i];
+            if (keys->items[i] && vals->items[i]) dict_fill(r, keys->items[i], vals->items[i]);
         }
-        return own_if_mutable(r);
+        return at_plus_0(r);
     });
     CM(d, "dictionaryWithObjectsAndKeys:", &compat_fw_dict_with_objects_and_keys);
     CM(d, "dictionaryWithDictionary:", +[](ObjcClass* c, SEL, CFDictObj* o) -> void* {
         auto* r = new_dict(c);
         if (o && cf_kind_of(o) == CfKind::kDictionary) r->kv = o->kv;
-        return own_if_mutable(r);
+        return at_plus_0(r);
     });
     M(d, "initWithObjectsAndKeys:", &compat_fw_dict_init_with_objects_and_keys);
     M(d, "initWithObjects:forKeys:", +[](CFDictObj* self, SEL, CFArrayObj* vals, CFArrayObj* keys) -> void* {
         nsdict_init(self, nullptr);
         for (size_t i = 0; self && vals && keys && i < vals->items.size() && i < keys->items.size(); ++i) {
-            if (keys->items[i] && vals->items[i]) self->kv[cf_dictionary_key(keys->items[i])] = vals->items[i];
+            if (keys->items[i] && vals->items[i]) dict_fill(self, keys->items[i], vals->items[i]);
         }
         return own_if_mutable(self);
     });
+    // Held by the array: a key object the dictionary holds goes with its entry, and a loop over -allKeys removes entries.
     M(d, "allKeys", +[](CFDictObj* self, SEL) -> void* {
         auto* r = new_array();
-        if (self) for (auto& [k, v] : self->kv) r->items.push_back(key_object(k));
-        return r;
+        if (self) for (auto& [k, v] : self->kv) r->items.push_back(key_object(self->kv, k));
+        return at_plus_0(r);
     });
+    // The array retains the values (Foundation; see NSArray -copy): a game takes this snapshot to walk it while it
+    // removes entries from the dictionary, and until 2026-12-21 a value the dictionary let go was gone in the snapshot.
     M(d, "allValues", +[](CFDictObj* self, SEL) -> void* {
         auto* r = new_array();
         if (self) for (auto& [k, v] : self->kv) r->items.push_back(v);
-        return r;
+        return at_plus_0(r);
     });
     M(d, "valueForKey:", &nsdict_objectForKey);
     // Retains its values like the dictionary it was made from (see NSArray -copy).
@@ -2063,8 +2130,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(md, "setObject:forKeyedSubscript:", &nsdict_setObjectForKey);
     M(md, "addEntriesFromDictionary:", +[](CFDictObj* self, SEL, CFDictObj* o) {
         if (!self || !o || cf_kind_of(o) != CfKind::kDictionary) return;
-        const std::vector<std::pair<std::string, void*>> add(o->kv.begin(), o->kv.end());  // o may be self
-        for (const auto& [k, v] : add) dict_put(self, k, v);
+        const DictStore add = o->kv;  // o may be self
+        for (const auto& [k, v] : add) dict_put(self, k, v, add.held_key(k));
     });
 
     // --- NSFileManager (through the game's own stat / mkdir: path remapping and letter case) -------------------
@@ -2477,8 +2544,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         struct DiskBundleObj : ObjcObject {
             std::string path;      // the folder, no '/' at the end
             std::string contents;  // path + "/Contents" (a Mac bundle), or path itself (a flat one, no Contents)
-            std::unordered_map<std::string, std::string> info;  // Info.plist's top-level string values
-            void* info_dict = nullptr;  // made at the first -infoDictionary, kept
+            void* info;            // Info.plist (cf_info_dictionary), kept
         };
         static ObjcClass* s_disk_bundle = objc::register_class("MLRDiskBundle", b, sizeof(DiskBundleObj));
         static void* (*const disk_bundle)(std::string) = +[](std::string t) -> void* {
@@ -2494,13 +2560,11 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             new (&o->path) std::string(t);
             const bool mac = darwin_stat((t + "/Contents").c_str(), &st) == 0 && (st.st_mode & 0170000) == 0040000;
             new (&o->contents) std::string(mac ? t + "/Contents" : t);
-            new (&o->info) std::unordered_map<std::string, std::string>(
-                plist_top_strings(read_file_bytes(darwin::remap_darwin_path((o->contents + "/Info.plist").c_str()))));
-            o->info_dict = nullptr;
-            const auto value = [o](const char* k) { auto it = o->info.find(k); return it == o->info.end() ? std::string() : it->second; };
-            MLR_LOGI(kTag, "+[NSBundle bundleWithPath:'%s']: a bundle on the disk, Info.plist %zu string keys "
+            o->info = cf_info_dictionary(read_file_bytes(darwin::remap_darwin_path((o->contents + "/Info.plist").c_str())));
+            const auto value = [o](const char* k) { return cf_info_string(o->info, k); };
+            MLR_LOGI(kTag, "+[NSBundle bundleWithPath:'%s']: a bundle on the disk, Info.plist %zu keys "
                      "(CFBundleIdentifier '%s', CFBundleVersion '%s', CFBundleShortVersionString '%s'); its code is not loaded",
-                     t.c_str(), o->info.size(), value("CFBundleIdentifier").c_str(), value("CFBundleVersion").c_str(),
+                     t.c_str(), static_cast<CFDictObj*>(o->info)->kv.size(), value("CFBundleIdentifier").c_str(), value("CFBundleVersion").c_str(),
                      value("CFBundleShortVersionString").c_str());
             s_bundles.emplace(t, o);
             return o;
@@ -2546,30 +2610,19 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             });
             M(db, "builtInPlugInsPath", +[](DiskBundleObj* self, SEL) -> void* { return make_nsstring(self->contents + "/PlugIns"); });
             M(db, "executablePath", +[](DiskBundleObj* self, SEL) -> void* {
-                auto it = self->info.find("CFBundleExecutable");
-                if (it == self->info.end() || it->second.empty()) return nullptr;
-                return make_nsstring(self->contents == self->path ? self->path + "/" + it->second
-                                                                  : self->contents + "/MacOS/" + it->second);
+                const std::string name = cf_info_string(self->info, "CFBundleExecutable");
+                if (name.empty()) return nullptr;
+                return make_nsstring(self->contents == self->path ? self->path + "/" + name : self->contents + "/MacOS/" + name);
             });
             M(db, "bundleIdentifier", +[](DiskBundleObj* self, SEL) -> void* {
-                auto it = self->info.find("CFBundleIdentifier");
-                return it == self->info.end() ? nullptr : make_nsstring(it->second);
+                const std::string id = cf_info_string(self->info, "CFBundleIdentifier");
+                return id.empty() ? nullptr : make_nsstring(id);
             });
             M(db, "objectForInfoDictionaryKey:", +[](DiskBundleObj* self, SEL, void* key) -> void* {
-                auto it = key ? self->info.find(cf_string_utf8(key)) : self->info.end();
-                return it == self->info.end() ? nullptr : make_nsstring(it->second);
+                return nsdict_objectForKey(static_cast<CFDictObj*>(self->info), nullptr, key);
             });
             for (const char* sel : {"infoDictionary", "localizedInfoDictionary"}) {
-                M(db, sel, +[](DiskBundleObj* self, SEL) -> void* {
-                    static std::mutex s_mtx;
-                    std::lock_guard lock(s_mtx);
-                    if (!self->info_dict) {
-                        auto* d = new_dict();
-                        for (const auto& [k, v] : self->info) d->kv[k] = make_nsstring(v);
-                        self->info_dict = d;
-                    }
-                    return self->info_dict;
-                });
+                M(db, sel, +[](DiskBundleObj* self, SEL) -> void* { return self->info; });
             }
             // A file of its resources (or of a folder in them), nil when it is not there.
             static void* (*const resource)(DiskBundleObj*, void*, void*, void*) =
@@ -2969,18 +3022,6 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     // --- Palworld (UE 5, 0.1.64 logs 170157 / 170241): selectors met at start ----------------------------------------
     // +[NSThread isMultiThreaded]: the game has started threads long before anyone asks.
     CM(cls_or_new("NSThread", nsobj), "isMultiThreaded", +[](ObjcClass*, SEL) -> bool { return true; });
-    // -[NSURL getResourceValue:forKey:error:] (FMacPlatformApplicationMisc::PreInit; an NSURL is an NSString here): no
-    // resource values are known, answered as Foundation does for a key it cannot read: NO, value nil.
-    M(g_cls_nsstring, "getResourceValue:forKey:error:", +[](void*, SEL, void** value, void* key, void** error) -> bool {
-        if (value) *value = nullptr;
-        if (error) *error = nullptr;
-        static std::atomic<uint32_t> s_log{0};
-        if (s_log.fetch_add(1, std::memory_order_relaxed) < 4) {
-            MLR_LOGI(kTag, "NSURL getResourceValue:forKey: %s -> NO (resource values are not provided)",
-                     cf_string_utf8(key).c_str());
-        }
-        return false;
-    });
     // The menu bar (FMacMenu / FCocoaMenu, Control's app.dylib builds the application menu with
     // -initWithTitle:action:keyEquivalent: and -addItem: on -[NSApp mainMenu]). Android shows no menu bar, but the
     // objects are real: an item keeps its title, action, target, key equivalent, tag, state and submenu, a menu its
@@ -3166,15 +3207,25 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         };
         M(menu, "addItem:", +[](ObjcObject* self, SEL, void* item) { insert_item(self, item, -1); });
         M(menu, "insertItem:atIndex:", +[](ObjcObject* self, SEL, void* item, int64_t i) { insert_item(self, item, i); });
-        M(menu, "addItemWithTitle:action:keyEquivalent:", +[](ObjcObject* self, SEL, void* title, SEL action, void* key) -> void* {
+        static auto insert_titled = +[](ObjcObject* self, void* title, SEL action, void* key, int64_t index) -> void* {
             ObjcClass* c = objc::lookup_class("NSMenuItem");
             void* item = reinterpret_cast<void* (*)(void*, SEL, void*, SEL, void*)>(&objc::mlr_objc_msgSend)(
                 objc::alloc_object(c, sizeof(ObjcObject)), objc::register_selector("initWithTitle:action:keyEquivalent:"),
                 title, action, key);
-            insert_item(self, item, -1);
+            insert_item(self, item, index);
             objc::release_object(static_cast<ObjcObject*>(item));  // the menu keeps it; returned at +0
             return item;
+        };
+        M(menu, "addItemWithTitle:action:keyEquivalent:", +[](ObjcObject* self, SEL, void* title, SEL action, void* key) -> void* {
+            return insert_titled(self, title, action, key, -1);
         });
+        M(menu, "insertItemWithTitle:action:keyEquivalent:atIndex:",
+          +[](ObjcObject* self, SEL, void* title, SEL action, void* key, int64_t index) -> void* {
+              return insert_titled(self, title, action, key, index);
+          });
+        // No menu ever opens here, so its delegate is never asked anything.
+        M(menu, "setDelegate:", +[](ObjcObject*, SEL, void*) {});
+        M(menu, "delegate", +[](ObjcObject*, SEL) -> void* { return nullptr; });
         M(menu, "removeItem:", +[](ObjcObject* self, SEL, void* item) {
             std::lock_guard l(s_menu_mtx);
             auto& items = s_menus[self].items;
@@ -3970,6 +4021,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         M(g_cls_nsdata, "isEqual:", +[](void* self, SEL, void* other) -> bool {
             return objects_equal(self, other);
         });
+        M(g_cls_nsdata, "hash", +[](void* self, SEL) -> uint64_t { return std::hash<std::string>{}(cf_dictionary_key(self)); });
         M(g_cls_nsdata, "isEqualToData:", +[](void* self, SEL, void* other) -> bool {
             return self && other && cf_kind_of(self) == CfKind::kData && cf_kind_of(other) == CfKind::kData &&
                    objects_equal(self, other);
@@ -5027,11 +5079,14 @@ void register_foundation_extras(loader::SymbolResolver& resolver) {
     reg_cf("_CFUserNotificationDisplayAlert", &cf_user_notification_display_alert);
     reg_cf("_CFDictionarySetValue", &cf_dict_set_value);
     reg_cf("_CFDictionaryAddValue", &cf_dict_add_value);
+    reg_cf("_CFDictionaryRemoveValue", &cf_dict_remove_value);
+    reg_cf("_CFDictionaryRemoveAllValues", &cf_dict_remove_all);
     reg_cf("_CFDictionaryContainsKey", &cf_dict_contains_key);
     reg_cf("_CFDictionaryApplyFunction", &cf_dict_apply);
     reg_cf("_CFNumberCreate", &cf_number_create);
     reg_cf("_CFBooleanGetValue", &cf_boolean_get_value);
     reg_cf("_CFEqual", &cf_equal);
+    reg_cf("_CFStringCreateWithFormat", &compat_fw_cf_str_with_format);
     // NSLog that formats its arguments (the core's prints the format string only): UE4 writes its whole log through
     // NSLog(@"[UE4] %s", ...), and the engine module's observer reads the fatal-error text from those lines.
     resolver.register_host_library_symbol("Foundation", "_NSLog", reinterpret_cast<void*>(&compat_fw_nslog));

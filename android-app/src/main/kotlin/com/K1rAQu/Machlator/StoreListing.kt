@@ -24,8 +24,18 @@ object StoreListing {
      * The rules a kept result was made with. A result of an older rule still serves, but the game is looked at again.
      * 2 (0.3.98): launch scripts and 32-bit programs are read, all of a game's bundles are considered, a failed
      * request is not a result, and the libraries of online services are noted.
+     * 3 (0.5.76): names that differ only in case no longer stand in the way, and a wrapper is that of the program looked
+     * at, not of another one beside it. Only what [believed] refuses is looked at again.
      */
-    const val RULE = 2
+    const val RULE = 3
+    /** Results of this rule and later ones need no second look. */
+    private const val SETTLED = 2
+
+    /**
+     * Whether a kept result still says something: "nothing found" of older rules may have been a failed request or a case
+     * the newer ones can judge, and so may a wrapper.
+     */
+    fun believed(result: Int, wrapper: String, rule: Int): Boolean = rule >= RULE || (result != NOTHING && wrapper.isEmpty())
 
     enum class State {
         /** An arm64 program was found in its files. */
@@ -46,8 +56,6 @@ object StoreListing {
         WRAPPER,
         /** The account has no licence for the Mac files. */
         NOT_OWNED,
-        /** Files whose names differ only in the case of letters: cannot be laid out on the phone's storage. */
-        CASE_CLASH,
         /** The store says "Mac", but gives no Mac files. */
         NO_FILES,
         /** There are files for the Mac, but no .app among them. */
@@ -70,7 +78,6 @@ object StoreListing {
         result == INTEL_ONLY -> if (declaredArm) State.CONFLICT else State.INTEL
         result == NO_MAC -> State.NO_FILES
         "not owned" in reason -> State.NOT_OWNED
-        "differ only in case" in reason -> State.CASE_CLASH
         "no macOS depot" in reason || "no files to download" in reason -> State.NO_FILES
         REASON_NO_APP in reason -> State.NO_APP
         else -> State.UNCLEAR
@@ -80,7 +87,7 @@ object StoreListing {
     fun shown(state: State, all: Boolean, declaredArm: Boolean): Boolean = when (state) {
         State.ARM, State.EON, State.DECLARED, State.CONFLICT, State.UNREAD, State.UNCLEAR -> true
         // A game sold as one for Apple silicon is not left out without a word (2026-12-11, Cyberpunk 2077).
-        State.NOT_OWNED, State.CASE_CLASH, State.NO_FILES, State.NO_APP -> all || declaredArm
+        State.NOT_OWNED, State.NO_FILES, State.NO_APP -> all || declaredArm
         State.INTEL, State.WRAPPER, State.CHECKING -> all
     }
 
@@ -92,7 +99,7 @@ object StoreListing {
 
     /** Known not to run here: shown greyed. */
     fun hopeless(state: State): Boolean = when (state) {
-        State.INTEL, State.WRAPPER, State.NOT_OWNED, State.CASE_CLASH, State.NO_FILES, State.NO_APP -> true
+        State.INTEL, State.WRAPPER, State.NOT_OWNED, State.NO_FILES, State.NO_APP -> true
         else -> false
     }
 
@@ -100,7 +107,7 @@ object StoreListing {
      * Whether a game is looked at (again). [again]: the player asked for the list to be read anew, so whatever is not
      * settled is tried once more; a processor that was really read of the same build stays.
      */
-    fun toCheck(result: Int?, rule: Int, again: Boolean): Boolean = result == null || rule < RULE || (again && result == NOTHING)
+    fun toCheck(result: Int?, rule: Int, again: Boolean): Boolean = result == null || rule < SETTLED || (again && result == NOTHING)
 
     const val EOS = "EOS"
     const val EAC = "EAC"

@@ -539,6 +539,27 @@ void open_pipeline_cache() {
     }
 }
 
+// Notes the driver's id in its package (MetalDebugOptions::driver_ids_path). Not when the package did not load and the
+// phone's own driver runs instead: those caches are not the package's.
+void note_driver_id(const char* uuid) {
+    const std::string& path = g_debug_opts.driver_ids_path;
+    if (path.empty() || g_vk->driver_label().rfind("custom:", 0) != 0) return;
+    if (FILE* f = std::fopen(path.c_str(), "r")) {
+        char line[80];
+        bool there = false;
+        while (!there && std::fgets(line, sizeof(line), f)) there = std::strncmp(line, uuid, 2 * VK_UUID_SIZE) == 0;
+        std::fclose(f);
+        if (there) return;
+    }
+    FILE* f = std::fopen(path.c_str(), "a");
+    if (!f) {
+        MLR_LOGW(kTag, "Driver id not noted in %s (%s): its caches stay when the driver is removed", path.c_str(), std::strerror(errno));
+        return;
+    }
+    std::fprintf(f, "%s\n", uuid);
+    std::fclose(f);
+}
+
 // One VkPipelineCache file per driver build: <dir>/vk_pipeline_cache[_ir3-x].<pipelineCacheUUID>.bin. A single file
 // shared by the stock driver and the Turnip builds was rejected (header mismatch) and then overwritten every time the
 // driver changed, so each switch cost a cold 37 s warm-up (logs 182639, 185457). Caches of other drivers are kept,
@@ -560,6 +581,7 @@ void key_pipeline_cache_by_driver() {
     for (uint32_t i = 0; i < VK_UUID_SIZE; ++i) {
         std::snprintf(uuid + 2 * i, 3, "%02x", static_cast<unsigned>(props.pipelineCacheUUID[i]));
     }
+    note_driver_id(uuid);
     const fs::path orig(p);
     const std::string base = orig.stem().string();  // vk_pipeline_cache or vk_pipeline_cache_ir3-<flag>
     const fs::path dir = orig.parent_path();

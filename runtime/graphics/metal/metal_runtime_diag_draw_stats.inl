@@ -531,6 +531,18 @@ void maybe_log(int64_t now_ns, uint64_t present_count) {
                  static_cast<unsigned long long>(k.off), a.idx ? 100.0 * a.idx_kind[1] / a.idx : 0.0,
                  a.idx ? 100.0 * a.idx_kind[2] / a.idx : 0.0, r.size(), ranges.c_str());
     }
+    // The vertex shaders that carry the geometry are dumped (AIR + SPIR-V), each once: dump_heavy_shaders goes by the
+    // passes' names, which list only the first pairs of a pass, and Path of Exile 2 draws 76 % of its 23 M indices a frame
+    // with two shaders that never got there. Called on the presenting thread, a few files a run.
+    static std::unordered_set<std::string> s_dumped;
+    std::map<std::string, uint64_t> per_vs;
+    for (const auto& [k, a] : v) per_vs[a.vs_tag] += a.idx;
+    for (const auto& [tag, idx] : per_vs) {
+        if (idx < total / 20 || idx / frames < 5e5 || s_dumped.size() >= 8 || !s_dumped.insert(tag).second) continue;
+        char why[64];
+        std::snprintf(why, sizeof(why), "geometry: %.0f%% of the indices", 100.0 * idx / total);
+        dump_shader_by_tag(tag, why);
+    }
 }
 }  // namespace geo_stats
 

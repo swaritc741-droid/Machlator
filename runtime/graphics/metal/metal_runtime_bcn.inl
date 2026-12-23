@@ -192,7 +192,7 @@ bool emulated() {
             MLR_LOGW(kTag, "GPU compatibility (%s, vendor 0x%x): BC textures %s; subgroup size seen by translated "
                      "shaders %u (%s); %s", p.deviceName, p.vendorID, native ? "native" : "DECODED",
                      wave, wave_ok ? "as the translator assumes" : "the translator assumes 64: subgroup operations of "
-                     "the game's shaders may give wrong results", arm ? "ARM Mali: first-launch support only" : "");
+                     "the game's shaders may give wrong results", arm ? "ARM Mali: basic support, tested by players only" : "");
         } else {
             MLR_LOGI(kTag, "GPU compatibility: BC textures native, subgroup size 64 as the translator assumes");
         }

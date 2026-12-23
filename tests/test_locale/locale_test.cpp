@@ -104,6 +104,7 @@ void darwin_dispatch_async_f(void*, void* ctx, void (*fn)(void*)) {
     std::lock_guard lock(g_queue_mtx);
     g_queue.emplace_back(ctx, fn);
 }
+void darwin_main_run_loop_perform_f(void* ctx, void (*fn)(void*)) { darwin_dispatch_async_f(nullptr, ctx, fn); }
 void darwin_dispatch_drain_main_queue() {
     for (;;) {
         std::pair<void*, void (*)(void*)> job;

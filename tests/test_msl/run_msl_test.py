@@ -78,7 +78,7 @@ def main() -> int:
     bad = 0
     spvs = sorted(out.glob("*.spv"))
     for spv in spvs:
-        r = subprocess.run([str(val), "--target-env", "vulkan1.3", str(spv)], capture_output=True, text=True)
+        r = subprocess.run([str(val), "--target-env", "vulkan1.3", "--uniform-buffer-standard-layout", str(spv)], capture_output=True, text=True)
         if r.returncode != 0:
             bad += 1
             print(f"spirv-val FAILED {spv.name}: {(r.stderr or r.stdout).strip()[:400]}")

@@ -51,6 +51,9 @@ struct MlrMTLBuffer : objc::ObjcObject {
 };
 inline constexpr uint32_t kRbufNone = UINT32_MAX;
 
+// MTLTextureSwizzleChannelsMake(Red = 2, Green = 3, Blue = 4, Alpha = 5)
+constexpr uint32_t kTexSwizzleIdentity = 0x05040302u;
+
 struct MlrMTLTexture : objc::ObjcObject {
     MlrMTLDevice* device = nullptr;
     vk::VkAllocatedImage vk_img{};
@@ -82,6 +85,9 @@ struct MlrMTLTexture : objc::ObjcObject {
     bool img_3d = false;        // VK_IMAGE_TYPE_3D (also at depth 1: vk_img.depth > 1 alone does not say it)
     bool cube_traced = false;   // cube image larger than 1x1 (cube_trace, diagnostic); views inherit it
     uint32_t swapchain_index = 0;
+    // Swapchain only (views of such a texture inherit it): g_swapchain_gen of the swapchain the image belongs to. Once
+    // that swapchain is gone, nothing is recorded with the image (swap_image_gone, metal_runtime_present_layer.inl).
+    uint64_t swap_gen = 0;
     // Swapchain only: acquire semaphore not yet waited on by any submitted command buffer
     // (guarded by g_vk_cmd_mtx).
     VkSemaphore pending_acquire_sem = VK_NULL_HANDLE;
@@ -104,6 +110,12 @@ struct MlrMTLTexture : objc::ObjcObject {
     // view reported the width, height and mipmapLevelCount of its parent.
     uint32_t view_levels = 0;
     uint32_t view_layers = 0;
+    // newTextureView...: the texture the view was made of (-parentTexture; itself a view for a view of a view), held as
+    // Metal holds it, and where the view starts in it, counted in that texture's levels and slices
+    // (-parentRelativeLevel / -parentRelativeSlice). nullptr / 0 for a texture that is not a view.
+    MlrMTLTexture* parent = nullptr;
+    uint32_t parent_level = 0;
+    uint32_t parent_slice = 0;
     // Texture size limit (texture_mip_skip): how many of the game's first levels the image does not have. The image's
     // level 0 is the game's level mip_skip; width / height / mipmap_level_count stay the game's. 0 for nearly everything.
     uint32_t mip_skip = 0;
@@ -232,6 +244,8 @@ struct MlrMTLFunction : objc::ObjcObject, ShaderFacts {
     bool links_stage_in = false;
     bool stage_in_linked = false;
     std::vector<uint64_t> linked_keys;
+    // Arm's Mali: what was found out about the kernel's barriers (group_parts::Rule); 0 = not looked at.
+    std::atomic<uint8_t> group_rule{0};
     // particles::recognise: one of the kernels built before the start, and its key in their file.
     KernelKind kind = KernelKind::None;
     uint64_t pack_key = 0;
@@ -465,6 +479,7 @@ struct MlrMTLRenderPipelineState : objc::ObjcObject {
     uint32_t tess_cp_index_type = 0;  // MTLTessellationControlPointIndexType: 0 none, 1 UInt16, 2 UInt32
 };
 
+struct GroupParts;  // metal_runtime_group_parts.inl
 struct MlrMTLComputePipelineState : objc::ObjcObject {
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;  // default variant (8x8x1 workgroup); see compute_variant()
@@ -474,6 +489,10 @@ struct MlrMTLComputePipelineState : objc::ObjcObject {
     bool has_stage_in = false;
     uint32_t stage_in[kStageInSpecWords] = {};
     int64_t created_ns = 0;  // when the game created the state, for the log of a dispatch that waits (0 = not noted)
+    // What its shader says of its thread group (GroupClass, metal_runtime_group_size.hpp); 0 = nothing, or not read.
+    std::atomic<uint32_t> group_class{0};
+    // Thread groups larger than the device allows, in parts: one entry for each size asked for.
+    std::atomic<const GroupParts*> group_parts{nullptr};
     // Ray tracing pipelines only (rt::new_pipeline_state): the functions of the descriptor's MTLLinkedFunctions,
     // retained; a function's index + 1 is its id in function handles and tables.
     std::vector<MlrMTLFunction*>* rt_linked = nullptr;
@@ -502,6 +521,7 @@ struct MlrMTLTextureDescriptor : objc::ObjcObject {
     uint64_t resource_options = 0;
     uint64_t usage = 1;
     bool allow_gpu_opt = true;
+    uint32_t swizzle = kTexSwizzleIdentity;
 };
 
 struct MlrCAMetalLayer;
@@ -605,7 +625,20 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
         uint32_t mip, layer;
         int32_t x0, y0, z0, x1, y1, z1;
     } upload_boxes[16]{};
+    // Copies out of textures into buffers noted and not recorded yet (metal_runtime_readback_run.hpp,
+    // readback_run_close_locked). Made at the first one, freed with the command buffer. Never open together with a run of
+    // uploads or with compute_finish_pending / xfer_pending: its first copy flushes those, and each of them closes it.
+    // Same guard as compute_finish_pending.
+    ReadbackRun<VkBufferImageCopy>* readback = nullptr;
+    bool readback_open() const { return readback && !readback->empty(); }
     uint32_t swap_passes = 0;  // render passes targeting a swapchain image in this command buffer
+    // Something was recorded into `cmd` (or an earlier chunk) with a swapchain image's own handles: a pass into it, a
+    // copy, a resolve. swap_direct_gen: g_swapchain_gen then. A commit after that swapchain is gone submits nothing
+    // (cb_swapchain_gone). swap_direct_open: counted in g_swap_direct_open until the commit or the dtor. Written under
+    // the recording lock, like swap_passes.
+    bool swap_direct = false;
+    bool swap_direct_open = false;
+    uint64_t swap_direct_gen = 0;
     // Render pass statistics: encoders opened since the last render pass of this command buffer ended (0 = the
     // next pass directly follows it) and that pass's attachment hash.
     uint32_t enc_since_rp = 1;

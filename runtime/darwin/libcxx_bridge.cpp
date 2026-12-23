@@ -364,9 +364,12 @@ struct DarwinErrorCode {
     const std::error_category* cat;
 };
 
+// libc++'s file_status: file_type is a signed char. Its destructor is user-provided, so it is returned through
+// memory (x8), not in x0; the empty destructor here makes the host return it the same way.
 struct DarwinFileStatus {
-    int type;
+    int8_t type;
     unsigned perms;
+    ~DarwinFileStatus() {}
 };
 
 void fs_write_ec(DarwinErrorCode* ec, const std::error_code& lec) {
@@ -383,33 +386,70 @@ std::filesystem::path dpath_to_host(const DarwinPath* p) {
     return remap_darwin_path(std::string(p->pn.data(), p->pn.size()).c_str());
 }
 
-DarwinFileStatus d_fs_status(const DarwinPath* p, DarwinErrorCode* ec) {
+// status, or symlink_status when follow is false.
+DarwinFileStatus fs_status_of(const DarwinPath* p, DarwinErrorCode* ec, bool follow) {
     std::error_code lec;
     std::filesystem::path fp = dpath_to_host(p);
-    auto st = std::filesystem::status(fp, lec);
+    auto st = follow ? std::filesystem::status(fp, lec) : std::filesystem::symlink_status(fp, lec);
     // The game asks this per file it opens: rate-limited (it was one line per call).
     static std::atomic<uint64_t> s_calls{0};
     const uint64_t n = s_calls.fetch_add(1, std::memory_order_relaxed) + 1;
     if (log_this_occurrence(n)) {
-        MLR_LOGI(kTag, "fs::status('%s') -> type=%d ec=%d (call %llu; logged: the first 16, then every power of two)",
-                 p->pn.data(), static_cast<int>(st.type()), lec.value(), static_cast<unsigned long long>(n));
+        MLR_LOGI(kTag, "fs::%s('%s') -> type=%d ec=%d (call %llu; logged: the first 16, then every power of two)",
+                 follow ? "status" : "symlink_status", p->pn.data(), static_cast<int>(st.type()), lec.value(),
+                 static_cast<unsigned long long>(n));
     }
     if (ec) {
         ec->val = lec.value();
         ec->cat = &lec.category();
     }
-    return {static_cast<int>(st.type()), static_cast<unsigned>(st.permissions())};
+    return {static_cast<int8_t>(st.type()), static_cast<unsigned>(st.permissions())};
+}
+
+DarwinFileStatus d_fs_status(const DarwinPath* p, DarwinErrorCode* ec) { return fs_status_of(p, ec, true); }
+DarwinFileStatus d_fs_symlink_status(const DarwinPath* p, DarwinErrorCode* ec) { return fs_status_of(p, ec, false); }
+
+DarwinPath* dpath_replace_extension(DarwinPath* self, const DarwinPath* replacement) {
+    std::filesystem::path fp(std::string_view(self->pn.data(), self->pn.size()));
+    fp.replace_extension(std::string_view(replacement->pn.data(), replacement->pn.size()));
+    const std::string s = fp.string();
+    self->pn.assign_bytes(s.data(), s.size());
+    return self;
+}
+
+DarwinPath darwin_path(const std::filesystem::path& host) {
+    const std::string s = host.string();
+    DarwinPath out;
+    out.pn.init_empty();
+    out.pn.assign_bytes(s.data(), s.size());
+    return out;
 }
 
 DarwinPath d_fs_absolute(const DarwinPath* p, DarwinErrorCode* ec) {
     std::error_code lec;
-    const std::filesystem::path res = std::filesystem::absolute(dpath_to_host(p), lec);
+    DarwinPath out = darwin_path(std::filesystem::absolute(dpath_to_host(p), lec));
     fs_write_ec(ec, lec);
-    DarwinPath out;
-    out.pn.init_empty();
-    const std::string s = res.string();
-    out.pn.assign_bytes(s.data(), s.size());
     return out;
+}
+
+DarwinPath d_fs_canonical(const DarwinPath* p, DarwinErrorCode* ec) {
+    std::error_code lec;
+    DarwinPath out = darwin_path(std::filesystem::canonical(dpath_to_host(p), lec));
+    fs_write_ec(ec, lec);
+    return out;
+}
+
+DarwinPath d_fs_weakly_canonical(const DarwinPath* p, DarwinErrorCode* ec) {
+    std::error_code lec;
+    DarwinPath out = darwin_path(std::filesystem::weakly_canonical(dpath_to_host(p), lec));
+    fs_write_ec(ec, lec);
+    return out;
+}
+
+// path::lexically_relative works on the names alone: the guest's paths as they are.
+DarwinPath dpath_lexically_relative(const DarwinPath* self, const DarwinPath* base) {
+    const std::filesystem::path fp(std::string_view(self->pn.data(), self->pn.size()));
+    return darwin_path(fp.lexically_relative(std::string_view(base->pn.data(), base->pn.size())));
 }
 
 bool d_fs_copy_file(const DarwinPath* from, const DarwinPath* to, unsigned opts, DarwinErrorCode* ec) {
@@ -1944,16 +1984,23 @@ void* d_filebuf_open(void* self, const char* path, unsigned mode) {
     return ndk_filebuf_open(self, path ? p.c_str() : nullptr, mode);
 }
 
-// basic_ofstream<char>::open(const char*, openmode): libc++'s, against Apple's layout.
-void d_ofstream_open(void* self, const char* path, unsigned mode) {
+// basic_ifstream / basic_ofstream<char>::open(const char*, openmode): libc++'s, against Apple's layout. The filebuf
+// follows the stream's base (IfstreamDtors, OfstreamDtors), and the stream's own direction joins the mode.
+void fstream_open(void* self, std::ptrdiff_t filebuf, const char* path, unsigned mode, const char* kind) {
     char* ios = ios_of(self);
-    if (d_filebuf_open(static_cast<char*>(self) + 8, path, mode | std::ios_base::out)) {
+    if (d_filebuf_open(static_cast<char*>(self) + filebuf, path, mode)) {
         ndk_ios_clear(ios, 0);
     } else {
         const unsigned state = *reinterpret_cast<unsigned*>(ios + 0x20);
         ndk_ios_clear(ios, state | std::ios_base::failbit);
-        MLR_LOGI(kTag, "ofstream::open('%s', mode 0x%x) failed: errno %d", path ? path : "(null)", mode, errno);
+        MLR_LOGI(kTag, "%s::open('%s', mode 0x%x) failed: errno %d", kind, path ? path : "(null)", mode, errno);
     }
+}
+void d_ofstream_open(void* self, const char* path, unsigned mode) {
+    fstream_open(self, 8, path, mode | std::ios_base::out, "ofstream");
+}
+void d_ifstream_open(void* self, const char* path, unsigned mode) {
+    fstream_open(self, 16, path, mode | std::ios_base::in, "ifstream");
 }
 
 // std::string pieces Control's shader compilers use.
@@ -2160,6 +2207,8 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNKSt3__14__fs10filesystem4path16__root_directoryEv", &dpath_root_directory);
     reg("__ZNKSt3__14__fs10filesystem4path9__compareENS_17basic_string_viewIcNS_11char_traitsIcEEEE", &dpath_compare);
     reg("__ZNSt3__14__fs10filesystem8__statusERKNS1_4pathEPNS_10error_codeE", &d_fs_status);
+    reg("__ZNSt3__14__fs10filesystem16__symlink_statusERKNS1_4pathEPNS_10error_codeE", &d_fs_symlink_status);
+    reg("__ZNSt3__14__fs10filesystem4path17replace_extensionERKS2_", &dpath_replace_extension);
     reg("__ZNKSt3__110error_code7messageEv", &d_error_code_message);
     reg("__ZNSt11logic_errorC1ERKNSt3__112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEE", &ThisReturning<&d_logic_error_ctor_dstr>::call);
 
@@ -2576,6 +2625,7 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZTVNSt3__114basic_ifstreamIcNS_11char_traitsIcEEEE", g_ifstream_vt);
     reg("__ZTTNSt3__114basic_ifstreamIcNS_11char_traitsIcEEEE", g_ifstream_vtt);
     reg("__ZNSt3__114basic_ofstreamIcNS_11char_traitsIcEEE4openEPKcj", &d_ofstream_open);
+    reg("__ZNSt3__114basic_ifstreamIcNS_11char_traitsIcEEE4openEPKcj", &d_ifstream_open);
     reg("__ZTVNSt3__119basic_ostringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE", g_ostringstream_vt);
     reg("__ZTTNSt3__119basic_ostringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE", ndk_ztt_ostringstream);
     reg("__ZTVNSt3__119basic_istringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE", g_istringstream_vt);
@@ -2596,6 +2646,9 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4copyEPcmm", &dstr_copy);
     reg("__ZNSt3__14__fs10filesystem14__current_pathEPNS_10error_codeE", &d_fs_current_path);
     reg("__ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE", &d_fs_absolute);
+    reg("__ZNSt3__14__fs10filesystem11__canonicalERKNS1_4pathEPNS_10error_codeE", &d_fs_canonical);
+    reg("__ZNSt3__14__fs10filesystem18__weakly_canonicalERKNS1_4pathEPNS_10error_codeE", &d_fs_weakly_canonical);
+    reg("__ZNKSt3__14__fs10filesystem4path18lexically_relativeERKS2_", &dpath_lexically_relative);
     reg("__ZNSt3__14__fs10filesystem11__copy_fileERKNS1_4pathES4_NS1_12copy_optionsEPNS_10error_codeE", &d_fs_copy_file);
     reg("__ZNSt3__14__fs10filesystem11__file_sizeERKNS1_4pathEPNS_10error_codeE", &d_fs_file_size);
     reg("__ZNSt3__14__fs10filesystem17__last_write_timeERKNS1_4pathEPNS_10error_codeE", &d_fs_last_write_time);

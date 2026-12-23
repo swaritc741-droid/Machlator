@@ -20,6 +20,23 @@
 
 namespace machlator::gfx::metal::air {
 
+namespace {
+
+// Whether `cname` holds the built-in `name` as a whole name: followed by its type suffix (".f32", ".v4f16") or by the
+// end of the string. A plain substring test also accepts every longer name that starts the same way, and until
+// 2026-12-21 that gave air.fmax3.* (three operands) to the air.fma entry, a * b + c instead of max(a, b, c), and
+// air.fast_fmin3.* / air.fast_fmax3.* to the two-operand entries, which dropped the third operand.
+bool is_builtin_name(const std::string& cname, const char* name) {
+    const size_t len = std::strlen(name);
+    for (size_t p = cname.find(name); p != std::string::npos; p = cname.find(name, p + 1)) {
+        const size_t end = p + len;
+        if (end == cname.size() || cname[end] == '.') return true;
+    }
+    return false;
+}
+
+}  // namespace
+
 // The built-in function table, in matching order: lower_call gives a call to the first entry that accepts it.
 // Each entry checks the callee name and its other conditions itself; the order is that of the if / else
 // chain it replaced (0.1.231) and matters where conditions overlap (fast_ / plain variants, substring
@@ -38,6 +55,7 @@ const AirLowering::Builtin AirLowering::kBuiltins[] = {
     {"air.dfdx", &AirLowering::call_dfdx},
     {"air.dfdy", &AirLowering::call_dfdy},
     {"air.fwidth", &AirLowering::call_fwidth},
+    {"air.get_sample_position.", &AirLowering::call_get_sample_position},
     {"air.fast_sqrt", &AirLowering::call_fast_sqrt},
     {"air.fast_rsqrt", &AirLowering::call_fast_rsqrt},
     {"air.fast_sin", &AirLowering::call_fast_sin},
@@ -536,12 +554,21 @@ bool AirLowering::waterfall_bf(const AirInst& bf) {
         };
         const int64_t ea = on_entry(ha), eb = on_entry(hb);
         if (ea < 0 || eb < 0 || term[p] < 0) return false;
-        const AirInst& pbr = mod.insts[static_cast<size_t>(term[p])];
-        if (pbr.rec_code != 11 || pbr.args.size() < 3 || pbr.args[0] == pbr.args[1]) return false;
-        const AirInst* g = pbr.args[2] < mod.values.size() ? def_of(pbr.args[2]) : nullptr;
+        // The guard is on the edge into H, or on the edge into an unconditional preheader p whose only predecessor
+        // branches on it (Cyberpunk's cs:03cb: lightList != 0, then %2348 -> H; found by the OdinPunk project).
+        uint32_t target = H;
+        const AirInst* pbr = &mod.insts[static_cast<size_t>(term[p])];
+        if (pbr->rec_code == 11 && pbr->args.size() == 1 && pred[p].size() == 1 && term[pred[p][0]] >= 0 &&
+            pred[p][0] != p) {
+            target = p;
+            pbr = &mod.insts[static_cast<size_t>(term[pred[p][0]])];
+        }
+        if (pbr->rec_code != 11 || pbr->args.size() < 3 || pbr->args[0] == pbr->args[1]) return false;
+        if (pbr->args[0] != target && pbr->args[1] != target) return false;
+        const AirInst* g = pbr->args[2] < mod.values.size() ? def_of(pbr->args[2]) : nullptr;
         if (!g || g->rec_code != 28 || g->args.size() < 2 || g->op_kind < 32 || g->op_kind > 41) return false;
         const Fact need = norm(lc->op_kind, static_cast<uint32_t>(ea), static_cast<uint32_t>(eb), cont_true);
-        const Fact have = norm(g->op_kind, g->args[0], g->args[1], pbr.args[0] == H);
+        const Fact have = norm(g->op_kind, g->args[0], g->args[1], pbr->args[0] == target);
         if (!same_fact(need, have)) return false;
     }
     return true;
@@ -816,6 +843,32 @@ bool AirLowering::call_fwidth(const AirInst& inst, const std::string& cname) {
     return true;
 }
 
+// air.get_sample_position.v2f32(sample_index, render_target_index) -> float2, fragment-only in Metal.
+// - SPIR-V's BuiltIn SamplePosition names the position of the sample being shaded, so it cannot represent a query
+//   of an arbitrary (possibly dynamic) sample index of the color attachment; there is no SPIR-V equivalent of the
+//   Metal intrinsic to lower to.
+// - The constant (0.5, 0.5) is still exactly correct here: this runtime creates multisampled targets
+//   single-sampled (MSAA is not implemented, air.get_num_samples_texture_2d_ms answers 1), and for a
+//   single-sampled attachment Metal defines the one sample position as the pixel center. Whatever the shader
+//   passes as sample_index / render_target_index is therefore immaterial, so the intrinsic constant-folds.
+// The intrinsic is side-effect-free, so a call whose result is unused lowers to nothing.
+bool AirLowering::call_get_sample_position(const AirInst& inst, const std::string& cname) {
+    if (cname.rfind("air.get_sample_position.", 0) != 0) return false;
+    const AirType* rt_air = inst.explicit_type < mod.types.size() ? &mod.types[inst.explicit_type] : nullptr;
+    const bool v2f32 = rt_air && rt_air->kind == AirType::Vector && rt_air->count == 2 && !rt_air->elems.empty() &&
+                       rt_air->elems[0] < mod.types.size() && mod.types[rt_air->elems[0]].kind == AirType::Float;
+    if (fn.stage != ShaderStage::Fragment || inst.args.size() != 2 || !v2f32) {
+        fail_reason = "Unsupported call " + cname + " (argc=" + std::to_string(inst.args.size()) + ")";
+        return true;
+    }
+    if (inst.val_idx == ~0u) return true;  // unused result of a pure intrinsic: nothing to emit
+    const uint32_t rt = map_type(inst.explicit_type);
+    const uint32_t half = spv.const_f32(0.5f);
+    mod.values[inst.val_idx].spv_id = spv.const_composite(rt, {half, half});
+    mod.values[inst.val_idx].spv_type = rt;
+    return true;
+}
+
 // air.fast_sqrt
 bool AirLowering::call_fast_sqrt(const AirInst& inst, const std::string& cname) {
     if (!(cname.find("air.fast_sqrt") != std::string::npos)) return false;
@@ -886,43 +939,31 @@ bool AirLowering::call_fast_fract(const AirInst& inst, const std::string& cname)
     return true;
 }
 
-// air.fast_fmin / fast_fmax: Metal's min/max return the other operand when one is NaN (a NaN comes out of a screen-space
-// bound of an object the camera is next to, w ~ 0). GLSL FMin / FMax leave that undefined and Mali answers NaN, which the
-// culling kernels then read as "outside the screen"; NMin / NMax (79 / 80) are defined as Metal's.
-// shortcut: on for every fast min/max (a NaN test costs a couple of ops); MACHLATOR_FAST_MINMAX=legacy restores FMin / FMax.
-static uint32_t minmax_id(uint32_t fmin_fmax, uint32_t nmin_nmax) {
-    static const bool legacy = [] {
-        const char* v = std::getenv("MACHLATOR_FAST_MINMAX");
-        return v && std::strcmp(v, "legacy") == 0;
-    }();
-    return legacy ? fmin_fmax : nmin_nmax;
-}
-
-// air.fast_fmin
+// air.fast_fmin (the two-operand form only: air.fast_fmin3 goes to call_generic_math)
 bool AirLowering::call_fast_fmin(const AirInst& inst, const std::string& cname) {
-    if (!(cname.find("air.fast_fmin") != std::string::npos && inst.args.size() >= 2)) return false;
+    if (!(is_builtin_name(cname, "air.fast_fmin") && inst.args.size() >= 2)) return false;
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
-    spv.emit_op(12, {rt, res, glsl_ext, minmax_id(37, 79), get_val(inst.args[0]), get_val(inst.args[1])});
+    spv.emit_op(12, {rt, res, glsl_ext, 37 /* FMin */, get_val(inst.args[0]), get_val(inst.args[1])});
     mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = rt;
     return true;
 }
 
-// air.fast_fmax
+// air.fast_fmax (the two-operand form only: air.fast_fmax3 goes to call_generic_math)
 bool AirLowering::call_fast_fmax(const AirInst& inst, const std::string& cname) {
-    if (!(cname.find("air.fast_fmax") != std::string::npos && inst.args.size() >= 2)) return false;
+    if (!(is_builtin_name(cname, "air.fast_fmax") && inst.args.size() >= 2)) return false;
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
-    spv.emit_op(12, {rt, res, glsl_ext, minmax_id(40, 80), get_val(inst.args[0]), get_val(inst.args[1])});
+    spv.emit_op(12, {rt, res, glsl_ext, 40 /* FMax */, get_val(inst.args[0]), get_val(inst.args[1])});
     mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = rt;
     return true;
 }
 
-// air.fma
+// air.fma (not air.fmax3, which starts with the same letters and takes three operands too)
 bool AirLowering::call_fma(const AirInst& inst, const std::string& cname) {
-    if (!(cname.find("air.fma") != std::string::npos && inst.args.size() >= 3)) return false;
+    if (!(is_builtin_name(cname, "air.fma") && inst.args.size() >= 3)) return false;
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
     spv.emit_op(12, {rt, res, glsl_ext, 50 /* Fma */, get_val(inst.args[0]), get_val(inst.args[1]), get_val(inst.args[2])});
@@ -1861,6 +1902,51 @@ bool AirLowering::call_generic_math(const AirInst& inst, const std::string& cnam
             spv.emit_op(133 /* OpFMul */, {rt, m, l, k});
             return finish(m);
         }
+        if (base == "ldexp" && inst.args.size() >= 2 && inst.explicit_type < mod.types.size()) {
+            // x * 2^n in two steps, each factor a normal float: GLSL's Ldexp leaves n > 128 undefined and may give 0 below
+            // -126. n outside -252..254 gives 0 or infinity for every x that is not itself at the other end.
+            const AirType& air_t = mod.types[inst.explicit_type];
+            const bool vec = air_t.kind == AirType::Vector && !air_t.elems.empty() && air_t.elems[0] < mod.types.size();
+            const AirType::Kind k = vec ? mod.types[air_t.elems[0]].kind : air_t.kind;
+            if (k != AirType::Float && k != AirType::Half) return false;
+            const uint32_t lanes = vec ? air_t.count : 1;
+            const uint32_t nt = map_type(mod.values[inst.args[1]].type_id);
+            if (nt != (vec ? spv.type_vector(t_u32, lanes) : t_u32) && nt != (vec ? spv.type_vector(t_i32, lanes) : t_i32)) return false;
+            const uint32_t ft = vec ? spv.type_vector(t_f32, lanes) : t_f32;
+            const auto splat = [&](int32_t v) {
+                const uint32_t one = nt == t_i32 || (vec && nt == spv.type_vector(t_i32, lanes)) ? spv.const_i32(v)
+                                                                                                 : spv.const_u32(static_cast<uint32_t>(v));
+                return vec ? spv.const_composite(nt, std::vector<uint32_t>(lanes, one)) : one;
+            };
+            const auto op2 = [&](uint32_t op, uint32_t type, uint32_t a, uint32_t c) {
+                const uint32_t r = spv.alloc_id();
+                spv.emit_op(op, {type, r, a, c});
+                return r;
+            };
+            const auto power = [&](uint32_t n) {  // 2^n, n in -126..127
+                const uint32_t bits = op2(196 /* OpShiftLeftLogical */, nt, op2(128 /* OpIAdd */, nt, n, splat(127)), splat(23));
+                const uint32_t f = spv.alloc_id();
+                spv.emit_op(124 /* OpBitcast */, {ft, f, bits});
+                return f;
+            };
+            const uint32_t n = spv.alloc_id();
+            spv.emit_op(12 /* OpExtInst */, {nt, n, glsl_ext, 45 /* SClamp */, get_val(inst.args[1]), splat(-252), splat(254)});
+            const uint32_t half_n = op2(195 /* OpShiftRightArithmetic */, nt, n, splat(1));
+            uint32_t v = get_val(inst.args[0]);
+            if (k == AirType::Half) {
+                const uint32_t wide = spv.alloc_id();
+                spv.emit_op(115 /* OpFConvert */, {ft, wide, v});
+                v = wide;
+            }
+            v = op2(133 /* OpFMul */, ft, v, power(half_n));
+            v = op2(133 /* OpFMul */, ft, v, power(op2(130 /* OpISub */, nt, n, half_n)));
+            if (k == AirType::Half) {
+                const uint32_t narrow = spv.alloc_id();
+                spv.emit_op(115 /* OpFConvert */, {rt, narrow, v});
+                v = narrow;
+            }
+            return finish(v);
+        }
         if (base == "fmod" && inst.args.size() >= 2) {  // x - y * trunc(x / y): the sign of x, = OpFRem
             const uint32_t r = spv.alloc_id();
             // OpFRem is 140; until this fix 141 (OpFMod: the sign of y) was emitted here, so fmod with operands of
@@ -1946,6 +2032,7 @@ bool AirLowering::call_generic_math(const AirInst& inst, const std::string& cnam
     // two-operand NMin / NMax, so the third operand goes through a second one — the same NaN rule as fmin / fmax above
     // (an NaN operand answers the other one), which the shaders that use these rely on. No Man's Sky's stageMain calls
     // air.fmin3.f16 and air.fmin3.v4f16, and until 2026-12-17 the whole fragment shader failed to translate.
+    // The fast_ forms come here too (base is without the prefix): NMin / NMax is one of the answers they allow.
     if (!is_llvm && inst.args.size() >= 3 && (base == "fmin3" || base == "fmax3")) {
         const uint16_t glsl = base == "fmin3" ? 79 /* NMin */ : 80 /* NMax */;
         const uint32_t ab = ext(glsl, {get_val(inst.args[0]), get_val(inst.args[1])});
@@ -2182,9 +2269,11 @@ bool AirLowering::atomic_load_store(const AirInst& inst, const std::string& cnam
 }
 
 // air.atomic.<space>.cmpxchg.weak.i32(ptr, thread expected*, new, order, fail order, scope, volatile):
-// atomic_compare_exchange_weak_explicit. *expected receives the value that was there (the same value on success). The
-// exchange here never fails spuriously, which "weak" allows. Its i32 result was used by no shader seen so far, so what it
-// means is not known: a use fails the translation instead of guessing.
+// atomic_compare_exchange_weak_explicit. *expected receives the value that was there (the same value on success); the
+// i32 result is that same old value (Metal Shader Converter compares it with the expected value). The operation is
+// per invocation, not SIMD-wide; an inactive dispatchThreads lane takes the neutralized write path of
+// emit_compare_exchange. OpAtomicCompareExchange is strong: it never fails spuriously, which "weak" permits (spurious
+// failure is allowed, not required), so it is a correct implementation of the weak operation.
 bool AirLowering::atomic_cmpxchg(const AirInst& inst, const std::string& cname) {
     if (inst.args.size() < 3) return false;
     const uint32_t evi = inst.args[1];
@@ -2194,16 +2283,6 @@ bool AirLowering::atomic_cmpxchg(const AirInst& inst, const std::string& cname) 
     if (!int_t || ep == local_ptrs.end() || ep->second.storage == kSpvStorageWorkgroup) {
         fail_reason = "Unsupported call " + cname + " (argc=" + std::to_string(inst.args.size()) + ")";
         return true;
-    }
-    if (inst.val_idx != ~0u) {
-        for (const AirInst& in : mod.insts) {
-            bool used = std::find(in.args.begin(), in.args.end(), inst.val_idx) != in.args.end();
-            for (const auto& pi : in.phi_incoming) used = used || pi.first == static_cast<int64_t>(inst.val_idx);
-            if (used) {
-                fail_reason = "Unsupported call " + cname + " (its result is used)";
-                return true;
-            }
-        }
     }
     uint32_t ptr = ep->second.spv_ptr, pt = ep->second.elem_spv_type;
     if (spv.numeric_type_bits(pt) != 32) std::tie(ptr, pt) = first_leaf_ptr(ep->second, 32);
@@ -2718,7 +2797,8 @@ bool AirLowering::call_pack_unpack(const AirInst& inst, const std::string& cname
     const bool unpack = cname.rfind("air.unpack.", 0) == 0;
     if (!(unpack || cname.rfind("air.pack.", 0) == 0) || inst.args.empty() || inst.val_idx == ~0u) return false;
     const std::string rest = cname.substr(unpack ? 11 : 9);  // "<format>.<type>"
-    const std::string fmt = rest.substr(0, rest.find('.'));
+    // The compiler's own name of the 10-bit format is unorm.rgb10a2 (Mario Kart 8's vertex fetch, 2026-12-22).
+    const std::string fmt = rest.rfind("unorm.rgb10a2.", 0) == 0 ? "unorm10a2" : rest.substr(0, rest.find('.'));
     int ext_op = -1;  // GLSL.std.450 instruction, -1: unorm10a2
     uint32_t n = 0;
     if (fmt == "unorm4x8") {

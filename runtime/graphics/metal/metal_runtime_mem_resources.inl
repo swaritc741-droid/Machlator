@@ -241,7 +241,11 @@ void mtl_buffer_dtor(objc::ObjcObject* obj) {
         // Under the range lock, and before the copy below, so a lazy mapping made up to here is carried into d.buf.
         std::lock_guard rlock(g_buf_range_mtx);
         auto it = g_buf_ranges.find(b->vk_buf.device_address);
-        if (it != g_buf_ranges.end() && it->second.vkb == &b->vk_buf) it->second.vkb = nullptr;
+        if (it != g_buf_ranges.end() && it->second.vkb == &b->vk_buf) {
+            it->second.vkb = nullptr;
+            it->second.obj = nullptr;
+            g_buf_range_gen.fetch_add(1, std::memory_order_acq_rel);
+        }
     }
     DeferredRelease d;
     d.ticket = make_retire_ticket();
@@ -269,6 +273,11 @@ void mtl_texture_dtor(objc::ObjcObject* obj) {
         MlrMTLBuffer* b = t->cpu_shadow;
         t->cpu_shadow = nullptr;
         objc::release_object(b);
+    }
+    if (t->parent) {  // likewise before g_release_mtx: this may be the parent's last reference
+        MlrMTLTexture* p = t->parent;
+        t->parent = nullptr;
+        objc::release_object(p);
     }
     if (t->own_mask == 0) return;
     DeferredRelease d;
@@ -416,7 +425,12 @@ void purge_fb_cache_views(const std::vector<VkImageView>& views) {
     }
 }
 
+void retire_swapchain_wrappers_locked();  // metal_runtime_present_drawable.inl
+
+// In front of every swapchain change (the swapchain is destroyed, replaced or made anew), with g_vk_cmd_mtx held
+// exclusively and the GPU idle: nothing made of the outgoing swapchain's images stays usable.
 void purge_swapchain_fb_cache_locked() MLR_REQUIRES(g_vk_cmd_mtx) {
+    retire_swapchain_wrappers_locked();
     if (!g_vk) return;
     std::vector<VkImageView> views = g_vk->swapchain_views();
     if (views.empty()) return;
@@ -432,6 +446,7 @@ void unregister_buffer_range(uint64_t base, uint64_t released_frame, uint64_t si
     FreedRange f{base, it->second.size, std::move(it->second.label), released_frame,
                  g_present_count.load(std::memory_order_relaxed)};
     g_buf_ranges.erase(it);
+    g_buf_range_gen.fetch_add(1, std::memory_order_acq_rel);
     if (g_freed_ranges.size() < kFreedRangeHistory) {
         g_freed_ranges.push_back(std::move(f));
     } else {
@@ -553,8 +568,10 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
             unregister_buffer_range(d.buf.device_address, d.ticket.present, d.buf.size);
             g_stat_freed_buffer_bytes.fetch_add(d.buf.size, std::memory_order_relaxed);
             heapmem::Placed placed = heapmem::take(heapmem::handle_of(d.buf.buffer));
+            const sharedmem::Table::Ptr shared = sharedmem::take(heapmem::handle_of(d.buf.buffer));
             g_vk->destroy_buffer(d.buf);
             heapmem::give_back(placed);
+            sharedmem::give_back(shared);
             g_stat_freed_buffers.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -710,11 +727,13 @@ void* dev_new_command_queue(MlrMTLDevice*, objc::SEL) {
 // 0x1f4060: "unavailable" = cpu cores < 9 && !Apple9) and then compiles every shader with Apple9 as the minimum GPU
 // family of Metal Shader Converter (IRCompilerSetMinimumGPUFamily, d3d.dylib NativeDevice::init 0x2e674).
 std::atomic<bool> g_rt_gpu_family{false};
+// MTLGPUFamilyMetal4 (5002): only for a program offer_metal4 was called for (metal_runtime_mtl4.inl).
+std::atomic<bool> g_metal4_family{false};
 
 bool dev_supports_family(MlrMTLDevice*, objc::SEL, int64_t family) {
     // Support Mac2 (2002), Common1..3 (3001..3003), Apple1..7 (1001..1007); reject Metal3 (5001) / Apple8+
     bool ok = (family >= 1001 && family <= 1007) || (family >= 2001 && family <= 2002) ||
-              (family >= 3001 && family <= 3003);
+              (family >= 3001 && family <= 3003) || (family == 5002 && g_metal4_family.load(std::memory_order_relaxed));
     bool rt_family = false;
     if (!ok && (family == 1008 || family == 1009) && g_rt_gpu_family.load(std::memory_order_relaxed) && g_vk &&
         g_vk->supports_ray_query()) {
@@ -940,6 +959,29 @@ bool retry_after_freeing(const char* what, uint64_t bytes, const std::function<b
     return false;
 }
 
+// The memory of `b` is all zero already (VkAllocatedBuffer::zeroed). Clearing it once more took 4-5 ms for the 16 MiB staging
+// buffers of Path of Exile 2, 600 MiB of them while it loads, made by a thread that holds a lock its other loading threads
+// wait for (log 205523). A few words are read all the same: one that is not zero ends this for the rest of the run.
+bool came_zeroed(const vk::VkAllocatedBuffer& b, uint64_t len) {
+    constexpr uint64_t kProbes = 64;
+    static std::atomic<bool> s_trusted{true};
+    if (!b.zeroed || len < kProbes * 4096 || !s_trusted.load(std::memory_order_relaxed)) return false;
+    for (uint64_t i = 0; i < kProbes; ++i) {
+        // Another place in every page looked at, the last word of the buffer among them.
+        const uint64_t at = i + 1 == kProbes ? len - 8 : len / kProbes * i + i * 56;
+        uint64_t word = 0;
+        std::memcpy(&word, static_cast<const uint8_t*>(b.mapped) + (at & ~uint64_t{7}), sizeof(word));
+        if (word == 0) continue;
+        s_trusted.store(false, std::memory_order_relaxed);
+        MLR_LOGW(kTag, "New GPU memory is not zero (%llu bytes, at %llu): every buffer is cleared from now on",
+                 static_cast<unsigned long long>(len), static_cast<unsigned long long>(at));
+        return false;
+    }
+    g_stat_buf_came_zeroed.fetch_add(1, std::memory_order_relaxed);
+    g_stat_buf_came_zeroed_bytes.fetch_add(len, std::memory_order_relaxed);
+    return true;
+}
+
 // `zero_from`: bytes below it are written by the caller right after creation (newBufferWithBytes:), so only the
 // rest needs zeroing.
 MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uint64_t zero_from) {
@@ -973,6 +1015,10 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
                                         ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
                                         : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         if (storage <= 1 && wc == 0 && !g_uncached_buffers.load(std::memory_order_relaxed)) mem |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        // From -newBufferWithBytesNoCopy: for a program that shares its own memory (sharedmem): ordinary memory to its CPU.
+        sharedmem::Want* const share = sharedmem::t_want;
+        const vk::MemoryPlacer share_placer{&sharedmem::place, &sharedmem::cancel, share, nullptr};
+        if (share) mem |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         // From -[MTLHeap newBuffer...]: placed in the heap's memory (heapmem).
         const vk::MemoryPlacer placer{&heapmem::place, &heapmem::cancel, const_cast<void*>(heapmem::t_heap),
                                       &heapmem::wants_sparse};
@@ -988,7 +1034,7 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
                 VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
             mem,
             buf->vk_buf,
-            heapmem::t_heap ? &placer : nullptr,
+            share ? &share_placer : heapmem::t_heap ? &placer : nullptr,
             // Zeroed below whatever it held, or an MTLHeap's working memory.
             heapmem::t_heap ? vk::VkContext::kReuseShortLived : vk::VkContext::kReuse);
         };
@@ -1015,7 +1061,7 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
                 std::lock_guard init_lock(g_init_mtx);
                 vkCmdFillBuffer(init_cmd_locked(), buf->vk_buf.buffer, 0, VK_WHOLE_SIZE, 0);
                 g_stat_buf_gpu_zeroed.fetch_add(1, std::memory_order_relaxed);
-            } else {
+            } else if (!came_zeroed(buf->vk_buf, len)) {
                 std::memset(static_cast<uint8_t*>(buf->vk_buf.mapped) + zero_from, 0,
                             static_cast<size_t>(len - zero_from));
             }
@@ -1028,7 +1074,7 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
                      storage, wc ? " write-combined" : "", label.c_str());
         }
         register_buffer_range(buf->vk_buf.device_address, buf->vk_buf.size, std::move(label), buf->vk_buf.mapped,
-                              &buf->vk_buf);
+                              &buf->vk_buf, buf);
         objc::set_object_dtor(buf, &mtl_buffer_dtor);  // freed (deferred) when the game releases it
         if (buf->vk_buf.buffer != VK_NULL_HANDLE) {
             g_stat_new_buffers.fetch_add(1, std::memory_order_relaxed);
@@ -1050,9 +1096,9 @@ void* dev_new_buffer_bytes(MlrMTLDevice* self, objc::SEL, const void* bytes, uin
     return buf;
 }
 
-// -newBufferWithBytesNoCopy:length:options:deallocator:. The game's own memory cannot be given to the GPU here: the buffer
-// is a copy of it, -contents is the copy, and what the game writes to its own pointer later does not reach the GPU
-// (logged). The deallocator runs when the buffer dies, as in Metal.
+// -newBufferWithBytesNoCopy:length:options:deallocator:. The buffer is a copy of the game's memory, -contents is the copy,
+// and what the game writes to its own pointer later does not reach the GPU (logged) - except for a program that shares
+// its memory with the GPU (share_game_memory). The deallocator runs when the buffer dies, as in Metal.
 struct NoCopySource {
     void* bytes;
     uint64_t len;
@@ -1062,10 +1108,22 @@ std::mutex g_no_copy_mtx;
 std::unordered_map<const void*, NoCopySource> g_no_copy;
 std::atomic<bool> g_no_copy_any{false};
 void* dev_new_buffer_no_copy(MlrMTLDevice* self, objc::SEL, void* bytes, uint64_t len, uint64_t opts, void* dealloc) {
-    auto* buf = static_cast<MlrMTLBuffer*>(dev_new_buffer_bytes(self, nullptr, bytes, len, opts));
+    MlrMTLBuffer* buf = nullptr;
+    const bool share = sharedmem::g_on.load(std::memory_order_acquire) && bytes && len > 0;
+    if (share) {
+        sharedmem::Want want{reinterpret_cast<uintptr_t>(bytes), len, nullptr};
+        sharedmem::t_want = &want;
+        buf = new_mtl_buffer(self, len, opts, len);  // nothing to zero: the contents are there
+        sharedmem::t_want = nullptr;
+        const bool shared = buf && buf->vk_buf.mapped == bytes;
+        if (buf && !shared && buf->vk_buf.mapped) std::memcpy(buf->vk_buf.mapped, bytes, static_cast<size_t>(len));
+        sharedmem::note(want, shared);
+    } else {
+        buf = static_cast<MlrMTLBuffer*>(dev_new_buffer_bytes(self, nullptr, bytes, len, opts));
+    }
     static std::atomic<uint64_t> s_n{0};
-    const uint64_t n = s_n.fetch_add(1, std::memory_order_relaxed) + 1;
-    if ((n & (n - 1)) == 0) {
+    const uint64_t n = share ? 0 : s_n.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n != 0 && (n & (n - 1)) == 0) {
         MLR_LOGW(kTag, "newBufferWithBytesNoCopy: #%llu (%llu bytes at %p): made as a copy, later writes through the game's "
                  "pointer do not reach it", static_cast<unsigned long long>(n), static_cast<unsigned long long>(len), bytes);
     }
@@ -1662,7 +1720,24 @@ bool tex_level_there(const MlrMTLTexture* t, uint64_t& level) {
     return true;
 }
 
-void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* desc) {
+void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* desc);
+void* tex_new_view_swizzle(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSRange levels, NSRange slices,
+                           uint32_t swizzle);
+// A descriptor with a swizzle (up to 0.5.60 the property did not exist and the texture was read in the plain order): the
+// texture is the swizzled view of all of a plain one. Not for texture buffers, which have no image to make a view of.
+void* dev_new_texture(MlrMTLDevice* dev, objc::SEL s, MlrMTLTextureDescriptor* desc) {
+    auto* t = static_cast<MlrMTLTexture*>(new_texture_plain(dev, s, desc));
+    if (!t || !desc || desc->swizzle == kTexSwizzleIdentity || desc->swizzle == 0 || t->vk_img.image == VK_NULL_HANDLE) return t;
+    const uint64_t faces = desc->texture_type == 5 || desc->texture_type == 6 ? 6 : 1;  // Cube, CubeArray
+    auto* v = static_cast<MlrMTLTexture*>(tex_new_view_swizzle(t, nullptr, desc->pixel_format, desc->texture_type,
+                                                               {0, t->mipmap_level_count}, {0, t->array_length * faces},
+                                                               desc->swizzle));
+    if (!v) return t;
+    objc::release_object(t);  // the view holds the image
+    return v;
+}
+
+void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* desc) {
     auto* tex = static_cast<MlrMTLTexture*>(objc::alloc_object(g_cls_texture, sizeof(MlrMTLTexture)));
     tex->device = dev;
     tex->gpu_id = alloc_texture_id(desc && desc->texture_type == 9);
@@ -2366,6 +2441,12 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         v->own_mask = 0;  // copied from the parent: ownership is recomputed below
         v->cpu_shadow = nullptr;  // the parent's
         v->cpu_shadow_bpp = 0;
+        // Up to 0.5.63 a view had no parent. A program that keeps what it knows of a texture (written, in use, its
+        // storage) with the texture itself and draws through a view of it goes back from the view this way.
+        objc::retain_object(t);
+        v->parent = t;
+        v->parent_level = levels.length ? static_cast<uint32_t>(levels.location) : 0;
+        v->parent_slice = slices.length ? static_cast<uint32_t>(slices.location) : 0;
     }
     v->gpu_id = alloc_texture_id(t && t->tbuf_backing);
     objc::set_object_dtor(v, &mtl_texture_dtor);

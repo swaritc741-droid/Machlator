@@ -1,159 +1,343 @@
 package com.K1rAQu.Machlator
 
+import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Context
 import android.os.SystemClock
 import android.text.Editable
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
-import android.widget.Button
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * The editor of an on-screen layout (GameActivity.startLayoutEditor), drawn over the running game.
+ * The editor of an on-screen layout, over the running game (GameActivity) or on a screen of the launcher
+ * (LayoutEditActivity).
  *
- * A bar at the top or bottom: add a control, undo and redo, snapping, the game's layouts, done; with a control
- * selected, a second row: its properties, duplicate, delete, size, and lining it up (middle of the screen, the
- * mirrored place). A card at the side of the screen (opposite the selected control) holds one of:
- *  - the palette: every kind of control with a picture of it, in groups;
- *  - the properties of the selected control: what it sends, how it is pressed (hold, tap on / tap off, turbo), aiming
- *    with the same finger, the shift-layer alternative, a macro's steps, a stick's dead zone, response and run edge,
- *    its name, shape, colour, opacity, size and when it is shown;
- *  - the game's layouts: switch, new from a template, rename, reset, delete, export and import.
- * Moving and resizing happen on the controls view itself (ControlsView); every change lands in the profile's
- * elements, can be undone, and GameActivity saves the profiles when the editor closes.
+ * The controls themselves are moved and sized with the fingers (ControlsView). Over them floats one small bar, in the place
+ * where it covers the fewest controls; it can be dragged anywhere and goes out of sight while something is moved. Its first
+ * line is about the layout: leave, undo, redo, the name (its settings), add, done. Its second line is about what is chosen:
+ * what it sends, its size, copy, delete, the rest of its properties; for several controls at once what makes sense for them
+ * together. The rest is a panel at the side away from the control, in three short pages: what it sends, how it behaves,
+ * how it looks. Keys and buttons are picked on a picture of a gamepad, a keyboard and a mouse (ControlPicker).
+ *
+ * Every change lands in the layout's elements at once and can be undone; [onDone]: the editor is to close, whatever it did
+ * is in the layout (leaving without saving has put the old elements back first).
  */
 class ControlsEditor(private val activity: Activity, private val onDone: () -> Unit) {
-    private val ui = UiKit(activity)
+    private val ui = UiKit(activity, touch = true)
+    private val picker = ControlPicker(activity, ui)
     private var view: ControlsView? = null
     private var profiles: ControlProfiles? = null
     private val profile: ControlProfile? get() = profiles?.selected
+    private val kbm: Boolean get() = profile?.type == ControlProfile.Type.KBM
     private val history = EditHistory()
-    private var atTop = true
+    /** The layout as it was when the editor opened. */
+    private var opened = ""
+    private var openedName = ""
 
     private fun dp(v: Int): Int = (v * activity.resources.displayMetrics.density).toInt()
-    private fun dpf(v: Float): Float = v * activity.resources.displayMetrics.density
 
-    private val title = TextView(activity).apply {
+    // ---------------------------------------------------------------- the floating bar
+
+    /** A bar the finger can take anywhere it has no button and carry over the screen. */
+    @SuppressLint("ViewConstructor")
+    private class Floating(ctx: Context, private val onCarried: () -> Unit) : LinearLayout(ctx) {
+        private val slop = ViewConfiguration.get(ctx).scaledTouchSlop
+        private var fromX = 0f
+        private var fromY = 0f
+        private var atX = 0f
+        private var atY = 0f
+        private var carried = false
+
+        private fun begin(ev: MotionEvent) {
+            fromX = ev.rawX
+            fromY = ev.rawY
+            atX = translationX
+            atY = translationY
+            carried = false
+        }
+
+        private fun far(ev: MotionEvent) = abs(ev.rawX - fromX) > slop || abs(ev.rawY - fromY) > slop
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> begin(ev)
+                MotionEvent.ACTION_MOVE -> if (far(ev)) carried = true
+            }
+            return carried
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> begin(ev)
+                MotionEvent.ACTION_MOVE -> {
+                    if (far(ev)) carried = true
+                    if (carried) {
+                        slide?.cancel()
+                        moveTo(atX + ev.rawX - fromX, atY + ev.rawY - fromY)
+                    }
+                }
+                MotionEvent.ACTION_UP -> if (carried) onCarried()
+            }
+            return true
+        }
+
+        /** Its way to another place: apart from animate(), which fades the bar in and out at the same time. */
+        private var slide: ValueAnimator? = null
+
+        fun moveTo(x: Float, y: Float) {
+            val p = parent as? View ?: return
+            translationX = x.coerceIn(0f, (p.width - width).toFloat().coerceAtLeast(0f))
+            translationY = y.coerceIn(0f, (p.height - height).toFloat().coerceAtLeast(0f))
+        }
+
+        fun goTo(x: Float, y: Float, animate: Boolean) {
+            slide?.cancel()
+            if (!animate) return moveTo(x, y)
+            val x0 = translationX
+            val y0 = translationY
+            slide = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = Motion.PAGE_MS
+                interpolator = Motion.EASE
+                addUpdateListener { a -> (a.animatedValue as Float).let { k -> moveTo(x0 + (x - x0) * k, y0 + (y - y0) * k) } }
+                start()
+            }
+        }
+    }
+
+    private fun icon(icon: Icon, name: String, color: Int = Ui.TEXT, filled: Boolean = false, onClick: () -> Unit): View =
+        ui.iconButton(icon, color, filled, onClick).apply { contentDescription = name }
+
+    private val undoBtn = icon(Icon.UNDO, str(R.string.undo)) { undo() }
+    private val redoBtn = icon(Icon.REDO, str(R.string.redo)) { redo() }
+    private val nameText = TextView(activity).apply {
         setTextColor(Ui.TEXT)
         textSize = 15f
         typeface = Ui.BOLD
         maxLines = 1
-        ellipsize = android.text.TextUtils.TruncateAt.END
+        ellipsize = TextUtils.TruncateAt.END
     }
-    private val info = TextView(activity).apply {
-        setTextColor(Ui.MUTED)
-        textSize = 12.5f
-        typeface = Ui.REGULAR
-        maxLines = 2
-        setPadding(0, dp(2), 0, 0)
-    }
-    private var undoBtn: Button
-    private var redoBtn: Button
-    private var snapBtn: Button
-    private var selectionRow: LinearLayout
+    private val second = FrameLayout(activity)
+    private var sizeText: TextView? = null
 
-    private fun compact(b: Button): Button = b.apply { setPadding(dp(8), dp(9), dp(8), dp(9)) }
-
-    private fun buttonRow(buttons: List<Pair<View, Float>>): LinearLayout = LinearLayout(activity).apply {
-        orientation = LinearLayout.HORIZONTAL
-        setPadding(0, dp(8), 0, 0)
-        buttons.forEachIndexed { i, (b, weight) ->
-            addView(b, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, weight).apply {
-                if (i > 0) leftMargin = dp(6)
-            })
-        }
-    }
-
-    private val bar: LinearLayout = LinearLayout(activity).apply {
+    private val bar = Floating(activity) { placed = true }.apply {
         orientation = LinearLayout.VERTICAL
-        background = RoundDrawable(Ui.alpha(Ui.BG, 0xF2), Ui.LINE, dpf(1f), dpf(20f))
-        setPadding(dp(16), dp(12), dp(16), dp(12))
-        isClickable = true  // touches on the bar never reach the controls underneath
-        addView(title)
-        addView(info)
-        undoBtn = compact(ui.ghost(tr("Undo", "Отменить", "Скасувати"), Ui.TEXT) { undo() })
-        redoBtn = compact(ui.ghost(tr("Redo", "Вернуть", "Повернути"), Ui.TEXT) { redo() })
-        snapBtn = compact(ui.ghost("", Ui.TEXT) { toggleSnap() })
-        addView(buttonRow(listOf(
-            compact(ui.ghost(tr("Add", "Добавить", "Додати"), Ui.ACCENT) { openAdd() }) to 1.2f,
-            undoBtn to 1.1f, redoBtn to 1.1f, snapBtn to 1.3f,
-            compact(ui.ghost(tr("Layouts", "Раскладки", "Розкладки"), Ui.TEXT) { openLayouts() }) to 1.2f,
-            compact(ui.ghost("⇅", Ui.MUTED) { flip() }) to 0.5f,
-            ui.primary(tr("Done", "Готово", "Готово")) { onDone() }.apply {
-                textSize = 13.5f
+        background = RoundDrawable(Ui.alpha(Ui.SURFACE, 0xF5), Ui.LINE, dp(1).toFloat(), dp(24).toFloat())
+        setPadding(dp(6), dp(6), dp(6), dp(6))
+        addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            fun square(v: View, left: Int = 0) = addView(v, LinearLayout.LayoutParams(dp(44), dp(44)).apply { leftMargin = dp(left) })
+            square(icon(Icon.CLOSE, str(R.string.close)) { back() })
+            square(undoBtn)
+            square(redoBtn)
+            addView(LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                setPadding(dp(8), 0, dp(4), 0)
+                addView(nameText, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(ImageView(activity).apply { setImageDrawable(IconDrawable(Icon.DOWN, Ui.MUTED)) },
+                    LinearLayout.LayoutParams(dp(16), dp(16)).apply { leftMargin = dp(5) })
+                ui.tappable(this, 14f)
+                setOnClickListener { openLayout() }
+            }, LinearLayout.LayoutParams(0, dp(44), 1f))
+            square(icon(Icon.PLUS, str(R.string.add), Ui.ACCENT, filled = true) { openAdd() }, 6)
+            addView(ui.primary(str(R.string.done)) { onDone() }.apply {
+                textSize = 14.5f
                 minHeight = 0
                 minimumHeight = 0
-                setPadding(dp(8), dp(10), dp(8), dp(10))
-            } to 1.1f,
-        )))
-        selectionRow = buttonRow(listOf(
-            compact(ui.ghost(tr("Properties", "Свойства", "Властивості"), Ui.ACCENT) { view?.selected?.let { openEdit(it.el) } }) to 1.4f,
-            compact(ui.ghost(tr("Copy", "Копия", "Копія"), Ui.TEXT) { view?.selected?.let { duplicate(it.el) } }) to 1f,
-            compact(ui.ghost(tr("Delete", "Удалить", "Видалити"), Ui.DANGER) { view?.selected?.let { delete(it.el) } }) to 1.1f,
-            compact(ui.ghost("−", Ui.TEXT) { view?.scaleSelected(1f / 1.08f) }) to 0.5f,
-            compact(ui.ghost("+", Ui.TEXT) { view?.scaleSelected(1.08f) }) to 0.5f,
-            compact(ui.ghost(tr("Centre ↔", "Центр ↔", "Центр ↔"), Ui.TEXT) { view?.alignSelected(ControlsView.Align.CENTER_X) }) to 1.1f,
-            compact(ui.ghost(tr("Centre ↕", "Центр ↕", "Центр ↕"), Ui.TEXT) { view?.alignSelected(ControlsView.Align.CENTER_Y) }) to 1.1f,
-            compact(ui.ghost(tr("Mirror", "Зеркало", "Дзеркало"), Ui.TEXT) { view?.alignSelected(ControlsView.Align.MIRROR) }) to 1.1f,
-        ))
-        addView(selectionRow)
+                minWidth = 0
+                minimumWidth = 0
+                setPadding(dp(18), 0, dp(18), 0)
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)).apply { leftMargin = dp(6) })
+        })
+        addView(second, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(56)).apply { topMargin = dp(2) })
     }
 
-    private val cardContent = LinearLayout(activity).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(dp(16), dp(14), dp(16), dp(20))
+    /** The bar stands where the player (or a first look for a free place) put it. */
+    private var placed = false
+
+    /** The width of the screen lying on its side: the game screen builds this editor while it may still stand upright. */
+    private fun longSidePx(): Int = activity.resources.displayMetrics.let { maxOf(it.widthPixels, it.heightPixels) }
+
+    /** The bar goes where it covers the fewest controls: when it opens, and when it lies on what is chosen. */
+    private fun settleBar(animate: Boolean) {
+        val v = view ?: return
+        if (bar.width == 0 || root.width == 0) return
+        val hw = bar.width / 2f
+        val hh = bar.height / 2f
+        val chosen = v.chosen.filter { !it.el.isZone }.map { ControlSnap.Box(it.cx, it.cy, it.hw, it.hh) }
+        val x = bar.translationX + hw
+        val y = bar.translationY + hh
+        if (placed && chosen.none { abs(it.cx - x) < it.hw + hw && abs(it.cy - y) < it.hh + hh }) {
+            bar.moveTo(bar.translationX, bar.translationY)
+            return
+        }
+        // What is chosen weighs more than all the rest: the bar must not lie on it.
+        val taken = v.boxes() + List(12) { chosen }.flatten()
+        val (fx, fy) = ControlPlace.free(if (placed) x else root.width / 2f, if (placed) y else root.height * 0.42f, hw + dp(6), hh + dp(6),
+            taken, root.width.toFloat(), root.height.toFloat(), dp(8).toFloat())
+        placed = true
+        bar.goTo(fx - hw, fy - hh, animate)
     }
-    private val card = ScrollView(activity).apply {
+
+    private fun showBar(on: Boolean) {
+        if (on) bar.visibility = View.VISIBLE
+        bar.animate().alpha(if (on) 1f else 0f).setDuration(120L).withEndAction { if (!on) bar.visibility = View.INVISIBLE }.start()
+    }
+
+    // ---------------------------------------------------------------- the panel at the side
+
+    private enum class Tab(val title: Int) { ACTION(R.string.action), FEEL(R.string.behaviour), LOOK(R.string.look) }
+    private var tab = Tab.ACTION
+    private var panelFor: ControlElement? = null
+    private var panelSide = Gravity.END
+
+    private val content = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(18), dp(6), dp(18), dp(18))
+    }
+    private val scroll = ScrollView(activity).apply {
         isVerticalScrollBarEnabled = false
-        setBackgroundColor(Ui.alpha(Ui.BG, 0xF4))
+        isVerticalFadingEdgeEnabled = true
+        addView(content)
+    }
+    private val head = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(12), dp(8), dp(8), dp(6))
+    }
+    private val panel = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        background = RoundDrawable(Ui.alpha(Ui.SURFACE, 0xFA), Ui.LINE, dp(1).toFloat(), dp(26).toFloat())
+        outlineProvider = object : android.view.ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: android.graphics.Outline) = outline.setRoundRect(0, 0, view.width, view.height, dp(26).toFloat())
+        }
+        clipToOutline = true
         isClickable = true
         visibility = View.GONE
-        addView(cardContent)
+        addView(head)
+        addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
     }
-    /** The control whose card is open (null: no card, the palette or the layouts). */
-    private var cardElement: ControlElement? = null
 
-    /** Over the whole screen; only the bar and the card take touches, the rest goes to the controls underneath. */
+    /** Over the whole screen; only the bar and the panel take touches, the rest goes to the controls underneath. */
     val root: FrameLayout = FrameLayout(activity).apply {
         visibility = View.GONE
-        addView(bar, barParams())
-        addView(card, cardParams(Gravity.END))
+        addView(bar, FrameLayout.LayoutParams(minOf(dp(452), (longSidePx() * 0.66f).toInt()), FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
+        addView(panel, panelParams(Gravity.END))
+        addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+            if (r - l != or - ol || b - t != ob - ot) post { placed = false; settleBar(animate = false) }
+        }
     }
 
     val isShown: Boolean get() = root.visibility == View.VISIBLE
 
-    /**
-     * The width of the screen lying on its side, whichever way it stands now: the game screen builds this editor while
-     * the start's picture may still stand upright (it turns when the game has a frame), and the editor is used only
-     * on its side.
-     */
-    private fun longSidePx(): Int = activity.resources.displayMetrics.let { maxOf(it.widthPixels, it.heightPixels) }
+    private fun panelParams(side: Int) = FrameLayout.LayoutParams(minOf(dp(372), (longSidePx() * 0.46f).toInt()).coerceAtLeast(dp(276)),
+        FrameLayout.LayoutParams.MATCH_PARENT, side or Gravity.TOP).apply { setMargins(dp(8), dp(8), dp(8), dp(8)) }
 
-    private fun barParams(): FrameLayout.LayoutParams {
-        val screenW = longSidePx()
-        return FrameLayout.LayoutParams(minOf(dp(860), (screenW * 0.94f).toInt()), FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.CENTER_HORIZONTAL or if (atTop) Gravity.TOP else Gravity.BOTTOM).apply {
-            topMargin = dp(8)
-            bottomMargin = dp(8)
+    private fun openPanel(el: ControlElement, at: Tab? = null) {
+        val tabs = tabsOf(el)
+        if (at != null) tab = at
+        if (tab !in tabs) tab = tabs.first()
+        val wasOpen = panelFor != null
+        panelFor = el
+        // At the side away from the control, so that it stays in sight while it changes.
+        val item = view?.engine?.items?.firstOrNull { it.el === el }
+        val side = if (item != null && item.cx > (view?.width ?: 0) / 2f) Gravity.START else Gravity.END
+        val lp = panelParams(side)
+        val moves = !wasOpen || panelSide != side
+        panelSide = side
+        panel.layoutParams = lp
+        panel.visibility = View.VISIBLE
+        showBar(false)
+        fillPanel(keepScroll = false)
+        if (!moves) return
+        panel.animate().cancel()
+        panel.translationX = (lp.width + dp(16)).toFloat() * if (side == Gravity.START) -1f else 1f
+        panel.animate().translationX(0f).setDuration(Motion.PAGE_MS).setInterpolator(Motion.EASE).withEndAction(null).start()
+    }
+
+    private fun closePanel() {
+        if (panelFor == null) return
+        panelFor = null
+        hideKeyboard()
+        panel.animate().translationX((panel.width + dp(16)).toFloat() * if (panelSide == Gravity.START) -1f else 1f).setDuration(180L)
+            .withEndAction { panel.visibility = View.GONE }.start()
+        showBar(true)
+        shownFor = null
+        showSelection(view?.chosen ?: emptyList())
+        settleBar(animate = false)
+    }
+
+    private fun hideKeyboard() {
+        val imm = activity.getSystemService(Activity.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+        imm.hideSoftInputFromWindow(root.windowToken, 0)
+    }
+
+    private fun tabsOf(el: ControlElement): List<Tab> = when {
+        el.isService -> listOf(Tab.LOOK)
+        el.kind == ControlElement.Kind.STICK || el.kind == ControlElement.Kind.TOUCHPAD || holds(el) || el.bind == ControlElement.Bind.LAYER -> Tab.values().toList()
+        else -> listOf(Tab.ACTION, Tab.LOOK)
+    }
+
+    private fun fillPanel(keepScroll: Boolean = true) {
+        val el = panelFor ?: return
+        val y = if (keepScroll) scroll.scrollY else 0
+        val tabs = tabsOf(el)
+        if (tab !in tabs) tab = tabs.first()
+        head.removeAllViews()
+        head.addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(ControlPreviewView(activity, el), LinearLayout.LayoutParams(dp(44), dp(44)))
+            addView(TextView(activity).apply {
+                text = kindName(el)
+                setTextColor(Ui.TEXT)
+                textSize = 17f
+                typeface = Ui.BOLD
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(8), 0, dp(4), 0)
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            for ((v, on) in listOf(icon(Icon.UNDO, str(R.string.undo)) { undo() } to history.canUndo, icon(Icon.CHECK, str(R.string.done), Ui.ACCENT, filled = true) { closePanel() } to true)) {
+                if (!on) { v.alpha = 0.35f; v.isEnabled = false }
+                if (v.contentDescription == str(R.string.undo)) panelUndo = v
+                addView(v, LinearLayout.LayoutParams(dp(44), dp(44)))
+            }
+        })
+        if (tabs.size > 1) head.addView(SegmentRow(activity, tabs.map { str(it.title) }, tabs.indexOf(tab)) { i ->
+            tab = tabs[i]
+            hideKeyboard()
+            fillContent(el)
+            scroll.scrollTo(0, 0)
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)).apply { topMargin = dp(6); rightMargin = dp(4) })
+        fillContent(el)
+        scroll.post { scroll.scrollTo(0, y) }
+    }
+
+    private var panelUndo: View? = null
+
+    private fun fillContent(el: ControlElement) {
+        content.removeAllViews()
+        when (tab) {
+            Tab.ACTION -> actionPage(content, el)
+            Tab.FEEL -> feelPage(content, el)
+            Tab.LOOK -> lookPage(content, el)
         }
-    }
-
-    private fun cardParams(side: Int): FrameLayout.LayoutParams {
-        val screenW = longSidePx()
-        return FrameLayout.LayoutParams(minOf(dp(400), (screenW * 0.46f).toInt()).coerceAtLeast(dp(260)),
-            FrameLayout.LayoutParams.MATCH_PARENT, side)
-    }
-
-    private fun flip() {
-        atTop = !atTop
-        bar.layoutParams = barParams()
     }
 
     // ---------------------------------------------------------------- undo / redo
@@ -166,9 +350,9 @@ class ControlsEditor(private val activity: Activity, private val onDone: () -> U
     }
 
     private fun paintHistory() {
-        for ((b, on) in listOf(undoBtn to history.canUndo, redoBtn to history.canRedo)) {
-            b.isEnabled = on
-            b.alpha = if (on) 1f else 0.4f
+        for ((b, on) in listOf(undoBtn to history.canUndo, redoBtn to history.canRedo, panelUndo to history.canUndo)) {
+            b?.isEnabled = on
+            b?.alpha = if (on) 1f else 0.35f
         }
     }
 
@@ -178,401 +362,262 @@ class ControlsEditor(private val activity: Activity, private val onDone: () -> U
             paintHistory()
             return
         }
-        // The controls are new objects now: the selection and an open card find theirs again by id. (The rebuild
-        // drops the selection, which closes the card of a control: it is opened again below.)
-        val selectedId = view?.selected?.el?.id
-        val cardId = if (card.visibility == View.VISIBLE) cardElement?.id else null
-        val scrollY = card.scrollY
+        // The controls are new objects now: what was chosen and an open panel find theirs again by id.
+        val ids = view?.chosen?.map { it.el.id } ?: emptyList()
+        val open = panelFor?.id
+        panelFor = null
         view?.rebuild()
-        val again = p.elements.firstOrNull { it.id == selectedId }
-        view?.selectElement(again)
-        val el = p.elements.firstOrNull { it.id == cardId }
-        if (cardId != null && el != null) {
-            if (cardElement !== el) openEdit(el)
-            card.post { card.scrollTo(0, scrollY) }
+        view?.selectElements(p.elements.filter { it.id in ids })
+        val el = p.elements.firstOrNull { it.id == open }
+        if (open != null) {
+            if (el != null) { panelFor = el; fillPanel() }
+            else { panel.visibility = View.GONE; showBar(true) }
         }
+        if (panelFor == null) settleBar(animate = true)
         paintHistory()
     }
 
-    private fun undo() {
-        val p = profile ?: return
-        restore(history.undo(p.elementsText()))
-    }
+    private fun undo() { profile?.let { restore(history.undo(it.elementsText())) } }
+    private fun redo() { profile?.let { restore(history.redo(it.elementsText())) } }
 
-    private fun redo() {
-        val p = profile ?: return
-        restore(history.redo(p.elementsText()))
-    }
-
-    private fun toggleSnap() {
-        val v = view ?: return
-        v.snap = !v.snap
-        paintSnap()
-    }
-
-    private fun paintSnap() {
-        val on = view?.snap ?: true
-        snapBtn.text = if (on) tr("Snap: on", "Сетка: вкл", "Сітка: увімк") else tr("Snap: off", "Сетка: выкл", "Сітка: вимк")
-        snapBtn.setTextColor(if (on) Ui.ACCENT else Ui.MUTED)
-    }
-
-    // ---------------------------------------------------------------- bar
-
-    private fun kindName(el: ControlElement): String = when {
-        el.bind == ControlElement.Bind.KEYBOARD -> tr("Keyboard button", "Кнопка клавиатуры", "Кнопка клавіатури")
-        el.bind == ControlElement.Bind.SETTINGS -> tr("Settings button", "Кнопка настроек", "Кнопка налаштувань")
-        el.bind == ControlElement.Bind.HIDE_CONTROLS -> tr("Hide the controls", "Скрыть управление", "Сховати керування")
-        el.bind == ControlElement.Bind.SWITCH_LAYOUT -> tr("Next layout", "Следующая раскладка", "Наступна розкладка")
-        el.bind == ControlElement.Bind.POINTER_MODE -> tr("Touch / mouse", "Тач / мышь", "Тач / миша")
-        el.kind == ControlElement.Kind.TOUCHPAD -> tr("Touch camera", "Тач-камера", "Тач-камера")
-        el.kind == ControlElement.Kind.WHEEL -> tr("Radial menu", "Радиальное меню", "Радіальне меню")
-        el.kind == ControlElement.Kind.DPAD -> tr("D-pad", "Крестовина", "Хрестовина")
-        el.kind == ControlElement.Kind.STICK -> if (el.floating) tr("Floating stick", "Плавающий стик", "Плаваючий стік") else tr("Stick", "Стик", "Стік")
-        el.bind == ControlElement.Bind.MACRO -> if (el.chord) tr("Chord", "Сочетание", "Комбінація") else tr("Macro", "Макрос", "Макрос")
-        el.bind == ControlElement.Bind.LAYER -> tr("Shift layer", "Слой (модификатор)", "Шар (модифікатор)")
-        el.aim -> tr("Fire and aim", "Огонь с прицелом", "Вогонь із прицілом")
-        el.press == ControlElement.Press.TOGGLE -> tr("Toggle button", "Тогл-кнопка", "Тогл-кнопка")
-        el.press == ControlElement.Press.TURBO -> tr("Turbo button", "Турбо-кнопка", "Турбо-кнопка")
-        else -> tr("Button", "Кнопка", "Кнопка")
-    }
-
-    private fun describe(el: ControlElement): String {
-        val what = when (el.bind) {
-            ControlElement.Bind.KEY -> tr("key ", "клавиша ", "клавіша ") + MacKeys.name(el.codes.firstOrNull() ?: -1)
-            ControlElement.Bind.MOUSE_BUTTON -> tr("mouse ", "мышь ", "миша ") + ControlTemplates.mouseButtonName(el.codes.firstOrNull() ?: 0)
-            ControlElement.Bind.PAD_BUTTON -> tr("gamepad ", "геймпад ", "геймпад ") + PadButtons.name(el.codes.firstOrNull() ?: -1)
-            ControlElement.Bind.PAD_DPAD -> tr("d-pad of the gamepad", "крестовина геймпада", "хрестовина геймпада")
-            ControlElement.Bind.PAD_STICK_LEFT -> tr("left stick of the gamepad", "левый стик геймпада", "лівий стік геймпада")
-            ControlElement.Bind.PAD_STICK_RIGHT -> tr("right stick of the gamepad", "правый стик геймпада", "правий стік геймпада")
-            ControlElement.Bind.KEYS_STICK -> tr("keys ", "клавиши ", "клавіші ") + ControlTemplates.autoLabel(el.bind, el.codes)
-            ControlElement.Bind.MOUSE_STICK -> tr("mouse movement", "движение мыши", "рух миші")
-            ControlElement.Bind.MACRO, ControlElement.Bind.RADIAL -> el.steps.joinToString(if (el.chord) " + " else ", ") { it.name }
-            else -> ControlTemplates.autoLabel(el.bind, el.codes)
-        }
-        val kind = kindName(el)
-        val name = el.label.ifEmpty { ControlTemplates.autoLabel(el.bind, el.codes) }
-        val head = if (name.isEmpty() || what.endsWith(name)) kind else "$kind «$name»"
-        return if (what.isEmpty()) head else "$head — $what"
-    }
-
-    private fun showSelection(item: ControlsEngine.Item?) {
-        val el = item?.el
-        info.text = if (el == null) {
-            tr("Tap a control to select it and drag it; tap it again for its properties. The corner handle or a pinch resizes.",
-                "Коснитесь элемента, чтобы выбрать и перетащить; ещё раз — свойства. Размер — ручка в углу или щипок.",
-                "Торкніться елемента, щоб вибрати й перетягнути; ще раз — властивості. Розмір — ручка в кутку або щипок.")
-        } else {
-            "${describe(el)} · ${(el.hw * 2).roundToInt()}×${(el.hh * 2).roundToInt()}"
-        }
-        // The bar stays low over the picture: with a control selected its line replaces the layout's name.
-        info.maxLines = if (el == null) 2 else 1
-        info.ellipsize = android.text.TextUtils.TruncateAt.END
-        title.visibility = if (el == null) View.VISIBLE else View.GONE
-        selectionRow.visibility = if (el != null) View.VISIBLE else View.GONE
-        (selectionRow.getChildAt(2) as? Button)?.let { del ->
-            val can = el != null && !el.isFixed
-            del.isEnabled = can
-            del.alpha = if (can) 1f else 0.4f
-        }
-        // An open card follows the selection: another control → its card; nothing selected → no card.
-        if (card.visibility == View.VISIBLE && cardElement != null && cardElement !== el) {
-            if (el != null) openEdit(el) else closeCard()
-        }
-    }
-
-    // ---------------------------------------------------------------- card
-
-    private fun openCard(side: Int) {
-        card.layoutParams = cardParams(side)
-        card.visibility = View.VISIBLE
-        bar.visibility = View.GONE
-    }
-
-    private fun closeCard() {
-        cardElement = null
-        card.visibility = View.GONE
-        bar.visibility = View.VISIBLE
-        hideKeyboard()
-        showSelection(view?.selected)
-    }
-
-    private fun hideKeyboard() {
-        val imm = activity.getSystemService(Activity.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
-        imm.hideSoftInputFromWindow(root.windowToken, 0)
-    }
-
-    private fun roundButton(text: String, onClick: () -> Unit): TextView = TextView(activity).apply {
-        this.text = text
-        setTextColor(Ui.MUTED)
-        textSize = 17f
-        gravity = Gravity.CENTER
-        background = RoundDrawable(Ui.SURFACE_HI, 0, 0f, dpf(18f))
-        setOnClickListener { onClick() }
-    }
-
-    /** The card's title with a close button; [onBack]: a page inside the card, with a way back to the page before. */
-    private fun cardTitle(text: String, onBack: (() -> Unit)? = null): View = LinearLayout(activity).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        if (onBack != null) {
-            addView(roundButton("‹") { onBack() }, LinearLayout.LayoutParams(dp(36), dp(36)).apply { rightMargin = dp(10) })
-        }
-        addView(TextView(activity).apply {
-            this.text = text
-            setTextColor(Ui.TEXT)
-            textSize = 20f
-            typeface = Ui.BOLD
-            maxLines = 2
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        // The bar is under the card while it is open: undo and redo are here as well.
-        addView(roundButton("↶") { undo() }, LinearLayout.LayoutParams(dp(36), dp(36)).apply { rightMargin = dp(6) })
-        addView(roundButton("↷") { redo() }, LinearLayout.LayoutParams(dp(36), dp(36)).apply { rightMargin = dp(6) })
-        addView(roundButton("✕") { closeCard() }, LinearLayout.LayoutParams(dp(36), dp(36)))
-    }
-
-    private fun section(text: String): TextView = TextView(activity).apply {
-        this.text = text
-        setTextColor(Ui.TEXT)
-        textSize = 14.5f
-        typeface = Ui.BOLD
-        setPadding(0, dp(18), 0, 0)
-    }
-
-    private fun onText(edit: EditText, onChange: (String) -> Unit) {
-        edit.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-            override fun afterTextChanged(s: Editable?) { onChange(s?.toString() ?: "") }
-        })
-    }
-
-    // ---- the palette ----
-
-    private class Kind(val name: String, val make: () -> ControlElement)
-
-    private fun addElement(make: () -> ControlElement) {
-        val p = profile ?: return
-        mark()
-        val el = make().apply {
-            id = p.newElementId()
-            ax = 0.5f
-            ay = 0.5f
-            dx = 0f
-            dy = 0f
-            // New controls are on screen in gameplay and in menus alike ("when it is shown" narrows that); only a
-            // camera area keeps to gameplay, where the game holds the cursor: in menus the finger is the cursor.
-            mode = if (kind == ControlElement.Kind.TOUCHPAD && p.type == ControlProfile.Type.KBM) ControlElement.Mode.GAME else ControlElement.Mode.BOTH
-            if (label.isEmpty() && kind != ControlElement.Kind.DPAD && !isService) label = ControlTemplates.autoLabel(bind, codes)
-        }
-        p.elements += el
-        view?.rebuild()
-        view?.selectElement(el)
-        openEdit(el)
-    }
-
-    private fun tile(k: Kind): View = LinearLayout(activity).apply {
-        orientation = LinearLayout.VERTICAL
-        gravity = Gravity.CENTER_HORIZONTAL
-        background = android.graphics.drawable.StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_pressed), RoundDrawable(Ui.ACCENT_SOFT, Ui.ACCENT, dpf(1f), dpf(14f)))
-            addState(intArrayOf(), RoundDrawable(Ui.SURFACE, Ui.LINE, dpf(1f), dpf(14f)))
-        }
-        setPadding(dp(4), dp(6), dp(4), dp(8))
-        addView(ControlPreviewView(activity, k.make()), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(58)))
-        addView(TextView(activity).apply {
-            text = k.name
-            setTextColor(Ui.TEXT)
-            textSize = 11.5f
-            typeface = Ui.MEDIUM
-            gravity = Gravity.CENTER
-            maxLines = 2
-            minLines = 2
-        })
-        isClickable = true
-        setOnClickListener { addElement(k.make) }
-    }
-
-    private fun openAdd() {
-        cardElement = null
-        val c = cardContent
-        c.removeAllViews()
-        c.addView(cardTitle(tr("New control", "Новый элемент", "Новий елемент")))
-        c.addView(ui.body(tr("It appears in the middle of the screen: drag it into place, then set it up.",
-            "Появится в центре экрана: перетащите на место и настройте.",
-            "З'явиться в центрі екрана: перетягніть на місце й налаштуйте."), Ui.MUTED, 12.5f))
-        val B = ControlElement.Kind.BUTTON
-        val S = ControlElement.Kind.STICK
-        val kbm = profile?.type == ControlProfile.Type.KBM
-        fun button(bind: ControlElement.Bind, code: Int, label: String = "") =
-            ControlElement("", B, bind, intArrayOf(code), hw = 6f, hh = 6f, label = label)
-        fun group(name: String, kinds: List<Kind>) {
-            c.addView(section(name))
-            for (three in kinds.chunked(3)) {
-                c.addView(LinearLayout(activity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    setPadding(0, dp(8), 0, 0)
-                    for (i in 0 until 3) {
-                        val v = three.getOrNull(i)?.let { tile(it) } ?: View(activity)
-                        addView(v, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { if (i > 0) leftMargin = dp(6) })
-                    }
-                })
-            }
-        }
-        val keys = listOf(
-            Kind(tr("Key", "Клавиша", "Клавіша")) { button(ControlElement.Bind.KEY, MacKeys.SPACE) },
-            Kind(tr("Mouse button", "Кнопка мыши", "Кнопка миші")) { button(ControlElement.Bind.MOUSE_BUTTON, 0) },
-            Kind(tr("Wheel up", "Колесо вверх", "Колесо вгору")) { ControlElement("", B, ControlElement.Bind.WHEEL_UP, hw = 5f, hh = 5f) },
-            Kind(tr("Wheel down", "Колесо вниз", "Колесо вниз")) { ControlElement("", B, ControlElement.Bind.WHEEL_DOWN, hw = 5f, hh = 5f) },
-        )
-        val padButtons = listOf(
-            Kind(tr("Gamepad button", "Кнопка геймпада", "Кнопка геймпада")) { button(ControlElement.Bind.PAD_BUTTON, PadButtons.A) },
-            Kind(tr("Trigger", "Курок", "Курок")) {
-                ControlTemplates.pad("", PadButtons.RT, 0.5f, 0.5f, 0f, 0f, 7.2f, 4.4f, ControlElement.Shape.ROUNDED)
-            },
-        )
-        group(tr("Buttons", "Кнопки", "Кнопки"), if (kbm) keys + padButtons else padButtons + keys)
-        group(tr("Ways to press", "Способы нажатия", "Способи натискання"), listOf(
-            Kind(tr("Toggle: tap on, tap off", "Тогл: вкл / выкл", "Тогл: увімк / вимк")) {
-                (if (kbm) button(ControlElement.Bind.KEY, MacKeys.SHIFT, tr("Run", "Бег", "Біг")) else button(ControlElement.Bind.PAD_BUTTON, PadButtons.L3))
-                    .apply { press = ControlElement.Press.TOGGLE }
-            },
-            Kind(tr("Turbo: repeats while held", "Турбо: автоповтор", "Турбо: автоповтор")) {
-                (if (kbm) button(ControlElement.Bind.MOUSE_BUTTON, 0) else button(ControlElement.Bind.PAD_BUTTON, PadButtons.X))
-                    .apply { press = ControlElement.Press.TURBO }
-            },
-            Kind(tr("Shift layer", "Слой (модификатор)", "Шар (модифікатор)")) { button(ControlElement.Bind.LAYER, 0) },
-            Kind(tr("Macro: one after another", "Макрос: по очереди", "Макрос: по черзі")) {
-                button(ControlElement.Bind.MACRO, 0).apply {
-                    if (kbm) { steps += ControlAction.key(MacKeys.Q); steps += ControlAction.key(MacKeys.E) }
-                    else { steps += ControlAction.pad(PadButtons.B); steps += ControlAction.pad(PadButtons.A) }
-                }
-            },
-            Kind(tr("Chord: all together", "Сочетание: вместе", "Комбінація: разом")) {
-                button(ControlElement.Bind.MACRO, 0).apply {
-                    chord = true
-                    if (kbm) { steps += ControlAction.key(MacKeys.SHIFT); steps += ControlAction.key(MacKeys.W) }
-                    else { steps += ControlAction.pad(PadButtons.LB); steps += ControlAction.pad(PadButtons.RB) }
-                    label = steps.joinToString("+") { it.name }
-                }
-            },
-            Kind(tr("Radial menu", "Радиальное меню", "Радіальне меню")) {
-                if (kbm) ControlTemplates.radial("", tr("Weapon", "Оружие", "Зброя"), listOf(MacKeys.K1, MacKeys.K2, MacKeys.K3, MacKeys.K4))
-                else ControlElement("", ControlElement.Kind.WHEEL, ControlElement.Bind.RADIAL, hw = 5.5f, hh = 5.5f, label = tr("Items", "Предметы",
-                    "Предмети")).apply {
-                    for (b in listOf(PadButtons.UP, PadButtons.RIGHT, PadButtons.DOWN, PadButtons.LEFT)) steps += ControlAction.pad(b)
-                }
-            },
-        ))
-        val fireMouse = Kind(tr("Fire and aim: LMB", "Огонь с прицелом: ЛКМ", "Вогонь із прицілом: ЛКМ")) {
-            ControlTemplates.mouse("", 0, tr("Fire", "Огонь", "Вогонь"), 0.5f, 0.5f, 0f, 0f, 9f, ControlColors.ACCENT).apply { aim = true }
-        }
-        val firePad = Kind(tr("Fire and aim: RT", "Огонь с прицелом: RT", "Вогонь із прицілом: RT")) {
-            ControlTemplates.pad("", PadButtons.RT, 0.5f, 0.5f, 0f, 0f, 9f, color = ControlColors.ACCENT, label = tr("Fire", "Огонь", "Вогонь")).apply { aim = true }
-        }
-        val camMouse = Kind(tr("Touch camera: mouse", "Тач-камера: мышь", "Тач-камера: миша")) { ControlTemplates.touchpad("", ControlElement.Bind.MOUSE_STICK) }
-        val camPad = Kind(tr("Touch camera: right stick", "Тач-камера: правый стик", "Тач-камера: правий стік")) { ControlTemplates.touchpad("", ControlElement.Bind.PAD_STICK_RIGHT) }
-        group(tr("Shooting and camera", "Стрельба и камера", "Стрільба й камера"),
-            if (kbm) listOf(fireMouse, camMouse, firePad, camPad) else listOf(firePad, camPad, fireMouse, camMouse))
-        val padSticks = listOf(
-            Kind(tr("Left stick", "Левый стик", "Лівий стік")) { ControlElement("", S, ControlElement.Bind.PAD_STICK_LEFT, hw = 14f, hh = 14f) },
-            Kind(tr("Right stick", "Правый стик", "Правий стік")) { ControlElement("", S, ControlElement.Bind.PAD_STICK_RIGHT, hw = 12.5f, hh = 12.5f) },
-            Kind(tr("Floating stick with run", "Плавающий стик с бегом", "Плаваючий стік із бігом")) {
-                ControlTemplates.floatingStick("", ControlElement.Bind.PAD_STICK_LEFT, intArrayOf(), "", ControlAction.pad(PadButtons.L3))
-            },
-            Kind(tr("D-pad", "Крестовина", "Хрестовина")) { ControlTemplates.dpad("", ControlElement.Bind.PAD_DPAD, intArrayOf()) },
-        )
-        val keySticks = listOf(
-            Kind(tr("Stick: WASD", "Стик: WASD", "Стік: WASD")) { ControlTemplates.wasdStick("") },
-            Kind(tr("Floating WASD with run", "Плавающий WASD с бегом", "Плаваючий WASD із бігом")) {
-                ControlTemplates.floatingStick("", ControlElement.Bind.KEYS_STICK, intArrayOf(MacKeys.W, MacKeys.S, MacKeys.A, MacKeys.D),
-                    "WASD", ControlAction.key(MacKeys.SHIFT))
-            },
-            Kind(tr("Stick: arrows", "Стик: стрелки", "Стік: стрілки")) { ControlTemplates.arrowsStick("") },
-            Kind(tr("Stick: mouse", "Стик: мышь", "Стік: миша")) { ControlTemplates.mouseStick("") },
-            Kind(tr("D-pad: arrows", "Крестовина: стрелки", "Хрестовина: стрілки")) {
-                ControlTemplates.dpad("", ControlElement.Bind.KEYS_STICK, intArrayOf(MacKeys.UP, MacKeys.DOWN, MacKeys.LEFT, MacKeys.RIGHT))
-            },
-        )
-        group(tr("Sticks and d-pads", "Стики и крестовины", "Стіки й хрестовини"), if (kbm) keySticks + padSticks else padSticks + keySticks)
-        group(tr("Service", "Служебные", "Службові"), listOf(
-            Kind(tr("Hide the controls", "Скрыть управление", "Сховати керування")) { ControlTemplates.hideButton(ControlProfile.Type.GAMEPAD) },
-            Kind(tr("Next layout", "Следующая раскладка", "Наступна розкладка")) { ControlTemplates.switchButton() },
-            Kind(tr("Touch / mouse", "Тач / мышь", "Тач / миша")) { ControlTemplates.pointerButton() },
-            Kind(tr("Menus: right click", "В меню: правый клик", "У меню: правий клік")) {
-                ControlElement("", B, ControlElement.Bind.RIGHT_CLICK_NEXT, hw = 6.5f, hh = 3.6f, shape = ControlElement.Shape.PILL)
-            },
-        ))
-        card.scrollTo(0, 0)
-        openCard(Gravity.END)
-    }
-
-    // ---- the game's layouts ----
-
-    private var layoutsBlock: ControlProfilesBlock? = null
-
-    private fun openLayouts() {
-        cardElement = null
-        val c = cardContent
-        c.removeAllViews()
-        c.addView(cardTitle(tr("Layouts", "Раскладки", "Розкладки")))
-        val block = ControlProfilesBlock(activity, ui, { profiles ?: ControlStore.load(activity) },
-            onChanged = { layoutChanged() }, onEdit = null, inEditor = true, onBeforeReset = { mark() })
-        layoutsBlock = block
-        c.addView(block.root)
-        card.scrollTo(0, 0)
-        openCard(Gravity.END)
-    }
-
-    /** Another layout was chosen in the card, or this one was reset: the view shows what is selected now. */
-    private fun layoutChanged() {
-        val v = view ?: return
-        val p = profile ?: return
-        if (v.profile !== p) {
-            history.clear()
-            v.profile = p
-        } else {
-            v.rebuild()
-        }
-        title.text = tr("Layout: ${p.name}", "Раскладка: ${p.name}", "Розкладка: ${p.name}")
-        paintHistory()
-    }
-
-    // ---- the card of one control ----
-
-    private fun delete(el: ControlElement) {
-        if (el.isFixed) return
-        mark()
-        profile?.elements?.remove(el)
-        view?.rebuild()  // the selection goes with it, and so does its card
-        if (card.visibility == View.VISIBLE) closeCard()
-    }
-
-    private fun duplicate(el: ControlElement) {
-        val p = profile ?: return
-        if (el.isFixed) return
-        mark()
-        val copy = el.copy().apply {
-            id = p.newElementId()
-            dx += 8f
-            dy += 8f
-        }
-        p.elements += copy
-        view?.rebuild()
-        view?.selectElement(copy)
-    }
-
-    /** A change of the open control: undo point, the change, a redraw. */
+    /** A change of one control: undo point, the change, a redraw. */
     private fun change(key: String? = null, block: () -> Unit) {
         mark(key)
         block()
         view?.elementChanged()
+        shownFor = null
     }
 
-    /** The same, then the card is built again (the change decides which rows there are). */
-    private fun changeAndRebuild(el: ControlElement, block: () -> Unit) {
+    /** The same, then the panel is built again (the change decides which rows there are) and the bar's line too. */
+    private fun changeAndRebuild(block: () -> Unit) {
         change(null, block)
-        card.post { if (cardElement === el) openEdit(el, keepScroll = true) }
+        if (panelFor != null) scroll.post { fillPanel() } else showSelection(view?.chosen ?: emptyList())
     }
+
+    // ---------------------------------------------------------------- names
+
+    private fun kindName(el: ControlElement): String = when {
+        el.bind == ControlElement.Bind.KEYBOARD -> str(R.string.keyboard_button)
+        el.bind == ControlElement.Bind.SETTINGS -> str(R.string.settings_button)
+        el.bind == ControlElement.Bind.HIDE_CONTROLS -> str(R.string.hide_the_controls)
+        el.bind == ControlElement.Bind.SWITCH_LAYOUT -> str(R.string.next_layout)
+        el.bind == ControlElement.Bind.POINTER_MODE -> str(R.string.touch_mouse)
+        el.kind == ControlElement.Kind.TOUCHPAD -> str(R.string.touch_camera)
+        el.kind == ControlElement.Kind.WHEEL -> str(R.string.radial_menu)
+        el.kind == ControlElement.Kind.DPAD -> str(R.string.d_pad)
+        el.kind == ControlElement.Kind.STICK -> if (el.floating) str(R.string.floating_stick) else str(R.string.stick)
+        el.bind == ControlElement.Bind.MACRO -> if (el.chord) str(R.string.chord) else str(R.string.macro)
+        el.bind == ControlElement.Bind.LAYER -> str(R.string.shift_layer)
+        el.aim -> str(R.string.fire_and_aim)
+        el.press == ControlElement.Press.TOGGLE -> str(R.string.toggle_button)
+        el.press == ControlElement.Press.TURBO -> str(R.string.turbo_button)
+        else -> str(R.string.button)
+    }
+
+    /** What a control sends, in words: "RT", "WASD", "Q, E", "Left stick of the gamepad". */
+    private fun sends(el: ControlElement): String = when (el.bind) {
+        ControlElement.Bind.PAD_DPAD -> str(R.string.d_pad_of_the_gamepad_2)
+        ControlElement.Bind.PAD_STICK_LEFT -> str(R.string.left_stick_of_the_gamepad_2)
+        ControlElement.Bind.PAD_STICK_RIGHT -> str(R.string.right_stick_of_the_gamepad_2)
+        ControlElement.Bind.MOUSE_STICK -> str(R.string.mouse_movement_2)
+        ControlElement.Bind.WHEEL_UP -> str(R.string.mouse_wheel_up)
+        ControlElement.Bind.WHEEL_DOWN -> str(R.string.mouse_wheel_down)
+        ControlElement.Bind.RIGHT_CLICK_NEXT -> str(R.string.menus_the_next_tap_is_a)
+        ControlElement.Bind.MACRO, ControlElement.Bind.RADIAL -> el.steps.joinToString(if (el.chord) " + " else ", ") { it.name }
+        ControlElement.Bind.LAYER -> str(R.string.shift_layer_other_buttons_send_their)
+        ControlElement.Bind.PAD_BUTTON -> PadButtons.sign(el.codes.firstOrNull() ?: -1)
+        else -> ControlTemplates.autoLabel(el.bind, el.codes)
+    }
+
+    // ---------------------------------------------------------------- the bar's second line
+
+    private var shownFor: List<ControlElement>? = null
+    private var shownGathering = false
+
+    private fun showSelection(items: List<ControlsEngine.Item>) {
+        val els = items.map { it.el }
+        val gathering = view?.gathering == true
+        paintSize(items)
+        // An open panel follows: another control's page, or none.
+        val open = panelFor
+        if (open != null) {
+            val one = els.singleOrNull()
+            if (one == null || gathering) closePanel()
+            else if (one !== open) openPanel(one)
+            return
+        }
+        if (gathering == shownGathering && shownFor?.let { it.size == els.size && it.indices.all { i -> it[i] === els[i] } } == true) return
+        shownFor = els
+        shownGathering = gathering
+        second.removeAllViews()
+        sizeText = null
+        second.addView(when (els.size) {
+            0 -> TextView(activity).apply {
+                text = str(R.string.layout_editor_hint)
+                setTextColor(Ui.MUTED)
+                textSize = 12.5f
+                gravity = Gravity.CENTER
+                setLineSpacing(0f, 1.08f)
+                setPadding(dp(12), 0, dp(12), dp(2))
+            }
+            1 -> if (gathering) severalLine(els) else oneLine(els[0])
+            else -> severalLine(els)
+        }, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        paintSize(items)
+    }
+
+    private fun paintSize(items: List<ControlsEngine.Item>) {
+        val el = items.singleOrNull()?.el ?: return
+        sizeText?.text = "${(el.hw * 2).roundToInt()}"
+    }
+
+    private fun words(title: String, quiet: String): View = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER_VERTICAL
+        for ((s, main) in listOf(title to true, quiet to false)) if (s.isNotEmpty()) addView(TextView(activity).apply {
+            text = s
+            setTextColor(if (main) Ui.TEXT else Ui.MUTED)
+            textSize = if (main) 14.5f else 12f
+            typeface = if (main) Ui.MEDIUM else Ui.REGULAR
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+    }
+
+    /** A button that goes on while it is held: sizes in steps. */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun again(v: View, act: () -> Unit): View = v.apply {
+        val more = object : Runnable {
+            override fun run() {
+                act()
+                postDelayed(this, 70L)
+            }
+        }
+        setOnClickListener { act() }
+        setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> postDelayed(more, 400L)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> removeCallbacks(more)
+            }
+            false
+        }
+        addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {}
+            override fun onViewDetachedFromWindow(v: View) { v.removeCallbacks(more) }
+        })
+    }
+
+    private fun line(): LinearLayout = LinearLayout(activity).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+    }
+
+    private fun LinearLayout.square(v: View, w: Int = 42) = addView(v, LinearLayout.LayoutParams(dp(w), dp(44)))
+
+    private fun oneLine(el: ControlElement): View = line().apply {
+        addView(line().apply {
+            setPadding(dp(4), 0, dp(6), 0)
+            background = RoundDrawable(Ui.SURFACE_HI, 0, 0f, dp(16).toFloat())
+            addView(ControlPreviewView(activity, el), LinearLayout.LayoutParams(dp(42), dp(42)))
+            val kind = kindName(el)
+            val name = el.shownLabel.ifEmpty { ControlTemplates.autoLabel(el.bind, el.codes) }.ifEmpty { kind }
+            val what = if (el.isService) "" else sends(el)
+            addView(words(name, if (what.isEmpty() || what == name) kind.takeIf { it != name } ?: "" else what),
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply { leftMargin = dp(6) })
+            ui.tappable(this, 16f)
+            setOnClickListener { openBinding(el) }
+        }, LinearLayout.LayoutParams(0, dp(50), 1f).apply { rightMargin = dp(4) })
+        square(again(icon(Icon.MINUS, str(R.string.hud_menu_size) + " −") {}) { view?.stepSize(-1) }, 40)
+        sizeText = TextView(activity).apply {
+            setTextColor(Ui.TEXT)
+            textSize = 14.5f
+            typeface = Ui.MEDIUM
+            gravity = Gravity.CENTER
+        }
+        addView(sizeText, LinearLayout.LayoutParams(dp(28), dp(44)))
+        square(again(icon(Icon.PLUS, str(R.string.hud_menu_size) + " +") {}) { view?.stepSize(1) }, 40)
+        if (!el.isFixed) {
+            square(icon(Icon.COPY, str(R.string.duplicate)) { duplicate() })
+            square(icon(Icon.TRASH, str(R.string.delete), Ui.DANGER) { delete() })
+        }
+        square(icon(Icon.SETTINGS, str(R.string.properties)) { openPanel(el) })
+    }
+
+    private fun severalLine(els: List<ControlElement>): View = line().apply {
+        addView(words(str(R.string.chosen_n, els.size), str(R.string.tap_more_controls)),
+            LinearLayout.LayoutParams(0, dp(50), 1f).apply { leftMargin = dp(12); rightMargin = dp(4) })
+        square(again(icon(Icon.MINUS, str(R.string.hud_menu_size) + " −") {}) { view?.stepSize(-1) })
+        square(again(icon(Icon.PLUS, str(R.string.hud_menu_size) + " +") {}) { view?.stepSize(1) })
+        square(icon(Icon.MIRROR, str(R.string.mirror)) { view?.align(ControlsView.Align.MIRROR); settleBar(animate = true) })
+        square(icon(Icon.COPY, str(R.string.duplicate)) { duplicate() })
+        square(icon(Icon.TRASH, str(R.string.delete), Ui.DANGER) { delete() })
+        square(icon(Icon.CLOSE, str(R.string.close), Ui.MUTED) { view?.selectElement(null) })
+    }
+
+    // ---------------------------------------------------------------- add, copy, delete
+
+    private var palettePage = 0
+
+    /** What to add. ([x], [y]): where a finger asked for it; without it the free place nearest to the middle is taken. */
+    private fun openAdd(x: Float = Float.NaN, y: Float = Float.NaN) = picker.palette(kbm, palettePage, { palettePage = it }) { add(it, x, y) }
+
+    private fun add(el: ControlElement, x: Float, y: Float) {
+        val p = profile ?: return
+        val v = view ?: return
+        mark()
+        el.apply {
+            id = p.newElementId()
+            // New controls are on screen in gameplay and in menus alike ("when it is shown" narrows that); only a camera area
+            // keeps to gameplay, where the game holds the cursor: in menus the finger is the cursor.
+            mode = if (kind == ControlElement.Kind.TOUCHPAD && p.type == ControlProfile.Type.KBM) ControlElement.Mode.GAME else ControlElement.Mode.BOTH
+            if (label.isEmpty() && kind != ControlElement.Kind.DPAD && !isService) label = ControlTemplates.autoLabel(bind, codes)
+        }
+        val asked = !x.isNaN()
+        val lies = if (asked || bar.width == 0) emptyList()
+            else listOf(ControlSnap.Box(bar.translationX + bar.width / 2f, bar.translationY + bar.height / 2f, bar.width / 2f, bar.height / 2f))
+        // An area belongs under the right thumb (the camera) or the left one (a floating stick); a thing beside the bar.
+        val at = when {
+            asked -> x to y
+            el.isZone -> v.width * (if (el.kind == ControlElement.Kind.STICK) 0.25f else 0.75f) to v.height * 0.6f
+            else -> v.freePlace(v.width * 0.6f, v.height * 0.5f, el.hw, el.hh, lies)
+        }
+        p.elements += el
+        v.rebuild()
+        v.putAt(el, at.first, at.second)
+        v.selectElement(el)
+        settleBar(animate = true)
+    }
+
+    private fun delete() {
+        val gone = view?.chosen?.map { it.el }?.filter { !it.isFixed } ?: return
+        if (gone.isEmpty()) return
+        mark()
+        profile?.elements?.removeAll { e -> gone.any { it === e } }
+        closePanel()
+        view?.selectElement(null)
+        view?.rebuild()
+    }
+
+    private fun duplicate() {
+        val p = profile ?: return
+        val v = view ?: return
+        val from = v.chosen.map { it.el }.filter { !it.isFixed }
+        if (from.isEmpty()) return
+        mark()
+        val copies = from.map { e ->
+            e.copy().also {
+                it.id = p.newElementId()
+                it.dx += 8f
+                it.dy += 8f
+                p.elements += it
+            }
+        }
+        v.rebuild()
+        if (copies.size == 1) v.selectElement(copies[0]) else v.selectElements(copies)
+        if (panelFor == null) settleBar(animate = true)
+    }
+
+    // ---------------------------------------------------------------- what a control sends
 
     /** Changes what a control sends; a name the player did not type follows the new binding. */
     private fun rebind(el: ControlElement, bind: ControlElement.Bind, codes: IntArray) {
@@ -585,483 +630,330 @@ class ControlsEditor(private val activity: Activity, private val onDone: () -> U
         if (bind == ControlElement.Bind.MACRO && el.steps.isEmpty()) el.steps += ControlAction.key(MacKeys.E)
     }
 
-    private val buttonBinds = listOf(ControlElement.Bind.KEY, ControlElement.Bind.MOUSE_BUTTON, ControlElement.Bind.PAD_BUTTON,
-        ControlElement.Bind.WHEEL_UP, ControlElement.Bind.WHEEL_DOWN, ControlElement.Bind.MACRO, ControlElement.Bind.LAYER,
-        ControlElement.Bind.RIGHT_CLICK_NEXT, ControlElement.Bind.POINTER_MODE, ControlElement.Bind.HIDE_CONTROLS,
-        ControlElement.Bind.SWITCH_LAYOUT)
-    private val stickBinds = listOf(ControlElement.Bind.KEYS_STICK, ControlElement.Bind.MOUSE_STICK,
-        ControlElement.Bind.PAD_STICK_LEFT, ControlElement.Bind.PAD_STICK_RIGHT)
-    private val dpadBinds = listOf(ControlElement.Bind.PAD_DPAD, ControlElement.Bind.KEYS_STICK)
-    private val touchpadBinds = listOf(ControlElement.Bind.MOUSE_STICK, ControlElement.Bind.PAD_STICK_RIGHT, ControlElement.Bind.PAD_STICK_LEFT)
-
-    private fun bindName(b: ControlElement.Bind): String = when (b) {
-        ControlElement.Bind.PAD_DPAD -> tr("D-pad of the gamepad", "Крестовина геймпада", "Хрестовина геймпада")
-        ControlElement.Bind.KEY -> tr("Keyboard key", "Клавиша клавиатуры", "Клавіша клавіатури")
-        ControlElement.Bind.MOUSE_BUTTON -> tr("Mouse button", "Кнопка мыши", "Кнопка миші")
-        ControlElement.Bind.WHEEL_UP -> tr("Mouse wheel up", "Колесо мыши вверх", "Колесо миші вгору")
-        ControlElement.Bind.WHEEL_DOWN -> tr("Mouse wheel down", "Колесо мыши вниз", "Колесо миші вниз")
-        ControlElement.Bind.PAD_BUTTON -> tr("Gamepad button", "Кнопка геймпада", "Кнопка геймпада")
-        ControlElement.Bind.RIGHT_CLICK_NEXT -> tr("Menus: the next tap is a right click", "В меню: следующее касание — правый клик",
-            "У меню: наступний дотик — правий клік")
-        ControlElement.Bind.KEYS_STICK -> tr("Four keys (WASD, arrows, your own)", "Четыре клавиши (WASD, стрелки, свои)",
-            "Чотири клавіші (WASD, стрілки, свої)")
-        ControlElement.Bind.MOUSE_STICK -> tr("Mouse movement", "Движение мыши", "Рух миші")
-        ControlElement.Bind.PAD_STICK_LEFT -> tr("Left stick of the gamepad", "Левый стик геймпада", "Лівий стік геймпада")
-        ControlElement.Bind.PAD_STICK_RIGHT -> tr("Right stick of the gamepad", "Правый стик геймпада", "Правий стік геймпада")
-        ControlElement.Bind.SETTINGS -> tr("Settings", "Настройки", "Налаштування")
-        ControlElement.Bind.KEYBOARD -> tr("Android keyboard", "Клавиатура Android", "Клавіатура Android")
-        ControlElement.Bind.LAYER -> tr("Shift layer: other buttons send their alternative", "Слой: другие кнопки дают альтернативу",
-            "Шар: інші кнопки дають альтернативу")
-        ControlElement.Bind.MACRO -> tr("Several presses (macro, chord)", "Несколько нажатий (макрос, сочетание)",
-            "Кілька натискань (макрос, комбінація)")
-        ControlElement.Bind.RADIAL -> tr("Radial menu", "Радиальное меню", "Радіальне меню")
-        ControlElement.Bind.HIDE_CONTROLS -> tr("Hide / show every control", "Скрыть / показать всё управление", "Сховати / показати все керування")
-        ControlElement.Bind.SWITCH_LAYOUT -> tr("The game's next layout", "Следующая раскладка игры", "Наступна розкладка гри")
-        ControlElement.Bind.POINTER_MODE -> tr("Cursor: touch / mouse", "Курсор: тач / мышь", "Курсор: тач / миша")
+    private fun actionOf(el: ControlElement): ControlAction? = when (el.bind) {
+        ControlElement.Bind.KEY -> ControlAction.key(el.codes.firstOrNull() ?: 0)
+        ControlElement.Bind.MOUSE_BUTTON -> ControlAction.mouse(el.codes.firstOrNull() ?: 0)
+        ControlElement.Bind.PAD_BUTTON -> ControlAction.pad(el.codes.firstOrNull() ?: 0)
+        ControlElement.Bind.WHEEL_UP -> ControlAction(ControlAction.Type.WHEEL_UP)
+        ControlElement.Bind.WHEEL_DOWN -> ControlAction(ControlAction.Type.WHEEL_DOWN)
+        else -> null
     }
 
-    private fun defaultCodes(bind: ControlElement.Bind, old: ControlElement): IntArray = when (bind) {
-        ControlElement.Bind.KEY -> intArrayOf(if (old.bind == ControlElement.Bind.KEY) old.codes.firstOrNull() ?: MacKeys.SPACE else MacKeys.SPACE)
-        ControlElement.Bind.MOUSE_BUTTON -> intArrayOf(0)
-        ControlElement.Bind.PAD_BUTTON -> intArrayOf(PadButtons.A)
-        ControlElement.Bind.KEYS_STICK -> intArrayOf(MacKeys.W, MacKeys.S, MacKeys.A, MacKeys.D)
-        else -> intArrayOf()
+    private fun send(el: ControlElement, a: ControlAction) = when (a.type) {
+        ControlAction.Type.KEY -> rebind(el, ControlElement.Bind.KEY, intArrayOf(a.code))
+        ControlAction.Type.MOUSE -> rebind(el, ControlElement.Bind.MOUSE_BUTTON, intArrayOf(a.code))
+        ControlAction.Type.PAD -> rebind(el, ControlElement.Bind.PAD_BUTTON, intArrayOf(a.code))
+        ControlAction.Type.WHEEL_UP -> rebind(el, ControlElement.Bind.WHEEL_UP, intArrayOf())
+        ControlAction.Type.WHEEL_DOWN -> rebind(el, ControlElement.Bind.WHEEL_DOWN, intArrayOf())
     }
 
-    /** Which direction of a key stick the key grid assigns: 0 up, 1 down, 2 left, 3 right. */
-    private var stickDirection = 0
+    private val wasd = intArrayOf(MacKeys.W, MacKeys.S, MacKeys.A, MacKeys.D)
+    private val arrows = intArrayOf(MacKeys.UP, MacKeys.DOWN, MacKeys.LEFT, MacKeys.RIGHT)
 
-    /** A row "caption: value" with buttons to choose and to clear: a binding picked on its own page of the card. */
-    private fun actionRow(caption: String, value: ControlAction?, onChoose: () -> Unit, onClear: (() -> Unit)?): View =
-        LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(ui.label(caption))
-            val views = arrayListOf<View>(ui.ghost(value?.name ?: tr("None: choose…", "Нет: выбрать…", "Немає: вибрати…"), if (value != null) Ui.TEXT else Ui.ACCENT) { onChoose() })
-            if (value != null && onClear != null) views += ui.ghost(tr("Clear", "Убрать", "Прибрати"), Ui.MUTED) { onClear() }
-            addView(LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                views.forEachIndexed { i, v ->
-                    addView(v, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, if (i == 0) 2f else 1f).apply {
-                        if (i > 0) leftMargin = dp(6)
-                    })
+    /** Picks what a control sends: a button on the pictures, a stick, a d-pad or an area among its few kinds. */
+    private fun openBinding(el: ControlElement) {
+        if (el.kind == ControlElement.Kind.WHEEL || el.bind == ControlElement.Bind.MACRO && panelFor == null || el.isFixed) {
+            openPanel(el, Tab.ACTION)
+            return
+        }
+        if (el.kind == ControlElement.Kind.BUTTON) {
+            picker.button(kbm, actionOf(el), { a -> changeAndRebuild { send(el, a) } }) { k ->
+                changeAndRebuild {
+                    val made = k.make()
+                    if (made.bind == ControlElement.Bind.MACRO) {
+                        // What it already presses stays when only the way changes; else what it sent becomes the first press.
+                        if (el.bind != ControlElement.Bind.MACRO) { el.steps.clear(); el.steps += actionOf(el)?.let { listOf(it) } ?: made.steps }
+                        el.chord = made.chord
+                    }
+                    rebind(el, made.bind, made.codes)
                 }
-            })
+            }
+            return
         }
-
-    private var pickType = ControlAction.Type.KEY
-
-    /**
-     * A page of the card that picks one binding (the layer alternative, a macro step, a sector, the run button of a
-     * stick). A tap on a key or button picks it and returns to the control's card.
-     */
-    private fun openPicker(el: ControlElement, titleText: String, current: ControlAction?, withName: Boolean, onPick: (ControlAction) -> Unit) {
-        pickType = current?.type ?: if (profile?.type == ControlProfile.Type.KBM) ControlAction.Type.KEY else ControlAction.Type.PAD
-        var name = current?.label ?: ""
-        fun build() {
-            val c = cardContent
-            c.removeAllViews()
-            c.addView(cardTitle(titleText) { openEdit(el, keepScroll = true) })
-            fun pick(code: Int) {
-                onPick(ControlAction(pickType, code, name.trim()))
-                openEdit(el, keepScroll = true)
-            }
-            if (withName) {
-                c.addView(ui.label(tr("Name shown in the ring (empty: the key's own)", "Название в кольце (пусто — имя клавиши)",
-                    "Назва в кільці (порожньо — назва клавіші)")))
-                val edit = ui.input(name, mono = false)
-                onText(edit) { name = it }
-                c.addView(edit)
-            }
-            c.addView(ui.label(tr("What it sends", "Что отправляет", "Що надсилає"), top = 12))
-            val types = listOf(ControlAction.Type.KEY, ControlAction.Type.MOUSE, ControlAction.Type.PAD, ControlAction.Type.WHEEL_UP, ControlAction.Type.WHEEL_DOWN)
-            c.addView(ui.segmented(listOf(tr("Key", "Клавиша", "Клавіша"), tr("Mouse", "Мышь", "Миша"), tr("Gamepad", "Геймпад", "Геймпад"), tr("Wheel ↑", "Колесо ↑", "Колесо ↑"), tr("Wheel ↓", "Колесо ↓",
-                "Колесо ↓")),
-                types.indexOf(pickType).coerceAtLeast(0)) { i ->
-                pickType = types[i]
-                card.post { build() }
-            }.first)
-            when (pickType) {
-                ControlAction.Type.KEY -> c.addView(ui.chips(MacKeys.ALL.map { it.second }, 6,
-                    isOn = { current?.type == ControlAction.Type.KEY && MacKeys.ALL[it].first == current.code }) { i -> pick(MacKeys.ALL[i].first) }.first, ui.full(c, 10))
-                ControlAction.Type.MOUSE -> c.addView(ui.chips(listOf(0, 1, 2).map { ControlTemplates.mouseButtonName(it) }, 3,
-                    isOn = { current?.type == ControlAction.Type.MOUSE && it == current.code }) { i -> pick(i) }.first, ui.full(c, 10))
-                ControlAction.Type.PAD -> c.addView(ui.chips(PadButtons.ALL.map { it.second }, 4,
-                    isOn = { current?.type == ControlAction.Type.PAD && PadButtons.ALL[it].first == current.code }) { i -> pick(PadButtons.ALL[i].first) }.first, ui.full(c, 10))
-                else -> c.addView(ui.ghost(tr("Choose the wheel", "Выбрать колесо", "Вибрати колесо"), Ui.ACCENT) { pick(0) }, ui.full(c, 10))
-            }
-            card.scrollTo(0, 0)
+        fun kind(name: String, bind: ControlElement.Bind, codes: IntArray = intArrayOf()) = ControlKind(name) {
+            el.copy().apply { this.bind = bind; this.codes = codes; label = if (kind == ControlElement.Kind.DPAD) "" else ControlTemplates.autoLabel(bind, codes); alpha = 100 }
         }
-        build()
+        val pad = when (el.kind) {
+            ControlElement.Kind.DPAD -> listOf(kind(str(R.string.d_pad_of_the_gamepad_2), ControlElement.Bind.PAD_DPAD))
+            ControlElement.Kind.TOUCHPAD -> listOf(kind(str(R.string.right_stick_of_the_gamepad_2), ControlElement.Bind.PAD_STICK_RIGHT), kind(str(R.string.left_stick_of_the_gamepad_2), ControlElement.Bind.PAD_STICK_LEFT))
+            else -> listOf(kind(str(R.string.left_stick_of_the_gamepad_2), ControlElement.Bind.PAD_STICK_LEFT), kind(str(R.string.right_stick_of_the_gamepad_2), ControlElement.Bind.PAD_STICK_RIGHT))
+        }
+        val mouse = if (el.kind == ControlElement.Kind.DPAD) emptyList() else listOf(kind(str(R.string.mouse_movement_2), ControlElement.Bind.MOUSE_STICK))
+        val keys = if (el.kind == ControlElement.Kind.TOUCHPAD) emptyList() else listOf(
+            kind("WASD", ControlElement.Bind.KEYS_STICK, wasd), kind(str(R.string.arrows), ControlElement.Bind.KEYS_STICK, arrows))
+        val title = if (el.kind == ControlElement.Kind.TOUCHPAD) str(R.string.the_swipe_turns_the_camera_with) else str(R.string.what_it_sends)
+        picker.kinds(title, if (kbm) keys + mouse + pad else pad + keys + mouse) { k ->
+            val made = k.make()
+            changeAndRebuild { rebind(el, made.bind, made.codes) }
+        }
     }
 
-    private fun openEdit(el: ControlElement, keepScroll: Boolean = false) {
-        val scrollY = if (keepScroll) card.scrollY else 0
-        if (cardElement !== el) stickDirection = 0
-        cardElement = el
-        val c = cardContent
-        c.removeAllViews()
-        val isDpad = el.kind == ControlElement.Kind.DPAD
-        val isStick = el.kind == ControlElement.Kind.STICK
-        val isTouchpad = el.kind == ControlElement.Kind.TOUCHPAD
-        val isWheel = el.kind == ControlElement.Kind.WHEEL
-        val isButton = el.kind == ControlElement.Kind.BUTTON
-        val isKbm = profile?.type == ControlProfile.Type.KBM
-        c.addView(cardTitle(kindName(el)))
-        var labelEdit: EditText? = null
-        var typing = false
-        fun syncLabel() {
-            val e = labelEdit ?: return
-            if (e.text.toString() != el.label) {
-                typing = true
-                e.setText(el.label)
-                typing = false
-            }
-        }
+    // ---------------------------------------------------------------- page 1: what it does
 
+    private fun holds(el: ControlElement): Boolean = el.kind == ControlElement.Kind.BUTTON && (el.bind == ControlElement.Bind.KEY ||
+        el.bind == ControlElement.Bind.MOUSE_BUTTON || el.bind == ControlElement.Bind.PAD_BUTTON || el.bind == ControlElement.Bind.MACRO && el.chord)
+
+    private fun actionPage(c: LinearLayout, el: ControlElement) {
+        if (el.kind != ControlElement.Kind.WHEEL) c.addView(ui.action(
+            if (el.kind == ControlElement.Kind.TOUCHPAD) str(R.string.the_swipe_turns_the_camera_with) else str(R.string.what_it_sends), "",
+            if (el.bind == ControlElement.Bind.MACRO) kindName(el) else sends(el), valueColor = Ui.ACCENT) { openBinding(el) })
         when (el.bind) {
-            ControlElement.Bind.KEYBOARD -> c.addView(ui.body(tr("Opens the Android keyboard for the game's text fields (a name, a chat). It can be moved, resized and restyled, but every layout keeps it.",
-                "Открывает клавиатуру Android для текстовых полей игры (имя, чат). Её можно двигать, менять размер и вид, но она есть в каждой раскладке.",
-                "Відкриває клавіатуру Android для текстових полів гри (ім'я, чат). Її можна рухати, змінювати розмір і " +
-                "вигляд, але вона є в кожній розкладці."), Ui.MUTED, 12.5f))
-            ControlElement.Bind.SETTINGS -> c.addView(ui.body(tr("Opens the settings in the game. It can be moved, resized and restyled, but every layout keeps it.",
-                "Открывает настройки в игре. Её можно двигать, менять размер и вид, но она есть в каждой раскладке.",
-                "Відкриває налаштування в грі. Її можна рухати, змінювати розмір і вигляд, але вона є в кожній розкладці."), Ui.MUTED, 12.5f))
-            ControlElement.Bind.HIDE_CONTROLS -> c.addView(ui.body(tr("A tap hides every control but the service buttons, the next tap brings them back. The camera swipe and the cursor keep working.",
-                "Касание убирает с экрана всё, кроме служебных кнопок; следующее — возвращает. Свайп камеры и курсор продолжают работать.",
-                "Дотик прибирає з екрана все, крім службових кнопок; наступний — повертає. Свайп камери й курсор працюють далі."), Ui.MUTED, 12.5f))
-            ControlElement.Bind.SWITCH_LAYOUT -> c.addView(ui.body(tr("A tap puts the game's next layout on screen (on foot / driving, gamepad / keys).",
-                "Касание выводит следующую раскладку игры (пешком / за рулём, геймпад / клавиши).",
-                "Дотик виводить наступну розкладку гри (пішки / за кермом, геймпад / клавіші)."), Ui.MUTED, 12.5f))
-            ControlElement.Bind.POINTER_MODE -> c.addView(ui.body(tr("A tap switches what a finger does in a keyboard-and-mouse layout while the game shows its cursor: the cursor is under the finger (touch), or the finger steers a pointer, as on a laptop's trackpad (mouse).",
-                "Касание переключает, что делает палец в раскладке «клавиатура и мышь», пока игра показывает курсор: курсор под пальцем (тач) или палец ведёт стрелку, как на тачпаде ноутбука (мышь).",
-                "Дотик перемикає, що робить палець у розкладці «клавіатура і миша», поки гра показує курсор: курсор під " +
-                "пальцем (тач) чи палець веде стрілку, як на тачпаді ноутбука (миша)."), Ui.MUTED, 12.5f))
+            ControlElement.Bind.KEYS_STICK -> keysCross(c, el)
+            ControlElement.Bind.MACRO, ControlElement.Bind.RADIAL -> stepsPage(c, el)
+            ControlElement.Bind.LAYER -> c.addView(ui.body(str(R.string.while_it_is_on_every_button), Ui.MUTED, 13f))
             else -> {}
         }
+        if (el.kind == ControlElement.Kind.BUTTON && actionOf(el) != null) {
+            c.addView(ui.action(str(R.string.with_the_shift_layer_on_it), "", el.alt?.name ?: str(R.string.nothing)) {
+                picker.action(str(R.string.alternative), kbm, el.alt, clear = if (el.alt == null) null else ({ changeAndRebuild { el.alt = null } })) { a -> changeAndRebuild { el.alt = a } }
+            })
+        }
+        if (el.kind == ControlElement.Kind.STICK) {
+            c.addView(ui.action(str(R.string.held_at_the_edge_run_stick), "", el.edge?.name ?: str(R.string.nothing)) {
+                picker.action(str(R.string.held_at_the_edge), kbm, el.edge, clear = if (el.edge == null) null else ({ changeAndRebuild { el.edge = null } })) { a -> changeAndRebuild { el.edge = a } }
+            })
+            if (el.edge != null) c.addView(ui.slider(str(R.string.the_edge_starts_at_of_the), 60, 100, el.edgeAt, { "$it" },
+                onChange = { v -> change("edge") { el.edgeAt = v } }, step = 2).first)
+        }
+        if (el.kind == ControlElement.Kind.TOUCHPAD) c.addView(ui.body(str(R.string.buttons_and_sticks_standing_on_the), Ui.MUTED, 13f))
+    }
 
-        if (!el.isFixed) {
-            // ---- what it sends ----
-            val binds = when {
-                isDpad -> dpadBinds
-                isStick -> stickBinds
-                isTouchpad -> touchpadBinds
-                isWheel -> emptyList()
-                else -> buttonBinds
+    /** The four keys of a stick or a cross as they lie around it: a touch on a direction changes its key. */
+    private fun keysCross(c: LinearLayout, el: ControlElement) {
+        val codes = if (el.codes.size >= 4) el.codes else wasd
+        fun cell(i: Int): View = ui.ghost("${"↑↓←→"[i]}  ${MacKeys.name(codes[i])}", Ui.TEXT) {
+            picker.key("${str(R.string.stick_direction)}: ${"↑↓←→"[i]}", codes[i]) { k ->
+                changeAndRebuild { rebind(el, el.bind, codes.copyOf(4).also { it[i] = k }) }
             }
-            if (binds.isNotEmpty()) {
-                c.addView(ui.label(if (isTouchpad) tr("The swipe turns the camera with", "Свайп поворачивает камеру через",
-                    "Свайп повертає камеру через") else tr("Action", "Действие",
-                    "Дія"), top = 12))
-                c.addView(ui.select(binds.map { bindName(it) }, binds.indexOf(el.bind).coerceAtLeast(0)) { i ->
-                    changeAndRebuild(el) { rebind(el, binds[i], defaultCodes(binds[i], el)) }
-                }.first)
-            }
-            val keyNames = MacKeys.ALL.map { it.second }
-            when (el.bind) {
-                ControlElement.Bind.KEY -> {
-                    c.addView(ui.label(tr("Key", "Клавиша", "Клавіша")))
-                    c.addView(ui.chips(keyNames, 6, isOn = { MacKeys.ALL[it].first == el.codes.firstOrNull() }) { i ->
-                        change { rebind(el, el.bind, intArrayOf(MacKeys.ALL[i].first)) }
-                        syncLabel()
-                    }.first)
-                }
-                ControlElement.Bind.MOUSE_BUTTON -> {
-                    c.addView(ui.label(tr("Button", "Кнопка", "Кнопка")))
-                    c.addView(ui.segmented(listOf(0, 1, 2).map { ControlTemplates.mouseButtonName(it) },
-                        (el.codes.firstOrNull() ?: 0).coerceIn(0, 2)) { i ->
-                        change { rebind(el, el.bind, intArrayOf(i)) }
-                        syncLabel()
-                    }.first)
-                }
-                ControlElement.Bind.PAD_BUTTON -> {
-                    c.addView(ui.label(tr("Button", "Кнопка", "Кнопка")))
-                    c.addView(ui.chips(PadButtons.ALL.map { it.second }, 4, isOn = { PadButtons.ALL[it].first == el.codes.firstOrNull() }) { i ->
-                        change { rebind(el, el.bind, intArrayOf(PadButtons.ALL[i].first)) }
-                        syncLabel()
-                    }.first)
-                }
-                ControlElement.Bind.KEYS_STICK -> {
-                    val codes = if (el.codes.size >= 4) el.codes else intArrayOf(MacKeys.W, MacKeys.S, MacKeys.A, MacKeys.D)
-                    c.addView(ui.row(
-                        ui.ghost("WASD", Ui.TEXT) {
-                            changeAndRebuild(el) { rebind(el, el.bind, intArrayOf(MacKeys.W, MacKeys.S, MacKeys.A, MacKeys.D)) }
-                        },
-                        ui.ghost(tr("Arrows", "Стрелки", "Стрілки"), Ui.TEXT) {
-                            changeAndRebuild(el) { rebind(el, el.bind, intArrayOf(MacKeys.UP, MacKeys.DOWN, MacKeys.LEFT, MacKeys.RIGHT)) }
-                        },
-                    ))
-                    c.addView(ui.label(tr("Your own keys: pick a direction, then its key", "Свои клавиши: выберите направление, затем клавишу",
-                        "Свої клавіші: виберіть напрямок, потім клавішу")))
-                    val arrows = listOf("↑", "↓", "←", "→")
-                    c.addView(ui.segmented(arrows.mapIndexed { i, a -> "$a ${MacKeys.name(codes[i])}" }, stickDirection) { i ->
-                        stickDirection = i
-                        card.post { if (cardElement === el) openEdit(el, keepScroll = true) }
-                    }.first)
-                    c.addView(ui.chips(keyNames, 6, isOn = { MacKeys.ALL[it].first == codes[stickDirection] }) { i ->
-                        val next = codes.copyOf(4)
-                        next[stickDirection] = MacKeys.ALL[i].first
-                        changeAndRebuild(el) { rebind(el, el.bind, next) }
-                    }.first, ui.full(c, 8))
-                }
-                ControlElement.Bind.MACRO, ControlElement.Bind.RADIAL -> buildSteps(c, el)
-                ControlElement.Bind.LAYER -> c.addView(ui.body(tr("While it is on, every button that has an alternative (set in that button's card) sends it instead: twice the buttons in the same space.",
-                    "Пока слой включён, кнопки, у которых задана альтернатива (в карточке самой кнопки), отправляют её: вдвое больше действий на тех же кнопках.",
-                    "Поки шар увімкнено, кнопки, у яких задано альтернативу (у картці самої кнопки), надсилають її: удвічі " +
-                    "більше дій на тих самих кнопках."), Ui.DIM, 12f))
-                else -> {}
-            }
+        }.apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        c.addView(ui.label(str(R.string.stick_direction)))
+        for (three in listOf(listOf(-1, 0, -1), listOf(2, 1, 3))) c.addView(ui.row(*three.map { if (it < 0) View(activity) else cell(it) }.toTypedArray(), gap = 6))
+    }
 
-            // ---- how it is pressed ----
-            val holds = el.bind == ControlElement.Bind.KEY || el.bind == ControlElement.Bind.MOUSE_BUTTON ||
-                el.bind == ControlElement.Bind.PAD_BUTTON || (el.bind == ControlElement.Bind.MACRO && el.chord)
-            if (isButton && (holds || el.bind == ControlElement.Bind.LAYER)) {
-                c.addView(section(tr("How it is pressed", "Как нажимается", "Як натискається")))
-                val modes = if (el.bind == ControlElement.Bind.LAYER) listOf(ControlElement.Press.HOLD, ControlElement.Press.TOGGLE)
-                else listOf(ControlElement.Press.HOLD, ControlElement.Press.TOGGLE, ControlElement.Press.TURBO)
-                val names = mapOf(ControlElement.Press.HOLD to tr("Hold", "Удержание", "Утримання"), ControlElement.Press.TOGGLE to tr("Toggle", "Тогл", "Тогл"),
-                    ControlElement.Press.TURBO to tr("Turbo", "Турбо", "Турбо"))
-                c.addView(ui.segmented(modes.map { names[it] ?: "" }, modes.indexOf(el.press).coerceAtLeast(0)) { i ->
-                    changeAndRebuild(el) { el.press = modes[i] }
-                }.first, ui.full(c, 8))
-                c.addView(ui.body(when (el.press) {
-                    ControlElement.Press.HOLD -> tr("Held while the finger is on it.", "Зажато, пока палец на кнопке.",
-                        "Затиснуто, поки палець на кнопці.")
-                    ControlElement.Press.TOGGLE -> tr("A tap presses and holds it, the next tap lets go (run, aim, crouch).", "Касание зажимает, следующее — отпускает (бег, прицел, присед).",
-                        "Дотик затискає, наступний — відпускає (біг, приціл, присід).")
-                    ControlElement.Press.TURBO -> tr("Pressed again and again while the finger is on it.", "Пока палец на кнопке, нажимается снова и снова.",
-                        "Поки палець на кнопці, натискається знову і знову.")
-                }, Ui.DIM, 12f))
-                if (el.press == ControlElement.Press.TURBO) {
-                    c.addView(ui.slider(tr("Presses per second", "Нажатий в секунду", "Натискань за секунду"), 2, 30, el.turboHz, { "$it" },
-                        onChange = { v -> change("turbo") { el.turboHz = v } }).first)
-                }
-            }
-            if (isButton && holds) {
-                c.addView(ui.toggle(tr("Aim with the same finger", "Прицеливание тем же пальцем", "Прицілювання тим самим пальцем"),
-                    tr("While it is held, moving the finger turns the camera: fire and aim with one thumb.",
-                        "Пока кнопка зажата, движение пальца поворачивает камеру: стрельба и прицел одним пальцем.",
-                        "Поки кнопку затиснуто, рух пальця повертає камеру: стрільба і приціл одним пальцем."),
-                    el.aim) { on -> changeAndRebuild(el) { el.aim = on } }.first)
-                if (el.aim) {
-                    val looks = listOf(ControlElement.Look.AUTO, ControlElement.Look.MOUSE, ControlElement.Look.STICK_RIGHT)
-                    c.addView(ui.label(tr("The camera turns with", "Камера поворачивается через", "Камера повертається через")))
-                    c.addView(ui.segmented(listOf(tr("Auto", "Авто", "Авто"), tr("Mouse", "Мышь", "Миша"), tr("Right stick", "Правый стик", "Правий стік")),
-                        looks.indexOf(el.aimTo).coerceAtLeast(0)) { i -> change { el.aimTo = looks[i] } }.first)
-                    buildLook(c, el)
-                }
-                c.addView(ui.toggle(tr("Gyroscope while it is on", "Гироскоп, пока включена", "Гіроскоп, поки увімкнена"),
-                    tr("Tilting the phone aims while this button is held or latched (settings → Gyroscope: \"With marked buttons\").",
-                        "Наклон телефона прицеливает, пока кнопка зажата или включена (настройки → Гироскоп: «С отмеченными кнопками»).",
-                        "Нахил телефона прицілює, поки кнопку затиснуто або увімкнено (налаштування → Гіроскоп: «З " +
-                        "позначеними кнопками»)."),
-                    el.gyro) { on -> change { el.gyro = on } }.first)
-            }
-            if (isButton && (el.bind == ControlElement.Bind.KEY || el.bind == ControlElement.Bind.MOUSE_BUTTON ||
-                    el.bind == ControlElement.Bind.PAD_BUTTON || el.bind == ControlElement.Bind.WHEEL_UP || el.bind == ControlElement.Bind.WHEEL_DOWN)) {
-                c.addView(actionRow(tr("With the shift layer on it sends", "При включённом слое отправляет", "Коли шар увімкнено, надсилає"), el.alt,
-                    onChoose = {
-                        openPicker(el, tr("Alternative", "Альтернатива", "Альтернатива"), el.alt, withName = false) { a -> change { el.alt = a } }
-                    },
-                    onClear = { changeAndRebuild(el) { el.alt = null } }))
-            }
-
-            // ---- sticks and the camera area ----
-            if (isStick) {
-                c.addView(section(tr("Stick", "Стик", "Стік")))
-                c.addView(ui.toggle(tr("Floating", "Плавающий", "Плаваючий"),
-                    tr("Its centre is where the thumb lands inside the area; the box on screen is that area.",
-                        "Центр там, где коснулся палец внутри зоны; рамка на экране — эта зона.",
-                        "Центр там, де торкнувся палець усередині зони; рамка на екрані — ця зона."),
-                    el.floating) { on ->
-                    changeAndRebuild(el) {
-                        el.floating = on
-                        if (on) {
-                            el.hw = el.hw.coerceAtLeast(26f)
-                            el.hh = el.hh.coerceAtLeast(26f)
-                        } else {
-                            val r = minOf(el.hw, el.hh).coerceAtMost(16f)
-                            el.hw = r
-                            el.hh = r
-                        }
+    /** The presses of a macro or a chord, the sectors of a radial menu. */
+    private fun stepsPage(c: LinearLayout, el: ControlElement) {
+        val radial = el.bind == ControlElement.Bind.RADIAL
+        c.addView(ui.label(if (radial) str(R.string.sectors_clockwise_from_the_top) else str(R.string.presses)))
+        el.steps.forEachIndexed { i, step ->
+            c.addView(line().apply {
+                background = RoundDrawable(Ui.SURFACE_HI, 0, 0f, dp(14).toFloat())
+                setPadding(dp(12), 0, dp(2), 0)
+                minimumHeight = dp(48)
+                addView(words("${i + 1}.  ${step.name}", if (step.label.isNotEmpty()) step.autoName else ""),
+                    LinearLayout.LayoutParams(0, dp(48), 1f))
+                if (radial) square(icon(Icon.EDIT, str(R.string.rename), Ui.MUTED) {
+                    Sheet.ask(activity, str(R.string.sector, i + 1), step.name) { s -> changeAndRebuild { step.label = if (s == step.autoName) "" else s } }
+                }, 38)
+                if (i > 0) square(icon(Icon.UP, str(R.string.sooner), Ui.MUTED) { changeAndRebuild { el.steps.add(i - 1, el.steps.removeAt(i)) } }, 38)
+                if (el.steps.size > 1) square(icon(Icon.CLOSE, str(R.string.delete), Ui.MUTED) { changeAndRebuild { el.steps.removeAt(i) } }, 38)
+                ui.tappable(this, 14f)
+                setOnClickListener {
+                    picker.action(if (radial) str(R.string.sector, i + 1) else str(R.string.press, i + 1), kbm, step) { a ->
+                        changeAndRebuild { el.steps[i] = a.also { it.label = step.label } }
                     }
-                }.first)
-                c.addView(ui.slider(tr("Dead zone, % of the range", "Мёртвая зона, % хода", "Мертва зона, % ходу"), 0, 40, el.dead, { "$it" },
-                    onChange = { v -> change("dead") { el.dead = v } }, step = 2).first)
-                if (el.bind != ControlElement.Bind.KEYS_STICK) {
-                    val curves = listOf(100, 150, 200)
-                    c.addView(ui.label(tr("Response", "Отклик", "Відгук")))
-                    c.addView(ui.segmented(listOf(tr("Linear", "Линейный", "Лінійний"), tr("Smooth", "Плавный", "Плавний"), tr("Precise", "Точный", "Точний")),
-                        curves.indexOfFirst { it >= el.curve }.coerceAtLeast(0)) { i -> change { el.curve = curves[i] } }.first)
-                    c.addView(ui.body(tr("Smooth and precise make small moves near the centre finer.", "Плавный и точный делают малые отклонения у центра тоньше.",
-                        "Плавний і точний роблять малі відхилення біля центру тоншими."), Ui.DIM, 12f))
                 }
-                c.addView(actionRow(tr("Held at the edge (run stick)", "Зажимается у края (стик бега)", "Затискається біля краю (стік бігу)"), el.edge,
-                    onChoose = {
-                        openPicker(el, tr("Held at the edge", "Зажимается у края", "Затискається біля краю"), el.edge, withName = false) { a -> change { el.edge = a } }
-                    },
-                    onClear = { changeAndRebuild(el) { el.edge = null } }))
-                if (el.edge != null) {
-                    c.addView(ui.slider(tr("The edge starts at, % of the range", "Край начинается с, % хода", "Край починається з, % ходу"), 60, 100, el.edgeAt, { "$it" },
-                        onChange = { v -> change("edge") { el.edgeAt = v } }, step = 2).first)
+            }, ui.full(c, 6))
+        }
+        if (el.steps.size < if (radial) 8 else 12) c.addView(ui.ghost(if (radial) str(R.string.add_a_sector) else str(R.string.add_a_press), Ui.ACCENT) {
+            picker.action(if (radial) str(R.string.new_sector) else str(R.string.new_press), kbm, null) { a -> changeAndRebuild { el.steps += a } }
+        }, ui.full(c, 8))
+        if (radial) {
+            c.addView(ui.body(str(R.string.hold_the_button_slide_towards_a), Ui.MUTED, 13f))
+            return
+        }
+        c.addView(ui.toggle(str(R.string.all_together_chord), str(R.string.every_press_is_held_while_the), el.chord) { on -> changeAndRebuild { el.chord = on } }.first)
+        if (!el.chord) c.addView(ui.slider(str(R.string.length_of_a_press_and_the), 20, 400, el.stepMs, { "$it" },
+            onChange = { v -> change("stepMs") { el.stepMs = v } }, step = 10).first)
+    }
+
+    // ---------------------------------------------------------------- page 2: how it behaves
+
+    private fun feelPage(c: LinearLayout, el: ControlElement) {
+        if (el.kind == ControlElement.Kind.BUTTON) {
+            val modes = listOf(ControlElement.Press.HOLD, ControlElement.Press.TOGGLE) + if (el.bind == ControlElement.Bind.LAYER) emptyList() else listOf(ControlElement.Press.TURBO)
+            val names = mapOf(ControlElement.Press.HOLD to R.string.hold, ControlElement.Press.TOGGLE to R.string.toggle, ControlElement.Press.TURBO to R.string.turbo)
+            c.addView(ui.label(str(R.string.how_it_is_pressed)))
+            c.addView(SegmentRow(activity, modes.map { str(names.getValue(it)) }, modes.indexOf(el.press).coerceAtLeast(0)) { i ->
+                changeAndRebuild { el.press = modes[i] }
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)).apply { topMargin = dp(6) })
+            c.addView(ui.body(when (el.press) {
+                ControlElement.Press.HOLD -> str(R.string.held_while_the_finger_is_on)
+                ControlElement.Press.TOGGLE -> str(R.string.a_tap_presses_and_holds_it)
+                ControlElement.Press.TURBO -> str(R.string.pressed_again_and_again_while_the)
+            }, Ui.MUTED, 13f))
+            if (el.press == ControlElement.Press.TURBO) c.addView(ui.slider(str(R.string.presses_per_second), 2, 30, el.turboHz, { "$it" },
+                onChange = { v -> change("turbo") { el.turboHz = v } }).first)
+            if (!holds(el)) return
+            c.addView(ui.toggle(str(R.string.aim_with_the_same_finger), str(R.string.while_it_is_held_moving_the), el.aim) { on -> changeAndRebuild { el.aim = on } }.first)
+            if (el.aim) {
+                val looks = listOf(ControlElement.Look.AUTO, ControlElement.Look.MOUSE, ControlElement.Look.STICK_RIGHT)
+                c.addView(ui.choice(str(R.string.the_camera_turns_with), "", listOf(str(R.string.auto), str(R.string.mouse), str(R.string.right_stick)),
+                    looks.indexOf(el.aimTo).coerceAtLeast(0)) { i -> change { el.aimTo = looks[i] } }.first)
+                lookRows(c, el)
+            }
+            c.addView(ui.toggle(str(R.string.gyroscope_while_it_is_on), str(R.string.tilting_the_phone_aims_while_this), el.gyro) { on -> change { el.gyro = on } }.first)
+            return
+        }
+        if (el.kind == ControlElement.Kind.TOUCHPAD) return lookRows(c, el)
+        c.addView(ui.toggle(str(R.string.floating), str(R.string.its_centre_is_where_the_thumb), el.floating) { on ->
+            changeAndRebuild {
+                el.floating = on
+                if (on) {
+                    el.hw = el.hw.coerceAtLeast(26f)
+                    el.hh = el.hh.coerceAtLeast(26f)
+                } else {
+                    val r = minOf(el.hw, el.hh).coerceAtMost(16f)
+                    el.hw = r
+                    el.hh = r
                 }
-                if (el.bind == ControlElement.Bind.MOUSE_STICK) buildLook(c, el)
             }
-            if (isTouchpad) {
-                buildLook(c, el)
-                c.addView(ui.body(tr("Buttons and sticks standing on the area keep working: it takes only the touches that land on nothing else.",
-                    "Кнопки и стики поверх зоны работают как обычно: зоне достаются только касания мимо них.",
-                    "Кнопки й стіки поверх зони працюють як зазвичай: зоні дістаються лише дотики повз них."), Ui.DIM, 12f))
-            }
-
-            // ---- name ----
-            if (!el.isService && !isDpad) {
-                c.addView(section(tr("Look", "Вид", "Вигляд")))
-                c.addView(ui.label(tr("Name on the control", "Надпись", "Напис")))
-                val edit = ui.input(el.label, mono = false)
-                labelEdit = edit
-                onText(edit) { s ->
-                    if (!typing) change("label") { el.label = s }
-                }
-                c.addView(edit)
-            } else {
-                c.addView(section(tr("Look", "Вид", "Вигляд")))
-            }
-        } else {
-            c.addView(section(tr("Look", "Вид", "Вигляд")))
+        }.first)
+        c.addView(ui.slider(str(R.string.dead_zone_of_the_range), 0, 40, el.dead, { "$it" }, onChange = { v -> change("dead") { el.dead = v } }, step = 2).first)
+        if (el.bind != ControlElement.Bind.KEYS_STICK) {
+            val curves = listOf(100, 150, 200)
+            c.addView(ui.choice(str(R.string.response), str(R.string.smooth_and_precise_make_small_moves), listOf(str(R.string.linear), str(R.string.smooth), str(R.string.precise)),
+                curves.indexOfFirst { it >= el.curve }.coerceAtLeast(0)) { i -> change { el.curve = curves[i] } }.first)
         }
-
-        // ---- look ----
-        if (isButton || isWheel) {
-            c.addView(ui.label(tr("Shape", "Форма", "Форма")))
-            val shapes = listOf(ControlElement.Shape.CIRCLE, ControlElement.Shape.ROUNDED, ControlElement.Shape.SQUARE, ControlElement.Shape.PILL)
-            c.addView(ui.segmented(listOf(tr("Circle", "Круг", "Коло"), tr("Rounded", "Скругл.", "Заокругл."), tr("Square", "Квадрат", "Квадрат"), tr("Pill", "Капсула", "Капсула")),
-                shapes.indexOf(el.shape).coerceAtLeast(0)) { i ->
-                changeAndRebuild(el) { el.shape = shapes[i] }
-            }.first)
-        }
-        c.addView(ui.label(tr("Colour", "Цвет", "Колір")))
-        val palette = ControlColors.PALETTE.map { it.first }
-        val hex = ui.input(String.format("#%06X", el.color and 0xFFFFFF))
-        var hexTyping = false
-        val (swatchRow, setSwatch) = ui.swatches(palette, palette.indexOf(el.color)) { i ->
-            change { el.color = palette[i] }
-            hexTyping = true
-            hex.setText(String.format("#%06X", el.color and 0xFFFFFF))
-            hexTyping = false
-        }
-        c.addView(swatchRow)
-        c.addView(ui.body(tr("White controls light up with the app's accent; a coloured one lights up with its own colour.",
-            "Белые элементы при нажатии подсвечиваются акцентом приложения, цветные — своим цветом.",
-            "Білі елементи під час натискання підсвічуються акцентом застосунку, кольорові — своїм кольором."), Ui.DIM, 12f))
-        c.addView(ui.label(tr("Any colour, #RRGGBB", "Любой цвет, #RRGGBB", "Будь-який колір, #RRGGBB"), top = 8))
-        onText(hex) { s ->
-            if (hexTyping) return@onText
-            val digits = s.trim().removePrefix("#")
-            if (digits.length == 6) digits.toIntOrNull(16)?.let { rgb ->
-                change("hex") { el.color = rgb or 0xFF000000.toInt() }
-                setSwatch(palette.indexOf(el.color))
-            }
-        }
-        c.addView(hex)
-        c.addView(ui.slider(tr("Opacity, % of the layout's", "Непрозрачность, % от общей", "Непрозорість, % від загальної"), 20, 100, el.alpha, { "$it" },
-            onChange = { v -> change("alpha") { el.alpha = v } }, step = 5).first)
-
-        // ---- size ----
-        fun size(v: Float) = (v * 2).roundToInt()
-        val maxSize = if (el.isZone) (ControlElement.MAX_ZONE_HALF * 2).toInt() else 80
-        val one = isDpad || (isStick && !el.floating) || ((isButton || isWheel) && el.shape == ControlElement.Shape.CIRCLE)
-        if (one) {
-            c.addView(ui.slider(tr("Size, % of the screen height", "Размер, % высоты экрана", "Розмір, % висоти екрана"), 4, maxSize, size(el.hw), { "$it" },
-                onChange = { v ->
-                    change("size") {
-                        el.hw = v / 2f
-                        el.hh = v / 2f
-                    }
-                }).first)
-        } else {
-            c.addView(ui.slider(tr("Width, % of the screen height", "Ширина, % высоты экрана", "Ширина, % висоти екрана"), 4, maxSize, size(el.hw), { "$it" },
-                onChange = { v -> change("width") { el.hw = v / 2f } }).first)
-            c.addView(ui.slider(tr("Height, % of the screen height", "Высота, % высоты экрана", "Висота, % висоти екрана"), 4, maxSize, size(el.hh), { "$it" },
-                onChange = { v -> change("height") { el.hh = v / 2f } }).first)
-        }
-
-        // ---- when it is shown ----
-        if (!el.isService && isKbm) {
-            c.addView(ui.label(tr("When it is shown", "Когда показывать", "Коли показувати")))
-            val modes = listOf(ControlElement.Mode.GAME, ControlElement.Mode.MENU, ControlElement.Mode.BOTH)
-            c.addView(ui.segmented(listOf(tr("In game", "В игре", "У грі"), tr("In menus", "В меню", "У меню"), tr("Always", "Всегда", "Завжди")),
-                modes.indexOf(el.mode).coerceAtLeast(0)) { i -> change { el.mode = modes[i] } }.first)
-            c.addView(ui.body(tr("\"In game\": while the game holds the cursor (camera control). \"In menus\": while the cursor is free.",
-                "«В игре» — пока игра удерживает курсор (управление камерой). «В меню» — пока курсор свободен.",
-                "«У грі» — поки гра утримує курсор (керування камерою). «У меню» — поки курсор вільний."), Ui.DIM, 12f))
-        }
-        if (!el.isFixed) {
-            c.addView(ui.row(
-                ui.ghost(tr("Duplicate", "Дублировать", "Дублювати"), Ui.TEXT) { duplicate(el) },
-                ui.ghost(tr("Delete", "Удалить", "Видалити"), Ui.DANGER) { delete(el) },
-            ))
-        }
-        // The card stands on the side away from the control, so the control stays in view while it changes.
-        val item = view?.selected
-        val right = item != null && item.cx > (view?.width ?: 0) / 2f
-        openCard(if (right) Gravity.START else Gravity.END)
-        card.post { card.scrollTo(0, scrollY) }
+        if (el.bind == ControlElement.Bind.MOUSE_STICK) lookRows(c, el)
     }
 
     /** Camera speed and direction of a control that turns the camera: an aim button, a touchpad, a mouse stick. */
-    private fun buildLook(c: LinearLayout, el: ControlElement) {
-        c.addView(ui.slider(tr("Camera speed, % of the look sensitivity", "Скорость камеры, % от чувствительности обзора",
-            "Швидкість камери, % від чутливості огляду"), 20, 300, el.sens, { "$it %" },
+    private fun lookRows(c: LinearLayout, el: ControlElement) {
+        c.addView(ui.slider(str(R.string.camera_speed_of_the_look_sensitivity), 20, 300, el.sens, { "$it %" },
             onChange = { v -> change("sens") { el.sens = v } }, step = 10).first)
-        c.addView(ui.toggle(tr("Invert up / down", "Инверсия по вертикали", "Інверсія по вертикалі"), "", el.invertY) { on -> change { el.invertY = on } }.first)
-        c.addView(ui.toggle(tr("Invert left / right", "Инверсия по горизонтали", "Інверсія по горизонталі"), "", el.invertX) { on -> change { el.invertX = on } }.first)
+        c.addView(ui.toggle(str(R.string.invert_up_down), "", el.invertY) { on -> change { el.invertY = on } }.first)
+        c.addView(ui.toggle(str(R.string.invert_left_right), "", el.invertX) { on -> change { el.invertX = on } }.first)
     }
 
-    /** The steps of a macro, or the sectors of a radial menu: a list to reorder by removing and adding. */
-    private fun buildSteps(c: LinearLayout, el: ControlElement) {
-        val radial = el.bind == ControlElement.Bind.RADIAL
-        c.addView(ui.label(if (radial) tr("Sectors, clockwise from the top", "Секторы, по часовой стрелке сверху",
-            "Сектори, за годинниковою стрілкою згори") else tr("Presses", "Нажатия",
-            "Натискання")))
-        el.steps.forEachIndexed { i, step ->
-            c.addView(LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, if (i > 0) dp(6) else 0, 0, 0)
-                addView(ui.ghost("${i + 1}. ${step.name}" + if (step.label.isNotEmpty()) " (${step.autoName})" else "", Ui.TEXT) {
-                    openPicker(el, if (radial) tr("Sector ${i + 1}", "Сектор ${i + 1}", "Сектор ${i + 1}") else tr("Press ${i + 1}", "Нажатие ${i + 1}",
-                        "Натискання ${i + 1}"), step, withName = radial) { a ->
-                        change { el.steps[i] = a }
-                    }
-                }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                if (el.steps.size > 1) {
-                    addView(ui.ghost("✕", Ui.MUTED) { changeAndRebuild(el) { el.steps.removeAt(i) } },
-                        LinearLayout.LayoutParams(dp(48), LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(6) })
+    // ---------------------------------------------------------------- page 3: how it looks
+
+    private fun onText(edit: EditText, onChange: (String) -> Unit) {
+        edit.isSingleLine = true
+        edit.imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_FULLSCREEN
+        edit.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) { onChange(s?.toString() ?: "") }
+        })
+    }
+
+    private fun lookPage(c: LinearLayout, el: ControlElement) {
+        val about = when (el.bind) {
+            ControlElement.Bind.KEYBOARD -> str(R.string.opens_the_android_keyboard_for_the)
+            ControlElement.Bind.SETTINGS -> str(R.string.opens_the_settings_in_the_game)
+            ControlElement.Bind.HIDE_CONTROLS -> str(R.string.a_tap_hides_every_control_but)
+            ControlElement.Bind.SWITCH_LAYOUT -> str(R.string.a_tap_puts_the_game_s)
+            ControlElement.Bind.POINTER_MODE -> str(R.string.a_tap_switches_what_a_finger)
+            else -> ""
+        }
+        if (about.isNotEmpty()) c.addView(ui.body(about, Ui.MUTED, 13f))
+        val isDpad = el.kind == ControlElement.Kind.DPAD
+        val isStick = el.kind == ControlElement.Kind.STICK
+        val shaped = el.kind == ControlElement.Kind.BUTTON || el.kind == ControlElement.Kind.WHEEL
+        if (!el.isService && !isDpad) {
+            c.addView(ui.label(str(R.string.name_on_the_control)))
+            c.addView(ui.input(el.shownLabel, mono = false).also { onText(it) { s -> change("label") { el.rename(s) } } }, ui.full(c, 4))
+        }
+
+        // ---- size ----
+        fun size(v: Float) = (v * 2).roundToInt()
+        val max = if (el.isZone) (ControlElement.MAX_ZONE_HALF * 2).toInt() else 80
+        if (isDpad || (isStick && !el.floating) || (shaped && el.shape == ControlElement.Shape.CIRCLE)) {
+            c.addView(ui.slider(str(R.string.size_of_the_screen_height), 4, max, size(el.hw), { "$it" }, onChange = { v ->
+                change("size") { el.hw = v / 2f; el.hh = v / 2f }
+            }).first)
+        } else {
+            c.addView(ui.slider(str(R.string.width_of_the_screen_height), 4, max, size(el.hw), { "$it" }, onChange = { v -> change("width") { el.hw = v / 2f } }).first)
+            c.addView(ui.slider(str(R.string.height_of_the_screen_height), 4, max, size(el.hh), { "$it" }, onChange = { v -> change("height") { el.hh = v / 2f } }).first)
+        }
+        c.addView(ui.slider(str(R.string.opacity), 20, 100, el.alpha, { "$it %" }, onChange = { v -> change("alpha") { el.alpha = v } }, step = 5).first)
+
+        if (shaped) {
+            c.addView(ui.label(str(R.string.shape)))
+            val shapes = listOf(ControlElement.Shape.CIRCLE to R.string.circle, ControlElement.Shape.ROUNDED to R.string.rounded,
+                ControlElement.Shape.SQUARE to R.string.square, ControlElement.Shape.PILL to R.string.pill)
+            c.addView(ui.row(*shapes.map { (shape, name) ->
+                val on = el.shape == shape
+                ControlPreviewView(activity, ControlElement("", ControlElement.Kind.BUTTON, ControlElement.Bind.KEY, hw = if (shape == ControlElement.Shape.CIRCLE) 5f else 7f, hh = 5f, shape = shape)).apply {
+                    contentDescription = str(name)
+                    background = RoundDrawable(if (on) Ui.ACCENT_SOFT else Ui.SURFACE_HI, if (on) Ui.ACCENT else 0, if (on) dp(2).toFloat() else 0f, dp(14).toFloat())
+                    minimumHeight = dp(52)
+                    ui.tappable(this, 14f)
+                    setOnClickListener { if (!on) changeAndRebuild { el.shape = shape } }
                 }
-            })
+            }.toTypedArray(), gap = 6).apply { for (i in 0 until childCount) getChildAt(i).layoutParams.height = dp(52) })
         }
-        val limit = if (radial) 8 else 12
-        if (el.steps.size < limit) {
-            c.addView(ui.ghost(if (radial) tr("Add a sector", "Добавить сектор", "Додати сектор") else tr("Add a press", "Добавить нажатие", "Додати натискання"), Ui.ACCENT) {
-                openPicker(el, if (radial) tr("New sector", "Новый сектор", "Новий сектор") else tr("New press", "Новое нажатие", "Нове натискання"), null, withName = radial) { a ->
-                    change { el.steps += a }
+
+        // ---- colour ----
+        c.addView(ui.label(str(R.string.colour)))
+        val palette = ControlColors.PALETTE.map { it.first }
+        val hex = ui.input(String.format("#%06X", el.color and 0xFFFFFF))
+        var typing = false
+        val (swatches, ring) = ui.swatches(palette, palette.indexOf(el.color)) { i ->
+            change { el.color = palette[i] }
+            typing = true
+            hex.setText(String.format("#%06X", el.color and 0xFFFFFF))
+            typing = false
+        }
+        c.addView(swatches, ui.full(c, 6))
+        onText(hex) { s ->
+            if (typing) return@onText
+            val digits = s.trim().removePrefix("#")
+            if (digits.length == 6) digits.toIntOrNull(16)?.let { rgb ->
+                change("hex") { el.color = rgb or 0xFF000000.toInt() }
+                ring(palette.indexOf(el.color))
+            }
+        }
+        c.addView(line().apply {
+            addView(ui.body(str(R.string.any_colour_rrggbb), Ui.MUTED, 13f), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(hex, LinearLayout.LayoutParams(dp(112), LinearLayout.LayoutParams.WRAP_CONTENT))
+        }, ui.full(c, 8))
+
+        // ---- where it stands, when it is shown ----
+        c.addView(ui.label(str(R.string.place_on_the_screen)))
+        c.addView(ui.row(ui.ghost(str(R.string.centre), Ui.TEXT) { view?.align(ControlsView.Align.CENTER_X) },
+            ui.ghost(str(R.string.centre_2), Ui.TEXT) { view?.align(ControlsView.Align.CENTER_Y) },
+            ui.ghost(str(R.string.mirror), Ui.TEXT) { view?.align(ControlsView.Align.MIRROR) }, gap = 6))
+        if (!el.isService && kbm) {
+            val modes = listOf(ControlElement.Mode.GAME, ControlElement.Mode.MENU, ControlElement.Mode.BOTH)
+            c.addView(ui.choice(str(R.string.when_it_is_shown), str(R.string.in_game_while_the_game_holds), listOf(str(R.string.in_game), str(R.string.in_menus), str(R.string.always)),
+                modes.indexOf(el.mode).coerceAtLeast(0)) { i -> change { el.mode = modes[i] } }.first, ui.full(c, 6))
+        }
+    }
+
+    // ---------------------------------------------------------------- the layout itself
+
+    /** The layout's own settings: its name, what is lined up and shown, back to the template. */
+    private fun openLayout() {
+        val p = profile ?: return
+        val v = view ?: return
+        Sheet.open(activity) { bottom ->
+            Sheet.frame(activity, LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(22), dp(18), dp(22), dp(14))
+                addView(TextView(activity).apply {
+                    text = p.name
+                    setTextColor(Ui.TEXT)
+                    textSize = 20f
+                    typeface = Ui.BOLD
+                })
+                addView(ui.action(str(R.string.rename), "") {
+                    Sheet.ask(activity, str(R.string.rename), p.name) { s -> p.name = s; nameText.text = s }
+                })
+                addView(ui.toggle(str(R.string.line_up_by_itself), str(R.string.line_up_note), v.snap) { on -> v.snap = on }.first)
+                if (kbm) {
+                    val modes = listOf(ControlElement.Mode.BOTH, ControlElement.Mode.GAME, ControlElement.Mode.MENU)
+                    addView(ui.choice(str(R.string.show_for_editing), str(R.string.show_for_editing_note), listOf(str(R.string.all_2), str(R.string.in_game), str(R.string.in_menus)),
+                        modes.indexOf(v.editMode)) { i -> v.editMode = modes[i] }.first)
                 }
-            }, ui.full(c, 8))
-        }
-        if (radial) {
-            c.addView(ui.body(tr("Hold the button, slide towards a sector and let go: its key is tapped. Letting go in the middle does nothing.",
-                "Зажмите кнопку, сдвиньте палец к сектору и отпустите — нажмётся его клавиша. Отпускание в центре ничего не делает.",
-                "Затисніть кнопку, зсуньте палець до сектора й відпустіть — натиснеться його клавіша. Відпускання в центрі " +
-                "нічого не робить."), Ui.DIM, 12f))
-            return
-        }
-        c.addView(ui.toggle(tr("All together (chord)", "Все вместе (сочетание)", "Усі разом (комбінація)"),
-            tr("Every press is held while the button is, like Ctrl+C. Off: one after another.",
-                "Все нажатия держатся, пока зажата кнопка, как Ctrl+C. Выкл — по очереди.",
-                "Усі натискання тримаються, поки затиснуто кнопку, як Ctrl+C. Вимк — по черзі."),
-            el.chord) { on -> changeAndRebuild(el) { el.chord = on } }.first)
-        if (!el.chord) {
-            c.addView(ui.slider(tr("Length of a press and the pause, ms", "Длина нажатия и пауза, мс", "Тривалість натискання і пауза, мс"), 20, 400, el.stepMs, { "$it" },
-                onChange = { v -> change("stepMs") { el.stepMs = v } }, step = 10).first)
+                addView(ui.action(str(R.string.reset_to_template), str(R.string.can_be_undone), color = Ui.DANGER) {
+                    Sheet.close()
+                    mark()
+                    profiles?.reset(p)
+                    v.selectElement(null)
+                    v.rebuild()
+                })
+            }, bottom)
         }
     }
 
@@ -1071,265 +963,67 @@ class ControlsEditor(private val activity: Activity, private val onDone: () -> U
         this.view = view
         this.profiles = profiles
         history.clear()
-        title.text = tr("Layout: ${profiles.selected.name}", "Раскладка: ${profiles.selected.name}", "Розкладка: ${profiles.selected.name}")
+        opened = profiles.selected.elementsText()
+        openedName = profiles.selected.name
+        palettePage = 0
+        nameText.text = openedName
+        view.editMode = ControlElement.Mode.BOTH
         view.onSelectionChanged = { showSelection(it) }
         view.onBeforeEdit = { key -> mark(key) }
-        view.onSelectedTap = { openEdit(it.el) }
-        // A size set on the screen: the open card's sliders follow.
-        view.onResized = { if (card.visibility == View.VISIBLE && cardElement === it.el) openEdit(it.el, keepScroll = true) }
-        card.visibility = View.GONE
+        view.onSelectedTap = { openPanel(it.el) }
+        view.onHoldEmpty = { x, y -> openAdd(x, y) }
+        view.onDragging = { on ->
+            if (panelFor == null) showBar(!on) else if (!on) fillPanel()
+            if (!on && panelFor == null) settleBar(animate = false)
+        }
+        panelFor = null
+        panel.animate().cancel()
+        panel.visibility = View.GONE
+        bar.animate().cancel()
+        bar.alpha = 1f
         bar.visibility = View.VISIBLE
-        cardElement = null
-        showSelection(null)
+        shownFor = null
+        showSelection(view.chosen)
         paintHistory()
-        paintSnap()
         root.visibility = View.VISIBLE
         root.bringToFront()
+        placed = false
+        bar.post { settleBar(animate = false) }
+    }
+
+    private val changed: Boolean get() = profile?.let { it.name != openedName || it.elementsText() != opened } ?: false
+
+    /** Back: what is open closes first; leaving a changed layout asks whether to keep the changes. */
+    fun back() {
+        if (panelFor != null) return closePanel()
+        if (view?.chosen?.isNotEmpty() == true && view?.gathering == true) {
+            view?.selectElement(null)
+            return
+        }
+        if (!changed) return onDone()
+        Sheet.confirm(activity, str(R.string.keep_the_changes), "", yes = str(R.string.save), no = str(R.string.do_not_keep), onNo = {
+            profile?.let { p ->
+                p.restoreElements(opened)
+                p.name = openedName
+                view?.rebuild()
+            }
+            onDone()
+        }) { onDone() }
     }
 
     fun hide() {
         hideKeyboard()
-        view?.onSelectionChanged = null
-        view?.onBeforeEdit = null
-        view?.onSelectedTap = null
-        view?.onResized = null
+        Sheet.close()
+        view?.apply {
+            onSelectionChanged = null
+            onBeforeEdit = null
+            onSelectedTap = null
+            onHoldEmpty = null
+            onDragging = null
+        }
         view = null
         profiles = null
-        layoutsBlock = null
+        panelFor = null
         root.visibility = View.GONE
-    }
-}
-
-/**
- * The block "which layout is on screen": a drop-down of the game's layouts, add (a virtual gamepad or keyboard and
- * mouse, from a template or as a copy), rename, reset to the template, delete, and export / import as JSON (the
- * clipboard everywhere; a file where the screen can open the system's file picker). The same block stands in the
- * launcher's game screen, in the in-game panel and in the editor; [profiles] gives the list each side holds.
- */
-class ControlProfilesBlock(
-    private val activity: Activity,
-    private val ui: UiKit,
-    private val profiles: () -> ControlProfiles,
-    /** The layout on screen changed (another one chosen, or this one reset): the list is already saved. */
-    private val onChanged: () -> Unit,
-    /** Opens the layout editor (the in-game panel only). */
-    private val onEdit: (() -> Unit)?,
-    /** The block stands in the editor itself. */
-    private val inEditor: Boolean = false,
-    /** The layout on screen is about to be reset (the editor's undo point). */
-    private val onBeforeReset: (() -> Unit)? = null,
-    /** Saves a layout's JSON to a file the player picks: suggested file name, text (the launcher). */
-    private val onExportFile: ((String, String) -> Unit)? = null,
-    /** Asks the player for a JSON file; the screen then calls [importText] with its text (the launcher). */
-    private val onImportFile: (() -> Unit)? = null,
-) {
-    val root: LinearLayout = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-    private var form = FORM_NONE
-
-    private companion object {
-        const val FORM_NONE = 0
-        const val FORM_ADD = 1
-        const val FORM_RENAME = 2
-        const val FORM_SHARE = 3
-    }
-
-    private fun typeName(t: ControlProfile.Type): String =
-        if (t == ControlProfile.Type.KBM) tr("keyboard and mouse", "клавиатура и мышь", "клавіатура і миша") else tr("gamepad", "геймпад", "геймпад")
-
-    private fun commit(notify: Boolean = true) {
-        ControlStore.save(activity, profiles())
-        if (notify) onChanged()
-        refresh()
-    }
-
-    /** Adds the layouts a JSON text holds and puts the first of them on screen. False: the text holds no layout. */
-    fun importText(text: String): Boolean {
-        val all = profiles()
-        val added = all.importText(text)
-        if (added.isEmpty()) {
-            Toast.makeText(activity, tr("No layout in this text", "В этом тексте нет раскладки", "У цьому тексті немає розкладки"), Toast.LENGTH_SHORT).show()
-            return false
-        }
-        all.select(added.first().id)
-        form = FORM_NONE
-        commit()
-        Toast.makeText(activity, tr("Imported: ${added.joinToString { it.name }}", "Импортировано: ${added.joinToString { it.name }}",
-            "Імпортовано: ${added.joinToString { it.name }}"), Toast.LENGTH_SHORT).show()
-        return true
-    }
-
-    /** Builds the block again from the list (after a change here or on the other side: launcher / game). */
-    fun refresh() {
-        val all = profiles()
-        val cur = all.selected
-        root.removeAllViews()
-        root.addView(ui.label(tr("Layout", "Раскладка", "Розкладка"), top = 4))
-        root.addView(ui.select(all.profiles.map { p -> if (all.isBuiltIn(p)) p.name else "${p.name} · ${typeName(p.type)}" },
-            all.profiles.indexOf(cur)) { i ->
-            all.select(all.profiles[i].id)
-            form = FORM_NONE
-            commit()
-        }.first)
-        root.addView(ui.body(if (cur.type == ControlProfile.Type.KBM)
-            tr("Touches act as keyboard and mouse: buttons are keys, a swipe on the free part of the screen (or in the " +
-                "camera area) turns the camera; in menus a finger is the cursor, two fingers scroll.",
-                "Касания работают как клавиатура и мышь: кнопки — клавиши, свайп по свободной части экрана (или в зоне " +
-                "камеры) — обзор; в меню палец — курсор, два пальца — прокрутка.",
-                "Дотики працюють як клавіатура і миша: кнопки — клавіші, свайп по вільній частині екрана (або в зоні " +
-                "камери) — огляд; у меню палець — курсор, два пальці — прокручування.")
-        else tr("The game sees a connected controller.", "Игра видит подключённый контроллер.", "Гра бачить підключений контролер."), Ui.MUTED, 12f))
-
-        when (form) {
-            FORM_ADD -> buildAdd(all, cur)
-            FORM_RENAME -> buildRename(cur)
-            FORM_SHARE -> buildShare(all, cur)
-            else -> buildButtons(all, cur)
-        }
-    }
-
-    private fun buildButtons(all: ControlProfiles, cur: ControlProfile) {
-        val first = ArrayList<View>()
-        if (onEdit != null) first += ui.ghost(tr("Edit layout", "Изменить раскладку", "Змінити розкладку"), Ui.ACCENT) { onEdit.invoke() }
-        first += ui.ghost(tr("New layout", "Новая раскладка", "Нова розкладка"), if (onEdit != null) Ui.TEXT else Ui.ACCENT) {
-            form = FORM_ADD
-            refresh()
-        }
-        root.addView(ui.row(*first.toTypedArray()))
-        val resetBtn = ui.confirmButton(tr("Reset to template", "Сбросить к шаблону", "Скинути до шаблону"), tr("Tap again to reset", "Ещё раз — сбросить",
-            "Ще раз — скинути")) {
-            onBeforeReset?.invoke()
-            all.reset(cur)
-            commit()
-        }
-        root.addView(ui.row(ui.ghost(tr("Rename", "Переименовать", "Перейменувати"), Ui.TEXT) {
-            form = FORM_RENAME
-            refresh()
-        }, resetBtn))
-        val third = arrayListOf<View>(ui.ghost(tr("Export / import", "Экспорт / импорт", "Експорт / імпорт"), Ui.TEXT) {
-            form = FORM_SHARE
-            refresh()
-        })
-        if (!all.isBuiltIn(cur)) {
-            third += ui.confirmButton(tr("Delete layout", "Удалить раскладку", "Видалити розкладку"), tr("Tap again to delete", "Ещё раз — удалить", "Ще раз — видалити")) {
-                all.remove(cur.id)
-                commit()
-            }
-        }
-        root.addView(ui.row(*third.toTypedArray()))
-        if (onEdit == null && !inEditor) {
-            root.addView(ui.body(tr("Controls are moved, added and restyled in the game: gear → \"Edit layout\". " +
-                "\"Reset\" returns the layout to the template it started from.",
-                "Элементы двигаются, добавляются и оформляются в игре: шестерёнка → «Изменить раскладку». " +
-                "«Сбросить» возвращает раскладку к шаблону, с которого она начиналась.",
-                "Елементи рухаються, додаються й оформлюються в грі: шестерня → «Змінити розкладку». «Скинути» повертає " +
-                "розкладку до шаблону, з якого вона починалася."), Ui.DIM, 12f))
-        }
-    }
-
-    private fun buildRename(cur: ControlProfile) {
-        root.addView(ui.label(tr("Name", "Название", "Назва")))
-        val name = ui.input(cur.name, mono = false)
-        root.addView(name)
-        root.addView(ui.row(
-            ui.ghost(tr("Cancel", "Отмена", "Скасувати"), Ui.MUTED) {
-                form = FORM_NONE
-                refresh()
-            },
-            ui.ghost(tr("Save", "Сохранить", "Зберегти"), Ui.ACCENT) {
-                name.text.toString().trim().takeIf { it.isNotEmpty() }?.let { cur.name = it }
-                form = FORM_NONE
-                commit()
-            },
-        ))
-    }
-
-    private fun buildShare(all: ControlProfiles, cur: ControlProfile) {
-        root.addView(ui.divider())
-        root.addView(ui.label(tr("Export / import", "Экспорт / импорт", "Експорт / імпорт"), Ui.TEXT, 14f, top = 2))
-        root.addView(ui.body(tr("A layout is JSON text: copy it to share or to paste into another game. An imported layout is " +
-            "added to the list; nothing is replaced.",
-            "Раскладка — текст JSON: скопируйте, чтобы поделиться или вставить в другой игре. Импортированная раскладка " +
-            "добавляется в список, ничего не заменяя.",
-            "Розкладка — текст JSON: скопіюйте, щоб поділитися або вставити в іншій грі. Імпортована розкладка додається " +
-            "до списку, нічого не замінюючи."), Ui.MUTED, 12f))
-        root.addView(ui.row(
-            ui.ghost(tr("Copy \"${cur.name}\"", "Скопировать «${cur.name}»", "Скопіювати «${cur.name}»"), Ui.ACCENT) {
-                ControlStore.copyToClipboard(activity, all, cur)
-                Toast.makeText(activity, tr("Layout copied as JSON", "Раскладка скопирована как JSON", "Розкладку скопійовано як JSON"), Toast.LENGTH_SHORT).show()
-            },
-            ui.ghost(tr("Paste from clipboard", "Вставить из буфера", "Вставити з буфера"), Ui.TEXT) { importText(ControlStore.clipboardText(activity)) },
-        ))
-        if (onExportFile != null || onImportFile != null) {
-            val files = ArrayList<View>()
-            if (onExportFile != null) files += ui.ghost(tr("Save to a file…", "Сохранить в файл…", "Зберегти у файл…"), Ui.TEXT) {
-                val safe = cur.name.replace(Regex("[^\\p{L}\\p{N} _-]"), "_").trim().ifEmpty { "layout" }
-                onExportFile.invoke("$safe.machlator-layout.json", all.exportText(cur))
-            }
-            if (onImportFile != null) files += ui.ghost(tr("Load from a file…", "Загрузить из файла…", "Завантажити з файлу…"), Ui.TEXT) { onImportFile.invoke() }
-            root.addView(ui.row(*files.toTypedArray()))
-        } else {
-            root.addView(ui.body(tr("Saving to a file and loading from one: in the launcher, on the game's screen.",
-                "Сохранение в файл и загрузка из файла — в лаунчере, на экране игры.",
-                "Збереження у файл і завантаження з файлу — у лаунчері, на екрані гри."), Ui.DIM, 12f))
-        }
-        val back = ui.ghost(tr("Back", "Назад", "Назад"), Ui.MUTED) {
-            form = FORM_NONE
-            refresh()
-        }
-        root.addView(back, ui.full(back, 8))
-    }
-
-    // Keyboard and mouse first: that is how Mac games are played, and its list has the Strategy and FPS templates
-    // (with the gamepad kind preselected they were not to be found).
-    private var addType = ControlProfile.Type.KBM
-    private var addTemplate = 0
-
-    private fun buildAdd(all: ControlProfiles, cur: ControlProfile) {
-        root.addView(ui.divider())
-        root.addView(ui.label(tr("New layout", "Новая раскладка", "Нова розкладка"), Ui.TEXT, 14f, top = 2))
-        val name = ui.input("", mono = false).apply { hint = tr("Name", "Название", "Назва") }
-        root.addView(name)
-        root.addView(ui.label(tr("Kind", "Тип", "Тип")))
-        val types = listOf(ControlProfile.Type.GAMEPAD, ControlProfile.Type.KBM)
-        // What a layout of the chosen kind can start from: (label, template id; "" = a copy of the current layout).
-        fun templates(): List<Pair<String, String>> {
-            val list = ArrayList<Pair<String, String>>()
-            for ((id, label) in ControlTemplates.choices(addType, GameLibrary.current?.profileId ?: "")) list += label to id
-            if (cur.type == addType) list += tr("Copy of \"${cur.name}\"", "Копия «${cur.name}»", "Копія «${cur.name}»") to ""
-            list += tr("Empty: only the service buttons", "Пустая: только служебные кнопки", "Порожня: лише службові кнопки") to ControlTemplates.EMPTY
-            return list
-        }
-        lateinit var setTemplates: (List<String>, Int) -> Unit
-        root.addView(ui.segmented(listOf(tr("Gamepad", "Геймпад", "Геймпад"), tr("Keyboard and mouse", "Клавиатура и мышь", "Клавіатура і миша")),
-            types.indexOf(addType)) { i ->
-            addType = types[i]
-            addTemplate = 0
-            setTemplates(templates().map { it.first }, 0)
-        }.first)
-        root.addView(ui.label(tr("Start from", "Основа", "Основа")))
-        addTemplate = addTemplate.coerceIn(0, templates().size - 1)
-        val (sel, set) = ui.select(templates().map { it.first }, addTemplate) { i -> addTemplate = i }
-        setTemplates = set
-        root.addView(sel)
-        root.addView(ui.row(
-            ui.ghost(tr("Cancel", "Отмена", "Скасувати"), Ui.MUTED) {
-                form = FORM_NONE
-                refresh()
-            },
-            ui.ghost(tr("Create", "Создать", "Створити"), Ui.ACCENT) {
-                val template = templates()[addTemplate.coerceIn(0, templates().size - 1)].second
-                val title = name.text.toString().trim().ifEmpty {
-                    tr("Layout ${all.profiles.size + 1}", "Раскладка ${all.profiles.size + 1}", "Розкладка ${all.profiles.size + 1}")
-                }
-                val p = if (template.isEmpty()) all.duplicate(cur, title) else all.add(title, addType, template)
-                all.select(p.id)
-                form = FORM_NONE
-                commit()
-            },
-        ))
-    }
-
-    init {
-        refresh()
     }
 }

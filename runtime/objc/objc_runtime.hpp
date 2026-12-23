@@ -118,6 +118,14 @@ ObjcClass* lookup_class(const char* name);
 std::vector<ObjcClass*> game_classes_implementing(const char* sel);
 SEL register_selector(const char* name);
 
+// Protocols. One is told by its name: every image of a program has its own copy of @protocol(X). A class of the game
+// conforms to what its metadata lists; a class of the runtime to what add_protocols says, and one named Mlr<X>, the
+// implementation of Metal's protocol X, to X and what X adopts, without being told of.
+// `protocol`: a protocol_t of an image (what @protocol(X) is in the program).
+void add_protocols(ObjcClass* cls, std::initializer_list<const char*> names);
+bool class_conforms(const ObjcClass* cls, const void* protocol);
+bool class_conforms_to(const ObjcClass* cls, const char* name);
+
 // Allocates a host ObjC object backed by an arbitrary C++ subclass of ObjcObject.
 ObjcObject* alloc_object(ObjcClass* cls, size_t size_bytes);
 void retain_object(ObjcObject* obj);
@@ -126,6 +134,9 @@ void retain_object(ObjcObject* obj);
 // under the same lock before the memory goes), then try_retain_object there.
 bool try_retain_object(ObjcObject* obj);
 void release_object(ObjcObject* obj);
+// The (host) object is never destroyed, however often it is released: one that lives for the whole run, as libdispatch's
+// global queues do. A release past the references that were taken is named in the log.
+void make_immortal(ObjcObject* obj);
 // What objc_release does with the object (objc_runtime.cpp rt_objc_release): an NSAutoreleasePool is drained, as
 // -release does, before its object goes; anything else is release_object. For CFRelease of an Objective-C object,
 // which on macOS sends it -release.
@@ -211,6 +222,20 @@ private:
 // semaphore its constructor makes: Paralives crashed on a null one). What they make is not destroyed with the switch off.
 void set_object_lifecycle(bool on);
 bool object_lifecycle();
+// A program built with ARC that has no allocator of its own (0.5.69; nxnative's dmhost): the reference counts of its
+// objects are the compiler's and the only thing that frees anything, so all of them have to be honoured. On:
+//  - the life cycle above, for every class of its images;
+//  - whatever it autoreleases is released with the pool, of any class: the compiler gives away a reference it has taken
+//    itself (a function that returns an object at +0 does that with every call: Mario Kart 8's texture heaps got 43
+//    references a frame that nobody ever gave back);
+//  - a container it asks a factory for (+array, +dictionary, +set, -allValues ...) is the pool's (autorelease_made).
+// What host code autoreleases goes by the class as before (pool_managed): there a plain pointer may be left.
+// Call before its images are registered.
+void set_arc_program(bool on);
+bool arc_program();
+// For a factory of ours that made `obj` for this very call and keeps no pointer to it: released with the pool in an ARC
+// program (set_arc_program), as autorelease_object says otherwise. Returns obj.
+ObjcObject* autorelease_made(ObjcObject* obj);
 
 // --- Objects in memory of the game's own allocator (0.5.28) ---------------------------------------------------------
 // An engine may place the instances of its classes itself: Unreal's FApplePlatformObject takes memory from the engine's

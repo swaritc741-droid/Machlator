@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -161,6 +162,10 @@ struct MetalDebugOptions {
     bool swap_fullscreen_debug_vs = false;
     // Persistent VkPipelineCache file (empty = in-memory only). Loaded at register_metal_framework().
     std::string pipeline_cache_path;
+    // A file in the folder of the driver package the launcher installed (empty = the phone's own driver): the
+    // pipelineCacheUUIDs it has run with, one per line. The cache files are named by them, so the launcher can remove a
+    // driver's caches together with the driver (DriverCaches.kt).
+    std::string driver_ids_path;
     // Forensic GPU breadcrumbs: after every dispatch / render pass the GPU writes a sequence number (fill behind an
     // execution barrier), so a DEVICE_LOST report names the faulting unit; per-unit timestamps in every frame.
     // Costs GPU time (serializes the GPU at every unit). Off: timestamps only, sampled every 8th frame.
@@ -380,6 +385,8 @@ void set_fps_limit(uint32_t fps);
 // Thermal guard (on unless turned off): while the system's thermal headroom forecast says the phone is about to
 // throttle, game frames are held to 30 fps (frame pacing in nextDrawable, as set_fps_limit); released with margin.
 void set_thermal_guard(bool on);
+// Does it hold the game now? The launcher tells the player.
+bool thermal_guard_holds();
 
 // Marker machlator_rt_family (off by default): MTLDevice supportsFamily: answers yes for Apple8 / Apple9 (1008 / 1009)
 // while Vulkan ray query is enabled, so games that gate ray tracing on the GPU family offer it. Before the game starts.
@@ -429,6 +436,22 @@ bool render_pipelines_no_wait();  // also asked by mvk/mvk_direct.cpp, for a gam
 // Every generator interpolates: the frame between the previous and the real frame, shown before it (half a game frame
 // of latency, no guessing). The extrapolation mode (0.1.162-0.1.234) was removed in 0.1.235.
 void set_game_fg(uint32_t engine);
+// For a program that keeps its GPU memory in its own address space: -newBufferWithBytesNoCopy: gives the GPU the
+// program's pages themselves instead of a copy (metal_runtime_shared_memory.inl). Before the program runs; off
+// otherwise. Needs VkContext::placed_maps().
+void share_game_memory(bool on);
+// For a program that draws only with Metal 4: supportsFamily:MTLGPUFamilyMetal4 says yes and the MTL4 classes exist, as far
+// as metal_runtime_mtl4.inl has them. After register_metal_framework, before the program is loaded; no other program sees them.
+void offer_metal4(loader::SymbolResolver& resolver);
+// The size of the thread groups this program dispatches: its kernels are built for it as they are made, not at their first
+// dispatch (which waits for the driver's compiler).
+void set_usual_thread_group(uint32_t x, uint32_t y, uint32_t z);
+// Cyberpunk 2077's profile, Debug switches, off: extra views of its braindances are not drawn (probe_skip), and its
+// ambient occlusion kernel cs:600416aa9a98 runs the same invocations in 8x8 groups instead of 16x16, for the texture
+// cache (ao_tile). Both come from the OdinPunk project, measured on a Snapdragon 8 Elite.
+void set_probe_skip(bool on);
+void set_ao_tile(bool on);
+
 // For a game's profile, before the game runs (off by default): the game gives its frame interpolator no motion vectors
 // when it runs without the MetalFX upscaler, but renders them into an RG16Float target next to the scene depth; the
 // interpolator then gets that texture.
@@ -562,6 +585,9 @@ void shutdown_flush();
 // PROBETEX and PIXELS lines in the log, the sampled texels in <log_dir>/machlator_probe_f<frame>_<label>.txt). Works
 // without the Debug tab's diagnostics. False when a probe is already pending.
 bool request_frame_probe(const std::string& label, const std::string& log_dir);
+// Probes these presents by themselves (or the next ones with draws after them), short: at most 120 PROBE lines each, no
+// file. For the module of a program whose picture is being looked for; before the program runs.
+void plan_frame_probes(std::initializer_list<uint64_t> frames);
 
 // --- Scheduled shader-input diagnostics (a game profile sets them up in image_ready; off otherwise) -----------------
 // Selected fields of one buffer a shader is given, read at its draws / dispatches during short windows of frames and

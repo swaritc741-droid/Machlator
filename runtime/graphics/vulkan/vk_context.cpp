@@ -665,6 +665,14 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         *query_tail = &rao_feat;
         query_tail = &rao_feat.pNext;
     }
+    // Variable rate shading test (set_vrs_requested): only looked at when a switch asks for it.
+    const bool fsr_ext = vrs_requested_ != 0 && avail_set.count(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) != 0;
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR fsr_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+    if (fsr_ext) {
+        *query_tail = &fsr_feat;
+        query_tail = &fsr_feat.pNext;
+    }
     // Shader module identifiers (DXVK / vkd3d-proton): a stage names its module by the driver's identifier, so a
     // pipeline the cache already has is created without reading SPIR-V from disk (metal_runtime_pso_library.inl).
     const bool smi_ext = avail_set.count(VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME) != 0;
@@ -711,7 +719,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     const bool sparse_wanted = sparse_env && std::strcmp(sparse_env, "1") == 0;
     const bool placed_ext = avail_set.count(kMapMemory2Ext) != 0 && avail_set.count(kMapPlacedExt) != 0;
     MlrMapPlacedFeatures mp_feat{kStypeMapPlacedFeatures, nullptr, VK_FALSE, VK_FALSE, VK_FALSE};
-    if (sparse_wanted && placed_ext) {
+    if ((sparse_wanted || placed_maps_requested_) && placed_ext) {
         *query_tail = &mp_feat;
         query_tail = &mp_feat.pNext;
     }
@@ -749,9 +757,16 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
                               : !mp_feat.memoryUnmapReserve ? "placed maps cannot be undone into a reservation"
                                                             : nullptr;
             sparse_heaps_ = why == nullptr;
-            unmap_reserve_ = sparse_heaps_;
             if (why) MLR_LOGW(kTag, "Sparse placement heaps (runtime switch): off, %s", why);
         }
+        // GPU memory at addresses of the program's own (gfx::metal::share_game_memory): placed maps alone.
+        const bool placed_ok = placed_ext && mp_feat.memoryMapPlaced && mp_feat.memoryUnmapReserve;
+        if (placed_maps_requested_ && !placed_ok) {
+            MLR_LOGW(kTag, "GPU memory at the program's own addresses: this driver cannot (VK_EXT_map_memory_placed %s): "
+                     "its GPU buffers become copies and the picture will be wrong", placed_ext ? "without the features" : "missing");
+        }
+        placed_maps_ = sparse_heaps_ || (placed_maps_requested_ && placed_ok);
+        unmap_reserve_ = placed_maps_;
     }
 
     has_dynamic_rendering_ = (vk13.dynamicRendering == VK_TRUE);
@@ -844,10 +859,16 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
              max_sampler_aniso_, vk12.samplerMirrorClampToEdge);
     // robustBufferAccess (launcher Debug switch, Adreno 830 DEVICE_LOST hunt, from CyPort 0.1.296): out-of-range vertex
     // attribute fetches and descriptor buffer accesses read zeros instead of faulting. Off by default (bounds checks).
-    enable_feat2.features.robustBufferAccess = robust_buffer_on_ ? feat2.features.robustBufferAccess : VK_FALSE;
+    // Always on for Arm's Mali: a bad read ends the whole queue there, and its buffer descriptors are checked by the
+    // hardware anyway.
+    const bool robust_mali = props.vendorID == 0x13B5;
+    const bool robust_wanted = robust_buffer_on_ || robust_mali;
+    enable_feat2.features.robustBufferAccess = robust_wanted ? feat2.features.robustBufferAccess : VK_FALSE;
     MLR_LOGI(kTag, "robustBufferAccess=%u -> %s", feat2.features.robustBufferAccess,
-             !robust_buffer_on_ ? "off" : feat2.features.robustBufferAccess ? "ON (launcher Debug switch)" : "unsupported");
+             !robust_wanted ? "off" : !feat2.features.robustBufferAccess ? "unsupported"
+                            : robust_buffer_on_ ? "ON (launcher Debug switch)" : "ON (Mali)");
     enable_feat2.features.multiDrawIndirect = feat2.features.multiDrawIndirect;
+    has_multi_draw_indirect_ = feat2.features.multiDrawIndirect == VK_TRUE;
     // Metal's indirect draws take baseInstance from the argument buffer, and GPU-driven engines put each draw's
     // instance-data offset there (RE Engine's G-buffer draws are all drawIndexedIndirect). Without this feature a
     // nonzero firstInstance in VkDraw(Indexed)IndirectCommand is invalid. Not enabled before 0.2.65. It is NOT the cause
@@ -906,7 +927,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // [[clip_distance]] vertex outputs (12592 vertex shaders in the main cache) -> BuiltIn ClipDistance.
     enable_feat2.features.shaderClipDistance = feat2.features.shaderClipDistance;
     MLR_LOGI(kTag, "Clip: shaderClipDistance=%u maxClipDistances=%u; varyings: maxVertexOutputComponents=%u "
-             "maxFragmentInputComponents=%u (translator uses Locations <= 30)", feat2.features.shaderClipDistance,
+             "maxFragmentInputComponents=%u (translator uses Locations <= 27)", feat2.features.shaderClipDistance,
              props.limits.maxClipDistances, props.limits.maxVertexOutputComponents,
              props.limits.maxFragmentInputComponents);
     // Without it (Mali) the translator emulates clip distances: a vec4 varying at Location 31 and a fragment demote
@@ -1084,6 +1105,49 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         dev_exts.push_back(rao_name);
         has_raster_order_color_ = true;
     }
+    // Variable rate shading test (MACHLATOR_VRS / MACHLATOR_VRS_4X4): only the pipeline rate, set per pass as dynamic
+    // state (metal runtime apply_raster_state_locked). Taken only where the driver keeps the rate with what game shaders
+    // do (depth / stencil export, sample masks): then nothing has to be told apart per shader. Turnip: all three, up to
+    // 4x4 (tu_device.cc).
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR en_fsr{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+    if (vrs_requested_ != 0) {
+        const char* why = nullptr;
+        VkPhysicalDeviceFragmentShadingRatePropertiesKHR fsr_props{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR};
+        if (!fsr_ext) {
+            why = "no VK_KHR_fragment_shading_rate";
+        } else if (!fsr_feat.pipelineFragmentShadingRate) {
+            why = "no pipelineFragmentShadingRate";
+        } else {
+            VkPhysicalDeviceProperties2 fp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            fp2.pNext = &fsr_props;
+            vkGetPhysicalDeviceProperties2(physical_device_, &fp2);
+            if (!fsr_props.fragmentShadingRateWithShaderDepthStencilWrites || !fsr_props.fragmentShadingRateWithSampleMask ||
+                !fsr_props.fragmentShadingRateWithShaderSampleMask) {
+                why = "the driver does not keep the rate with depth / stencil writes or sample masks";
+            }
+        }
+        if (!why) {
+            uint32_t size = vrs_requested_;
+            while (size > 1 && (fsr_props.maxFragmentSize.width < size || fsr_props.maxFragmentSize.height < size)) size /= 2;
+            if (size < 2) why = "maxFragmentSize below 2x2";
+            if (!why) {
+                en_fsr.pipelineFragmentShadingRate = VK_TRUE;
+                *enable_tail = &en_fsr;
+                enable_tail = &en_fsr.pNext;
+                dev_exts.push_back(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+                vrs_size_ = size;
+            }
+        }
+        if (why) {
+            MLR_LOGW(kTag, "Variable rate shading %ux%u asked for: not available (%s)", vrs_requested_, vrs_requested_, why);
+        } else {
+            MLR_LOGW(kTag, "Variable rate shading: %ux%u asked for, %ux%u enabled (maxFragmentSize %ux%u)", vrs_requested_,
+                     vrs_requested_, vrs_size_, vrs_size_, fsr_props.maxFragmentSize.width,
+                     fsr_props.maxFragmentSize.height);
+        }
+    }
     MLR_LOGI(kTag, "Framebuffer fetch: input attachments; rasterization order: %s (color=%u depth=%u stencil=%u)%s",
              rao_name ? rao_name : "no extension", rao_name ? rao_feat.rasterizationOrderColorAttachmentAccess : 0u,
              rao_name ? rao_feat.rasterizationOrderDepthAttachmentAccess : 0u,
@@ -1118,25 +1182,33 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
              fault_ext ? 1u : 0u, fault_ext ? fault_feat.deviceFault : 0u, has_dyn_depth_clamp_ ? 1u : 0u,
              has_exec_props_ ? 1u : 0u, has_buffer_marker_ ? 1u : 0u);
     // Constant buffers through push-descriptor UBOs (metal_shaders.hpp kUboSet; default since 0.1.279), on Qualcomm's
-    // proprietary driver only. Needs VK_KHR_push_descriptor, std430 / scalar uniform blocks (uint arrays of stride 4),
+    // proprietary driver and, since 0.5.71, on Mali. Needs VK_KHR_push_descriptor, std430 / scalar uniform blocks (uint arrays of stride 4),
     // 64 KiB per binding and an offset alignment the runtime's 256-byte rounding satisfies.
     // Not on Turnip: LoP 0.1.50 A/B on Adreno 825 (marker machlator_no_ubo_cbuffers, logs 111515 / 112256, same scene):
     // with UBOs the G-buffer cost 31 us/draw against 27, the depth prepass 8.1 against 7.0, the GPU frame 49.8 ms
     // against 45.8 (~1500 push-descriptor updates a frame), and render PSOs no longer took the GPL fast link.
+    // PR #118 (Len's Island): on Turnip only with the Debug switch MACHLATOR_TURNIP_LOOP_UBO (turnip_loop_ubo_requested_),
+    // and then selectively: only constant buffers a loop indexes as 16-byte vectors (metal_runtime_core_bindless.inl).
+    // Push descriptors change every pipeline layout, so it stays off until LoP and Len's Island are measured with it.
     if (ubo_cbuffers_requested_) {
         const bool pd_ext = avail_set.count(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) != 0;
         const bool layout_ok = vk12.uniformBufferStandardLayout == VK_TRUE || vk12.scalarBlockLayout == VK_TRUE;
         const bool range_ok = props.limits.maxUniformBufferRange >= 65536u &&
                               props.limits.minUniformBufferOffsetAlignment <= 256u;
-        if (driver_is_qualcomm_ && pd_ext && layout_ok && range_ok) {
+        const bool turnip_ok = driver_is_turnip_ && turnip_loop_ubo_requested_;
+        // Mali, on every driver for it: blocks of whole vectors bound at the buffer's own address (set_ubo_cbuffers_exact).
+        const bool mali_ok = props.vendorID == 0x13B5 && props.limits.minUniformBufferOffsetAlignment <= 16u;
+        if ((driver_is_qualcomm_ || turnip_ok || mali_ok) && pd_ext && layout_ok && range_ok) {
             dev_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
             en12.uniformBufferStandardLayout = vk12.uniformBufferStandardLayout;
             ubo_cbuffers_ = true;
+            ubo_cbuffers_exact_ = mali_ok;
         }
-        MLR_LOGI(kTag, "Constant buffers as UBOs: Qualcomm driver=%u Turnip=%u push_descriptor=%u "
+        MLR_LOGI(kTag, "Constant buffers as UBOs: Qualcomm driver=%u Mali=%u Turnip=%u (loop-UBO switch=%u) push_descriptor=%u "
                  "uniformBufferStandardLayout=%u scalarBlockLayout=%u maxUniformBufferRange=%u "
                  "minUniformBufferOffsetAlignment=%llu -> %s",
-                 driver_is_qualcomm_ ? 1u : 0u, driver_is_turnip_ ? 1u : 0u, pd_ext ? 1u : 0u,
+                 driver_is_qualcomm_ ? 1u : 0u, mali_ok ? 1u : 0u, driver_is_turnip_ ? 1u : 0u,
+                 turnip_loop_ubo_requested_ ? 1u : 0u, pd_ext ? 1u : 0u,
                  vk12.uniformBufferStandardLayout,
                  vk12.scalarBlockLayout, props.limits.maxUniformBufferRange,
                  static_cast<unsigned long long>(props.limits.minUniformBufferOffsetAlignment),
@@ -1287,6 +1359,8 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         enable_feat2.features.sparseBinding = VK_TRUE;
         enable_feat2.features.sparseResidencyBuffer = VK_TRUE;
         enable_feat2.features.sparseResidencyAliased = VK_TRUE;
+    }
+    if (placed_maps_) {
         for (const char* e : {kMapMemory2Ext, kMapPlacedExt}) {
             if (std::none_of(dev_exts.begin(), dev_exts.end(), [e](const char* x) { return std::strcmp(x, e) == 0; })) {
                 dev_exts.push_back(e);
@@ -1342,7 +1416,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // One device per process (the game's), so the global pointers may belong to it.
     load_vulkan_device_functions(device_);
     vkGetDeviceQueue(device_, graphics_qf_, 0, &graphics_queue_);
-    if (sparse_heaps_) {
+    if (placed_maps_) {
         map_memory2_ = vkGetDeviceProcAddr(device_, "vkMapMemory2KHR");
         unmap_memory2_ = vkGetDeviceProcAddr(device_, "vkUnmapMemory2KHR");
         MlrMapPlacedProps mp_props{kStypeMapPlacedProps, nullptr, 0};
@@ -1350,10 +1424,17 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         mp2.pNext = &mp_props;
         vkGetPhysicalDeviceProperties2(physical_device_, &mp2);
         placed_map_align_ = std::max<VkDeviceSize>(4096, mp_props.minPlacedMemoryMapAlignment);
-        sparse_heaps_ = map_memory2_ && unmap_memory2_ && vkQueueBindSparse;
-        MLR_LOGI(kTag, "Sparse placement heaps (runtime switch): %s, placed map alignment %llu",
-                 sparse_heaps_ ? "on" : "off (vkMapMemory2KHR / vkUnmapMemory2KHR / vkQueueBindSparse missing)",
-                 static_cast<unsigned long long>(placed_map_align_));
+        placed_maps_ = map_memory2_ && unmap_memory2_;
+        if (sparse_heaps_) {
+            sparse_heaps_ = placed_maps_ && vkQueueBindSparse;
+            MLR_LOGI(kTag, "Sparse placement heaps (runtime switch): %s, placed map alignment %llu",
+                     sparse_heaps_ ? "on" : "off (vkMapMemory2KHR / vkUnmapMemory2KHR / vkQueueBindSparse missing)",
+                     static_cast<unsigned long long>(placed_map_align_));
+        }
+        if (placed_maps_requested_) {
+            MLR_LOGI(kTag, "GPU memory at the program's own addresses: %s, on pages of %llu bytes", placed_maps_ ? "yes" : "no",
+                     static_cast<unsigned long long>(placed_map_align_));
+        }
     }
     if (game_vulkan_) {
         game_vulkan_info_.core = enable_feat2.features;
@@ -1390,6 +1471,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         if (!push_descriptor_set_) {
             MLR_LOGW(kTag, "Constant buffers as UBOs: vkCmdPushDescriptorSetKHR = NULL, experiment off");
             ubo_cbuffers_ = false;
+            ubo_cbuffers_exact_ = false;
         }
     }
     if (has_module_ids_) {
@@ -1516,13 +1598,30 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
                  has_swapchain_colorspace_ ? "on" : "off", list.c_str());
     }
     VkSurfaceFormatKHR chosen = fmts[0];
+    bool has_srgb = false;
+    VkSurfaceFormatKHR srgb_fmt{};
     for (const auto& sf : fmts) {
         // SRGB_NONLINEAR only: with VK_EXT_swapchain_colorspace the same 8-bit formats are also listed with other
         // color spaces (Display P3, ...), which would change the picture.
-        if ((sf.format == VK_FORMAT_B8G8R8A8_UNORM || sf.format == VK_FORMAT_R8G8B8A8_UNORM) &&
+        if ((sf.format == VK_FORMAT_B8G8R8A8_SRGB || sf.format == VK_FORMAT_R8G8B8A8_SRGB) &&
             sf.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
-            chosen = sf;
-            break;
+            if (!has_srgb) {
+                has_srgb = true;
+                srgb_fmt = sf;
+            }
+        }
+    }
+    srgb_surface_.store(has_srgb, std::memory_order_release);
+    const bool srgb_wanted = has_srgb && want_srgb_.load(std::memory_order_acquire);
+    if (srgb_wanted) {
+        chosen = srgb_fmt;
+    } else {
+        for (const auto& sf : fmts) {
+            if ((sf.format == VK_FORMAT_B8G8R8A8_UNORM || sf.format == VK_FORMAT_R8G8B8A8_UNORM) &&
+                sf.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                chosen = sf;
+                break;
+            }
         }
     }
     // HDR output: HDR10 (A2B10G10R10 + SMPTE ST 2084 PQ, BT.2020). Android composes it as an HDR layer (dataspace
@@ -1535,6 +1634,7 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
     hdr10_surface_.store(hdr10, std::memory_order_release);
     const bool hdr_out = hdr10 && want_hdr_.load(std::memory_order_acquire);
     if (hdr_out) chosen = {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT};
+    const bool srgb_out = !hdr_out && (chosen.format == VK_FORMAT_B8G8R8A8_SRGB || chosen.format == VK_FORMAT_R8G8B8A8_SRGB);
     swapchain_format_ = chosen.format;
 
     VkExtent2D extent = caps.currentExtent;
@@ -1665,6 +1765,7 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
                  replacing ? ", the previous swapchain is gone too" : "",
                  hdr_out ? " (HDR10 swapchain: HDR output off, retrying SDR)" : "");
         hdr_active_.store(false, std::memory_order_release);
+        srgb_active_.store(false, std::memory_order_release);
         if (hdr_out && sc_res != VK_ERROR_SURFACE_LOST_KHR) {
             want_hdr_.store(false, std::memory_order_release);
             forced_extent_ = forced_req;  // cleared above: the retry would fall back to the surface's lagging size
@@ -1700,6 +1801,7 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
     }
 #endif
     hdr_active_.store(hdr_out, std::memory_order_release);
+    srgb_active_.store(srgb_out, std::memory_order_release);
     MLR_LOGI(kTag, "Swapchain: %ux%u VkFormat %d, color space %d (%s), %u images requested (surface allows %u..%u), "
              "compositeAlpha %s (supported 0x%x), readable %d%s", extent.width, extent.height,
              static_cast<int>(chosen.format), static_cast<int>(chosen.colorSpace),
@@ -2421,6 +2523,8 @@ bool VkContext::create_buffer(
         bci.usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
     }
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    // Its uniform blocks are read in whole vectors (set_ubo_cbuffers_exact), the last one of the buffer included.
+    if (ubo_cbuffers_exact_ && (usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) bci.size = (size + 15) & ~VkDeviceSize{15};
     // A sparse placement heap's buffer (MemoryPlacer::sparse): bound by the placer to the memory it backs the heap with.
     bool sparse = sparse_heaps_ && placer && placer->place && placer->sparse && placer->sparse(placer->ctx);
     if (sparse) {
@@ -2456,6 +2560,7 @@ bool VkContext::create_buffer(
     }
 
     out_buf.suballoc = 0;
+    out_buf.zeroed = false;
     out_buf.memory_bytes = 0;
     out_buf.alias_addr = 0;
     out_buf.sparse_span = false;
@@ -2585,6 +2690,7 @@ bool VkContext::create_buffer(
         out_buf.memory = VK_NULL_HANDLE;
         return false;
     }
+    out_buf.zeroed = !reused && driver_is_turnip_;
     out_buf.size = size;
     out_buf.alloc_bytes = req.size;
     out_buf.mapped = mapped;
@@ -2723,7 +2829,7 @@ void* VkContext::map_block(VkDeviceMemory mem, VkDeviceSize size) {
 }
 
 bool VkContext::map_block_at(VkDeviceMemory mem, VkDeviceSize size, void* addr) {
-    if (!sparse_heaps_ || device_ == VK_NULL_HANDLE || mem == VK_NULL_HANDLE || !addr) return false;
+    if (!placed_maps_ || device_ == VK_NULL_HANDLE || mem == VK_NULL_HANDLE || !addr) return false;
     MlrMapPlacedInfo placed{kStypeMapPlacedInfo, nullptr, addr};
     MlrMemoryMapInfo mi{kStypeMapInfo, &placed, kMapPlacedBit, mem, 0, VK_WHOLE_SIZE};
     void* p = nullptr;

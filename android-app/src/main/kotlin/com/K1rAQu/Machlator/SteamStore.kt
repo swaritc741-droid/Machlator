@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit
 object SteamStore {
     enum class Auth { SIGNED_OUT, BUSY, WAIT_APP, NEED_CODE, QR, SIGNED_IN }
 
-    class Prepared(val game: SteamSession.Game, val steam: SteamDownload.Prepared, val exe: StoreDownload.Executable?,
+    class Prepared(val game: SteamSession.Game, val branch: String, val steam: SteamDownload.Prepared, val exe: StoreDownload.Executable?,
                    /** The wrapper of a Windows game the file list shows (eON, Cider, Wine); null for none. */
                    val wrapper: WrapperCheck.Found?,
                    val room: Long, val free: Long,
@@ -90,25 +90,27 @@ object SteamStore {
     private fun clean(s: String) = s.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
 
     /**
-     * Version 6 (0.3.98): the launch options of each game, and the games that say "Mac" but have no Mac files. A list
-     * of version 5 is used as it is and read from Steam again at the next opening of the tab ([outdated]).
+     * Version 6 (0.3.98): the launch options of each game, and the games that say "Mac" but have no Mac files. Version 7
+     * (0.5.59): the branches. A list of an older version is used as it is and read from Steam again at the next opening of
+     * the tab ([outdated]).
      */
-    private const val LIBRARY_MAGIC = "machlator-steam-library 6"
-    private const val LIBRARY_MAGIC_5 = "machlator-steam-library 5"
+    private const val LIBRARY_MAGIC = "machlator-steam-library 7"
+    private val LIBRARY_OLDER = setOf("machlator-steam-library 5", "machlator-steam-library 6")
 
     /** The kept list is of an older version of the launcher: it is read anew when the tab opens. */
     @Volatile var outdated = false; private set
 
-    /** A launch option in one field of the list: its three parts with "|" between them. */
-    private fun packed(l: SteamSession.Launch) = listOf(l.app, l.description, l.type).joinToString("|") { clean(it).replace('|', ' ').replace(';', ' ') }
+    /** A launch option in one field of the list: its parts with "|" between them. */
+    private fun packed(l: SteamSession.Launch) = listOf(l.app, l.description, l.type, l.branch).joinToString("|") { clean(it).replace('|', ' ').replace(';', ' ') }
 
     private fun writeLibrary(ctx: Context) {
         val sb = StringBuilder("$LIBRARY_MAGIC\t${clean(account ?: "")}\t$updatedAt\t$gamesOnAccount\n")
         for (g in games + addOns) {
             sb.append(g.appId).append('\t').append(clean(g.name)).append('\t').append(clean(g.osExtended)).append('\t').append(clean(g.osList)).append('\t')
-            sb.append(g.depots.joinToString(";") { d -> listOf(d.id, d.os, d.arch, d.bytes, d.language, d.manifestId, d.dlcAppId, d.fromAppId).joinToString("|") })
+            sb.append(g.depots.joinToString(";") { d -> listOf(d.id, d.os, d.arch, d.bytes, d.language, d.manifestId, d.dlcAppId, d.fromAppId, SteamSession.packBuilds(d.builds)).joinToString("|") })
             sb.append('\t').append(clean(g.picture)).append('\t').append(clean(g.type)).append('\t').append(g.parent)
-            sb.append('\t').append(g.macLaunch.joinToString(";") { packed(it) }).append('\n')
+            sb.append('\t').append((g.macLaunch + g.branchLaunch).joinToString(";") { packed(it) })
+            sb.append('\t').append(SteamSession.packBranches(g.branches)).append('\n')
         }
         val tmp = File(libraryFile(ctx).path + ".tmp")
         tmp.writeText(sb.toString())
@@ -121,7 +123,7 @@ object SteamStore {
             if (!f.isFile) return
             val lines = f.readLines()
             val head = lines.firstOrNull()?.split('\t') ?: return
-            if (head.size < 4 || head[0] !in setOf(LIBRARY_MAGIC, LIBRARY_MAGIC_5) || head[1] != (account ?: "")) return
+            if (head.size < 4 || head[0] != LIBRARY_MAGIC && head[0] !in LIBRARY_OLDER || head[1] != (account ?: "")) return
             outdated = head[0] != LIBRARY_MAGIC
             val list = ArrayList<SteamSession.Game>()
             for (line in lines.drop(1)) {
@@ -129,13 +131,15 @@ object SteamStore {
                 if (p.size < 5) continue
                 val depots = p[4].split(';').filter { it.isNotEmpty() }.mapNotNull { d ->
                     val q = d.split('|')
-                    if (q.size < 8) null else SteamSession.Depot(q[0].toInt(), q[1], q[2], q[3].toLong(), q[4], q[5].toLong(), q[6].toInt(), q[7].toInt())
+                    if (q.size < 8) null else SteamSession.Depot(q[0].toInt(), q[1], q[2], q[3].toLong(), q[4], q[5].toLong(), q[6].toInt(), q[7].toInt(),
+                        SteamSession.unpackBuilds(q.getOrNull(8).orEmpty()))
                 }
                 val launch = p.getOrNull(8).orEmpty().split(';').mapNotNull { e ->
                     val q = e.split('|')
-                    if (q.size < 3 || q[0].isEmpty()) null else SteamSession.Launch(q[0], q[1], q[2])
+                    if (q.size < 3 || q[0].isEmpty()) null else SteamSession.Launch(q[0], q[1], q[2], q.getOrNull(3).orEmpty())
                 }
-                list += SteamSession.Game(p[0].toInt(), p[1], p.getOrNull(6) ?: "Game", p[3], depots, p[2], p.getOrNull(5) ?: "", p.getOrNull(7)?.toIntOrNull() ?: 0, launch)
+                list += SteamSession.Game(p[0].toInt(), p[1], p.getOrNull(6) ?: "Game", p[3], depots, p[2], p.getOrNull(5) ?: "", p.getOrNull(7)?.toIntOrNull() ?: 0,
+                    launch.filter { it.branch.isEmpty() }, branches = SteamSession.unpackBranches(p.getOrNull(9).orEmpty()), branchLaunch = launch.filter { it.branch.isNotEmpty() })
             }
             games = list.filter { it.isGame }
             addOns = list.filter { it.isAddOn }
@@ -158,7 +162,7 @@ object SteamStore {
         val p = prefs(ctx)
         val name = p.getString("account", null)
         val token = p.getString("token", null)
-        if (name == null || token == null) throw IllegalStateException(tr("Not signed in to Steam", "Нет входа в Steam", "Немає входу в Steam"))
+        if (name == null || token == null) throw IllegalStateException(str(R.string.not_signed_in_to_steam_2))
         val s = connect()
         val r = s.logOn(name, token)
         if (r != "OK") {
@@ -167,7 +171,7 @@ object SteamStore {
                 p.edit().remove("token").apply()
                 auth = Auth.SIGNED_OUT
             }
-            throw IllegalStateException(tr("Steam refused the logon: ", "Steam отказал во входе: ", "Steam відмовив у вході: ") + r)
+            throw IllegalStateException(str(R.string.steam_refused_the_logon) + r)
         }
         sessionReady = true
         readRegionNames(ctx.applicationContext, s)
@@ -195,7 +199,7 @@ object SteamStore {
         sessionReady = false
         val s = SteamSession(::log)
         session = s
-        if (!s.connect()) throw IllegalStateException(tr("No connection to Steam", "Нет связи со Steam", "Немає зв'язку зі Steam"))
+        if (!s.connect()) throw IllegalStateException(str(R.string.no_connection_to_steam))
         return s
     }
 
@@ -213,7 +217,7 @@ object SteamStore {
         if (account != signed.account) { games = emptyList(); updatedAt = 0; gamesOnAccount = 0 }
         account = signed.account
         val r = s.logOn(signed.account, signed.refreshToken)
-        if (r != "OK") throw IllegalStateException(tr("Steam refused the logon: ", "Steam отказал во входе: ", "Steam відмовив у вході: ") + r)
+        if (r != "OK") throw IllegalStateException(str(R.string.steam_refused_the_logon) + r)
         sessionReady = true
         readRegionNames(ctx.applicationContext, s)
         if (gen != generation) return
@@ -233,7 +237,7 @@ object SteamStore {
     fun signInWithPassword(ctx: Context, name: String, password: String) {
         val app = ctx.applicationContext
         val gen = ++generation
-        auth = Auth.BUSY; busyText = tr("Connecting to Steam…", "Соединение со Steam…", "З'єднання зі Steam…"); error = null
+        auth = Auth.BUSY; busyText = str(R.string.connecting_to_steam); error = null
         changed()
         worker("signin") {
             try {
@@ -247,13 +251,12 @@ object SteamStore {
                             auth = Auth.NEED_CODE
                             changed()
                             val code = runCatching { answer.get(10, TimeUnit.MINUTES) }.getOrNull()
-                            if (gen == generation && code != null) { auth = Auth.BUSY; busyText = tr("Checking the code…", "Проверяю код…",
-                                "Перевіряю код…"); changed() }
+                            if (gen == generation && code != null) { auth = Auth.BUSY; busyText = str(R.string.checking_the_code); changed() }
                             code
                         }
                     },
                     onWaitingForApp = { if (gen == generation) { auth = Auth.WAIT_APP; changed() } },
-                ) ?: throw IllegalStateException(tr("Steam did not let in: ", "Steam не пустил: ", "Steam не пустив: ") + s.lastError)
+                ) ?: throw IllegalStateException(str(R.string.steam_did_not_let_in) + s.lastError)
                 signedIn(app, s, signed, gen)
             } catch (e: Throwable) {
                 log("sign-in: $e")
@@ -267,14 +270,14 @@ object SteamStore {
     fun signInWithQr(ctx: Context) {
         val app = ctx.applicationContext
         val gen = ++generation
-        auth = Auth.BUSY; busyText = tr("Connecting to Steam…", "Соединение со Steam…", "З'єднання зі Steam…"); error = null; qrUrl = null
+        auth = Auth.BUSY; busyText = str(R.string.connecting_to_steam); error = null; qrUrl = null
         changed()
         worker("qr") {
             try {
                 val s = connect()
                 val signed = s.signInWithQr(device()) { url ->
                     if (gen == generation) { qrUrl = url; auth = Auth.QR; changed() }
-                } ?: throw IllegalStateException(tr("The sign-in was not confirmed", "Вход не был подтверждён", "Вхід не було підтверджено"))
+                } ?: throw IllegalStateException(str(R.string.the_sign_in_was_not_confirmed))
                 signedIn(app, s, signed, gen)
             } catch (e: Throwable) {
                 log("QR sign-in: $e")
@@ -461,8 +464,8 @@ object SteamStore {
                 val p = line.split('\t')
                 if (p.size < 3) continue
                 val c = Checked(p[1], p[2].toInt(), p.getOrNull(3) ?: "", p.getOrNull(4) ?: "", p.getOrNull(5) ?: "", p.getOrNull(6)?.toIntOrNull() ?: 1)
-                // "Nothing found" of the older rules may have been a failed request: not believed.
-                if (c.rule >= StoreListing.RULE || c.result != StoreListing.NOTHING) verified[p[0].toInt()] = c
+                // What the older rules could not judge is not believed: looked at again.
+                if (StoreListing.believed(c.result, c.wrapper, c.rule)) verified[p[0].toInt()] = c
             }
         }.onFailure { log("processor cache: $it") }
     }
@@ -519,7 +522,7 @@ object SteamStore {
     /** A plan's failure that says something about the game, not the network: kept like a result. */
     private fun definitive(e: Throwable): Boolean {
         val m = e.message ?: return false
-        return m.contains("no macOS depot") || m.contains("no files to download") || m.contains("not owned") || m.contains("two files differ only in case")
+        return m.contains("no macOS depot") || m.contains("no files to download") || m.contains("not owned")
     }
 
     /**
@@ -605,15 +608,68 @@ object SteamStore {
         return StoreDownload(steam, ::log).look(steam.plan)
     }
 
+    /**
+     * Steam's description of these apps as it is now ([SteamUpdates]). The kept list gets them too: a download, also one
+     * continued after a restart of the app, is planned from the list and must take the newest version.
+     */
+    fun describe(ctx: Context, appIds: List<Int>): List<SteamSession.Game> {
+        val fresh = session(ctx.applicationContext).describe(appIds.distinct())
+        val byId = fresh.associateBy { it.appId }
+        if (refreshing) return fresh  // the whole list is being read
+        fun moved(g: SteamSession.Game) = byId[g.appId]?.let { it.state != g.state } == true
+        if ((games + addOns).any(::moved)) {
+            games = games.map { g -> if (moved(g)) byId.getValue(g.appId) else g }
+            addOns = addOns.map { g -> if (moved(g)) byId.getValue(g.appId) else g }
+            writeLibrary(ctx)
+            changed()
+        }
+        return fresh
+    }
+
+    /** The files of a game as Steam has them now; nothing is downloaded but the lists. */
+    fun planOf(ctx: Context, game: SteamSession.Game, choice: SteamDownload.Choice): StoreDownload.Plan = listed(ctx, game, choice).plan
+
+    /** What the game would start with, had it this [choice]: read from the store before anything is downloaded. */
+    fun lookAt(ctx: Context, game: SteamSession.Game, choice: SteamDownload.Choice): StoreDownload.Look =
+        listed(ctx, game, choice).let { StoreDownload(it, ::log).look(it.plan) }
+
+    private fun listed(ctx: Context, game: SteamSession.Game, choice: SteamDownload.Choice): SteamDownload.Prepared {
+        val app = ctx.applicationContext
+        val s = session(app)
+        val servers = servers(app, s)
+        if (servers.isEmpty()) throw IllegalStateException("no content server")
+        return SteamDownload(s, ::log).plan(game, File(app.cacheDir, "steam_probe"), File(app.cacheDir, "steam_probe.journal"),
+            servers, choice = choice, cacheDir = manifestCache(app), depotThreads = 1)
+    }
+
     // ---------------------------------------------------------------- installing
 
-    /** The add-ons and the language the player chose for a game; kept, so that a continued download takes the same. */
+    /** The add-ons, the language and the branch the player chose for a game; kept, so that a continued download takes the same. */
     fun choiceFor(ctx: Context, game: SteamSession.Game): SteamDownload.Choice {
-        val saved = prefs(ctx).getString("choice_${game.appId}", null) ?: return SteamDownload.Choice()
+        val branch = branchOf(ctx, game.appId)
+        val saved = prefs(ctx).getString("choice_${game.appId}", null) ?: return SteamDownload.Choice(branch = branch)
         val parts = saved.split('|')
         val ids = parts.getOrNull(1).orEmpty().split(',').mapNotNull { it.toIntOrNull() }.toSet()
-        return SteamDownload.Choice(addOns.filter { it.parent == game.appId && it.appId in ids }, parts[0])
+        return SteamDownload.Choice(addOns.filter { it.parent == game.appId && it.appId in ids }, parts[0], branch)
     }
+
+    /** The branch the player chose for a game; [SteamSession.PUBLIC] when none was. Beside the other choice: that one being there says the add-ons were asked about. */
+    fun branchOf(ctx: Context, appId: Int): String = prefs(ctx).getString("branch_$appId", null) ?: SteamSession.PUBLIC
+    fun setBranch(ctx: Context, appId: Int, name: String) {
+        if (name == branchOf(ctx, appId)) return
+        log("game $appId: branch \"$name\" chosen instead of \"${branchOf(ctx, appId)}\"")
+        prefs(ctx).edit().apply { if (name == SteamSession.PUBLIC) remove("branch_$appId") else putString("branch_$appId", name) }.apply()
+    }
+
+    /** The branches to choose from for the game, the public one first, and which of them is chosen. Only that one = there is no choice. */
+    fun branchesFor(ctx: Context, game: SteamSession.Game): Pair<List<SteamSession.Branch>, Int> {
+        val all = listOf(SteamSession.Branch(SteamSession.PUBLIC, "", 0L)) + game.macBranches
+        val chosen = branchOf(ctx, game.appId)
+        return all to all.indexOfFirst { it.name == chosen }.coerceAtLeast(0)
+    }
+    /** A branch as the lists show it: its name, and what the developer says of it. */
+    fun label(b: SteamSession.Branch): String =
+        if (b.name == SteamSession.PUBLIC) str(R.string.branch_public) else b.name + if (b.description.isEmpty() || b.description == b.name) "" else " · " + b.description
 
     fun saveChoice(ctx: Context, game: SteamSession.Game, choice: SteamDownload.Choice) {
         prefs(ctx).edit().putString("choice_${game.appId}", choice.language + "|" + choice.addOns.joinToString(",") { it.appId.toString() }).apply()
@@ -699,15 +755,14 @@ object SteamStore {
      * Reads the game's file lists, looks at its executable and its files, and - with [adopt] - at what the folder
      * already holds. [prep] shows each stage and can cancel between them ([StorePrep.Cancelled] is thrown).
      */
-    private fun prepareNow(app: Context, game: SteamSession.Game, dest: File, prep: StorePrep?, adopt: Boolean): Prepared =
+    private fun prepareNow(app: Context, game: SteamSession.Game, dest: File, prep: StorePrep?, adopt: Boolean, branch: String = branchOf(app, game.appId)): Prepared =
         synchronized(prepareLocks.getOrPut(game.appId) { Any() }) {
             prep?.check()
             val s = session(app)
             val servers = servers(app, s)
-            if (servers.isEmpty()) throw IllegalStateException(tr("Steam named no content server", "Steam не назвал серверов с файлами",
-                "Steam не назвав серверів із файлами"))
+            if (servers.isEmpty()) throw IllegalStateException(str(R.string.steam_named_no_content_server))
             prep?.stage(StorePrep.Stage.FILE_LISTS)
-            val choice = choiceFor(app, game)
+            val choice = choiceFor(app, game).copy(branch = branch)
             val steam = SteamDownload(s, ::log).plan(game, dest,
                 StoreJob.journalDir(app, "steam", game.appId.toString()), servers, choice = choice, cacheDir = manifestCache(app), prep = prep,
                 reconnect = { reconnect(app) })
@@ -717,10 +772,10 @@ object SteamStore {
             // Null: the servers did not give the executable; that is said in the dialog and not kept.
             val look = runCatching { down.look(plan) }.onFailure { log("executable: $it") }.getOrNull()
             val exe = look?.exe
-            val wrapper = plan.wrapper
+            val wrapper = if (look != null) look.wrapper else plan.wrapper
             if (look != null) log("prepare: ${game.name}: ${look.describe()}")
-            // The kept result names the plain game's file lists: not a download with add-ons or a language pack.
-            if (look != null && choice.addOns.isEmpty() && choice.language.isEmpty()) { remember(app, game, look); onArch?.invoke() }
+            // The kept result names the plain game's file lists: not a download with add-ons, a language pack or of a branch.
+            if (look != null && choice.plain) { remember(app, game, look); onArch?.invoke() }
             if (adopt) {
                 prep?.stage(StorePrep.Stage.EXISTING)
                 val (finished, _) = down.adoptExisting(plan, { d, t -> prep?.progress(d, t) }, { prep?.cancelled == true })
@@ -728,7 +783,7 @@ object SteamStore {
             }
             prep?.stage(StorePrep.Stage.ROOM)
             val journal = down.readJournal(plan)
-            val p = Prepared(game, steam, exe, wrapper, down.roomNeeded(plan, journal), DmgInstallUi.freeBytes(plan.dest), down.remaining(plan, journal))
+            val p = Prepared(game, branch, steam, exe, wrapper, down.roomNeeded(plan, journal), DmgInstallUi.freeBytes(plan.dest), down.remaining(plan, journal))
             prep?.finish("${game.name} prepared")
             p
         }
@@ -736,17 +791,17 @@ object SteamStore {
     /**
      * Reads the game's file lists, looks at its executable and at what the folder already holds (only the journal is
      * written, never the game's files). [done] gets the result or the reason it could not be made, on a worker
-     * thread; nothing when [prep] was cancelled.
+     * thread; nothing when [prep] was cancelled. [branch] becomes the game's when the download begins ([start]).
      */
-    fun prepare(ctx: Context, game: SteamSession.Game, parent: File, prep: StorePrep, done: (Prepared?, String?) -> Unit) {
+    fun prepare(ctx: Context, game: SteamSession.Game, parent: File, prep: StorePrep, branch: String, done: (Prepared?, String?) -> Unit) {
         val app = ctx.applicationContext
         worker("prepare") {
-            val p = try { prepareNow(app, game, StoreJob.destFor(app, "steam", game.appId.toString(), parent, game.name, "Steam ${game.appId}"), prep, adopt = true) } catch (e: StorePrep.Cancelled) {
+            val p = try { prepareNow(app, game, StoreJob.destFor(app, "steam", game.appId.toString(), parent, game.name, "Steam ${game.appId}"), prep, adopt = true, branch) } catch (e: StorePrep.Cancelled) {
                 log("prepare: ${game.name}: cancelled by the player")
                 return@worker
             } catch (e: Throwable) {
                 log("prepare: $e")
-                if (definitive(e) && choiceFor(app, game).let { it.addOns.isEmpty() && it.language.isEmpty() }) {
+                if (definitive(e) && choiceFor(app, game).copy(branch = branch).plain) {
                     remember(app, game, NO_EXECUTABLE, null, e.message ?: e.toString(), "")
                     onArch?.invoke()
                 }
@@ -757,13 +812,15 @@ object SteamStore {
         }
     }
 
-    fun start(ctx: Context, p: Prepared) = StoreJob.enqueue(ctx, "steam", p.game.appId.toString(), p.plan, p.steam, p.remaining)
+    fun start(ctx: Context, p: Prepared) {
+        setBranch(ctx, p.game.appId, p.branch)
+        StoreJob.enqueue(ctx, "steam", p.game.appId.toString(), p.plan, p.steam, p.remaining)
+    }
 
     /** For a download kept from before: its file lists are read again, then it goes on from what is on disk. */
     private val preparer = StoreJob.Preparer { ctx, job, done ->
         val game = games.firstOrNull { it.appId.toString() == job.id }
-        if (game == null) done(null, null, tr("The game is no longer in the list: refresh the library", "Игры уже нет в списке: обновите список",
-            "Гри вже немає у списку: оновіть список"))
+        if (game == null) done(null, null, str(R.string.the_game_is_no_longer_in))
         else worker("resume") {
             try {
                 val p = prepareNow(ctx.applicationContext, game, File(job.dest), job.prep, adopt = false)

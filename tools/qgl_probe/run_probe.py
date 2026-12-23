@@ -5,6 +5,7 @@
     py -3 tools/qgl_probe/run_probe.py gfx vs.spv fs.spv colors=37,37 depth=130
     py -3 tools/qgl_probe/run_probe.py comp cs.spv [cs2.spv ...]
     py -3 tools/qgl_probe/run_probe.py fs fs.spv [fs2.spv ...]
+    py -3 tools/qgl_probe/run_probe.py fslib fs.spv [fs2.spv ...]     (the fragment part of a pipeline library)
     py -3 tools/qgl_probe/run_probe.py --driver work/turnip_pkg/.../libvulkan_freedreno.so --ir work/ir comp cs.spv
 
 --driver: a driver package's .so (Turnip) is pushed and opened instead of the system driver.

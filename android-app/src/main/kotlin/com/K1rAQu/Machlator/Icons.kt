@@ -15,7 +15,8 @@ import android.graphics.drawable.Drawable
  */
 enum class Icon {
     GAMES, COMPONENTS, SETTINGS, PLAY, DISPLAY, CHIP, BUG, LOG, PLUS, BACK, FOLDER, TRASH, INFO, CHECK, DOWNLOAD, LIST, STORE, REFRESH, LOGOUT, PAUSE,
-    NETWORK, GAMEPAD, GAUGE, CLOSE
+    NETWORK, GAMEPAD, GAUGE, CLOSE, NEXT, DOWN, PAINT, LANGUAGE, SEARCH, MORE, UP, SAVE, UNDO, ROCKET, LOCK,
+    REDO, EDIT, COPY, MINUS, MIRROR, SHARE
 }
 
 class IconDrawable(private val icon: Icon, color: Int, private val sizePx: Int = -1) : Drawable() {
@@ -106,6 +107,116 @@ class IconDrawable(private val icon: Icon, color: Int, private val sizePx: Int =
                 path.reset()
                 path.moveTo(14.5f, 5.5f); path.lineTo(8f, 12f); path.lineTo(14.5f, 18.5f)
                 canvas.drawPath(path, stroke)
+            }
+            Icon.NEXT -> {
+                path.reset()
+                path.moveTo(9.5f, 5.5f); path.lineTo(16f, 12f); path.lineTo(9.5f, 18.5f)
+                canvas.drawPath(path, stroke)
+            }
+            Icon.DOWN -> {
+                path.reset()
+                path.moveTo(5.5f, 9f); path.lineTo(12f, 15.5f); path.lineTo(18.5f, 9f)
+                canvas.drawPath(path, stroke)
+            }
+            Icon.SAVE -> {
+                // A floppy disk: its label and its shutter.
+                path.reset()
+                path.moveTo(6f, 4f); path.lineTo(16f, 4f); path.lineTo(20f, 8f); path.lineTo(20f, 18f)
+                path.quadTo(20f, 20f, 18f, 20f); path.lineTo(6f, 20f); path.quadTo(4f, 20f, 4f, 18f)
+                path.lineTo(4f, 6f); path.quadTo(4f, 4f, 6f, 4f); path.close()
+                path.moveTo(8f, 4f); path.lineTo(8f, 8.5f); path.lineTo(14.5f, 8.5f); path.lineTo(14.5f, 4f)
+                path.moveTo(8f, 20f); path.lineTo(8f, 13.5f); path.lineTo(16f, 13.5f); path.lineTo(16f, 20f)
+                canvas.drawPath(path, stroke)
+            }
+            Icon.UNDO -> {
+                path.reset()
+                path.moveTo(8.5f, 5f); path.lineTo(4.5f, 9f); path.lineTo(8.5f, 13f)
+                path.moveTo(4.5f, 9f); path.lineTo(14f, 9f)
+                path.cubicTo(21.5f, 9f, 21.5f, 19f, 14f, 19f); path.lineTo(9f, 19f)
+                canvas.drawPath(path, stroke)
+            }
+            Icon.REDO -> {
+                path.reset()
+                path.moveTo(15.5f, 5f); path.lineTo(19.5f, 9f); path.lineTo(15.5f, 13f)
+                path.moveTo(19.5f, 9f); path.lineTo(10f, 9f)
+                path.cubicTo(2.5f, 9f, 2.5f, 19f, 10f, 19f); path.lineTo(15f, 19f)
+                canvas.drawPath(path, stroke)
+            }
+            Icon.EDIT -> {
+                // A pencil.
+                path.reset()
+                path.moveTo(4.5f, 19.5f); path.lineTo(5.5f, 15f); path.lineTo(15.8f, 4.7f); path.lineTo(19.3f, 8.2f); path.lineTo(9f, 18.5f); path.close()
+                path.moveTo(13.3f, 7.2f); path.lineTo(16.8f, 10.7f)
+                canvas.drawPath(path, stroke)
+            }
+            Icon.COPY -> {
+                round(canvas, 8.5f, 8.5f, 20f, 20f, 2.4f)
+                path.reset()
+                path.moveTo(5.5f, 15.5f); path.quadTo(4f, 15.5f, 4f, 13.5f); path.lineTo(4f, 6.4f); path.quadTo(4f, 4f, 6.4f, 4f)
+                path.lineTo(13.5f, 4f); path.quadTo(15.5f, 4f, 15.5f, 5.5f)
+                canvas.drawPath(path, stroke)
+            }
+            Icon.MINUS -> canvas.drawLine(5f, 12f, 19f, 12f, stroke)
+            Icon.MIRROR -> {
+                // Two arrows away from a line in the middle.
+                for (y in listOf(4.5f, 10.3f, 16.1f)) canvas.drawLine(12f, y, 12f, y + 3.4f, stroke)
+                path.reset()
+                path.moveTo(6f, 8.5f); path.lineTo(2.8f, 12f); path.lineTo(6f, 15.5f); path.moveTo(2.8f, 12f); path.lineTo(8.6f, 12f)
+                path.moveTo(18f, 8.5f); path.lineTo(21.2f, 12f); path.lineTo(18f, 15.5f); path.moveTo(21.2f, 12f); path.lineTo(15.4f, 12f)
+                canvas.drawPath(path, stroke)
+            }
+            Icon.SHARE -> {
+                path.reset()
+                path.moveTo(7.5f, 7.5f); path.lineTo(12f, 3.5f); path.lineTo(16.5f, 7.5f); path.moveTo(12f, 3.5f); path.lineTo(12f, 14.5f)
+                path.moveTo(8f, 11f); path.lineTo(5.5f, 11f); path.lineTo(5.5f, 20f); path.lineTo(18.5f, 20f); path.lineTo(18.5f, 11f); path.lineTo(16f, 11f)
+                canvas.drawPath(path, stroke)
+            }
+            Icon.ROCKET -> {
+                path.reset()
+                path.moveTo(12f, 3f); path.cubicTo(16.5f, 6.5f, 16.5f, 12f, 15f, 16f); path.lineTo(9f, 16f)
+                path.cubicTo(7.5f, 12f, 7.5f, 6.5f, 12f, 3f); path.close()
+                path.moveTo(8f, 11.5f); path.lineTo(5f, 15f); path.lineTo(5f, 18.5f); path.lineTo(9f, 16f)
+                path.moveTo(16f, 11.5f); path.lineTo(19f, 15f); path.lineTo(19f, 18.5f); path.lineTo(15f, 16f)
+                path.moveTo(12f, 18.5f); path.lineTo(12f, 21f)
+                canvas.drawPath(path, stroke)
+                canvas.drawCircle(12f, 9.5f, 1.6f, fill)
+            }
+            Icon.LOCK -> {
+                round(canvas, 5f, 10.5f, 19f, 20.5f, 2.6f)
+                path.reset()
+                path.moveTo(8f, 10.5f); path.lineTo(8f, 7.5f); path.cubicTo(8f, 2.2f, 16f, 2.2f, 16f, 7.5f); path.lineTo(16f, 10.5f)
+                canvas.drawPath(path, stroke)
+            }
+            Icon.UP -> {
+                // An arrow up: sooner in the queue.
+                canvas.drawLine(12f, 5.5f, 12f, 19f, stroke)
+                path.reset()
+                path.moveTo(6f, 11.5f); path.lineTo(12f, 5.5f); path.lineTo(18f, 11.5f)
+                canvas.drawPath(path, stroke)
+            }
+            Icon.SEARCH -> {
+                canvas.drawCircle(10.8f, 10.8f, 6.3f, stroke)
+                canvas.drawLine(15.5f, 15.5f, 20f, 20f, stroke)
+            }
+            Icon.MORE -> for (y in listOf(5.5f, 12f, 18.5f)) canvas.drawCircle(12f, y, 1.6f, fill)
+            Icon.PAINT -> {
+                // A painter's palette with three dabs of paint.
+                path.reset()
+                path.moveTo(12f, 3.5f); path.cubicTo(7.3f, 3.5f, 3.5f, 7.3f, 3.5f, 12f); path.cubicTo(3.5f, 16.7f, 7.3f, 20.5f, 12f, 20.5f)
+                path.cubicTo(14f, 20.5f, 14f, 18.8f, 13.2f, 17.8f); path.cubicTo(12.4f, 16.6f, 13.2f, 15f, 14.8f, 15f)
+                path.lineTo(17.3f, 15f); path.cubicTo(19.2f, 15f, 20.5f, 13.6f, 20.5f, 11.8f)
+                path.cubicTo(20.5f, 7.2f, 16.7f, 3.5f, 12f, 3.5f); path.close()
+                canvas.drawPath(path, stroke)
+                canvas.drawCircle(8f, 9.5f, 1.2f, fill)
+                canvas.drawCircle(13f, 7.6f, 1.2f, fill)
+                canvas.drawCircle(7.6f, 14.2f, 1.2f, fill)
+            }
+            Icon.LANGUAGE -> {
+                // A globe.
+                canvas.drawCircle(12f, 12f, 8.5f, stroke)
+                canvas.drawLine(3.5f, 12f, 20.5f, 12f, stroke)
+                rect.set(8f, 3.5f, 16f, 20.5f)
+                canvas.drawOval(rect, stroke)
             }
             Icon.FOLDER -> {
                 path.reset()

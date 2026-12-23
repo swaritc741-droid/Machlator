@@ -22,9 +22,11 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "recorder_picture.hpp"
 #include "recorder_time.hpp"
 
 namespace machlator::media::recorder {
@@ -33,7 +35,7 @@ namespace {
 constexpr const char* kTag = "MLR_RECORD";
 constexpr int64_t kSoundDelayNs = 250'000'000;  // a stream's blocks come at most this late to the mix
 constexpr uint64_t kMinFree = 300ull << 20;     // the storage left at which a recording ends by itself
-constexpr uint32_t kColorFormatSurface = 0x7F000789;
+constexpr int32_t kColorSurface = 0x7F000789, kColorNv12 = 21, kColorI420 = 19;
 constexpr uint32_t kKeyFrame = 1;  // AMEDIACODEC_BUFFER_FLAG_KEY_FRAME: in the NDK's headers since API 34 only
 
 int64_t now_ns() {
@@ -109,11 +111,31 @@ struct Packet {
     std::vector<uint8_t> data;
 };
 
+// A video encoder at work. Two of them until EncoderContest has chosen.
+struct VideoWay {
+    AMediaCodec* codec = nullptr;
+    std::string name;
+    PictureLayout layout;           // of the pictures from memory
+    int64_t last_given_us = -1;     // give_frame's thread, then close()
+    ShownTimes times;               // Session::mtx
+    std::atomic<uint64_t> done{0};  // pictures it has finished
+    // The recorder's thread only.
+    AMediaFormat* told = nullptr;  // its output's format, until the muxer has it
+    std::vector<Packet> packets;   // what it made before it was chosen
+    int64_t last_video_us = -1;
+    bool end = false;
+};
+
 struct Session {
     Format format;
-    AMediaCodec* video = nullptr;
+    VideoWay ways[2];                   // [0]: the phone's encoder; [1]: the one on the processor, or none
+    std::atomic<int> chosen{-1};        // the way the file is made of; set once, under mtx
+    std::atomic<bool> let_go{false};    // give_frame no longer touches the other
+    std::atomic<uint64_t> pictures{0};  // taken by one of them at least
+    EncoderContest contest;             // mtx
+    bool adopted = false;               // the recorder's thread: the chosen one's track is in the muxer
     AMediaCodec* audio = nullptr;
-    ANativeWindow* window = nullptr;
+    ANativeWindow* window = nullptr;  // of ways[0]; null: the frames come through give_frame
     AMediaMuxer* muxer = nullptr;
     int fd = -1;
     std::thread thread;
@@ -125,7 +147,6 @@ struct Session {
     int64_t mic_tried_ns = 0;
 
     std::mutex mtx;
-    ShownTimes times;        // mtx
     int64_t start_ns = 0;    // mtx; 0 = no frame yet
     std::string failed;      // mtx
 
@@ -134,9 +155,8 @@ struct Session {
     SoundTrack::Voice voices[kOutputs];
     int64_t audio_frames = 0;
     ssize_t video_track = -1, audio_track = -1;
-    bool muxing = false, video_end = false, audio_end = false, audio_end_sent = false;
+    bool muxing = false, audio_end = false, audio_end_sent = false;
     uint64_t video_packets = 0;
-    int64_t last_video_us = -1;
     std::vector<Packet> early;  // before the muxer knows both tracks
 
     void fail(const std::string& why) {
@@ -149,12 +169,15 @@ struct Session {
         std::lock_guard lk(mtx);
         return !failed.empty();
     }
+    VideoWay& way() { return ways[std::max(0, chosen.load(std::memory_order_acquire))]; }
 };
 
 std::mutex g_open_mtx;
 std::unique_ptr<Session> g_session;  // g_open_mtx for open / close; the functions between them run while it stands
 
-AMediaFormat* video_format(const Format& f, bool hevc) {
+constexpr const char* kCpuEncoder = "c2.android.avc.encoder";  // Android's own, H.264
+
+AMediaFormat* video_format(const Format& f, bool hevc, int32_t color, bool cpu = false) {
     // Bits per pixel and frame: a game's picture in motion with small letters on it. HEVC needs about two thirds of it.
     static constexpr double kBits[] = {0.07, 0.13, 0.22};
     const double fps = std::clamp<double>(f.fps, 30.0, 120.0);
@@ -162,36 +185,51 @@ AMediaFormat* video_format(const Format& f, bool hevc) {
     const double frames = fps <= 60.0 ? fps : 60.0 + (fps - 60.0) * 0.5;
     double bits = kBits[std::min<uint32_t>(f.quality, 2)] * f.width * f.height * frames * (hevc ? 0.67 : 1.0);
     bits = std::clamp(bits, 3e6, 100e6);
+    if (cpu) bits = std::min(bits * 1.3, 12e6);  // it makes the simplest H.264, and takes no more than that
     AMediaFormat* m = AMediaFormat_new();
     AMediaFormat_setString(m, "mime", hevc ? "video/hevc" : "video/avc");
     AMediaFormat_setInt32(m, "width", static_cast<int32_t>(f.width));
     AMediaFormat_setInt32(m, "height", static_cast<int32_t>(f.height));
-    AMediaFormat_setInt32(m, "color-format", static_cast<int32_t>(kColorFormatSurface));
+    AMediaFormat_setInt32(m, "color-format", color);
     AMediaFormat_setInt32(m, "bitrate", static_cast<int32_t>(bits));
     AMediaFormat_setInt32(m, "bitrate-mode", 1);  // variable
     AMediaFormat_setInt32(m, "frame-rate", static_cast<int32_t>(std::lround(fps)));
     AMediaFormat_setInt32(m, "i-frame-interval", 2);
     AMediaFormat_setInt32(m, "max-bframes", 0);  // the frames come out in the order they went in (ShownTimes)
     AMediaFormat_setInt32(m, "priority", 0);     // real time
-    AMediaFormat_setInt32(m, "operating-rate", static_cast<int32_t>(std::lround(fps)));
+    // The clock the encoder is given. A recording begun in a slow place goes on in a faster one.
+    AMediaFormat_setInt32(m, "operating-rate", static_cast<int32_t>(std::lround(std::max(fps, 60.0))));
     AMediaFormat_setInt32(m, "color-standard", 1);  // BT.709, limited range, SDR
     AMediaFormat_setInt32(m, "color-range", 2);
     AMediaFormat_setInt32(m, "color-transfer", 3);
     return m;
 }
 
-bool start_video(Session& s, bool hevc) {
+// How the encoder wants its pictures in memory. False: it does not say.
+bool input_layout(AMediaCodec* c, const Format& f, bool planar, PictureLayout& out) {
+    AMediaFormat* const m = AMediaCodec_getInputFormat(c);
+    if (!m) return false;
+    int32_t row = 0, rows = 0;
+    const bool told = AMediaFormat_getInt32(m, "stride", &row) && AMediaFormat_getInt32(m, "slice-height", &rows);
+    AMediaFormat_delete(m);
+    out = {f.width, f.height, static_cast<uint32_t>(std::max(row, 0)), static_cast<uint32_t>(std::max(rows, 0)), planar};
+    return told && out.valid();
+}
+
+bool start_video(Session& s, bool hevc, int32_t color) {
     const char* const mime = hevc ? "video/hevc" : "video/avc";
+    const bool surface = color == kColorSurface;
     AMediaCodec* c = AMediaCodec_createEncoderByType(mime);
     if (!c) return false;
-    AMediaFormat* m = video_format(s.format, hevc);
+    AMediaFormat* m = video_format(s.format, hevc, color);
     media_status_t r = AMediaCodec_configure(c, m, nullptr, nullptr, AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
     ANativeWindow* w = nullptr;
-    if (r == AMEDIA_OK) r = AMediaCodec_createInputSurface(c, &w);
-    if (r == AMEDIA_OK && w) r = AMediaCodec_start(c);
-    if (r != AMEDIA_OK || !w) {
-        MLR_LOGW(kTag, "%s encoder: %ux%u refused (%d): %s", mime, s.format.width, s.format.height, static_cast<int>(r),
-                 AMediaFormat_toString(m));
+    if (r == AMEDIA_OK && surface) r = AMediaCodec_createInputSurface(c, &w);
+    if (r == AMEDIA_OK && (w || !surface)) r = AMediaCodec_start(c);
+    const bool laid_out = r == AMEDIA_OK && !surface && input_layout(c, s.format, color == kColorI420, s.ways[0].layout);
+    if (r != AMEDIA_OK || (surface ? !w : !laid_out)) {
+        MLR_LOGW(kTag, "%s encoder: %ux%u refused (%d%s): %s", mime, s.format.width, s.format.height, static_cast<int>(r),
+                 r == AMEDIA_OK ? ", no picture layout" : "", AMediaFormat_toString(m));
         if (w) ANativeWindow_release(w);
         AMediaCodec_delete(c);
         AMediaFormat_delete(m);
@@ -200,11 +238,85 @@ bool start_video(Session& s, bool hevc) {
     char* name = nullptr;
     const bool named = AMediaCodec_getName(c, &name) == AMEDIA_OK && name;
     MLR_LOGI(kTag, "Video encoder %s: %s", named ? name : "?", AMediaFormat_toString(m));
+    s.ways[0].name = named ? name : "?";
     if (named) AMediaCodec_releaseName(c, name);
     AMediaFormat_delete(m);
-    s.video = c;
+    if (surface) {
+        MLR_LOGI(kTag, "Its pictures go through its surface (RGBA)");
+    } else {
+        MLR_LOGI(kTag, "Its pictures come from memory: %s, %u bytes a line, %u lines", s.ways[0].layout.planar ? "I420" : "NV12",
+                 s.ways[0].layout.row, s.ways[0].layout.rows);
+    }
+    s.ways[0].codec = c;
     s.window = w;
     return true;
+}
+
+// The encoder on the processor beside the phone's (EncoderContest). Without it the recording goes on with the phone's alone.
+bool start_cpu_video(Session& s) {
+    VideoWay& w = s.ways[1];
+    if (s.ways[0].name.rfind("c2.android.", 0) == 0 || s.ways[0].name.rfind("OMX.google.", 0) == 0) return false;
+    AMediaCodec* const c = AMediaCodec_createCodecByName(kCpuEncoder);
+    if (!c) return false;
+    AMediaFormat* const m = video_format(s.format, false, kColorNv12, true);
+    media_status_t r = AMediaCodec_configure(c, m, nullptr, nullptr, AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
+    if (r == AMEDIA_OK) r = AMediaCodec_start(c);
+    if (r == AMEDIA_OK && !input_layout(c, s.format, false, w.layout)) {
+        w.layout = {s.format.width, s.format.height, s.format.width, s.format.height, false};  // give_to looks at the buffer's size
+    }
+    MLR_LOGI(kTag, "Encoder on the processor %s: %s%s", kCpuEncoder, r == AMEDIA_OK ? "" : "refused, ", AMediaFormat_toString(m));
+    AMediaFormat_delete(m);
+    if (r != AMEDIA_OK || !w.layout.valid()) {
+        AMediaCodec_delete(c);
+        return false;
+    }
+    w.codec = c;
+    w.name = kCpuEncoder;
+    return true;
+}
+
+// Which encoder goes on, when that can be told; from both threads.
+void settle(Session& s, bool ends) {
+    std::lock_guard lk(s.mtx);
+    if (s.chosen.load(std::memory_order_relaxed) >= 0) return;
+    const int64_t since = s.start_ns ? now_ns() - s.start_ns : 0;
+    const int c = s.contest.look(since, s.pictures.load(), s.ways[0].done.load(), s.ways[1].done.load(), ends);
+    if (c < 0) return;
+    const EncoderContest::Counts& n = s.contest.counted;
+    MLR_LOGI(kTag, "Two encoders for %.1f s: of %llu pictures %s finished %llu, %s %llu; the recording goes on with %s",
+             static_cast<double>(since) / 1e9, static_cast<unsigned long long>(n.pictures), s.ways[0].name.c_str(),
+             static_cast<unsigned long long>(n.block), s.ways[1].name.c_str(), static_cast<unsigned long long>(n.cpu),
+             s.ways[c].name.c_str());
+    s.chosen.store(c, std::memory_order_release);
+}
+
+// One of two encoders failed: the recording goes on with the other. False: that one is all there is.
+bool other_goes_on(Session& s, const VideoWay& failed) {
+    const int k = &failed == &s.ways[1] ? 1 : 0;
+    std::lock_guard lk(s.mtx);
+    const int chosen = s.chosen.load(std::memory_order_relaxed);
+    if (chosen >= 0) return chosen != k;
+    MLR_LOGW(kTag, "%s failed; %s goes on alone", s.ways[k].name.c_str(), s.ways[1 - k].name.c_str());
+    s.chosen.store(1 - k, std::memory_order_release);
+    return true;
+}
+
+// No more pictures. The recorder's thread goes on taking what the encoder has ready, so a place in it comes free.
+void end_video(Session& s) {
+    VideoWay& w = s.way();
+    if (s.window) {
+        AMediaCodec_signalEndOfInputStream(w.codec);
+        return;
+    }
+    for (int tries = 0; tries < 100; ++tries) {
+        const ssize_t i = AMediaCodec_dequeueInputBuffer(w.codec, 20'000);
+        if (i >= 0) {
+            AMediaCodec_queueInputBuffer(w.codec, static_cast<size_t>(i), 0, 0, static_cast<uint64_t>(w.last_given_us + 1),
+                                         AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
+            return;
+        }
+        if (i != AMEDIACODEC_INFO_TRY_AGAIN_LATER) return;
+    }
 }
 
 bool start_audio(Session& s) {
@@ -296,25 +408,58 @@ void start_muxer_if_ready(Session& s) {
     s.early.clear();
 }
 
-// Everything an encoder has ready; the first wait at most `wait_us`.
-void drain(Session& s, bool video, int64_t wait_us) {
-    AMediaCodec* const codec = video ? s.video : s.audio;
-    bool& end = video ? s.video_end : s.audio_end;
+// The chosen encoder's track and what it has made so far go into the file; the other one ends.
+void adopt(Session& s) {
+    const int chosen = s.chosen.load(std::memory_order_acquire);
+    if (chosen < 0) return;
+    if (VideoWay& other = s.ways[1 - chosen]; other.codec && s.let_go.load(std::memory_order_acquire)) {
+        AMediaCodec_stop(other.codec);
+        AMediaCodec_delete(other.codec);
+        other.codec = nullptr;
+        other.packets = {};
+    }
+    VideoWay& w = s.ways[chosen];
+    if (s.adopted || !w.told) return;
+    s.video_track = AMediaMuxer_addTrack(s.muxer, w.told);
+    if (s.video_track < 0) s.fail("the MP4 file does not take the encoder's format");
+    AMediaFormat_delete(std::exchange(w.told, nullptr));
+    s.adopted = true;
+    s.video_packets = w.packets.size();
+    for (Packet& p : w.packets) s.early.push_back(std::move(p));
+    w.packets = {};
+    // Each track's packets are in the order of their times already.
+    std::stable_sort(s.early.begin(), s.early.end(),
+                     [](const Packet& a, const Packet& b) { return a.info.presentationTimeUs < b.info.presentationTimeUs; });
+    start_muxer_if_ready(s);
+}
+
+// Everything an encoder has ready; the first wait at most `wait_us`. `w`: a video encoder; null: the sound's.
+void drain(Session& s, VideoWay* w, int64_t wait_us) {
+    const bool video = w != nullptr;
+    AMediaCodec* const codec = video ? w->codec : s.audio;
+    bool& end = video ? w->end : s.audio_end;
     while (codec && !end) {
         AMediaCodecBufferInfo info{};
         const ssize_t i = AMediaCodec_dequeueOutputBuffer(codec, &info, wait_us);
         wait_us = 0;
         if (i == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
             AMediaFormat* m = AMediaCodec_getOutputFormat(codec);
-            (video ? s.video_track : s.audio_track) = AMediaMuxer_addTrack(s.muxer, m);
-            if ((video ? s.video_track : s.audio_track) < 0) s.fail("the MP4 file does not take the encoder's format");
+            if (video) {
+                if (w->told) AMediaFormat_delete(w->told);
+                w->told = m;
+                adopt(s);
+                continue;
+            }
+            s.audio_track = AMediaMuxer_addTrack(s.muxer, m);
+            if (s.audio_track < 0) s.fail("the MP4 file does not take the encoder's format");
             AMediaFormat_delete(m);
             start_muxer_if_ready(s);
             continue;
         }
         if (i == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) continue;
         if (i < 0) {
-            if (i != AMEDIACODEC_INFO_TRY_AGAIN_LATER) s.fail(video ? "the video encoder stopped" : "the sound encoder stopped");
+            if (i == AMEDIACODEC_INFO_TRY_AGAIN_LATER || (video && other_goes_on(s, *w))) return;
+            s.fail(video ? "the video encoder stopped" : "the sound encoder stopped");
             return;
         }
         size_t cap = 0;
@@ -324,15 +469,20 @@ void drain(Session& s, bool video, int64_t wait_us) {
             info.offset = 0;
             if (video) {
                 std::lock_guard lk(s.mtx);
-                const int64_t us = (s.times.shown(info.presentationTimeUs * 1000) - s.start_ns) / 1000;
-                info.presentationTimeUs = std::max(us, s.last_video_us + 1);
-                s.last_video_us = info.presentationTimeUs;
-                ++s.video_packets;
+                const int64_t us = (w->times.shown(info.presentationTimeUs * 1000) - s.start_ns) / 1000;
+                info.presentationTimeUs = std::max(us, w->last_video_us + 1);
+                w->last_video_us = info.presentationTimeUs;
+                w->done.fetch_add(1, std::memory_order_relaxed);
+                if (s.adopted) ++s.video_packets;
             }
             info.flags &= kKeyFrame;
-            if (s.muxing) {
+            // s.fail() takes s.mtx, which is free again here.
+            if (video && !s.adopted) {
+                if (w->packets.size() >= 1500) s.fail("the video encoder gave no format");
+                else w->packets.push_back({video, info, std::vector<uint8_t>(buf, buf + info.size)});
+            } else if (s.muxing) {
                 write(s, video, buf, info);
-            } else if (s.early.size() < 600) {
+            } else if (s.early.size() < 3000) {
                 s.early.push_back({video, info, std::vector<uint8_t>(buf, buf + info.size)});
             } else {
                 s.fail("an encoder gave no format");
@@ -402,12 +552,19 @@ void run(Session& s) {
             if (!open_mic(s)) s.mic_dead.store(true);  // again in a second
         }
         feed_sound(s, start);
-        drain(s, false, 0);
-        drain(s, true, 8000);
+        drain(s, nullptr, 0);
+        if (s.chosen.load(std::memory_order_acquire) < 0) {
+            drain(s, &s.ways[0], 0);
+            drain(s, &s.ways[1], 4000);
+            settle(s, false);
+        } else {
+            adopt(s);
+            drain(s, &s.way(), 8000);
+        }
         const int64_t now = now_ns();
         if (s.ending.load(std::memory_order_acquire)) {
             if (end_by == 0) end_by = now + 4'000'000'000;
-            if (start == 0 || (s.video_end && (!s.audio || s.audio_end)) || now > end_by) break;
+            if (start == 0 || (s.adopted && s.way().end && (!s.audio || s.audio_end)) || now > end_by) break;
         } else if (now - space_at > 2'000'000'000) {
             space_at = now;
             struct statvfs v{};
@@ -417,12 +574,15 @@ void run(Session& s) {
 }
 
 void free_codecs(Session& s) {
-    for (AMediaCodec* c : {s.video, s.audio}) {
+    for (AMediaCodec* c : {s.ways[0].codec, s.ways[1].codec, s.audio}) {
         if (!c) continue;
         AMediaCodec_stop(c);
         AMediaCodec_delete(c);
     }
-    s.video = s.audio = nullptr;
+    s.ways[0].codec = s.ways[1].codec = s.audio = nullptr;
+    for (VideoWay& w : s.ways) {
+        if (w.told) AMediaFormat_delete(std::exchange(w.told, nullptr));
+    }
     if (s.window) ANativeWindow_release(s.window);
     s.window = nullptr;
 }
@@ -438,12 +598,12 @@ void tap_sound_now(const void* key, const int16_t* pcm, uint32_t frames, uint32_
     tap(key, pcm, frames, channels, rate);
 }
 
-ANativeWindow* open(const Format& format, std::string* error) {
+bool open(const Format& format, ANativeWindow** surface, std::string* error) {
     std::lock_guard lk(g_open_mtx);
-    auto no = [&](const char* why) -> ANativeWindow* {
+    auto no = [&](const char* why) {
         if (error) *error = why;
         MLR_LOGE(kTag, "No recording: %s (%s)", why, format.path.c_str());
-        return nullptr;
+        return false;
     };
     if (g_session) return no("a recording is running already");
     auto s = std::make_unique<Session>();
@@ -458,9 +618,15 @@ ANativeWindow* open(const Format& format, std::string* error) {
         ::unlink(format.path.c_str());
         return no(why);
     };
-    bool ok = start_video(*s, format.hevc);
-    if (!ok && format.hevc) ok = start_video(*s, false);
+    bool ok = false;
+    for (const bool hevc : {true, false}) {
+        if (hevc && !format.hevc) continue;
+        for (const int32_t color : {kColorNv12, kColorI420, kColorSurface}) {
+            if (!ok && (color == kColorSurface || !format.surface)) ok = start_video(*s, hevc, color);
+        }
+    }
     if (!ok) return drop("the phone's video encoder refused this size");
+    if (s->window || !start_cpu_video(*s)) s->chosen.store(0);
     if (!start_audio(*s)) {
         MLR_LOGW(kTag, "No sound encoder: the recording has no sound");
     } else if (format.microphone) {
@@ -475,12 +641,63 @@ ANativeWindow* open(const Format& format, std::string* error) {
     g_session = std::move(s);
     Session& live = *g_session;
     live.thread = std::thread([&live] { run(live); });
-    return live.window;
+    *surface = live.window;
+    return true;
+}
+
+namespace {
+void frame_begins(Session* s, VideoWay& w, int64_t from_ns, int64_t to_ns, int64_t shown_ns);
+
+Given give_to(Session* s, VideoWay& w, const uint8_t* nv12, uint32_t row, int64_t shown_ns, int64_t wait_us) {
+    const ssize_t i = AMediaCodec_dequeueInputBuffer(w.codec, wait_us);
+    if (i == AMEDIACODEC_INFO_TRY_AGAIN_LATER) return Given::Busy;
+    size_t cap = 0;
+    uint8_t* const to = i >= 0 ? AMediaCodec_getInputBuffer(w.codec, static_cast<size_t>(i), &cap) : nullptr;
+    if (!to || cap < w.layout.least_bytes()) {
+        MLR_LOGE(kTag, "The buffer of %s: %zd, %zu bytes, %zu needed", w.name.c_str(), i, cap, w.layout.least_bytes());
+        return Given::Failed;
+    }
+    put_picture(nv12, row, w.layout, to);
+    frame_begins(s, w, shown_ns, shown_ns, shown_ns);  // before the encoder can give it back
+    w.last_given_us = std::max(shown_ns / 1000, w.last_given_us + 1);
+    return AMediaCodec_queueInputBuffer(w.codec, static_cast<size_t>(i), 0, std::min(cap, w.layout.bytes()),
+                                        static_cast<uint64_t>(w.last_given_us), 0) == AMEDIA_OK
+               ? Given::Taken
+               : Given::Failed;
+}
+
+// The picture for both encoders; one that has no room soon goes without it, one that fails leaves the recording to the other.
+Given give_both(Session* s, const uint8_t* nv12, uint32_t row, int64_t shown_ns) {
+    Given each[2];
+    for (int k = 0; k < 2; ++k) each[k] = give_to(s, s->ways[k], nv12, row, shown_ns, 0);
+    for (int k = 0; k < 2; ++k) {
+        if (each[k] == Given::Busy) each[k] = give_to(s, s->ways[k], nv12, row, shown_ns, 3000);
+    }
+    if (each[0] == Given::Failed && each[1] == Given::Failed) return Given::Failed;
+    for (int k = 0; k < 2; ++k) {
+        if (each[k] == Given::Failed) return other_goes_on(*s, s->ways[k]) ? each[1 - k] : Given::Failed;
+    }
+    return each[0] == Given::Taken ? each[0] : each[1];
+}
+}  // namespace
+
+Given give_frame(const uint8_t* nv12, uint32_t row, int64_t shown_ns) {
+    Session* const s = g_session.get();
+    if (!s || s->has_failed()) return Given::Failed;
+    const int chosen = s->chosen.load(std::memory_order_acquire);
+    if (chosen >= 0) s->let_go.store(true, std::memory_order_release);
+    const Given given = chosen < 0 ? give_both(s, nv12, row, shown_ns) : give_to(s, s->ways[chosen], nv12, row, shown_ns, 5000);
+    if (given == Given::Taken) s->pictures.fetch_add(1, std::memory_order_relaxed);
+    if (given == Given::Failed) s->fail("the video encoder took no picture");
+    return given;
 }
 
 void frame_sent(int64_t from_ns, int64_t to_ns, int64_t shown_ns) {
-    Session* const s = g_session.get();
-    if (!s) return;
+    if (Session* const s = g_session.get()) frame_begins(s, s->ways[0], from_ns, to_ns, shown_ns);
+}
+
+namespace {
+void frame_begins(Session* s, VideoWay& w, int64_t from_ns, int64_t to_ns, int64_t shown_ns) {
     const bool first = !g_tapping.load(std::memory_order_relaxed);
     if (first) {
         // What is still in the rings is from the recording before; nobody reads or writes them now.
@@ -494,11 +711,12 @@ void frame_sent(int64_t from_ns, int64_t to_ns, int64_t shown_ns) {
     }
     {
         std::lock_guard lk(s->mtx);
-        s->times.sent(from_ns, to_ns, shown_ns);
+        w.times.sent(from_ns, to_ns, shown_ns);
         if (s->start_ns == 0) s->start_ns = shown_ns;
     }
     if (first) g_tapping.store(true, std::memory_order_release);
 }
+}  // namespace
 
 std::string failure() {
     Session* const s = g_session.get();
@@ -523,7 +741,9 @@ bool close(std::string* error) {
     Session& s = *g_session;
     const int64_t t0 = now_ns();
     g_tapping.store(false, std::memory_order_release);
-    AMediaCodec_signalEndOfInputStream(s.video);
+    settle(s, true);
+    s.let_go.store(true, std::memory_order_release);  // this is give_frame's thread
+    end_video(s);
     s.ending.store(true, std::memory_order_release);
     if (s.thread.joinable()) s.thread.join();
     close_mic(s);
@@ -551,7 +771,7 @@ bool close(std::string* error) {
     }
     MLR_LOGI(kTag, "Recording %s: %.1f s, %llu video frames in the file, %.1f s of sound from %u outputs (%u frames lost), %llu "
              "MiB, finished in %lld ms%s%s",
-             ok ? "saved" : "failed", static_cast<double>(std::max<int64_t>(0, s.last_video_us)) / 1e6,
+             ok ? "saved" : "failed", static_cast<double>(std::max<int64_t>(0, s.way().last_video_us)) / 1e6,
              static_cast<unsigned long long>(s.video_packets), static_cast<double>(s.audio_frames) / SoundTrack::kRate,
              outputs_used, lost, static_cast<unsigned long long>(s.bytes.load() >> 20),
              static_cast<long long>((now_ns() - t0) / 1'000'000), why.empty() ? "" : ": ", why.c_str());
@@ -567,10 +787,11 @@ bool close(std::string* error) {
 namespace machlator::media::recorder {
 
 std::atomic<bool> g_tapping{false};
-ANativeWindow* open(const Format&, std::string* error) {
+bool open(const Format&, ANativeWindow**, std::string* error) {
     if (error) *error = "recording needs Android";
-    return nullptr;
+    return false;
 }
+Given give_frame(const uint8_t*, uint32_t, int64_t) { return Given::Failed; }
 void frame_sent(int64_t, int64_t, int64_t) {}
 std::string failure() { return ""; }
 uint64_t bytes_written() { return 0; }

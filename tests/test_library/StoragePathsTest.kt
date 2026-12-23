@@ -42,6 +42,11 @@ fun main() {
     eq("volume: links of the system", listOf("/storage/self/primary", "/storage/emulated").map { StoragePaths.volumeRoot(it) }, listOf(null, null))
     eq("volume: elsewhere", listOf("/data/x", "/mnt/media_rw", "/mnt/user/0", "D:\\x").map { StoragePaths.volumeRoot(it) }, listOf(null, null, null, null))
 
+    eq("where the picker opens", listOf("/storage/emulated/0/Games/X/", "/storage/emulated/0", "/storage/1A2B-3C4D/a b", "/mnt/media_rw/$ntfs/G").map { StoragePaths.documentId(it) },
+        listOf("primary:Games/X", "primary:", "1A2B-3C4D:a b", "$ntfs:G"))
+    eq("no place for the picker", listOf("", "/data/x", "/Users/player/Documents", "/storage/emulated/0/../x").map { StoragePaths.documentId(it) }, listOf(null, null, null, null))
+    eq("there and back", StoragePaths.candidates(StoragePaths.documentId("/storage/1A2B-3C4D/G")!!, none).first(), "/storage/1A2B-3C4D/G")
+
     eq("a drive's own mount point", StoragePaths.mountPath("/storage/$ntfs/Games/a b.dmg"), "/mnt/media_rw/$ntfs/Games/a b.dmg")
     eq("no other way to it", listOf("/storage/emulated/0/a.dmg", "/mnt/media_rw/$ntfs/a.dmg", "/data/a.dmg", "/storage/self/primary/a.dmg").map { StoragePaths.mountPath(it) },
         listOf(null, null, null, null))

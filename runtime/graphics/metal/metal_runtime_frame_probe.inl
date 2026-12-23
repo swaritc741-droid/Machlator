@@ -200,6 +200,9 @@ std::string g_label;
 // log. g_req_auto_cap is guarded by g_req_mtx (0 = the pending request is the command file's), g_log_cap by g_mtx.
 uint32_t g_req_auto_cap = 0;
 uint32_t g_log_cap = UINT32_MAX;
+// A frame an engine module planned (plan_frame_probes): no dump file, but everything an on-demand probe says about a pass
+// (samples per draw, what a full-screen pass reads) and what its first draws are fed (PIXDATA lines). Guarded by g_mtx.
+bool g_detail = false;
 uint32_t g_on_demand_n = 0;
 std::string g_dir;  // log folder, set once by the poll thread
 
@@ -218,7 +221,20 @@ struct DpDraw {
     std::string what;
     uint64_t count = 0;  // vertices or indices x instances (0: indirect)
 };
+// Some bytes a draw reads: as the CPU sees them when the draw is recorded, and copied by the GPU after the pass.
+struct DpData {
+    std::string what;
+    char kind = 'f';  // 'f' floats, 'i' 16-bit and 'I' 32-bit indices, 'q' 64-bit words
+    uint64_t addr = 0;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceSize off = 0;
+    uint32_t bytes = 0;
+    uint32_t at = UINT32_MAX;  // where the GPU's copy lies in g_data_buf (none yet)
+    std::vector<uint8_t> cpu;  // empty: the CPU cannot see them
+    const void* host = nullptr;
+};
 struct DpPass {
+    std::vector<DpData> data;
     VkQueryPool pool = VK_NULL_HANDLE;
     const void* cb = nullptr;
     uint64_t submit_seq = 0;
@@ -230,6 +246,11 @@ constexpr uint32_t kDpMaxPasses = 256;
 constexpr uint32_t kDpMinW = 256;
 std::vector<DpPass> g_dp;  // guarded by g_mtx
 uint32_t g_dp_leaked = 0;  // guarded by g_mtx
+constexpr uint32_t kDataBytes = 1u << 20;
+constexpr uint32_t kDataMaxPasses = 64;
+constexpr uint32_t kDataDraws = 2;  // draws of a pass whose data is looked at
+vk::VkAllocatedBuffer g_data_buf{};  // guarded by g_mtx, like the two below
+uint32_t g_data_used = 0, g_data_passes = 0;
 
 // Before the pass of `enc` begins (outside it, in cb->cmd; the caller holds the probe's exclusive recording lock).
 void dp_pass_begin(MlrMTLRenderCommandEncoder* enc, MlrMTLCommandBuffer* cb, bool parallel, uint32_t w, uint32_t h) {
@@ -240,7 +261,7 @@ void dp_pass_begin(MlrMTLRenderCommandEncoder* enc, MlrMTLCommandBuffer* cb, boo
     (void)parallel;
     if (!enc->probe_pass || w < kDpMinW || !cb || cb->cmd == VK_NULL_HANDLE || !g_vk) return;
     std::lock_guard lock(g_mtx);
-    if (!g_armed || !g_on_demand || g_dp.size() >= kDpMaxPasses) return;  // not in a diagnostic's own probes
+    if (!g_armed || !(g_on_demand || g_detail) || g_dp.size() >= kDpMaxPasses) return;  // not in a diagnostic's own probes
     VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     qci.queryType = VK_QUERY_TYPE_OCCLUSION;
     qci.queryCount = kDpQueries;
@@ -266,7 +287,7 @@ void dp_draw_begin(MlrMTLRenderCommandEncoder* enc, const char* what, uint64_t c
     // Called after apply_raster_state_locked: dyn_sent is what this draw runs with. Depth test / write / compare
     // (Vulkan VkCompareOp), stencil test with the front face's compare op, reference and masks, cull mode and
     // viewport: a draw with 0 samples shows here whether a test rejected it.
-    char st[160];
+    char st[224];
     const DynRasterValues& v = enc->dyn_sent;
     std::snprintf(st, sizeof(st), " [d=%u%u c%u s=%u", v.depth_test, v.depth_write, v.depth_cmp, v.stencil_test);
     std::string state = st;
@@ -274,11 +295,26 @@ void dp_draw_begin(MlrMTLRenderCommandEncoder* enc, const char* what, uint64_t c
         std::snprintf(st, sizeof(st), " c%u r%u m%x/%x", v.st_op[0][3], v.st_ref[0], v.st_cmp_mask[0], v.st_write_mask[0]);
         state += st;
     }
-    std::snprintf(st, sizeof(st), " cull%u vp%.0f,%.0f %.0fx%.0f z%.2f-%.2f]", v.cull, static_cast<double>(enc->cur_vp.x),
+    std::snprintf(st, sizeof(st), " cull%u/%s vp%.0f,%.0f %.0fx%.0f z%.2f-%.2f sc%d,%d %ux%u", v.cull,
+                  v.front_face == VK_FRONT_FACE_CLOCKWISE ? "cw" : "ccw", static_cast<double>(enc->cur_vp.x),
                   static_cast<double>(enc->cur_vp.y), static_cast<double>(enc->cur_vp.width),
                   static_cast<double>(enc->cur_vp.height), static_cast<double>(enc->cur_vp.minDepth),
-                  static_cast<double>(enc->cur_vp.maxDepth));
+                  static_cast<double>(enc->cur_vp.maxDepth), enc->cur_sc.offset.x, enc->cur_sc.offset.y,
+                  enc->cur_sc.extent.width, enc->cur_sc.extent.height);
     state += st;
+    if (enc->active_pso) {  // the first colour target: write mask (R 1, G 2, B 4, A 8) and blend factors (VkBlendFactor)
+        const VkPipelineColorBlendAttachmentState& b = enc->active_pso->blend[0];
+        std::snprintf(st, sizeof(st), " mask%x", b.colorWriteMask);
+        state += st;
+        if (b.blendEnable) {
+            std::snprintf(st, sizeof(st), " blend%d*%d/%d a%d*%d/%d", static_cast<int>(b.srcColorBlendFactor),
+                          static_cast<int>(b.dstColorBlendFactor), static_cast<int>(b.colorBlendOp),
+                          static_cast<int>(b.srcAlphaBlendFactor), static_cast<int>(b.dstAlphaBlendFactor),
+                          static_cast<int>(b.alphaBlendOp));
+            state += st;
+        }
+    }
+    state += "]";
     std::lock_guard lock(g_mtx);
     if (enc->dp_pass > g_dp.size()) return;
     DpPass& p = g_dp[enc->dp_pass - 1];
@@ -297,6 +333,179 @@ void dp_draw_end(MlrMTLRenderCommandEncoder* enc) {
     if (!enc->dp_active) return;
     vkCmdEndQuery(enc->rec->cmd, enc->dp_pool, enc->dp_active - 1);
     enc->dp_active = 0;
+}
+
+// What the first draws of a pass are fed, in a planned probe (`ib` null: not indexed): the first indices, the first
+// vertices they name in every vertex buffer, and the argument buffers of both stages with what the addresses in them lead
+// to. Noted as the CPU sees it now; dp_copy_data has the GPU copy the same bytes after the pass, and dp_flush says where
+// the two differ. Under enc->rec's recording lock, after the draw's buffers are bound.
+void dp_note_data(MlrMTLRenderCommandEncoder* enc, VkBuffer ib, uint64_t ib_off, bool u16, uint64_t count,
+                  int64_t base_vertex) {
+    if (!enc->dp_pass || enc->parallel_child) return;
+    uint32_t draw = 0;
+    {
+        std::lock_guard lock(g_mtx);
+        if (!g_detail || enc->dp_pass > g_dp.size()) return;
+        const DpPass& p = g_dp[enc->dp_pass - 1];
+        if (p.pool != enc->dp_pool || p.draws.size() >= kDataDraws) return;
+        if (p.draws.empty() && g_data_passes >= kDataMaxPasses) return;
+        if (!p.draws.empty() && p.data.empty()) return;
+        draw = static_cast<uint32_t>(p.draws.size()) + 1;
+    }
+    std::vector<DpData> found;
+    // `bound`: the buffer the draw is bound to, and where in it (else the live buffer that holds the address).
+    auto add = [&](std::string what, char kind, uint64_t addr, uint32_t bytes, VkBuffer bound = VK_NULL_HANDLE,
+                   VkDeviceSize at = 0) -> const DpData* {
+        GpuBytes g;
+        if (addr == 0 || bytes == 0 || !find_gpu_bytes(addr, bytes, g)) return nullptr;
+        if (bound != VK_NULL_HANDLE) {
+            if (g.buffer != bound) what += " (its address belongs to another buffer)";
+            g.buffer = bound;
+            g.offset = at;
+        }
+        DpData d;
+        d.what = "draw " + std::to_string(draw) + " " + std::move(what);
+        d.kind = kind;
+        d.addr = addr;
+        d.buf = g.buffer;
+        d.off = g.offset;
+        d.bytes = bytes;
+        d.host = g.host;
+        if (g.host) d.cpu.assign(g.host, g.host + bytes);
+        found.push_back(std::move(d));
+        return &found.back();
+    };
+    int64_t first = base_vertex;
+    if (ib != VK_NULL_HANDLE) {
+        const uint32_t isz = u16 ? 2 : 4;
+        const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(count, 12));
+        const uint64_t base = gpu_address_of(ib);
+        const DpData* d = base ? add("indices", u16 ? 'i' : 'I', base + ib_off, (n * isz + 3) & ~3u, ib, ib_off) : nullptr;
+        if (d && d->cpu.size() >= n * isz) {
+            uint32_t low = UINT32_MAX;
+            for (uint32_t i = 0; i < n; ++i) {
+                uint32_t v = 0;
+                std::memcpy(&v, d->cpu.data() + i * isz, isz);
+                low = std::min(low, v);
+            }
+            first += low;
+        }
+    }
+    const VertexInputState* vi = enc->active_pso ? enc->active_pso->vertex_input : nullptr;
+    if (vi) {
+        for (const auto& b : vi->bindings) {
+            if (b.binding >= 32 || b.binding == kZeroVertexBinding || enc->vb_buf[b.binding] == VK_NULL_HANDLE) continue;
+            const bool dyn = (vi->dyn_stride_mask & (1u << b.binding)) != 0;
+            const uint64_t stride = dyn ? enc->vb_stride[b.binding] : b.stride;
+            const uint64_t base = gpu_address_of(enc->vb_buf[b.binding]);
+            const bool per_instance = b.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
+            const uint64_t skip = per_instance || first < 0 ? 0 : static_cast<uint64_t>(first) * stride;
+            const uint32_t bytes = static_cast<uint32_t>(std::clamp<uint64_t>(stride * 4, 16, 96)) & ~3u;
+            const uint64_t at = enc->vb_off[b.binding] + skip;
+            if (base) {
+                add("vertex buffer " + std::to_string(b.binding) + " stride " + std::to_string(stride) +
+                        (dyn ? " (per draw)" : "") + " from vertex " + std::to_string(per_instance ? 0 : first),
+                    'f', base + at, bytes, enc->vb_buf[b.binding], at);
+            }
+        }
+    }
+    const auto stage = [&](const StageArgs& a, const char* tag) {
+        for (uint32_t i = 0; i < 16; ++i) {
+            if ((a.buffers[i] >> 32) == 0) continue;
+            const std::string name = std::string(tag) + "b" + std::to_string(i);
+            const uint64_t at = a.buffers[i];
+            // A block of ids and addresses, as long as the buffer goes on.
+            const DpData* d = add(name, 'q', at, 64);
+            if (!d) d = add(name, 'q', at, 16);
+            if (!d) d = add(name, 'q', at, 8);
+            if (!d) continue;
+            const std::vector<uint8_t> words = d->cpu;  // `found` grows below
+            uint32_t followed = 0;
+            for (uint32_t k = 0; k + 8 <= words.size() && followed < 4; k += 8) {
+                uint64_t to = 0;
+                std::memcpy(&to, words.data() + k, 8);
+                if ((to >> 32) == 0 || (to >> 40) != 0) continue;
+                if (add(name + "+" + std::to_string(k) + " ->", 'f', to, 96)) ++followed;
+            }
+        }
+    };
+    stage(enc->vs_args, "vs");
+    stage(enc->fs_args, "fs");
+    std::lock_guard lock(g_mtx);
+    if (enc->dp_pass > g_dp.size()) return;
+    DpPass& p = g_dp[enc->dp_pass - 1];
+    if (p.pool != enc->dp_pool) return;
+    if (p.data.empty() && !found.empty()) ++g_data_passes;
+    for (DpData& d : found) p.data.push_back(std::move(d));
+}
+
+// After the pass (outside it, under the exclusive recording lock): the GPU copies the bytes dp_note_data noted.
+void dp_copy_data(MlrMTLRenderCommandEncoder* enc, MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_vk_cmd_mtx) {
+    if (!enc->dp_pass || !cb || cb->cmd == VK_NULL_HANDLE) return;
+    std::lock_guard lock(g_mtx);
+    if (!g_armed || enc->dp_pass > g_dp.size()) return;
+    DpPass& p = g_dp[enc->dp_pass - 1];
+    if (p.pool != enc->dp_pool || p.data.empty()) return;
+    if (g_data_buf.buffer == VK_NULL_HANDLE &&
+        (!g_vk->create_buffer(kDataBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, g_data_buf) ||
+         !g_data_buf.mapped)) {
+        p.data.clear();
+        return;
+    }
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr,
+                         0, nullptr);
+    for (DpData& d : p.data) {
+        if (g_data_used + d.bytes > kDataBytes) break;
+        const VkBufferCopy c{d.off, g_data_used, d.bytes};
+        vkCmdCopyBuffer(cb->cmd, d.buf, g_data_buf.buffer, 1, &c);
+        d.at = g_data_used;
+        g_data_used += (d.bytes + 15u) & ~15u;
+    }
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0,
+                         nullptr);
+}
+
+std::string dp_show(char kind, const uint8_t* p, uint32_t bytes) {
+    std::string out;
+    char b[40];
+    const uint32_t step = kind == 'i' ? 2 : kind == 'q' ? 8 : 4;
+    for (uint32_t i = 0; i + step <= bytes; i += step) {
+        if (kind == 'f') {
+            float v = 0;
+            std::memcpy(&v, p + i, 4);
+            std::snprintf(b, sizeof(b), " %.4g", static_cast<double>(v));
+        } else {
+            uint64_t v = 0;
+            std::memcpy(&v, p + i, step);
+            std::snprintf(b, sizeof(b), kind == 'q' ? " %llx" : " %llu", static_cast<unsigned long long>(v));
+        }
+        out += b;
+    }
+    return out;
+}
+// One line for every piece of data of a finished pass. Caller holds g_mtx.
+void dp_log_data(uint64_t frame, const DpPass& p) {
+    for (const DpData& d : p.data) {
+        std::string text;
+        const uint8_t* gpu = d.at != UINT32_MAX ? static_cast<const uint8_t*>(g_data_buf.mapped) + d.at : nullptr;
+        if (!gpu) {
+            text = " (not copied by the GPU) CPU:" + (d.cpu.empty() ? " not mapped" : dp_show(d.kind, d.cpu.data(), d.bytes));
+        } else if (d.cpu.empty()) {
+            text = " GPU:" + dp_show(d.kind, gpu, d.bytes) + " | the CPU has no mapping of it";
+        } else if (std::memcmp(gpu, d.cpu.data(), d.bytes) == 0) {
+            text = " same for both:" + dp_show(d.kind, gpu, d.bytes);
+        } else {
+            text = " DIFFERENT: GPU:" + dp_show(d.kind, gpu, d.bytes) + " | CPU:" + dp_show(d.kind, d.cpu.data(), d.bytes);
+        }
+        MLR_LOGI(kTag, "PIXDATA f=%llu pass#%u %s @0x%llx (CPU %p):%s", static_cast<unsigned long long>(frame), p.pass,
+                 d.what.c_str(), static_cast<unsigned long long>(d.addr), d.host, text.c_str());
+    }
 }
 
 uint32_t next_pass() {
@@ -570,7 +779,7 @@ const char* mtl_tex_type_name(uint32_t t) {
 bool bound_on() {
     if (!active()) return false;
     std::lock_guard lock(g_mtx);
-    return g_armed && g_on_demand;
+    return g_armed && (g_on_demand || g_detail);
 }
 
 // Adds what `a` reaches to `set` (the slots not already in it). Caller holds no Vulkan, bindless or probe lock.
@@ -599,6 +808,22 @@ void collect_bound(const StageArgs& a, const char* stage, BoundSet& set) {
                 uint64_t id = 0;
                 if (!read_gpu_qword(table + 24ull * i + 8, id)) break;
                 const std::string w = st + "+" + std::to_string(8 * q) + "[" + std::to_string(i) + "]";
+                if (id >= 0x10000001ULL && id - 0x10000001ULL < kMaxBindlessTextures) {
+                    add(tex, static_cast<uint32_t>(id - 0x10000001ULL), w);
+                } else if (id >= 0x20000001ULL && id - 0x20000001ULL < kMaxBindlessSamplers) {
+                    add(smps, static_cast<uint32_t>(id - 0x20000001ULL), w);
+                }
+            }
+        }
+    }
+    if (tex.empty()) {
+        // A program that writes its descriptor blocks itself: resource ids lie among the words of its argument buffers.
+        for (uint32_t i = 0; i < 31; ++i) {
+            if ((a.buffers[i] >> 32) == 0) continue;
+            for (uint32_t k = 0; k < 64; ++k) {
+                uint64_t id = 0;
+                if (!read_gpu_qword(a.buffers[i] + 8ull * k, id)) break;
+                const std::string w = st + "b" + std::to_string(i) + "+" + std::to_string(8 * k);
                 if (id >= 0x10000001ULL && id - 0x10000001ULL < kMaxBindlessTextures) {
                     add(tex, static_cast<uint32_t>(id - 0x10000001ULL), w);
                 } else if (id >= 0x20000001ULL && id - 0x20000001ULL < kMaxBindlessSamplers) {
@@ -644,6 +869,12 @@ void collect_bound(const StageArgs& a, const char* stage, BoundSet& set) {
                       lay >= 0 && lay <= 8 ? kLayoutShort[lay] : std::to_string(lay).c_str(),
                       d->generation > 1 ? (" gen" + std::to_string(d->generation)).c_str() : "");
         if (set.desc.size() < 3000) set.desc += b;
+        if (t->parent || t->swizzle != 0x05040302u) {
+            std::snprintf(b, sizeof(b), " (view of %llx, layer %u, swizzle %02x%02x%02x%02x)",
+                          static_cast<unsigned long long>(t->parent ? t->parent->gpu_id : 0), t->view_base_layer,
+                          t->swizzle & 0xFF, (t->swizzle >> 8) & 0xFF, (t->swizzle >> 16) & 0xFF, t->swizzle >> 24);
+            if (set.desc.size() < 3000) set.desc += b;
+        }
         if (set.tex.size() < kBoundMax) set.tex.push_back({slot, d->generation, t, std::move(where)});
     }
     for (auto& [slot, where] : smps) {
@@ -671,6 +902,10 @@ void collect_bound(const StageArgs& a, const char* stage, BoundSet& set) {
 constexpr uint32_t kCbFloats = 320;     // 1280 bytes of each buffer
 constexpr uint32_t kCbLineFloats = 64;  // per PROBECB line
 std::vector<std::string> fs_constant_buffers(const StageArgs& a) {
+    {
+        std::lock_guard lock(g_mtx);
+        if (g_detail) return {};  // the PIXDATA lines say it, with the GPU's view
+    }
     std::vector<std::string> out;
     const uint64_t base = g_null_bda;  // the shaders' base for small slot values (PushConstantsData::null_bda)
     for (uint32_t i = 0; i < 16; ++i) {
@@ -1233,6 +1468,7 @@ void dp_flush(uint64_t frame, uint64_t done) {
                 }
             }
         }
+        dp_log_data(frame, p);
         vkDestroyQueryPool(g_vk->device(), p.pool, nullptr);
     }
     MLR_LOGI(kTag, "PIXELS f=%llu: %u passes, %u draws counted, %u of them with 0 samples; %u passes not completed in "
@@ -1513,6 +1749,22 @@ bool request_auto(const std::string& label, uint32_t max_logged) {
     return true;
 }
 
+// Frames a program's module wants probed by themselves (plan_frame_probes): a picture that stays black shows in the log
+// which pass loses it. Written before the first present, read by the presenting thread.
+constexpr size_t kMaxPlanned = 8;
+std::array<std::atomic<uint64_t>, kMaxPlanned> g_planned{};  // 0 = none, or done
+constexpr uint32_t kPlannedCap = 400;
+constexpr const char* kPlanned = "planned";
+void probe_if_planned(uint64_t fnum) {
+    for (std::atomic<uint64_t>& p : g_planned) {
+        const uint64_t at = p.load(std::memory_order_relaxed);
+        if (at == 0 || fnum < at) continue;
+        // One that cannot start now (another probe is under way) starts at a later present.
+        if (request_auto(kPlanned, kPlannedCap)) p.store(0, std::memory_order_relaxed);
+        return;
+    }
+}
+
 // The game panel's "Probe the next frame" (0.2.27): an on-demand probe like the command file's, asked for directly, so
 // that it works without the Debug tab's performance diagnostics (the command file is watched only with them). `dir` =
 // the folder of this run's log, where the dump file goes. False when a request is already pending.
@@ -1619,6 +1871,7 @@ void on_present(uint64_t fnum, uint64_t total_draws) {
             std::thread(poll_thread).detach();
         });
     }
+    probe_if_planned(fnum);
     tex_dump::on_present(fnum);    // its own lock, before g_mtx
     diag_watch::on_present(fnum);  // likewise
     std::lock_guard lock(g_mtx);
@@ -1771,7 +2024,7 @@ void on_present(uint64_t fnum, uint64_t total_draws) {
                           g_label.c_str());
             std::thread(write_dump, dir + name, frame, g_label, std::move(dump)).detach();
         }
-        g_on_demand = false;
+        g_on_demand = g_detail = false;
         g_recs.clear();
         g_bound.clear();
         g_post_passes = g_cs_bound_recs = 0;
@@ -1801,6 +2054,8 @@ void on_present(uint64_t fnum, uint64_t total_draws) {
         g_req_rd = false;
     }
     g_on_demand = auto_cap == 0;
+    g_detail = auto_cap != 0 && label == kPlanned;
+    g_data_used = g_data_passes = 0;
     g_log_cap = auto_cap ? auto_cap : UINT32_MAX;
     g_label = label;
     if (g_on_demand) ++g_on_demand_n;

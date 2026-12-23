@@ -19,14 +19,15 @@
 // Rollback: marker file machlator_no_pipeline_library (MetalDebugOptions::pipeline_library).
 
 // --- Background queue -------------------------------------------------------------------------------------------
-// What nobody waits for yet, by rank. The threads run on the middle cores for the first and on the slowest class for the
-// others, of which one runs at a time (heat) and none begins while pipelines the game has asked for are being built
-// (pso_pool_busy): those come first.
+// What nobody waits for yet, by rank. The threads run on the middle cores for the first ones (bg_quick) and on the slowest
+// class for the others, of which one runs at a time (heat) and none begins while pipelines the game has asked for are being
+// built (pso_pool_busy): those come first.
 // Each job has an owner (a compute PSO, a render PSO's FullCompileTicket, or null); bg_cancel_owner() drops the owner's
 // queued jobs and waits for its running ones, so a job never touches a released PSO.
 enum class BgRank : uint8_t {
     kRecord,    // linked pipelines the game has begun to draw with, into the PSO library (a few file writes, no compile)
     kDispatch,  // compute pipelines a dispatch will soon need
+    kAhead,     // compute pipelines of kernels just made, for the group size their shader tells (metal_runtime_group_size.hpp)
     kReplace,   // full compiles that replace linked pipelines, and cache fills: those drawn with most now first (UseHeat)
     kRest,      // recorded pipelines the start has left for the running game (StartupBuild::kRestInGame)
     kCount
@@ -34,8 +35,8 @@ enum class BgRank : uint8_t {
 // Of kReplace, what nothing has drawn with lately goes behind kRest, and waits while the phone is hot: it would only be
 // ready for the next run, whose warm-up builds it anyway.
 
-// Short jobs: on the middle cores, beside the one slow job, never held back.
-constexpr bool bg_quick(BgRank r) { return r == BgRank::kRecord || r == BgRank::kDispatch; }
+// Short jobs, or such as a frame may stand still for: on the middle cores, beside the one slow job.
+constexpr bool bg_quick(BgRank r) { return r == BgRank::kRecord || r == BgRank::kDispatch || r == BgRank::kAhead; }
 struct BgJob {
     const void* owner = nullptr;
     BgRank rank = BgRank::kDispatch;
@@ -43,6 +44,7 @@ struct BgJob {
     std::function<uint64_t()> uses = nullptr;  // kReplace: how often its linked pipeline was taken; null = not known
     UseHeat heat{};
     std::shared_ptr<const GfxBuild> build = nullptr;  // kReplace with `uses`: what it compiles (bg_remember_hot)
+    int64_t made_ns = 0;                              // when it was queued: a kernel, when the game made it (AheadRule)
 };
 constexpr size_t kBgRanks = static_cast<size_t>(BgRank::kCount);
 
@@ -55,9 +57,15 @@ std::unordered_multiset<const void*> g_bg_running_owners MLR_GUARDED_BY(g_bg_mtx
 uint32_t g_bg_running MLR_GUARDED_BY(g_bg_mtx) = 0;
 bool g_bg_slow_job MLR_GUARDED_BY(g_bg_mtx) = false;  // one of the ranks after kDispatch is running
 bool g_bg_started MLR_GUARDED_BY(g_bg_mtx) = false;
+bool g_bg_more MLR_GUARDED_BY(g_bg_mtx) = false;  // the threads beyond kBgThreads run
 bool g_bg_stopped MLR_GUARDED_BY(g_bg_mtx) = false;
 int64_t g_bg_heat_ns MLR_GUARDED_BY(g_bg_mtx) = 0;  // the last look at `uses`
+bool g_bg_hot_ahead MLR_GUARDED_BY(g_bg_mtx) = false;    // one of kAhead is being built on a hot phone,
+int64_t g_bg_ahead_rest_ns MLR_GUARDED_BY(g_bg_mtx) = 0;  // and the next one not before that time
 constexpr int64_t kBgHeatLookNs = 250'000'000;
+// Two threads, and two more for the quick jobs alone once several of them are queued: an effect of Path of Exile 2 brings
+// 22 kernels in one frame, 4.1 s of compiling, and the frame waits for all of them.
+constexpr uint32_t kBgThreads = 2, kBgMoreThreads = 2;
 constexpr int kBgHotLevel = 3;  // compile_gov: one job at a time with a long rest
 thread_local bool t_bg_worker = false;
 std::atomic<uint64_t> g_bg_jobs[kBgRanks]{}, g_bg_done[kBgRanks]{};
@@ -87,23 +95,38 @@ size_t bg_hottest_locked() MLR_REQUIRES(g_bg_mtx) {
 }
 
 // Where a free thread takes its next job from; queue null = there is none for it. `held`: there are some that only wait
-// for the phone to cool down.
+// for the phone to cool down. `hot`: one of kAhead on a hot phone, which nobody stands still for.
 struct BgNext {
     std::deque<BgJob>* queue = nullptr;
     size_t at = 0;
     bool held = false;
+    bool hot = false;
 };
-BgNext bg_next_locked() MLR_REQUIRES(g_bg_mtx) {
+BgNext bg_next_locked(bool quick_only) MLR_REQUIRES(g_bg_mtx) {
     const auto of = [](BgRank r) MLR_REQUIRES(g_bg_mtx) { return &g_bg_queues[static_cast<size_t>(r)]; };
     for (BgRank r : {BgRank::kRecord, BgRank::kDispatch}) {
         if (!of(r)->empty()) return {of(r)};
     }
-    if (g_bg_slow_job) return {};
+    // Little by little on a hot phone, unless the game stands still for one of them (AheadRule).
+    bool held = false;
+    if (auto* const ahead = of(BgRank::kAhead); !ahead->empty()) {
+        const int64_t now = steady_now_ns();
+        const bool stands = AheadRule::stands(g_cs_game_waits.load(std::memory_order_relaxed),
+                                              g_cs_wait_end_ns.load(std::memory_order_relaxed), now);
+        const bool hot = !stands && compile_gov::look() >= kBgHotLevel;
+        held = hot && (g_bg_hot_ahead || now < g_bg_ahead_rest_ns);
+        if (!held) {
+            const int64_t wanted = stands ? g_cs_wait_made_ns.load(std::memory_order_relaxed) : 0;
+            return {ahead, AheadRule::pick(ahead->size(), wanted, [ahead](size_t i) { return (*ahead)[i].made_ns; }), false, hot};
+        }
+    }
+    if (quick_only) return {nullptr, 0, held};
+    if (g_bg_slow_job) return {nullptr, 0, held};
     std::deque<BgJob>* const replace = of(BgRank::kReplace);
     const size_t hottest = replace->empty() ? 0 : bg_hottest_locked();
     if (!replace->empty() && (*replace)[hottest].heat.heat != 0) return {replace, hottest};
     if (!of(BgRank::kRest)->empty()) return {of(BgRank::kRest)};
-    if (replace->empty()) return {};
+    if (replace->empty()) return {nullptr, 0, held};
     if (compile_gov::look() >= kBgHotLevel) return {nullptr, 0, true};
     return {replace, hottest};
 }
@@ -164,17 +187,21 @@ void bg_worker(uint32_t index) {
     set_policy(policy);
     for (;;) {
         BgJob job;
+        bool hot_one = false;
         {
             UniqueLock lock(g_bg_mtx);
             BgNext next;
             for (;;) {
                 if (g_bg_stopped) return;
-                next = bg_next_locked();
+                next = bg_next_locked(/*quick_only=*/index >= kBgThreads);
                 if (next.queue && (bg_quick((*next.queue)[next.at].rank) || !pso_pool_busy())) break;
                 if (next.queue) {
                     g_bg_work_cv.wait_for(lock.std_lock(), std::chrono::milliseconds(50));  // nobody says when it is idle
                 } else if (next.held) {
-                    g_bg_work_cv.wait_for(lock.std_lock(), std::chrono::milliseconds(500));  // nor when the phone is cool
+                    // Nor when the phone is cool, or the rest of kAhead is over.
+                    const int64_t rest = g_bg_hot_ahead ? 0 : g_bg_ahead_rest_ns - steady_now_ns();
+                    g_bg_work_cv.wait_for(lock.std_lock(), rest > 0 ? std::chrono::nanoseconds(std::min<int64_t>(rest, 200'000'000))
+                                                                    : std::chrono::nanoseconds(200'000'000));
                 } else {
                     g_bg_work_cv.wait(lock.std_lock());
                 }
@@ -182,6 +209,8 @@ void bg_worker(uint32_t index) {
             job = std::move((*next.queue)[next.at]);
             next.queue->erase(next.queue->begin() + static_cast<std::ptrdiff_t>(next.at));
             if (!bg_quick(job.rank)) g_bg_slow_job = true;
+            hot_one = next.hot;
+            if (hot_one) g_bg_hot_ahead = true;
             ++g_bg_running;
             g_bg_running_owners.insert(job.owner);
             bg_publish_sizes_locked();
@@ -194,7 +223,8 @@ void bg_worker(uint32_t index) {
         if (!quick) slot.emplace(/*beside_game=*/true, /*drawn_now=*/job.heat.every_frame());
         const int64_t t0 = steady_now_ns();
         job.run();
-        g_bg_busy_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
+        const int64_t worked = steady_now_ns() - t0;
+        g_bg_busy_ns.fetch_add(static_cast<uint64_t>(worked), std::memory_order_relaxed);
         g_bg_done[static_cast<size_t>(job.rank)].fetch_add(1, std::memory_order_relaxed);
         job.run = nullptr;  // what it holds goes here, under no lock, and before its owner may go on
         job.build.reset();
@@ -214,6 +244,10 @@ void bg_worker(uint32_t index) {
             std::lock_guard lock(g_bg_mtx);
             --g_bg_running;
             g_bg_running_owners.erase(g_bg_running_owners.find(job.owner));
+            if (hot_one) {
+                g_bg_hot_ahead = false;
+                g_bg_ahead_rest_ns = steady_now_ns() + AheadRule::rest_ns(compile_gov::level(), worked);
+            }
         }
         g_bg_done_cv.notify_all();
         if (!quick) {
@@ -231,17 +265,26 @@ bool bg_submit(const void* owner, BgRank rank, std::function<void()> run, std::f
                std::shared_ptr<const GfxBuild> build = nullptr) {
     const auto r = static_cast<size_t>(rank);
     size_t depth = 0;
+    bool more = false;
     {
         std::lock_guard lock(g_bg_mtx);
         if (g_bg_stopped) return false;
         if (!g_bg_started) {
             g_bg_started = true;
-            for (uint32_t i = 0; i < 2; ++i) std::thread(bg_worker, i).detach();
+            for (uint32_t i = 0; i < kBgThreads; ++i) std::thread(bg_worker, i).detach();
             MLR_LOGI(kTag, "Background pipeline compiles: 2 threads (compute pipelines ahead of their first "
                      "dispatch; on the slowest cores, one at a time: full compiles that replace pipelines linked from "
                      "libraries, then what the start has left)");
         }
-        g_bg_queues[r].push_back(BgJob{owner, rank, std::move(run), std::move(uses), UseHeat{}, std::move(build)});
+        g_bg_queues[r].push_back(BgJob{owner, rank, std::move(run), std::move(uses), UseHeat{}, std::move(build), steady_now_ns()});
+        if (!g_bg_more && bg_quick(rank) && rank != BgRank::kRecord && g_bg_queues[r].size() > kBgThreads &&
+            device::usable_cpu_count() >= 6) {
+            g_bg_more = true;
+            for (uint32_t i = 0; i < kBgMoreThreads; ++i) std::thread(bg_worker, kBgThreads + i).detach();
+            MLR_LOGI(kTag, "Background pipeline compiles: %u more threads for compute pipelines ahead of their first dispatch",
+                     kBgMoreThreads);
+        }
+        more = g_bg_more;
         bg_publish_sizes_locked();
         depth = g_hud_q_background.load(std::memory_order_relaxed);
     }
@@ -249,8 +292,16 @@ bool bg_submit(const void* owner, BgRank rank, std::function<void()> run, std::f
     uint64_t m = g_bg_max_queue.load(std::memory_order_relaxed);
     while (depth > m && !g_bg_max_queue.compare_exchange_weak(m, depth, std::memory_order_relaxed)) {
     }
-    g_bg_work_cv.notify_one();
+    if (more) g_bg_work_cv.notify_all();  // one alone may be a thread that does not take such a job
+    else g_bg_work_cv.notify_one();
     return true;
+}
+
+// A dispatch of the game stands still for the pipeline of a kernel made at `made_ns`: the threads turn to those made with it.
+// Takes no lock: a thread between its look and its sleep misses this, and looks again after 200 ms at the latest.
+void bg_game_stands(int64_t made_ns) {
+    g_cs_wait_made_ns.store(made_ns, std::memory_order_relaxed);
+    g_bg_work_cv.notify_all();
 }
 
 // The owner goes away: its queued jobs are dropped, its running ones finish first (unless `wait` is off: they do not
@@ -313,9 +364,10 @@ void bg_stop() {
         g_bg_done_cv.wait_for(lock.std_lock(), std::chrono::seconds(5), []() MLR_NO_THREAD_SAFETY_ANALYSIS { return g_bg_running == 0; });
         if (g_bg_started) {
             const auto done = [](BgRank r) { return static_cast<unsigned long long>(g_bg_done[static_cast<size_t>(r)].load()); };
-            MLR_LOGI(kTag, "Background pipeline compiles stopped: %llu compute + %llu full compiles + %llu left by the start done, "
+            MLR_LOGI(kTag, "Background pipeline compiles stopped: %llu compute + %llu kernels looked at for their group size + %llu "
+                     "full compiles + %llu left by the start done, "
                      "%llu pipelines recorded at their first draw (+%zu now), %llu cancelled with their PSO, %zu queued dropped, "
-                     "%.1f s busy in all", done(BgRank::kDispatch), done(BgRank::kReplace), done(BgRank::kRest),
+                     "%.1f s busy in all", done(BgRank::kDispatch), done(BgRank::kAhead), done(BgRank::kReplace), done(BgRank::kRest),
                      done(BgRank::kRecord), records.size(), static_cast<unsigned long long>(g_bg_cancelled.load()),
                      dropped.size(), static_cast<double>(g_bg_busy_ns.load()) * 1e-9);
         }
@@ -553,7 +605,8 @@ VkPipeline gpl_link(MlrMTLFunction* vs_fn, MlrMTLFunction* fs_fn, bool raster, c
                                           g.pDynamicState = &fx_vin.dyn;
                                           return true;
                                       });
-    const std::string pr_key = "P|" + gpl_fn_key(vs_fn) + "|" + rpb + (depth_clamp ? "|c" : "");
+    const VaryingLink link = fn_varying_link(vs_fn, fs_fn);
+    const std::string pr_key = "P|" + gpl_fn_key(vs_fn) + "|" + rpb + (depth_clamp ? "|c" : "") + (link.moved ? "|" + link.key() : "");
     const auto make_pr = [&] {
         return gpl_lib(pr_key, VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT, vs_fn,
                                       [&](VkGraphicsPipelineCreateInfo& g, std::vector<VkShaderModule>& temp,
@@ -563,11 +616,11 @@ VkPipeline gpl_link(MlrMTLFunction* vs_fn, MlrMTLFunction* fs_fn, bool raster, c
                                           s = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
                                           s.stage = VK_SHADER_STAGE_VERTEX_BIT;
                                           s.pName = "main";
-                                          by_id = by_id && fn_has_identifier(vs_fn);
+                                          by_id = by_id && !link.moved && fn_has_identifier(vs_fn);
                                           if (by_id) {
                                               fn_stage_by_identifier(vs_fn, s, idci);
                                           } else {
-                                              s.module = fn_module_for_compile(vs_fn, temp);
+                                              s.module = fn_module_linked(vs_fn, link, temp);
                                               if (s.module == VK_NULL_HANDLE) return 0;
                                           }
                                           g.stageCount = 1;

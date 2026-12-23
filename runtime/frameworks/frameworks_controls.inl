@@ -1041,7 +1041,7 @@ void send_form() {
 void ui_dirty() {
     if (!g_ui_has_controls.load(std::memory_order_relaxed) || !g_ui_form_sink.load(std::memory_order_relaxed)) return;
     if (g_ui_dirty.exchange(true, std::memory_order_acq_rel)) return;
-    on_main_queue([] {
+    on_main_run_loop([] {
         g_ui_dirty.store(false, std::memory_order_release);
         send_form();
     });
@@ -1368,7 +1368,8 @@ NSRect nib_rect(const std::string& s) {
     return n == 4 ? NSRect{v[0], v[1], v[2], v[3]} : NSRect{0.0, 0.0, v[0], v[1]};
 }
 
-// The views of a NIBArchive nib, made and connected to `owner` (the view controller that loads it).
+// The objects of a NIBArchive nib, made and connected to `owner`: a view controller's views, or the windows and
+// objects of an app's main nib.
 class NibBuilder {
 public:
     NibBuilder(const NibArchive& nib, void* owner, std::string name) : nib_(nib), owner_(owner), name_(std::move(name)) {}
@@ -1388,14 +1389,42 @@ public:
         }
         if (view_index == NibArchive::kNone) {
             for (uint32_t i = 0; i < nib_.count(); ++i) {
-                if (is_view_class(nib_.class_name(i)) && nib_.ref(i, "NSSuperview") == NibArchive::kNone) {
+                if (is_view(i) && nib_.ref(i, "NSSuperview") == NibArchive::kNone) {
                     view_index = i;
                     break;
                 }
             }
         }
         void* root_view = view(view_index, 0);
-        int outlets = 0, actions = 0, missed = 0;
+        connect(connections);
+        MLR_LOGI(kTag, "Nib '%s' (NIBArchive): %zu views made, %d outlets and %d actions connected, %d outlets missed; "
+                 "the view is a %s", name_.c_str(), made_.size(), outlets_, actions_, missed_,
+                 objc_class_name(root_view));
+        retain_any(root_view);
+        for (void* o : owned_) release_any(o);
+        return root_view;
+    }
+
+    // An app's main nib (NSMainNibFile), owned by NSApp: its windows with their views and the custom objects its
+    // connections reach (the app delegate among them), kept for the life of the app as AppKit does.
+    void build_main() {
+        main_ = true;
+        const uint32_t data = find_object_data();
+        if (data == NibArchive::kNone) return;
+        root_ = nib_.ref(data, "NSRoot");
+        int windows = 0;
+        for (uint32_t i = 0; i < nib_.count(); ++i) {
+            if (nib_.class_name(i) == "NSWindowTemplate" && object(i)) ++windows;
+        }
+        connect(nib_.items(nib_.ref(data, "NSConnections")));
+        MLR_LOGI(kTag, "Main nib '%s' (NIBArchive): %d window(s), %zu objects made, %d outlets and %d actions "
+                 "connected, %d outlets missed", name_.c_str(), windows, made_.size(), outlets_, actions_, missed_);
+        owned_.clear();
+    }
+
+private:
+    // The nib's outlets and actions, then -awakeFromNib to every object made.
+    void connect(const std::vector<uint32_t>& connections) {
         for (const uint32_t c : connections) {
             const std::string& kind = nib_.class_name(c);
             const std::string label = nib_.string_at(c, "NSLabel");
@@ -1408,28 +1437,21 @@ public:
                 setter[3] = static_cast<char>(std::toupper(static_cast<unsigned char>(setter[3])));
                 if (fw_responds(src, setter.c_str())) {
                     fw_msg<void>(src, setter.c_str(), dst);
-                    ++outlets;
+                    ++outlets_;
                 } else {
-                    ++missed;
+                    ++missed_;
                     MLR_LOGW(kTag, "Nib '%s': outlet %s.%s not set (no -%s)", name_.c_str(), objc_class_name(src), label.c_str(), setter.c_str());
                 }
             } else if (kind == "NSNibControlConnector") {
                 fw_msg<void>(src, "setTarget:", dst);
                 fw_msg<void>(src, "setAction:", static_cast<const void*>(objc::register_selector(label.c_str())));
-                ++actions;
+                ++actions_;
             }
         }
         for (const auto& [i, o] : made_) {
             if (fw_responds(o, "awakeFromNib")) fw_msg<void>(o, "awakeFromNib");
         }
-        MLR_LOGI(kTag, "Nib '%s' (NIBArchive): %zu views made, %d outlets and %d actions connected, %d outlets missed; "
-                 "the view is a %s", name_.c_str(), made_.size(), outlets, actions, missed, objc_class_name(root_view));
-        retain_any(root_view);
-        for (void* o : owned_) release_any(o);
-        return root_view;
     }
-
-private:
     uint32_t find_object_data() const {
         if (const uint32_t d = nib_.ref(0, "IB.objectdata"); d != NibArchive::kNone) return d;
         for (uint32_t i = 0; i < nib_.count(); ++i) {
@@ -1440,30 +1462,64 @@ private:
     bool is_owner(uint32_t i) const {
         return i != NibArchive::kNone && (i == root_ || nib_.class_name(i) == "NSNibExternalObjectPlaceholder");
     }
-    static bool is_view_class(const std::string& name) {
-        objc::ObjcClass* c = objc::lookup_class(name.c_str());
-        return (c && class_is_kind(c, g_cls_nsview)) || name == "NSCustomView" || name == "NSClassSwapper";
+    // The NSView class an object is made of: its own, or for a swapper (a class set in Interface Builder) and a custom
+    // view the class named, else the one it stands in for. Nil when none is a view.
+    objc::ObjcClass* view_class(uint32_t i) const {
+        const std::string& archived = nib_.class_name(i);
+        std::vector<std::string> names{archived};
+        if (archived == "NSClassSwapper" || archived == "NSCustomView") {
+            names = {nib_.string_at(i, "NSClassName"), nib_.string_at(i, "NSOriginalClassName")};
+        }
+        for (const std::string& name : names) {
+            objc::ObjcClass* c = objc::lookup_class(name.c_str());
+            if (c && class_is_kind(c, g_cls_nsview)) return c;
+        }
+        return nullptr;
     }
+    bool is_view(uint32_t i) const { return nib_.class_name(i) == "NSCustomView" || view_class(i); }
     void* object(uint32_t i) {
         if (i == NibArchive::kNone) return nullptr;
         if (is_owner(i)) return owner_;
         if (const auto it = made_.find(i); it != made_.end()) return it->second;
         const std::string& cls = nib_.class_name(i);
-        if (is_view_class(cls)) return view(i, 0);
+        if (is_view(i)) return view(i, 0);
         if (cls == "NSCustomObject" && nib_.string_at(i, "NSClassName") == "NSApplication") return g_shared_app;
+        if (!main_) return nullptr;
+        if (cls == "NSCustomObject" || cls == "NSClassSwapper") return custom_object(i);
+        if (cls == "NSWindowTemplate") return window(i);
         return nullptr;
     }
-    objc::ObjcClass* class_of(uint32_t i) const {
-        const std::string& archived = nib_.class_name(i);
-        std::string name = archived;
-        if (archived == "NSClassSwapper" || archived == "NSCustomView") {
-            name = nib_.string_at(i, "NSClassName");
-            objc::ObjcClass* c = objc::lookup_class(name.c_str());
-            if (c && class_is_kind(c, g_cls_nsview)) return c;
-            name = nib_.string_at(i, "NSOriginalClassName");
-        }
+    // An object of the game's class (the app delegate, a controller), made with -init.
+    void* custom_object(uint32_t i) {
+        const std::string name = nib_.string_at(i, "NSClassName");
         objc::ObjcClass* c = objc::lookup_class(name.c_str());
-        if (c && class_is_kind(c, g_cls_nsview)) return c;
+        if (!c || !c->from_game) return nullptr;
+        void* o = fw_msg(fw_msg(c, "alloc"), "init");
+        if (!o) return nullptr;
+        made_[i] = o;
+        owned_.push_back(o);
+        return o;
+    }
+    // A window of the template's class, rect, style and title, with its content view. Not shown: the game does that.
+    void* window(uint32_t i) {
+        objc::ObjcClass* c = objc::lookup_class(nib_.string_at(i, "NSWindowClass").c_str());
+        if (!c || !class_is_kind(c, g_cls_nswindow)) c = g_cls_nswindow;
+        const auto style = static_cast<uint64_t>(nib_.number_or(i, "NSWindowStyleMask", 15.0));
+        const auto backing = static_cast<uint64_t>(nib_.number_or(i, "NSWindowBacking", 2.0));
+        void* w = fw_msg(fw_msg(c, "alloc"), "initWithContentRect:styleMask:backing:defer:",
+                         nib_rect(nib_.string_at(i, "NSWindowRect")), style, backing, true);
+        if (!w) return nullptr;
+        made_[i] = w;
+        owned_.push_back(w);
+        fw_msg<void>(w, "setTitle:", new_text(nib_.string_at(i, "NSWindowTitle")));
+        if (void* content = view(nib_.ref(i, "NSWindowView"), 0)) fw_msg<void>(w, "setContentView:", content);
+        return w;
+    }
+    objc::ObjcClass* class_of(uint32_t i) const {
+        if (objc::ObjcClass* c = view_class(i)) return c;
+        const std::string& archived = nib_.class_name(i);
+        const std::string name = archived == "NSClassSwapper" || archived == "NSCustomView"
+                                     ? nib_.string_at(i, "NSOriginalClassName") : archived;
         MLR_LOGW(kTag, "Nib '%s': a %s is made as a plain NSView", name_.c_str(), name.c_str());
         return g_cls_nsview;
     }
@@ -1583,6 +1639,8 @@ private:
     void* owner_;
     std::string name_;
     uint32_t root_ = NibArchive::kNone;
+    bool main_ = false;
+    int outlets_ = 0, actions_ = 0, missed_ = 0;
     std::map<uint32_t, void*> made_;
     std::vector<void*> owned_;
 };
@@ -1599,6 +1657,23 @@ std::string nib_archive_bytes(const std::string& nib) {
         if (bytes.compare(0, 10, "NIBArchive") == 0) return bytes;
     }
     return {};
+}
+
+// NSApplicationMain's main nib when it is a NIBArchive with a view of the game's own class (GameMaker's Mac runner:
+// its delegate, its game window and the OpenGL view in it come from the nib). Any other nib is left to the
+// delegate-only path.
+void load_main_nib(const std::string& nib) {
+    const std::string bytes = nib_archive_bytes(nib);
+    if (bytes.empty()) return;
+    const NibArchive archive(bytes);
+    if (!archive.ok()) return;
+    bool game_view = false;
+    for (uint32_t i = 0; i < archive.count() && !game_view; ++i) {
+        if (archive.class_name(i) != "NSCustomView" && archive.class_name(i) != "NSClassSwapper") continue;
+        const objc::ObjcClass* c = objc::lookup_class(archive.string_at(i, "NSClassName").c_str());
+        game_view = c && c->from_game && class_is_kind(c, g_cls_nsview);
+    }
+    if (game_view) NibBuilder(archive, g_shared_app, nib).build_main();
 }
 
 // =====================================================================================================================
@@ -1661,7 +1736,7 @@ void task_finished(TaskObj* t, int status) {
         objc::release_object(t);
         return;
     }
-    on_main_queue([t, handler] {
+    on_main_run_loop([t, handler] {
         invoke_block(handler, static_cast<void*>(t));
         darwin_Block_release(handler);
         objc::release_object(t);
@@ -1852,7 +1927,7 @@ bool ui_forms_shown() { return g_ui_form_sink.load(std::memory_order_acquire) !=
 
 void ui_form_event(int id, int kind, const char* text, double number) {
     std::string t = text ? text : "";
-    on_main_queue([id, kind, t, number] { handle_form_event(id, kind, t, number); });
+    on_main_run_loop([id, kind, t, number] { handle_form_event(id, kind, t, number); });
 }
 
 namespace {
@@ -3458,7 +3533,7 @@ void register_controls(loader::SymbolResolver& resolver) {
             r->pid = pid;
             app = r;
         }
-        on_main_queue([copy, app, path, err] {
+        on_main_run_loop([copy, app, path, err] {
             void* error = nullptr;
             if (!app) set_cocoa_error(&error, 256 /* NSFileReadUnknownError */, "The application \xE2\x80\x9C" + path + "\xE2\x80\x9D can\xE2\x80\x99t be opened (" + std::to_string(err) + ").");
             invoke_block(copy, app, error);

@@ -37,6 +37,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 #include "../core/logger.hpp"
@@ -186,11 +187,17 @@ struct ValueObj : objc::ObjcObject {
 };
 
 struct SetObj : objc::ObjcObject {
-    std::vector<void*> items;  // retained
+    std::vector<void*> items;
+    bool plain = false;  // made without callbacks: numbers and addresses, not retained
+    std::unordered_map<const void*, size_t> at;  // where an item is; kept by the functions that change a set
     ~SetObj() {
-        for (void* o : items) release(o);
+        for (void* o : items) {
+            if (!plain) release(o);
+        }
     }
 };
+
+void set_put(SetObj* o, const void* v);  // below
 
 // A run loop source per object, added to every run loop the game scheduled the object on.
 struct Scheduled {
@@ -877,8 +884,7 @@ void* manager_copy_devices(void* mp) {
     std::lock_guard lock(g_mtx);
     if (!g_attached || !manager_matches(m)) return nullptr;  // IOKit: NULL for "no device"
     auto* s = objc::make_object<SetObj>(g_cls_set);
-    retain(g_device);
-    s->items.push_back(g_device);
+    set_put(s, g_device);
     return s;
 }
 void* manager_get_property(void*, void*) { return nullptr; }
@@ -1283,32 +1289,106 @@ QueueObj::~QueueObj() {
     values.clear();
 }
 
-// --- CFSet (IOHIDManagerCopyDevices' answer) ---------------------------------------------------------------------
+// --- CFSet (IOHIDManagerCopyDevices' answer, and sets the program makes; items are compared by identity) ----------
+// An NSSet is one too (toll-free bridging). Up to 0.5.63 these functions took an NSMutableSet for an empty set.
 SetObj* as_set(const void* p, const void* caller) {
     if (p && objc::object_class(p) == g_cls_set) return static_cast<SetObj*>(const_cast<void*>(p));
     if (p) cf_log_once_per_class("CFSet function on an object that is not a set of this runtime", p, caller);
     return nullptr;
 }
 long set_count(const void* s) {
+    if (cf_is_ns_set(s)) return static_cast<long>(cf_ns_set_objects(s).size());
     SetObj* o = as_set(s, __builtin_return_address(0));
     return o ? static_cast<long>(o->items.size()) : 0;
 }
 void set_get_values(const void* s, const void** out) {
+    if (cf_is_ns_set(s)) {
+        const std::vector<void*> items = cf_ns_set_objects(s);
+        if (out) std::copy(items.begin(), items.end(), out);
+        return;
+    }
     SetObj* o = as_set(s, __builtin_return_address(0));
     if (!o || !out) return;
     for (size_t i = 0; i < o->items.size(); ++i) out[i] = o->items[i];
 }
 void set_apply(const void* s, void (*fn)(const void*, void*), void* ctx) {
+    if (cf_is_ns_set(s)) {
+        if (fn) for (void* it : cf_ns_set_objects(s)) fn(it, ctx);
+        return;
+    }
     SetObj* o = as_set(s, __builtin_return_address(0));
     if (!o || !fn) return;
     const std::vector<void*> items = o->items;
     for (void* it : items) fn(it, ctx);
 }
 bool set_contains(const void* s, const void* v) {
+    if (cf_is_ns_set(s)) return cf_ns_set_member(s, v) != nullptr;
     SetObj* o = as_set(s, __builtin_return_address(0));
-    return o && std::find(o->items.begin(), o->items.end(), v) != o->items.end();
+    if (!o) return false;
+    if (o->at.size() == o->items.size()) return o->at.count(v) != 0;
+    return std::find(o->items.begin(), o->items.end(), v) != o->items.end();
 }
-const void* set_get_value(const void* s, const void* v) { return set_contains(s, v) ? v : nullptr; }
+const void* set_get_value(const void* s, const void* v) {
+    if (cf_is_ns_set(s)) return cf_ns_set_member(s, v);  // the set's own object, which need not be `v`
+    return set_contains(s, v) ? v : nullptr;
+}
+bool set_get_value_if_present(const void* s, const void* v, const void** out) {
+    if (!set_contains(s, v)) return false;
+    if (out) *out = set_get_value(s, v);
+    return true;
+}
+void set_put(SetObj* o, const void* v) {
+    if (!o->at.emplace(v, o->items.size()).second) return;
+    if (!o->plain) retain(const_cast<void*>(v));
+    o->items.push_back(const_cast<void*>(v));
+}
+void* set_create(void*, const void** values, long count, const void* callbacks) {
+    auto* o = objc::make_object<SetObj>(g_cls_set);
+    o->plain = callbacks == nullptr;
+    for (long i = 0; values && i < count; ++i) set_put(o, values[i]);
+    return o;
+}
+void* set_create_mutable(void*, long, const void* callbacks) { return set_create(nullptr, nullptr, 0, callbacks); }
+void* set_copy(const void* s) {
+    if (cf_is_ns_set(s)) return objc::mlr_objc_msgSend(const_cast<void*>(s), objc::register_selector("mutableCopy"));
+    SetObj* from = as_set(s, __builtin_return_address(0));
+    auto* o = objc::make_object<SetObj>(g_cls_set);
+    if (!from) return o;
+    o->plain = from->plain;
+    for (void* it : from->items) set_put(o, it);
+    return o;
+}
+void set_add(void* s, const void* v) {
+    if (cf_is_ns_set(s)) return cf_ns_set_change(s, const_cast<void*>(v), CfSetChange::kAdd);
+    if (SetObj* o = as_set(s, __builtin_return_address(0))) set_put(o, v);
+}
+void set_remove(void* s, const void* v) {
+    if (cf_is_ns_set(s)) return cf_ns_set_change(s, const_cast<void*>(v), CfSetChange::kRemove);
+    SetObj* o = as_set(s, __builtin_return_address(0));
+    if (!o) return;
+    const auto it = o->at.find(v);
+    if (it == o->at.end()) return;
+    const size_t i = it->second;
+    void* const gone = o->items[i];
+    o->at.erase(it);
+    if (i + 1 != o->items.size()) {
+        o->items[i] = o->items.back();
+        o->at[o->items[i]] = i;
+    }
+    o->items.pop_back();
+    if (!o->plain) release(gone);
+}
+void set_remove_all(void* s) {
+    if (cf_is_ns_set(s)) return cf_ns_set_change(s, nullptr, CfSetChange::kClear);
+    SetObj* o = as_set(s, __builtin_return_address(0));
+    if (!o) return;
+    std::vector<void*> gone;
+    gone.swap(o->items);
+    o->at.clear();
+    for (void* it : gone) {
+        if (!o->plain) release(it);
+    }
+}
 
 }  // namespace
 
@@ -1377,6 +1457,15 @@ void register_iokit_hid(loader::SymbolResolver& resolver) {
     reg(cf, "_CFSetApplyFunction", &set_apply);
     reg(cf, "_CFSetContainsValue", &set_contains);
     reg(cf, "_CFSetGetValue", &set_get_value);
+    reg(cf, "_CFSetGetValueIfPresent", &set_get_value_if_present);
+    reg(cf, "_CFSetCreate", &set_create);
+    reg(cf, "_CFSetCreateMutable", &set_create_mutable);
+    reg(cf, "_CFSetCreateCopy", +[](void*, const void* s) -> void* { return set_copy(s); });
+    reg(cf, "_CFSetCreateMutableCopy", +[](void*, long, const void* s) -> void* { return set_copy(s); });
+    reg(cf, "_CFSetAddValue", &set_add);
+    reg(cf, "_CFSetSetValue", &set_add);
+    reg(cf, "_CFSetRemoveValue", &set_remove);
+    reg(cf, "_CFSetRemoveAllValues", &set_remove_all);
     reg(cf, "_CFSetGetTypeID", +[]() -> uint64_t { return kTypeIdSet; });
 
     const char* io = "IOKit";

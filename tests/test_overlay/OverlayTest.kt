@@ -4,11 +4,13 @@
 // (MetalFxProbe.kt). Compiled with those files by run_overlay_test.py; no Android class is involved.
 package com.K1rAQu.Machlator
 
+import java.io.File
 import kotlin.system.exitProcess
 
-/** The launcher's tr() lives in L10n.kt (Android); the test can read either language. */
-var russian = false
-fun tr(en: String, ru: String, @Suppress("UNUSED_PARAMETER") uk: String? = null): String = if (russian) ru else en
+/** The launcher's texts come from strings.xml (R.kt and str() of tools/launcher_strings.py); either language here. */
+var russian: Boolean
+    get() = stringsLanguage == "ru"
+    set(v) { stringsLanguage = if (v) "ru" else "en" }
 
 private var failed = 0
 private var passed = 0
@@ -36,7 +38,11 @@ private fun testCatalogue() {
     for (s in OverlaySection.values()) check(OverlayModel.items(s, CP2077).isNotEmpty(), "section $s is not empty")
     // The engine's presets belong to the game they were measured in.
     check(OverlaySection.GAME_GRAPHICS !in OverlayModel.sections(OTHER), "another game has no engine presets")
-    // Path of Exile's profile is about its controller support: the page has that switch alone and its own name.
+    // Path of Exile's profile is about its controller support: the page has that switch alone and its own name. The second
+    // game's has two graphics settings below it.
+    val poe2 = OverlayFacts(profileId = GameProfiles.POE2)
+    eq(OverlayModel.items(OverlaySection.GAME_GRAPHICS, poe2).map { it.id }, listOf("own_gamepad", "gfx_groups"), "Path of Exile 2's profile page")
+    check(GameProfiles.hasSettings(GameProfiles.POE) && GameProfiles.hasSettings(GameProfiles.PALWORLD) && !GameProfiles.hasSettings(""), "who has a profile section")
     val poe = OverlayFacts(profileId = GameProfiles.POE)
     eq(OverlayModel.items(OverlaySection.GAME_GRAPHICS, poe).map { it.id }, listOf("own_gamepad"), "Path of Exile's profile page")
     eq(OverlayModel.ITEMS.first { it.id == "own_gamepad" }.apply(poe), OverlayApply.LIVE, "its switch works while the game runs")
@@ -57,7 +63,9 @@ private fun testCatalogue() {
     eq(ids0.count { it == "fps_limit" }, 1, "the frame limit once")
     eq(ids0.indexOf("screen_rate"), ids0.indexOf("fps_limit") + 1, "the screen rate for the game stands under the frame limit")
     val game = OverlayModel.items(OverlaySection.GAME, OTHER).map { it.id }
-    eq(game.first(), "hud_mode", "the HUD's mode opens the game page")
+    eq(game, listOf("record", "panel"), "the game page: the recorder and the panel")
+    eq(OverlayModel.items(OverlaySection.HUD, OTHER).map { it.id }, listOf("hud_mode", "hud_place"), "the HUD has a page of its own")
+    eq(OverlayModel.sections(OTHER).indexOf(OverlaySection.HUD), 1, "next to the game's")
     // Service things are on the debug page and nowhere else.
     eq(OverlayModel.ITEMS.first { it.id == "frame_probe" }.section, OverlaySection.DEBUG, "the frame probe is a debug thing")
     eq(OverlayModel.ITEMS.first { it.id == "hud_pipelines" }.section, OverlaySection.DEBUG, "the HUD's pipelines are switched in debug")
@@ -105,11 +113,223 @@ private fun testChoices() {
     eq(OverlayModel.frameGenChoice(2, true, mfx), FrameGenChoice.FSR, "FSR engine reads as FSR")
     eq(OverlayModel.frameGenChoice(2, true, plain), FrameGenChoice.LSFG, "an FSR this game cannot run reads as LSFG")
     eq(OverlayModel.frameGenChoice(3, false, mfx), FrameGenChoice.LSFG, "the LSFG engine")
-    // The HUD's one button: off → compact → detailed → off.
-    eq(OverlayModel.nextHudMode(0), 1, "off → compact")
-    eq(OverlayModel.nextHudMode(1), 2, "compact → detailed")
-    eq(OverlayModel.nextHudMode(2), 0, "detailed → off")
-    eq(OverlayModel.nextHudMode(7), 0, "a log mode steps back to off")
+}
+
+/** Where the HUD stands (HudPlace.kt) on a screen 2400 x 1080 with 28 and 16 pixels kept free at the edges. */
+private fun testHudPlace() {
+    fun x(share: Int, card: Int) = HudPlace.at(share, 2400, card, 28)
+    eq((0..5).map { HudPlace.ofCorner(it) }, listOf(0 to 0, 500 to 0, 1000 to 0, 0 to 1000, 500 to 1000, 1000 to 1000), "the six old places")
+    eq(HudPlace.ofCorner(9), 1000 to 1000, "a stored place that never was")
+    eq(listOf(0, 500, 1000).map { x(it, 400) }, listOf(28, 1000, 1972), "left, middle and right")
+    for (card in listOf(1, 400, 1200, 2300, 2400, 3000)) for (share in 0..1000 step 50) {
+        val at = x(share, card)
+        check(at >= 28 && (card > 2400 - 56 || at + card <= 2400 - 28), "a card of $card at $share is on the screen whole")
+        if (card <= 1200) eq(HudPlace.share(at, 2400, card, 28), share, "a card of $card stands where its share says")
+    }
+    eq(HudPlace.share(500, 2400, 2400, 28), 0, "no room: no share")
+    eq(HudPlace.share(-50, 2400, 400, 28), 0, "beyond the edge")
+    eq(listOf(0, 30, 36, 480, 530, 540, 970).map { HudPlace.settle(it, middle = true) }, listOf(0, 0, 36, 500, 500, 540, 1000), "the edges and the middle draw it")
+    eq(HudPlace.settle(480, middle = false), 480, "the middle of the height does not")
+    // The panel at the right takes 1400..2400, at the left 0..1000.
+    fun clear(at: Int, from: Int, to: Int) = HudPlace.clear(at, 2400, 400, 28, from, to)
+    eq(clear(1972, 0, 0), 1972, "no panel")
+    eq(clear(28, 1400, 2400), 28, "clear of the panel already")
+    eq(clear(1972, 1400, 2400), 972, "out from under a panel at the right")
+    eq(clear(990, 1400, 2400), 972, "and not close against it")
+    eq(clear(28, 0, 1000), 1028, "out from under a panel at the left")
+    eq(HudPlace.clear(28, 2400, 1600, 28, 0, 1000), 800, "no room beside it: at the screen's edge")
+    // Its menu, 600 x 460.
+    fun menu(l: Int, t: Int, r: Int, b: Int) = HudPlace.beside(l, t, r, b, 600, 460, 2400, 1080, 20, 16)
+    eq(menu(28, 16, 428, 100), 20 to 116, "under a card at the top")
+    eq(menu(1972, 980, 2372, 1064), 1780 to 504, "over a card at the foot")
+    eq(menu(1000, 460, 1400, 600), 1416 to 300, "beside a card in the middle")
+    eq(menu(1900, 460, 2372, 600), 1284 to 300, "on its other side at the screen's edge")
+}
+
+/** The window beside the card never lies on it where there is room for both. */
+private fun testHudApart() {
+    val w = 1600; val h = 840; val sw = 2400; val sh = 1080
+    for (cw in listOf(300, 640, 2100)) for (ch in listOf(90, 160)) for (l in 28..(sw - cw - 28) step 97) for (t in 16..(sh - ch - 16) step 61) {
+        val a = HudPlace.apart(l, t, cw, ch, w, h, sw, sh, 20, 16)
+        val free = a.x >= a.cardX + cw || a.x + w <= a.cardX || a.y >= a.cardY + ch || a.y + h <= a.cardY
+        check(free, "a card $cw x $ch at $l, $t: window ${a.x}, ${a.y}, card ${a.cardX}, ${a.cardY}")
+        check(a.x >= 20 && a.x + w <= sw - 20 && a.y >= 20 && a.y + h <= sh - 20, "the window is on the screen ($cw x $ch at $l, $t)")
+        check(a.cardX >= 0 && a.cardX + cw <= sw && a.cardY >= 0 && a.cardY + ch <= sh, "the card is on the screen ($cw x $ch at $l, $t)")
+    }
+    val stays = HudPlace.apart(28, 16, 300, 90, w, h, sw, sh, 20, 16)
+    eq(listOf(stays.cardX, stays.cardY), listOf(28, 16), "a card in the corner stays")
+}
+
+/** What the HUD says (HudItems.kt). */
+private fun testHudItems() {
+    val all = HudItem.values().toSet()
+    eq(all.map { it.key }.toSet().size, all.size, "every figure has its own key")
+    check(HudLook().line, "one line unless the player asks for a column")
+    for (i in all) eq(HudGroup.values().count { g -> g.runs.any { i in it.items } }, 1, "$i stands in one place")
+    eq(HudItem.read(HudItem.write(all)), all, "all of them, kept and read")
+    eq(HudItem.read("ms,cpu,somethingnew"), setOf(HudItem.FRAME_TIME, HudItem.CPU_LOAD), "a name this version does not know")
+    eq(HudItem.read(null), null, "nothing stored")
+    eq(HudItem.read(""), null, "nothing in it")
+    eq(HudItem.ofMode(0), HudItem.USUAL, "the old HUD that was off comes back as the usual one")
+    eq(HudItem.ofMode(1), setOf(HudItem.FPS, HudItem.FRAME_TIME, HudItem.GENERATED), "the old compact one")
+    check(HudItem.ofMode(2).containsAll(listOf(HudItem.CPU_LOAD, HudItem.GPU_TEMP, HudItem.RAM, HudItem.NET)) && HudItem.CLOCK !in HudItem.ofMode(2), "the old detailed one")
+    val gb = 1L shl 30
+    eq(HudItem.share(79 * gb / 10, 11 * gb), "72%", "memory in per cent")
+    eq(HudItem.share(gb / 1000, 11 * gb), "1%", "never nothing while there is something")
+    eq(HudItem.share(12 * gb, 11 * gb), "100%", "nor more than all of it")
+    eq(HudItem.share(0, 11 * gb), null, "not read")
+    eq(HudItem.share(gb, 0), null, "the phone's memory is not known")
+    val usualGame = HudItem.offered(false, false)
+    eq(HudItem.switched(setOf(HudItem.FPS), HudItem.FPS, false, usualGame), setOf(HudItem.FPS), "the last one stays")
+    eq(HudItem.switched(setOf(HudItem.FPS), HudItem.RAM, true, usualGame), setOf(HudItem.FPS, HudItem.RAM), "one more")
+    // One set for all games: what this one has nothing of is kept for the others and does not count as the last one here.
+    val fromPc = setOf(HudItem.NET, HudItem.FPS)
+    eq(HudItem.here(fromPc, usualGame), setOf(HudItem.FPS), "the PC's row is not in a game of the phone")
+    eq(HudItem.switched(fromPc, HudItem.FPS, false, usualGame), fromPc, "the last one of this game stays")
+    eq(HudItem.switched(fromPc, HudItem.CLOCK, true, usualGame), fromPc + HudItem.CLOCK, "the PC's row stays chosen")
+    eq(HudItem.switched(fromPc, HudItem.FPS, false, HudItem.offered(true, false)), setOf(HudItem.NET), "the PC's row alone in a game from it")
+    eq(HudItem.here(setOf(HudItem.NET), usualGame), setOf(HudItem.FPS), "never an empty card")
+    eq(HudItem.switched(setOf(HudItem.NET), HudItem.CLOCK, true, usualGame), setOf(HudItem.NET, HudItem.FPS, HudItem.CLOCK), "what is shown is what is switched")
+    eq(HudItem.switched(setOf(HudItem.NET), HudItem.FPS, false, usualGame), setOf(HudItem.NET), "and it cannot be emptied either")
+    check(HudItem.NET !in HudItem.offered(false, true) && HudItem.FSR4 in HudItem.offered(false, true), "no PC, no row of it")
+    check(HudItem.NET in HudItem.offered(true, false) && HudItem.FSR4 !in HudItem.offered(true, false), "no FSR 4 Lite, no row of it")
+    val some = setOf(HudItem.CPU_TEMP, HudItem.THREAD, HudItem.FRAME_TIME)
+    eq(HudGroup.CPU.shown { it in some }, listOf(HudLabel.CPU to listOf(HudItem.CPU_TEMP), HudLabel.THREAD to listOf(HudItem.THREAD)), "a temperature without the load")
+    eq(HudGroup.GPU.shown { it in some }, emptyList(), "nothing of the GPU")
+    eq(HudGroup.FRAMES.shown { it in some }, listOf(HudLabel.NONE to listOf(HudItem.FRAME_TIME)), "the frame time alone")
+}
+
+/** One HUD for all games (HudSettings.kt). */
+private fun testHudSettings() {
+    fun folder(vararg games: Pair<String, String>): File {
+        val dir = java.nio.file.Files.createTempDirectory("hud").toFile()
+        dir.deleteOnExit()
+        games.forEachIndexed { i, (id, text) ->
+            val f = if (id.isEmpty()) File(dir, "live_settings.properties") else File(dir, "games/$id/live_settings.properties")
+            f.parentFile.mkdirs()
+            f.writeText(text)
+            f.setLastModified(1_700_000_000_000L + i * 60_000L)
+        }
+        return dir
+    }
+    val all = HudItem.values().toList()
+    val new = HudSettings.load(folder())
+    check(new.on && new.line && new.items == HudItem.USUAL && !new.moved, "a fresh installation has the usual HUD")
+
+    // The first start with one HUD: the one arranged last, whatever game was changed since.
+    val dir = folder("a" to "hud_on=true\nhud_items=fps,clock\nhud_scale=130\nhud_x=400\nhud_y=20\n",
+        "b" to "hud_items=fps,gpu\nhud_opacity=60\nhud_one_line=false\npad_scale=80\n", "c" to "hud_on=true\nhud_items=fps,generated,ms\npad_scale=120\n", "d" to "fps_limit=60\n")
+    val taken = HudSettings.load(dir)
+    eq(listOf(taken.items, taken.opacity, taken.line, taken.scale), listOf(setOf(HudItem.FPS, HudItem.GPU_LOAD), 60, false, 100), "the HUD arranged last is everybody's")
+    check(File(dir, "games/b/live_settings.properties").readText().contains("pad_scale=80"), "a game's own file is left as it is")
+    File(dir, "games/a/live_settings.properties").setLastModified(1_800_000_000_000L)
+    eq(HudSettings.load(dir).opacity, 60, "taken over once: a game's old value does not come back")
+
+    val old = HudSettings.load(folder("" to "hud_mode=2\nhud_pos=5\n"))
+    check(old.items == HudItem.DETAILED && old.x == HudPlace.ofCorner(5).first && old.y == HudPlace.ofCorner(5).second, "the detailed HUD of old builds in its corner")
+    check(!HudSettings.load(folder("g" to "hud_mode=0\n")).on, "switched off in old builds")
+
+    // The launcher and the game, each with its own copy.
+    val launcher = HudSettings.load(dir)
+    val game = HudSettings.load(dir)
+    game.x = 700; game.y = 300; game.save(dir)
+    launcher.scale = 140; launcher.save(dir)
+    val next = HudSettings.load(dir)
+    eq(listOf(next.x, next.y, next.scale, next.opacity), listOf(700, 300, 140, 60), "what one changed is not put back by the other")
+    val before = File(dir, "hud_settings.properties").readText()
+    launcher.save(dir)
+    eq(File(dir, "hud_settings.properties").readText(), before, "nothing changed, nothing written")
+    game.items = setOf(HudItem.NET); game.save(dir)
+    eq(HudSettings.load(dir).items, setOf(HudItem.NET), "chosen in a game from the PC")
+    eq(HudSettings.load(dir).look(HudItem.offered(false, false)).items, setOf(HudItem.FPS), "a game with nothing of that shows the frame rate")
+    val every = HudSettings.load(dir)
+    every.on = false; every.items = all.toSet(); every.line = true; every.background = false; every.locked = true; every.pipelines = true
+    every.save(dir)
+    val back = HudSettings.load(dir)
+    check(!back.on && back.items == all.toSet() && back.line && !back.background && back.locked && back.pipelines, "every value is kept")
+    File(dir, "hud_settings.properties").writeText("hud_scale=9000\nhud_opacity=abc\nhud_x=-5\nhud_items=what\n")
+    val odd = HudSettings.load(dir)
+    eq(listOf(odd.scale, odd.opacity, odd.x, odd.items), listOf(HudPlace.SCALE_MAX, HudSettings.OPACITY_USUAL, 0, HudItem.USUAL), "values that make no sense")
+    dir.deleteRecursively()
+}
+
+/** The HUD's watts (HudPower.kt). */
+private fun testHudPower() {
+    fun near(got: PowerShown?, kind: PowerKind, watts: Double, what: String) =
+        check(got != null && got.kind == kind && kotlin.math.abs(got.watts - watts) < 0.06, "$what: $got, want $kind $watts")
+    fun on(raw: Long?, volts: Long = 4000, level: Int = 60, charge: Long = 0, capacity: Double = 0.0) =
+        BatteryLook(false, BatteryState.DISCHARGING, level, raw, volts, charge, capacity)
+    fun plug(raw: Long?, state: BatteryState = BatteryState.CHARGING, volts: Long = 4000, level: Int = 60, input: Double? = null) =
+        BatteryLook(true, state, level, raw, volts, input = input)
+    fun PowerMeter.several(b: BatteryLook, n: Int = 4): PowerShown? { var r: PowerShown? = null; repeat(n) { r = look(b) }; return r }
+
+    // On the battery: whatever the unit and the sign.
+    for ((raw, what) in listOf(-1_500_000L to "uA, minus", 1_500_000L to "uA, plus", -1500L to "mA, minus", 1500L to "mA, plus"))
+        near(PowerMeter().several(on(raw)), PowerKind.USE, 6.0, "on the battery, $what")
+    eq(PowerMeter().look(on(-1500)), null, "a small number is not taken for mA at once")
+    eq(PowerMeter().several(on(null)), null, "a phone that gives no current")
+    near(PowerMeter().several(on(-1_500_000, volts = 0)), PowerKind.USE, 5.8, "no voltage: the usual one")
+    near(PowerMeter().several(on(-1_500_000, volts = 4_000_000)), PowerKind.USE, 6.0, "voltage in uV")
+    eq(PowerMeter().several(on(-40_000_000)), null, "160 W out of a battery is no reading")
+    val mean = PowerMeter()
+    for (a in listOf(-9_000_000L, -1_000_000L, -2_000_000L, -3_000_000L)) mean.look(on(a))
+    near(mean.look(on(-1_000_000)), PowerKind.USE, 8.0, "the mean of the last three")
+
+    // The plug: what went in is not taken for consumption, and the other way round.
+    for (out in listOf(-1L, 1L)) {
+        val m = PowerMeter()
+        m.several(on(out * 1_500_000))
+        eq(m.look(plug(out * 1_500_000)), null, "right after the plug the gauge still has the old current")
+        near(m.several(plug(-out * 4_000_000)), PowerKind.CHARGING, 16.0, "charging, sign $out")
+        near(m.several(plug(out * 500_000)), PowerKind.HELPING, 2.0, "a weak charger, sign $out, Android says charging")
+        near(m.several(plug(1_000, BatteryState.NOT_CHARGING)), PowerKind.BYPASS, 0.0, "bypass, sign $out")
+        near(m.several(plug(0, BatteryState.CHARGING)), PowerKind.BYPASS, 0.0, "bypass that Android calls charging, sign $out")
+        near(m.several(plug(0, BatteryState.FULL, level = 100)), PowerKind.MAINS, 0.0, "a full battery, sign $out")
+        eq(m.look(on(-out * 4_000_000)), null, "right after the plug is pulled")
+        near(m.several(on(out * 1_500_000)), PowerKind.USE, 6.0, "and on the battery again, sign $out")
+        eq(m.habits.outSign, out.toInt(), "the sign is known")
+    }
+    val fresh = PowerMeter()
+    near(fresh.several(plug(4_000_000)), PowerKind.CHARGING, 16.0, "started on the charger, plus")
+    near(PowerMeter().several(plug(-4_000_000)), PowerKind.CHARGING, 16.0, "started on the charger, minus")
+    near(PowerMeter().several(plug(3000)), PowerKind.CHARGING, 12.0, "started on the charger, mA")
+    near(PowerMeter().several(plug(976, BatteryState.NOT_CHARGING)), PowerKind.BYPASS, 0.0, "started in bypass, uA")
+    val swings = PowerMeter(BatteryHabits(false, 1, true))
+    for ((raw, kind) in listOf(1548L to PowerKind.HELPING, -910L to PowerKind.HELPING, -580L to PowerKind.HELPING, 1480L to PowerKind.CHARGING, -950L to PowerKind.CHARGING))
+        eq(swings.look(plug(raw))?.kind, kind, "a charger that is just enough, $raw mA: never bypass")
+    val unsigned = PowerMeter()
+    unsigned.several(on(1_500_000))
+    near(unsigned.several(plug(4_000_000)), PowerKind.CHARGING, 16.0, "a phone whose current has no sign")
+
+    // The charger's side, where the phone gives it: consumption again.
+    near(PowerMeter().several(plug(3_000_000, input = 20.0)), PowerKind.USE, 8.0, "charging: the charger's watts less the battery's")
+    near(PowerMeter().several(plug(0, BatteryState.NOT_CHARGING, input = 7.5)), PowerKind.USE, 7.5, "bypass with the charger's watts")
+    val weak = PowerMeter()
+    weak.several(on(-1_500_000))
+    near(weak.several(plug(-500_000, input = 5.0)), PowerKind.USE, 7.0, "a weak charger: both together")
+    near(PowerMeter().several(plug(5_000_000, input = 10.0)), PowerKind.CHARGING, 20.0, "a charger's figure that cannot be is passed over")
+
+    // Two batteries.
+    eq(PowerMeter.cellsByCharge(50, 1_250_000, 5000.0), 2, "the gauge knows half of the charge")
+    eq(PowerMeter.cellsByCharge(50, 2_500_000, 5000.0), 1, "the gauge knows all of it")
+    eq(PowerMeter.cellsByCharge(80, 3200, 5000.0), 1, "in mAh, a worn battery")
+    eq(PowerMeter.cellsByCharge(80, 2_880_000, 5000.0), 1, "a very worn one is still one")
+    eq(listOf(PowerMeter.cellsByCharge(5, 125_000, 5000.0), PowerMeter.cellsByCharge(50, 0, 5000.0), PowerMeter.cellsByCharge(50, 1_250_000, 0.0),
+        PowerMeter.cellsByCharge(50, 100_000, 5000.0)), listOf(0, 0, 0, 0), "nothing to tell it by")
+    val half = on(-750_000, level = 50, charge = 1_250_000, capacity = 5000.0)
+    near(PowerMeter().several(half), PowerKind.USE, 6.0, "two batteries, one reported")
+    near(PowerMeter().apply { batteries = 1 }.several(half), PowerKind.USE, 3.0, "the player says one")
+    near(PowerMeter().apply { batteries = 2 }.several(on(-750_000)), PowerKind.USE, 6.0, "the player says two")
+    near(PowerMeter().apply { batteries = 2 }.several(on(-750_000, volts = 8000)), PowerKind.USE, 6.0, "two in a row with the voltage of both: nothing to double")
+    val two = PowerMeter()
+    two.several(half)
+    near(two.several(plug(2_000_000)), PowerKind.CHARGING, 16.0, "two batteries on the charger")
+
+    for (h in listOf(BatteryHabits(), BatteryHabits(true, -1, true), BatteryHabits(false, 1, false))) eq(BatteryHabits.read(h.write()), h, "kept and read: $h")
+    eq(listOf(BatteryHabits.read(null), BatteryHabits.read("x y=z out=9")), listOf(BatteryHabits(), BatteryHabits()), "nothing usable kept")
+    near(PowerMeter(BatteryHabits(true, 1, true)).several(plug(-20_000)), PowerKind.BYPASS, 0.0, "a known phone at rest, from the first look")
+    eq(listOf(6.44, 0.0, 120.0).map { PowerMeter.figure(it) }, listOf("6.4", "0.0", "120"), "written")
+    check(HudItem.POWER !in HudItem.DETAILED && HudGroup.of(HudItem.POWER) == HudGroup.BATTERY, "the watts stand with the battery")
 }
 
 private fun testMtlfxUpscaler() {
@@ -178,7 +398,7 @@ private fun testApply() {
     for (s in OverlaySection.values()) {
         check(OverlayModel.title(s).isNotEmpty() && OverlayModel.railTitle(s).isNotEmpty(), "section $s has its names")
         check(OverlayModel.railTitle(s).length <= 10, "the rail's name of $s is one short word (${OverlayModel.railTitle(s)})")
-        check(OverlayModel.title(s).none { it.isLetter() && it.isUpperCase() && it != OverlayModel.title(s).first() },
+        check(OverlayModel.title(s) == "HUD" || OverlayModel.title(s).none { it.isLetter() && it.isUpperCase() && it != OverlayModel.title(s).first() },
             "the title of $s is in sentence case")
     }
     russian = false
@@ -301,6 +521,11 @@ fun main() {
     testCatalogue()
     testApply()
     testChoices()
+    testHudPlace()
+    testHudItems()
+    testHudSettings()
+    testHudPower()
+    testHudApart()
     testMtlfxUpscaler()
     testMetalFxRun()
     testTexts()

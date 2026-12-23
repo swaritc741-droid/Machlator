@@ -207,6 +207,30 @@ fun treeTests(work: File) {
     }
 }
 
+/** A game deleted with its saves kept: the caches in its home go, everything else stays. */
+fun cacheTests(work: File) {
+    val home = File(work, "home")
+    val kept = listOf("Library/Application Support/Epic/Pal/Saved/SaveGames/0/Level.sav", "Library/Preferences/com.example.plist",
+        "Documents/logs.sav", "Library/Keychains/k.bin", "Library/Cookies/c.bin", "Library/Saved Application State/a/s.data")
+    val gone = listOf("Library/Caches/com.example/data.db", "Library/Application Support/Epic/Pal/Saved/Logs/Pal.log",
+        "Library/Application Support/Game/ShaderCache_v2/a.bin", "Library/Application Support/Game/deep/PipelineCache/b/c.bin", "tmp/x")
+    (kept + gone).forEach { write(home, it, "x") }
+    val outside = File(work, "outside")
+    write(outside, "Caches/own.bin", "x")
+    val linked = runCatching { java.nio.file.Files.createSymbolicLink(File(home, "Documents/link").toPath(), outside.toPath()) }.isSuccess
+    val folders = SaveArchive.cacheFolders(home)
+    eq("cache folders", folders.map { it.relativeTo(home).path.replace('\\', '/') }.sorted(), listOf("Library/Application Support/Epic/Pal/Saved/Logs",
+        "Library/Application Support/Game/ShaderCache_v2", "Library/Application Support/Game/deep/PipelineCache", "Library/Caches", "tmp"))
+    folders.forEach { SaveArchive.deleteTree(it) }
+    check("saves and sign-ins stay", kept.all { File(home, it).isFile })
+    check("caches are gone", gone.none { File(home, it).exists() })
+    check("nothing outside was touched", File(outside, "Caches/own.bin").isFile)
+    check("the home still holds files", SaveArchive.holdsFiles(home))
+    val bare = File(work, "bare").apply { File(this, "Library/Preferences").mkdirs() }
+    check("folders alone are no saves", !SaveArchive.holdsFiles(bare) && !SaveArchive.holdsFiles(File(work, "none")))
+    if (!linked) println("skip the link's part (cannot make a symbolic link here)")
+}
+
 fun main(args: Array<String>) {
     val work = File(args.getOrElse(0) { "save_archive_work" })
     SaveArchive.deleteTree(work)
@@ -216,6 +240,7 @@ fun main(args: Array<String>) {
     roundTripTests(work)
     backupTests(work)
     treeTests(File(work, "tree"))
+    cacheTests(File(work, "caches"))
     println("$checks checks, $failures failed")
     if (failures != 0) System.exit(1)
 }

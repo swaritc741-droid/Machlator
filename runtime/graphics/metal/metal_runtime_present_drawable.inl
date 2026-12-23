@@ -10,24 +10,48 @@ void drawable_dtor(objc::ObjcObject* o);  // with the completion tracking below
 // a fresh texture at every acquire. (Until 0.1.95 every nextDrawable allocated a new wrapper that nothing freed.)
 // An image is only acquired again after its previous frame was presented, so nothing of that frame still records
 // through the wrapper; render pass descriptors that keep pointing at it stay valid. Wrappers of a replaced
-// swapchain are abandoned (a handful per surface change).
-MlrMTLTexture* swapchain_texture_wrapper(uint32_t idx, uint64_t swap_gen) {
-    static std::mutex s_mtx;
-    static std::vector<MlrMTLTexture*> s_wrappers;
-    static uint64_t s_gen = ~0ULL;
-    std::lock_guard lock(s_mtx);
-    if (s_gen != swap_gen) {
-        s_wrappers.clear();
-        s_gen = swap_gen;
+// swapchain are abandoned (a handful per surface change), and emptied first (retire_swapchain_wrappers_locked: see
+// g_swap_direct_open in metal_runtime_present_layer.inl).
+// The wrapper comes back with the image and view of `from`, or with neither when the swapchain `from` was acquired from
+// is gone already (it changed between the acquire and this call): such a texture is left out wherever it is used.
+std::mutex g_swap_wrap_mtx;
+std::vector<MlrMTLTexture*> g_swap_wrappers;  // of generation g_swap_wrap_gen
+uint64_t g_swap_wrap_gen = ~0ULL;
+uint64_t g_swap_live_gen = 0;  // swapchains of an earlier generation are gone
+MlrMTLTexture* swapchain_texture_wrapper(uint32_t idx, const AcquiredFrom& from) {
+    std::lock_guard lock(g_swap_wrap_mtx);
+    if (from.gen < g_swap_live_gen) {
+        MlrMTLTexture* gone = alloc_with_defaults<MlrMTLTexture>(g_cls_texture);
+        gone->swap_gen = from.gen;
+        return gone;
     }
-    if (s_wrappers.size() <= idx) s_wrappers.resize(idx + 1, nullptr);
-    MlrMTLTexture*& t = s_wrappers[idx];
+    if (g_swap_wrap_gen != from.gen) {
+        g_swap_wrappers.clear();
+        g_swap_wrap_gen = from.gen;
+    }
+    if (g_swap_wrappers.size() <= idx) g_swap_wrappers.resize(idx + 1, nullptr);
+    MlrMTLTexture*& t = g_swap_wrappers[idx];
     if (!t) {
         t = alloc_with_defaults<MlrMTLTexture>(g_cls_texture);
     } else {
         construct_defaults(t);
     }
+    t->swap_gen = from.gen;
+    t->vk_img.image = from.image;
+    t->vk_img.view = from.view;
     return t;
+}
+// The swapchain is about to be destroyed or replaced (purge_swapchain_fb_cache_locked: g_vk_cmd_mtx held exclusively,
+// its generation number is raised right after): the wrappers of its images keep neither image nor view. A drawable of
+// the game may still point at one; whatever is recorded with it from now on is left out.
+void retire_swapchain_wrappers_locked() {
+    std::lock_guard lock(g_swap_wrap_mtx);
+    g_swap_live_gen = g_swapchain_gen.load(std::memory_order_relaxed) + 1;
+    for (MlrMTLTexture* t : g_swap_wrappers) {
+        if (!t) continue;
+        t->vk_img.image = VK_NULL_HANDLE;
+        t->vk_img.view = VK_NULL_HANDLE;
+    }
 }
 
 // Frame rate limit (launcher / in-game panel, set_fps_limit): game frames start at least 1/limit apart. The wait
@@ -49,14 +73,15 @@ int64_t game_period_ns(int64_t now);
 // Thermal guard (0.1.73). Thresholds from Lies of P on the OPPO K13 Turbo Pro (0.1.71, 2026-12-06, 10 min at
 // ~45 fps, GPU 100 %): the 10 s headroom forecast rose 0.26 -> 0.91 in 3 min with the frame rate 43 -> 40, the status
 // went light at 0.95 and severe at 1.01 (minute 4), where the frame rate fell to ~26 fps; it then stayed near 1.0.
-// Holding game frames to 30 fps from 0.90 cuts the GPU's work by about a third before the system throttles it
+// Holding game frames to 30 fps from about 0.90 cuts the GPU's work by about a third before the system throttles it
 // harder; released at 0.75 so that it does not flap. A game slower than 30 fps is not touched (pacing never sleeps).
+// When exactly: HeatHold (heat_hold.hpp).
 namespace thermal_guard {
 std::atomic<bool> g_on{true};  // launcher: game settings -> "Thermal guard" (nativeSetThermalGuard)
-constexpr float kEngage = 0.90f;
-constexpr float kRelease = 0.75f;
 constexpr uint32_t kCapFps = 30;
 std::atomic<bool> g_capped{false};
+std::mutex g_hold_mtx;
+HeatHold g_hold MLR_GUARDED_BY(g_hold_mtx);
 
 // While the hold is on, the GPU turbo the player chose (max clock / keep awake) is suspended as well: Control 0.1.90
 // and 0.1.92 engaged the hold at 0.90 with MAX CLOCK on, and the GPU still went 100.8 -> 104.0 C (104.8 C) at 30 fps.
@@ -64,25 +89,34 @@ int64_t game_period_ns(int64_t now) {
     static std::atomic<int64_t> s_checked{0};
     if (!g_on.load(std::memory_order_relaxed)) {
         if (g_capped.exchange(false, std::memory_order_relaxed)) {
+            {
+                std::lock_guard lock(g_hold_mtx);
+                g_hold.let_go();
+            }
             vk::gpu_turbo_thermal_hold(false);
             MLR_LOGI(kTag, "Thermal guard turned off: the %u fps hold is lifted", kCapFps);
         }
         return 0;
     }
-    if (now - s_checked.load(std::memory_order_relaxed) >= 2'000'000'000LL) {
+    if (now - s_checked.load(std::memory_order_relaxed) >= HeatHold::kEvery) {
         s_checked.store(now, std::memory_order_relaxed);
         const float h = vk::perf_hint::thermal_headroom();
-        if (!std::isnan(h)) {
-            const bool capped = g_capped.load(std::memory_order_relaxed);
-            if (!capped && h >= kEngage) {
-                g_capped.store(true, std::memory_order_relaxed);
-                MLR_LOGW(kTag, "Thermal guard: headroom %.2f >= %.2f, game frames held to %u fps", h, kEngage, kCapFps);
-                vk::gpu_turbo_thermal_hold(true);
-            } else if (capped && h <= kRelease) {
-                g_capped.store(false, std::memory_order_relaxed);
-                MLR_LOGI(kTag, "Thermal guard: headroom %.2f <= %.2f, the %u fps hold is lifted", h, kRelease, kCapFps);
-                vk::gpu_turbo_thermal_hold(false);
+        bool changed, held;
+        float rise;
+        {
+            std::lock_guard lock(g_hold_mtx);
+            changed = g_hold.look(now, h);
+            held = g_hold.held();
+            rise = g_hold.rise();
+        }
+        if (changed) {
+            g_capped.store(held, std::memory_order_relaxed);
+            if (held) {
+                MLR_LOGW(kTag, "Thermal guard: headroom %.2f, %+.2f a minute: game frames held to %u fps", h, rise, kCapFps);
+            } else {
+                MLR_LOGI(kTag, "Thermal guard: headroom %.2f <= %.2f, the %u fps hold is lifted", h, HeatHold::kRelease, kCapFps);
             }
+            vk::gpu_turbo_thermal_hold(held);
         }
     }
     return g_capped.load(std::memory_order_relaxed) ? 1'000'000'000LL / kCapFps : 0;
@@ -225,6 +259,7 @@ MlrCAMetalDrawable* next_drawable(MlrCAMetalLayer* l, MlrMTLTexture* own, const 
     }
     if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return nullptr;
     if (g_hdr_reeval.exchange(false, std::memory_order_acq_rel)) update_layer_hdr(l);
+    update_srgb_swapchain(own != nullptr);
     apply_surface_changes();
     if (g_surface_lost.load(std::memory_order_acquire) || g_vk->swapchain() == VK_NULL_HANDLE) {
         // No surface: wait for one up to 1 s like Metal, then nil (wait_for_surface).
@@ -300,11 +335,17 @@ MlrCAMetalDrawable* next_drawable(MlrCAMetalLayer* l, MlrMTLTexture* own, const 
     // needs the offscreen drawable even when the sizes match (one copy into the swapchain per presented image). So
     // does a pre-rotated swapchain (portrait images holding the picture turned: the present pass turns it), and an
     // HDR10 swapchain (the game draws scRGB, the present pass PQ-encodes it), and a PQ frame on an SDR swapchain (the
-    // present pass tone-maps it).
+    // present pass tone-maps it), and an sRGB/UNORM mismatch between the layer's pixelFormat and the swapchain (e.g.
+    // a surface that only offers UNORM while the game's layer is BGRA8Unorm_sRGB: direct draws would write linear
+    // values without hardware sRGB encoding, producing a severely darkened picture).
+    const VkFormat layer_vk = l ? mtl_pixel_format_to_vk(l->pixel_format) : VK_FORMAT_UNDEFINED;
+    const bool srgb_mismatch =
+        layer_vk != VK_FORMAT_UNDEFINED &&
+        (srgb_to_unorm(layer_vk) != layer_vk) != (srgb_to_unorm(from.format) != from.format);
     if (own || lw != sc_ext.width || lh != sc_ext.height || framegen::wanted() || fsr_present_on() ||
         g_vk->swapchain_rotation() != 0 ||
         g_vk->hdr_output_active() || g_layer_pq.load(std::memory_order_acquire) ||
-        g_drawable_own_format.load(std::memory_order_relaxed)) {
+        g_drawable_own_format.load(std::memory_order_relaxed) || srgb_mismatch) {
         if (MlrMTLTexture* backing = own ? own : composite_backing_texture(l, lw, lh, sc_ext, img_idx)) {
             backing->fg_drawable = true;
             __atomic_store_n(&backing->fg_base_seq, uint64_t{0}, __ATOMIC_RELAXED);
@@ -322,7 +363,7 @@ MlrCAMetalDrawable* next_drawable(MlrCAMetalLayer* l, MlrMTLTexture* own, const 
         }
     }
 
-    auto* tex = swapchain_texture_wrapper(img_idx, drw->swap_gen);
+    auto* tex = swapchain_texture_wrapper(img_idx, from);  // with the image and view of `from`, unless it is gone
     tex->is_swapchain_image = true;
     tex->swapchain_index = img_idx;
     // Consumed (waited on) by the first command buffer that writes or presents this image.
@@ -330,8 +371,6 @@ MlrCAMetalDrawable* next_drawable(MlrCAMetalLayer* l, MlrMTLTexture* own, const 
     tex->mtl_pixel_format = l ? l->pixel_format : 80;
     tex->width = sc_ext.width;
     tex->height = sc_ext.height;
-    tex->vk_img.image = from.image;
-    tex->vk_img.view = from.view;
     tex->vk_img.width = sc_ext.width;
     tex->vk_img.height = sc_ext.height;
     tex->vk_img.format = from.format;

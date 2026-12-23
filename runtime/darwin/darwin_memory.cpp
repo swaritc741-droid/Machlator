@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../core/memory_fault_hook.hpp"
 #include "../vfs/net_vfs.hpp"
 
 #ifndef PR_SET_VMA
@@ -186,7 +187,7 @@ int madvise_zero(void* addr, size_t len) {
     const uintptr_t end = start + len;
     const uintptr_t inner_lo = (start + page - 1) & ~(page - 1);
     const uintptr_t inner_hi = end & ~(page - 1);
-    if (inner_lo >= inner_hi) {
+    if (inner_lo >= inner_hi || core::pages_must_stay(addr, len)) {
         std::memset(addr, 0, len);
         return 0;
     }
@@ -396,6 +397,29 @@ extern "C" void darwin_pthread_jit_write_protect_np(int enabled) {
 // pthread_jit_write_protect_supported_np(): 1, as on Apple silicon.
 extern "C" int darwin_pthread_jit_write_protect_supported_np() { return 1; }
 
+// An anonymous mapping placed by the kernel starts on a 16 KiB boundary on macOS arm64 (its page size), and games rely
+// on it: UE5's FMallocBinned3 asks the OS for 16 KiB-aligned blocks and stops with "FMallocBinned3 alignment was too
+// large for OS. Alignment=16384 Ptr=0x754a801000" (Cronos, MallocBinned3.cpp:804) when a 4 KiB-aligned one comes back.
+// A block that comes back unaligned is mapped again with room to spare and trimmed; the length stays the caller's.
+constexpr uintptr_t kApplePageSize = 16384;
+static void* mmap_apple_aligned(size_t len, int prot, int lflags) {
+    const auto page = static_cast<uintptr_t>(getpagesize());
+    const size_t extra = kApplePageSize - page;
+    if (page >= kApplePageSize || len == 0 || len > SIZE_MAX - extra - page) return ::mmap(nullptr, len, prot, lflags, -1, 0);
+    void* raw = ::mmap(nullptr, len, prot, lflags, -1, 0);
+    if (raw == MAP_FAILED || (reinterpret_cast<uintptr_t>(raw) & (kApplePageSize - 1)) == 0) return raw;
+    ::munmap(raw, len);
+    const size_t span = ((len + page - 1) & ~(page - 1)) + extra;
+    raw = ::mmap(nullptr, span, prot, lflags, -1, 0);
+    if (raw == MAP_FAILED) return raw;
+    const auto lo = reinterpret_cast<uintptr_t>(raw);
+    const uintptr_t start = (lo + kApplePageSize - 1) & ~(kApplePageSize - 1);
+    const uintptr_t stop = start + span - extra, end = lo + span;
+    if (start > lo) ::munmap(raw, start - lo);
+    if (end > stop) ::munmap(reinterpret_cast<void*>(stop), end - stop);
+    return reinterpret_cast<void*>(start);
+}
+
 extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
     if ((flags & kDarwinMapFixed) && in_art_low_range(addr, len)) {
         log_low_range_refused("mmap MAP_FIXED", addr, len);
@@ -438,7 +462,10 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
             return MAP_FAILED;
         }
     }
-    void* p = ::mmap(addr, len, effective_prot, lflags, fd, offset);
+    if (lflags & MAP_FIXED) core::before_unmap(addr, len);
+    void* p = (!addr && (lflags & MAP_ANONYMOUS) && !(lflags & MAP_FIXED))
+                  ? mmap_apple_aligned(len, effective_prot, lflags)
+                  : ::mmap(addr, len, effective_prot, lflags, fd, offset);
     if (p == MAP_FAILED) {
         sync_darwin_errno_from_host();
         MLR_LOGW(kTag, "mmap FAILED(addr=%p, len=%zu [0x%zx], prot=0x%x, flags=0x%x, fd=%d) errno=%d",
@@ -476,6 +503,7 @@ extern "C" int darwin_munmap(void* addr, size_t len) {
         *darwin_errno_ptr() = kDarwinEINVAL;
         return -1;
     }
+    core::before_unmap(addr, len);
     int r = ::munmap(addr, len);
     if (r < 0) {
         sync_darwin_errno_from_host();
@@ -517,7 +545,9 @@ extern "C" int darwin_mprotect(void* addr, size_t len, int prot) {
         darwin_is_jit_address(reinterpret_cast<uintptr_t>(addr))) {
         eff_prot = t_jit_write_protected ? (PROT_READ | PROT_EXEC) : (PROT_READ | PROT_WRITE);
     }
-    int r = ::mprotect(addr, len, eff_prot);
+    machlator::darwin::before_memory_becomes_executable(addr, len, eff_prot);
+    const auto protect = core::g_memory_protect_hook.load(std::memory_order_acquire);
+    int r = protect ? protect(addr, len, eff_prot) : ::mprotect(addr, len, eff_prot);
     if (r < 0 && rwx && (errno == EACCES || errno == EPERM) &&
         darwin_is_jit_address(reinterpret_cast<uintptr_t>(addr))) {
         g_jit_toggle_mode.store(true, std::memory_order_relaxed);
@@ -568,6 +598,7 @@ extern "C" int darwin_madvise(void* addr, size_t len, int advice) {
             break;
         case kDarwinMadvFree:
         case kDarwinMadvFreeReusable:
+            if (core::pages_must_stay(addr, len)) return 0;  // a hint: what is in them does not matter any more
             r = ::madvise(addr, len, MADV_FREE);
             if (r != 0 && errno == EINVAL) {
                 log_advice_once(advice, "MADV_FREE refused (EINVAL: not private anonymous memory?), MADV_DONTNEED used "

@@ -88,7 +88,7 @@ object GogStore {
     private val renewLock = Any()
 
     private fun validNow(ctx: Context): GogSession.Tokens {
-        val t = tokens ?: throw IllegalStateException(tr("Not signed in to GOG", "Нет входа в GOG", "Немає входу в GOG"))
+        val t = tokens ?: throw IllegalStateException(str(R.string.not_signed_in_to_gog))
         if (t.access.isNotEmpty() && t.expiresAt - System.currentTimeMillis() > 5 * 60_000) return t
         return try {
             session.refresh(t).also { if (tokens === t) save(ctx, it) }  // signed out meanwhile: not kept
@@ -99,7 +99,7 @@ object GogStore {
                 tokens = null
                 auth = Auth.SIGNED_OUT
             }
-            throw IllegalStateException(tr("GOG did not renew the sign-in: ", "GOG не продлил вход: ", "GOG не продовжив вхід: ") + e.message)
+            throw IllegalStateException(str(R.string.gog_did_not_renew_the_sign) + e.message)
         }
     }
 
@@ -214,8 +214,8 @@ object GogStore {
                 val p = line.split('\t')
                 if (p.size < 3) continue
                 val c = Checked(p[1], p[2].toInt(), p.getOrNull(3) ?: "", p.getOrNull(4) ?: "", p.getOrNull(5) ?: "", p.getOrNull(6)?.toIntOrNull() ?: 1)
-                // "Nothing found" of the older rules may have been a failed request: not believed ("none": no build at all).
-                if (c.rule >= StoreListing.RULE || c.result != StoreListing.NOTHING || c.key == "none") verified[p[0]] = c
+                // What the older rules could not judge is not believed: looked at again ("none": no build at all).
+                if (StoreListing.believed(c.result, c.wrapper, c.rule) || c.key == "none") verified[p[0]] = c
             }
         }.onFailure { log("processor cache: $it") }
     }
@@ -344,7 +344,7 @@ object GogStore {
             // Null: GOG's servers did not give the executable; that is said in the dialog and not kept.
             val look = runCatching { down.look(gog.plan) }.onFailure { log("executable: $it") }.getOrNull()
             val exe = look?.exe
-            val wrapper = gog.plan.wrapper
+            val wrapper = if (look != null) look.wrapper else gog.plan.wrapper
             if (look != null) { log("prepare: ${game.title}: ${look.describe()}"); remember(app, game, gog.build.id, look); onArch?.invoke() }
             if (adopt) {
                 prep?.stage(StorePrep.Stage.EXISTING)
@@ -379,8 +379,7 @@ object GogStore {
     /** For a download kept from before: the build is read again, then it goes on from what is on disk. */
     private val preparer = StoreJob.Preparer { ctx, job, done ->
         val game = games.firstOrNull { it.id == job.id }
-        if (game == null) done(null, null, tr("The game is no longer in the list: refresh the library", "Игры уже нет в списке: обновите список",
-            "Гри вже немає у списку: оновіть список"))
+        if (game == null) done(null, null, str(R.string.the_game_is_no_longer_in))
         else worker("resume") {
             try {
                 val p = prepareNow(ctx.applicationContext, game, File(job.dest), job.prep, adopt = false)

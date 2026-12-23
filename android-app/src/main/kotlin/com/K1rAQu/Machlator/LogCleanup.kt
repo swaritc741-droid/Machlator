@@ -117,42 +117,32 @@ object LogCleanup {
             val scan = runCatching { scan(app, game, gameRunning) }.getOrElse { Scan(emptyList(), emptyList()) }
             activity.runOnUiThread {
                 if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-                val busyNote = if (scan.skipped.isEmpty()) "" else tr(
-                    "\n\nThe game is running: the log being written (${scan.skipped.joinToString { it.name }}) stays.",
-                    "\n\nИгра запущена: лог, который сейчас пишется (${scan.skipped.joinToString { it.name }}), останется.",
-                    "\n\nГру запущено: лог, який зараз пишеться (${scan.skipped.joinToString { it.name }}), залишиться.")
+                val busyNote = if (scan.skipped.isEmpty()) "" else str(R.string.the_game_is_running_the_log, scan.skipped.joinToString { it.name })
                 if (scan.items.isEmpty()) {
                     android.app.AlertDialog.Builder(activity)
-                        .setTitle(tr("No logs to delete", "Удалять нечего", "Видаляти нічого"))
-                        .setMessage(tr("Machlator's logs and shader dumps were not found.", "Логи и дампы шейдеров Machlator не найдены.",
-                            "Логи й дампи шейдерів Machlator не знайдено.") + busyNote)
+                        .setTitle(str(R.string.no_logs_to_delete))
+                        .setMessage(str(R.string.machlator_s_logs_and_shader_dumps) + busyNote)
                         .setPositiveButton("OK", null)
                         .show()
                     return@runOnUiThread
                 }
-                val where = if (game != null) tr("of ${game.name}", "игры ${game.name}", "гри ${game.name}") else tr("of all games", "всех игр", "усіх ігор")
+                val where = if (game != null) str(R.string.of_2, game.name) else str(R.string.of_all_games)
                 android.app.AlertDialog.Builder(activity)
-                    .setTitle(tr("Delete ", "Удалить ", "Видалити ") + filesText(scan.files) + ", " + sizeText(scan.bytes) + "?")
-                    .setMessage(tr("Machlator's logs and shader dumps $where. The games' files, saves, settings and shader caches stay.",
-                        "Логи и дампы шейдеров Machlator $where. Файлы игр, сохранения, настройки и кэши шейдеров не трогаются.",
-                        "Логи й дампи шейдерів Machlator $where. Файли ігор, збереження, налаштування і кеші шейдерів не " +
-                        "чіпаються.") + busyNote)
-                    .setPositiveButton(tr("Yes", "Да", "Так")) { _, _ ->
+                    .setTitle(str(R.string.delete_2) + filesText(scan.files) + ", " + sizeText(scan.bytes) + "?")
+                    .setMessage(str(R.string.machlator_s_logs_and_shader_dumps_2, where) + busyNote)
+                    .setPositiveButton(str(R.string.yes)) { _, _ ->
                         Thread {
                             val r = delete(app, scan)
                             activity.runOnUiThread {
-                                var msg = tr("Deleted: ", "Удалено: ", "Видалено: ") + filesText(r.files) + tr(", ${sizeText(r.bytes)} freed", ", освобождено ${sizeText(r.bytes)}",
-                                    ", звільнено ${sizeText(r.bytes)}")
-                                if (r.failed > 0) msg += tr(" · ${r.failed} not deleted", " · не удалось удалить: ${r.failed}",
-                                    " · не вдалося видалити: ${r.failed}")
-                                if (r.skipped > 0) msg += tr(" · the running game's log kept", " · лог запущенной игры оставлен",
-                                    " · лог запущеної гри залишено")
+                                var msg = str(R.string.deleted_2) + filesText(r.files) + str(R.string.freed, sizeText(r.bytes))
+                                if (r.failed > 0) msg += str(R.string.not_deleted, r.failed)
+                                if (r.skipped > 0) msg += str(R.string.the_running_game_s_log_kept)
                                 android.widget.Toast.makeText(activity, msg, android.widget.Toast.LENGTH_LONG).show()
                                 if (!activity.isFinishing && !activity.isDestroyed) onDone()
                             }
                         }.start()
                     }
-                    .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
+                    .setNegativeButton(str(R.string.cancel), null)
                     .show()
             }
         }.start()

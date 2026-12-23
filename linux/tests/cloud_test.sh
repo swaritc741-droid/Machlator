@@ -1,7 +1,7 @@
 #!/bin/sh
 # Steam Cloud sync of the game's home, the import of the Windows build's saves (linux/host/host_cloud.cpp) and the
 # two-way sync of its Auto-Cloud files (host_autocloud.cpp), between two devices, against a stand-in steamclient.so
-# (fake_steamclient.cpp) and an appinfo.vdf written by fake_appinfo.cpp. Runs natively with g++ or clang++; run it as a normal user (root reads any file).
+# (fake_steamclient.cpp) that answers the Steam Cloud rules of cloud_rules.txt. Runs natively with g++ or clang++; run it as a normal user (root reads any file).
 #   sh linux/tests/cloud_test.sh
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -11,8 +11,7 @@ trap 'chmod -R u+rwx "$W"; rm -rf "$W"' EXIT
 "$CXX" -std=c++20 -O1 -shared -fPIC -o "$W/steamclient.so" "$here/fake_steamclient.cpp"
 "$CXX" -std=c++20 -O1 -Wall -Wextra -I"$here/../host" -o "$W/driver" "$here/cloud_driver.cpp" "$here/../host/host_cloud.cpp" \
     "$here/../host/host_autocloud.cpp" -ldl
-"$CXX" -std=c++20 -O1 -Wall -Wextra -o "$W/fake_appinfo" "$here/fake_appinfo.cpp"
-export MACHLATOR_STEAM_LIBDIR="$W" SteamAppId=1 FAKE_CLOUD_DIR="$W/cloud"
+export MACHLATOR_STEAM_LIBDIR="$W" SteamAppId=1 FAKE_CLOUD_DIR="$W/cloud" FAKE_RULES="$here/cloud_rules.txt"
 G="Library/Application Support/com.example.game"
 failed=0
 check() {  # description, condition
@@ -59,8 +58,6 @@ check "a folder that is never kept does not stop the upload, even unreadable" \
 
 # The Windows build's saves Steam set aside go where the game's Steam Cloud rules for macOS put them, once.
 reset
-mkdir -p "$W/client/appcache"
-"$W/fake_appinfo" "$W/client/appcache/appinfo.vdf"
 ac="$W/client/userdata/22/1/ac"
 mkdir -p "$ac/WinAppDataLocalLow/Team Cherry/Game/22/sub" "$ac/WinMyDocuments/My Games/Game/Saves/slot" \
     "$ac/WinAppDataRoaming/Escape"
@@ -80,7 +77,7 @@ echo win > "$ac/WinAppDataLocal/Settings/settings.ini"
 mkdir -p "$ac/../esc"
 echo esc > "$ac/../esc/e"
 U="$W/A/home/Library/Application Support/unity.Team-Cherry.Game/22"
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A ok no_user "rm '$U/user1.dat'"
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A ok cloud_off "rm '$U/user1.dat'"
 check "a save is taken by the rule's transform, its token filled in" "[ -e '$U' ] && [ ! -e '$U/user1.dat' ]"
 check "a rule's pattern and recursion are kept" "[ ! -e '$U/player.log' ] && [ ! -e '$U/sub/user2.dat' ]"
 check "Windows separators and a lower-case os are understood" \
@@ -98,12 +95,12 @@ check "an empty find puts the root's files in the folder it names" \
     "[ \"\$(cat '$W/A/home/Library/Application Support/com.example.Drifter/game.sav')\" = drifter ]"
 check "an empty find with a path below the root is left out" "! ls -R '$W/A/home' | grep -q u.sav"
 check "a done import says so" "[ \"\$(cat '$W/A/cloud.windows-import')\" = done ]"
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 check "not imported again in a later session" "[ ! -e '$U/user1.dat' ]"
 
-# Offline (no signed-in user) the import happens at the start, before the game makes saves of its own.
+# Offline (Steam reports the cloud off) the import happens at the start, before the game makes saves of its own.
 reset
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user \
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off \
     "[ -e '$U/user1.dat' ] && echo seen > '$W/A/seen'"
 check "offline: imported at the start" "[ -e '$W/A/seen' ]"
 
@@ -112,7 +109,7 @@ reset
 mkdir -p "$W/A/home/Library/Application Support/com.example.game"
 echo mine > "$W/A/home/Library/Application Support/com.example.game/save"
 : > "$W/log"
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 check "a home the game has used is left alone" "[ ! -e '$U' ] && [ ! -e '$W/A/cloud.windows-import' ]"
 check "a home the game has used says how to take the Windows saves" "grep -q MACHLATOR_CLOUD_SAVES=import '$W/log'"
 
@@ -121,32 +118,32 @@ F="$W/A/home/Library/Application Support/Feral/Game/Saves/slot"
 mkdir -p "$F"
 echo mine > "$F/save"
 chmod 555 "$W/A"
-MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 chmod 755 "$W/A"
 check "a home that cannot be kept is left as it is" \
     "[ \"\$(cat '$F/save')\" = mine ] && [ ! -e '$U' ] && [ ! -e '$W/A/cloud.windows-import' ]"
 
 # A home with a folder that cannot be read cannot be kept whole: nothing is taken.
 chmod 311 "$F"
-MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 chmod 755 "$F"
 check "a home with a folder that cannot be read is left as it is" \
     "[ \"\$(cat '$F/save')\" = mine ] && ! ls '$W/A' | grep -q windows-import"
 
 # Asked for (MACHLATOR_CLOUD_SAVES=import), the Windows saves are taken into a used home over its own, once, the
 # home kept first.
-MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 check "asked for, the Windows saves replace the home's" "[ \"\$(cat '$F/save')\" = feral ] && [ -e '$U/user1.dat' ]"
 check "asked for, the home is kept first" "grep -aq mine \"\$(ls -d '$W/A'/windows-import-backup-*.mlrcloud)\""
 check "a forced import says so" "[ \"\$(cat '$W/A/cloud.windows-import')\" = forced ]"
 echo later > "$F/save"
-MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 check "asked for, taken once" "[ \"\$(cat '$F/save')\" = later ]"
 : > "$W/log"
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 check "no word of the Windows saves once they were taken" "! grep -q MACHLATOR_CLOUD_SAVES=import '$W/log'"
 rm "$W/A/cloud.windows-import"
-MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 check "taken again once asked again, every home kept under its own name" \
     "[ \"\$(cat '$F/save')\" = feral ] && [ \"\$(ls '$W/A' | grep -c windows-import-backup)\" = 2 ]"
 
@@ -154,22 +151,22 @@ check "taken again once asked again, every home kept under its own name" \
 reset
 mkdir -p "$F/save" "$W/A/home/Library/Application Support/com.example.game"
 echo mine > "$W/A/home/Library/Application Support/com.example.game/save"
-MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user \
+MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off \
     "echo progress > '$U/user1.dat'"
-MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 check "a forced import with a failed copy is not repeated" \
     "[ \"\$(cat '$U/user1.dat')\" = progress ] && [ \"\$(ls '$W/A' | grep -c windows-import-backup)\" = 1 ]"
 
 # Asked for after the import at the first start: taken over what the game saved since.
 reset
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user "echo progress > '$U/user1.dat'"
-MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off "echo progress > '$U/user1.dat'"
+MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 check "asked for after a done import, taken again" \
     "[ \"\$(cat '$U/user1.dat')\" = one ] && [ \"\$(cat '$W/A/cloud.windows-import')\" = forced ]"
 
 # Asked for into a home the game has not used: nothing to keep.
 reset
-MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 check "asked for into an unused home, nothing kept" "[ -e '$U/user1.dat' ] && ! ls '$W/A' | grep -q windows-import-backup"
 
 # An import tried again keeps a save the game made meanwhile under the same name.
@@ -177,7 +174,7 @@ reset
 mkdir -p "$W/A/home/Library/Application Support/Feral/Game/Saves/slot"
 echo mine > "$W/A/home/Library/Application Support/Feral/Game/Saves/slot/save"
 echo retry > "$W/A/cloud.windows-import"
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 check "a save the home has is kept, the rest taken" \
     "[ \"\$(cat '$W/A/home/Library/Application Support/Feral/Game/Saves/slot/save')\" = mine ] && [ -e '$U/user1.dat' ]"
 
@@ -185,15 +182,15 @@ check "a save the home has is kept, the rest taken" \
 reset
 mkdir -p "$W/A/home/Library/Application Support"
 chmod 555 "$W/A/home/Library/Application Support"
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 chmod 755 "$W/A/home/Library/Application Support"
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 check "a failed import is tried again" "[ -e '$U/user1.dat' ]"
 
 # A failed import is not tried again when the game ends: the game may have made its saves elsewhere meanwhile.
 reset
 chmod 000 "$ac/WinAppDataLocalLow/Team Cherry/Game/22/user1.dat"
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user \
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off \
     "chmod 644 '$ac/WinAppDataLocalLow/Team Cherry/Game/22/user1.dat'"
 check "a failed import waits for the next start" \
     "[ ! -e '$U/user1.dat' ] && [ \"\$(cat '$W/A/cloud.windows-import')\" = retry ]"
@@ -201,9 +198,9 @@ check "a failed import waits for the next start" \
 # Steam's copy that cannot be listed (so its folders' own spelling is unknown) keeps the import open.
 reset
 chmod 311 "$ac"
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 chmod 755 "$ac"
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 check "a copy that could not be listed is tried again" \
     "[ \"\$(cat '$W/A/home/Library/Application Support/Massive Monster/Cult/saves/slot_0.json' 2>/dev/null)\" = cult ]"
 
@@ -211,16 +208,15 @@ check "a copy that could not be listed is tried again" \
 reset
 mkdir -p "$W/A"
 echo 1234 > "$W/A/cloud.state"
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 check "a home once kept in the cloud is left alone" "[ ! -e '$U' ]"
 
-# An appinfo.vdf that cannot be read takes nothing and leaves no import open.
+# Steam that cannot be asked for the rules takes nothing and leaves no import open: the home may be used by then.
 reset
-mkdir -p "$W/client2/appcache"
-ln -sfn "$W/client/userdata" "$W/client2/userdata"
-head -c 300 /dev/urandom > "$W/client2/appcache/appinfo.vdf"
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client2" run A no_user no_user true
-check "an unreadable appinfo.vdf takes nothing" "[ ! -e '$U' ] && [ ! -e '$W/A/cloud.windows-import' ]"
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+check "without Steam's answer nothing is taken" "[ ! -e '$U' ] && [ ! -e '$W/A/cloud.windows-import' ]"
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A offline offline true
+check "without Steam's answer, a home still unused is asked about again" "[ -e '$U/user1.dat' ]"
 
 # Online, the home with a failed copy goes up at the end of the session; the copy is still tried again, and it leaves
 # no part of the file behind.
@@ -238,15 +234,15 @@ reset
 mkdir -p "$U"
 echo cut > "$U/user1.dat.mlrcloud-part"
 echo retry > "$W/A/cloud.windows-import"
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 check "a copy cut short is made again" "[ \"\$(cat '$U/user1.dat')\" = one ] && [ ! -e '$U/user1.dat.mlrcloud-part' ]"
 
 # A folder of the Windows saves that cannot be read keeps the import open.
 reset
 chmod 000 "$ac/WinMyDocuments/My Games/Game/Saves/slot"
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 chmod 755 "$ac/WinMyDocuments/My Games/Game/Saves/slot"
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 check "a folder that could not be read is tried again" \
     "[ -e '$W/A/home/Library/Application Support/Feral/Game/Saves/slot/save' ]"
 
@@ -258,20 +254,19 @@ mkdir -p "$ac/WinAppDataLocalLow/Co/P1" "$ac/WinAppDataLocal/Settings" "$W/A/hom
     "$W/A/home/Library/Application Support/CrossCode/76561197960265750/Settings"
 echo a > "$ac/WinAppDataLocalLow/Co/P1/s.dat"
 echo win > "$ac/WinAppDataLocal/Settings/settings.ini"
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 check "undeclared folders and Windows-only files are not taken, and no import is left open" \
     "! ls -R '$W/A/home' | grep -qE 's.dat|settings.ini' && [ ! -e '$W/A/cloud.windows-import' ]"
 
 echo mine > "$W/A/home/Library/Application Support/Co/P1/mine.dat"
-MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A no_user no_user true
+MACHLATOR_CLOUD_SAVES=import STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client" run A cloud_off cloud_off true
 check "asked for with nothing to take, nothing kept or marked" \
     "! ls '$W/A' | grep -qE 'windows-import'"
 
 # Saves Steam set aside under userdata/0 name the account Steam was last signed in with; a newer copy without files
 # does not hide them.
 reset
-mkdir -p "$W/client3/appcache" "$W/client3/userdata/0/1" "$W/client3/userdata/22/config" "$W/client3/userdata/22/1/ac"
-cp "$W/client/appcache/appinfo.vdf" "$W/client3/appcache/"
+mkdir -p "$W/client3/userdata/0/1" "$W/client3/userdata/22/config" "$W/client3/userdata/22/1/ac"
 mkdir -p "$W/client3/userdata/0/1/ac/WinAppDataLocalLow/Team Cherry/Game/22"
 echo zero > "$W/client3/userdata/0/1/ac/WinAppDataLocalLow/Team Cherry/Game/22/user1.dat"
 touch "$W/client3/userdata/22/config/localconfig.vdf"
@@ -280,16 +275,16 @@ touch -d '1 hour' "$W/client3/userdata/junk/config/localconfig.vdf"
 touch -d '1 hour ago' "$W/client3/userdata/0/1/ac"
 mkdir -p "$W/client3/userdata/22 (copy)/1/ac/WinAppDataLocalLow/Team Cherry/Game/22 (copy)"
 echo copy > "$W/client3/userdata/22 (copy)/1/ac/WinAppDataLocalLow/Team Cherry/Game/22 (copy)/user1.dat"
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client3" run A no_user no_user true
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client3" run A cloud_off cloud_off true
 check "saves set aside under userdata/0 are the signed-in account's, other folders' copies left out" "[ \"\$(cat '$U/user1.dat' 2>/dev/null)\" = zero ]"
 
 # A copy whose only saves are in a folder that cannot be read is not taken for empty: the import is tried again.
 reset
 chmod 000 "$W/client3/userdata/0/1/ac/WinAppDataLocalLow/Team Cherry/Game"
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client3" run A no_user no_user \
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client3" run A cloud_off cloud_off \
     "mkdir -p '$W/A/home/Library/Application Support/com.example.game' && echo mine > '$W/A/home/Library/Application Support/com.example.game/save'"
 chmod 755 "$W/client3/userdata/0/1/ac/WinAppDataLocalLow/Team Cherry/Game"
-STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client3" run A no_user no_user true
+STEAM_COMPAT_CLIENT_INSTALL_PATH="$W/client3" run A cloud_off cloud_off true
 check "a copy that could not be read is tried again" "[ \"\$(cat '$U/user1.dat' 2>/dev/null)\" = zero ]"
 
 # --- two-way sync of the game's Auto-Cloud files with its Steam Cloud (host_autocloud.cpp) ----------------------------
@@ -589,6 +584,18 @@ check "two-way: files outside the rules are counted" "grep -q 'outside the game.
 check "two-way: a rule sharing files with another is left out" \
     "grep -q 'shares files' '$W/log' && is '$W/A/home/Library/Application Support/Over/a.sav' s && ! ls -R '$W/A/home' | grep -q slot9"
 
+# A game that names its Mac folder itself (Lies of P): that rule syncs, the one kept to Windows does not.
+reset2
+L="$W/cloud/auto/%MacAppSupport%Studio/Game/22"
+P="$W/cloud/auto/%gameinstall%Game/22"
+M="$W/A/home/Library/Application Support/Studio/Game/22"
+mkdir -p "$L" "$P" "$M"
+echo mac > "$L/a.sav"
+echo pc > "$P/b.sav"
+SteamAppId=2 two A ok ok "echo new > '$M/c.sav'"
+check "two-way: a rule with a Mac root needs no override" "is '$M/a.sav' mac && is '$L/c.sav' new"
+check "two-way: a rule kept to Windows is left alone" "! ls -R '$W/A/home' | grep -q b.sav && is '$P/b.sav' pc"
+
 # Entering: the home's archive first; the saves only here are kept here until the game changes them.
 reset2
 synced A ok ok "mkdir -p '$U' && echo a-save > '$U/user7.dat'"
@@ -684,7 +691,7 @@ rm -rf "$W/client/userdata"
 cat > "$W/helper" <<EOF
 #!/bin/sh
 echo "\$@" >> "$W/helper-args"
-env -i FAKE_CLOUD_DIR="$W/cloud" FAKE_ACCOUNT="$FAKE_ACCOUNT" "\$@" &
+env -i FAKE_CLOUD_DIR="$W/cloud" FAKE_RULES="$FAKE_RULES" FAKE_ACCOUNT="$FAKE_ACCOUNT" "\$@" &
 echo \$! > "$W/helper-pid"
 EOF
 chmod +x "$W/helper"

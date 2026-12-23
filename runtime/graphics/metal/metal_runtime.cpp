@@ -9,14 +9,23 @@
 #include "msl_to_air.hpp"
 #include "compile_governor.hpp"
 #include "metal_bg3fx.hpp"
+#include "metal_runtime_group_rules.hpp"
+#include "metal_runtime_group_size.hpp"
 #include "metal_runtime_particles.hpp"
 #include "metal_runtime_pso_wait.hpp"
 #include "metal_runtime_present_pacing.hpp"
+#include "metal_runtime_readback_run.hpp"
+#include "metal_runtime_span_index.hpp"
 #include "present_fit.hpp"
+#include "metal4_tables.hpp"
+#include "shared_memory_regions.hpp"
+#include "metal_runtime_scene_detail.hpp"
 #include "metal_runtime_scene_rule.hpp"
 #include "bake_skip.hpp"
 #include "copy_wait.hpp"
+#include "heat_hold.hpp"
 #include "split_pass.hpp"
+#include "vis_slots.hpp"
 #include "lost_pipelines.hpp"
 #include "open_cmdbufs.hpp"
 
@@ -63,6 +72,7 @@
 #include "../../core/memory_fault_hook.hpp"
 #include "../../core/thread_annotations.hpp"
 #include "../../game/memory_holders.hpp"
+#include "../../darwin/darwin_abi.hpp"
 #include "../../darwin/thread_placement.hpp"
 #include "../../darwin/thread_policy.hpp"
 #include "../../objc/objc_runtime.hpp"
@@ -160,6 +170,9 @@ vk::VkContext* g_vk = nullptr;
 
 // MTLHeap placement and the texture memory pool: metal_runtime_mem_heaps.inl
 #include "metal_runtime_mem_heaps.inl"
+
+// The program's own memory as GPU memory: metal_runtime_shared_memory.inl
+#include "metal_runtime_shared_memory.inl"
 
 // Resource lifetime, MTLDevice / MTLBuffer / MTLTexture: metal_runtime_mem_resources.inl
 #include "metal_runtime_mem_resources.inl"
@@ -261,7 +274,9 @@ void surface_lost() {
     std::lock_guard rel(g_surface_release_mtx);
     if (g_surface_closing || !g_vk || g_vk->device() == VK_NULL_HANDLE) return;
     const int64_t t0 = mono_now_ns();
-    const bool released = release_lost_swapchain();
+    // Up to 100 ms for a frame the game is drawing straight into a swapchain image to be committed (g_swap_direct_open:
+    // no wait at all on the usual phone, whose drawables are composited).
+    const bool released = release_lost_swapchain(100'000'000);
     MLR_LOGI(kTag, "Surface lost (app in background): swapchain %s before surfaceDestroyed returned (%.1f ms on the "
              "activity's thread), rendering continues without presenting; drawable requests wait up to 1 s each",
              released ? "released" : "already gone", static_cast<double>(mono_now_ns() - t0) / 1e6);
@@ -483,6 +498,12 @@ void on_app_background() {
 
 bool request_frame_probe(const std::string& label, const std::string& log_dir) {
     return frame_probe::request_on_demand(label, log_dir);
+}
+void plan_frame_probes(std::initializer_list<uint64_t> frames) {
+    size_t i = 0;
+    for (uint64_t f : frames) {
+        if (i < frame_probe::g_planned.size()) frame_probe::g_planned[i++].store(f, std::memory_order_relaxed);
+    }
 }
 
 void shutdown_flush() {
@@ -758,9 +779,12 @@ void set_fps_limit(uint32_t fps) {
 
 void set_thermal_guard(bool on) {
     thermal_guard::g_on.store(on, std::memory_order_relaxed);
-    MLR_LOGI(kTag, "Thermal guard: %s (30 fps while the 10 s thermal headroom forecast is >= %.2f, released at <= %.2f)",
-             on ? "on" : "off", thermal_guard::kEngage, thermal_guard::kRelease);
+    MLR_LOGI(kTag, "Thermal guard: %s (30 fps from a 10 s thermal headroom forecast of %.2f, or of %.2f when it would reach %.2f "
+             "in a minute; released at <= %.2f)", on ? "on" : "off", HeatHold::kAlways, HeatHold::kWatch, HeatHold::kSoon,
+             HeatHold::kRelease);
 }
+
+bool thermal_guard_holds() { return thermal_guard::g_capped.load(std::memory_order_relaxed); }
 
 void set_rt_gpu_family(bool on) {
     g_rt_gpu_family.store(on, std::memory_order_relaxed);
@@ -804,6 +828,18 @@ void set_low_latency(bool on) {
 
 void set_external_frame_gen_query(ExternalFrameGenQuery query) {
     external_fg::g_query.store(query, std::memory_order_release);
+}
+
+void share_game_memory(bool on) {
+    on = on && g_vk && g_vk->placed_maps();
+    if (on) {
+        machlator::core::g_memory_moving_hook.store(&sharedmem::on_fault, std::memory_order_release);
+        machlator::core::g_memory_unmap_hook.store(&sharedmem::before_unmap, std::memory_order_release);
+        machlator::core::g_memory_protect_hook.store(&sharedmem::protect, std::memory_order_release);
+        machlator::core::g_memory_keep_hook.store(&sharedmem::holds, std::memory_order_release);
+        MLR_LOGI(kTag, "Shared memory: buffers made over the program's own memory give the GPU that memory itself");
+    }
+    sharedmem::g_on.store(on, std::memory_order_release);
 }
 
 void set_game_fg(uint32_t engine) {
@@ -929,5 +965,10 @@ namespace {
 
 // register_metal_framework: metal_runtime_setup_register.inl
 #include "metal_runtime_setup_register.inl"
+
+// The part of Metal 4 a program can draw with (off unless asked for): metal_runtime_mtl4.inl
+#include "metal_runtime_mtl4.inl"
+void offer_metal4(loader::SymbolResolver& resolver) { mtl4::turn_on(resolver); }
+void set_usual_thread_group(uint32_t x, uint32_t y, uint32_t z) { g_group_sizes.set_unsaid({x, y, z}); }
 
 }  // namespace machlator::gfx::metal

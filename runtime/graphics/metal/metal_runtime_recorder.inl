@@ -4,12 +4,15 @@
 // A phone's own recorder takes its picture from the compositor at its own beat: frames that frame generation put between
 // the game's are missed or doubled, and the video seems to stutter where the game did not. Here every picture that goes to
 // the screen, generated or not, passes present_image_now() on the pacer's thread; right before it is shown the GPU copies
-// it into an image of the video encoder's surface, and the file gets the moment it was shown.
+// it in the video's size and turns it into NV12 in a buffer, and the file gets the moment it was shown.
 //
-//   pacer (copy_locked): takes a free encoder image, submits one blit, goes on. Never waits; no free image = the frame is
-//       missing in the file only.
-//   recorder's thread: waits for the blit, hands the image to the encoder, fetches free ones. Its present waits on no
-//       semaphore, so that the queue is not held (present_image_now says why).
+//   pacer (copy_locked): takes a free buffer, submits a blit and a dispatch, goes on. Never waits; no free buffer = the
+//       frame is missing in the file only.
+//   recorder's thread: waits for the GPU, hands the buffer to the encoder (media::recorder::give_frame), which copies it.
+//
+// An encoder that takes no NV12 from memory is fed through its surface: a swapchain of its images, the picture blitted into
+// one as RGBA. Its present waits on no semaphore, so that the queue is not held (present_image_now says why).
+// game_recorder.hpp says why that is the second choice.
 //
 // The images of a pre-rotated swapchain are recorded as they lie and the file says how to turn them, as a phone's camera
 // does. What Android draws over the game (the on-screen controls, the panel, the mark of the recording) is not in these
@@ -22,10 +25,12 @@ namespace recorder {
 // recording began on an Adreno 825 (c2.qti.avc.encoder, logs of 2026-12-19).
 constexpr uint32_t kMaxImages = 64;
 
+constexpr uint32_t kMaxNv12 = 16;  // buffers of the NV12 way
+
 constexpr uint32_t kHudSlots = 6;  // cards at once: the newest and those pictures under way still show
 
 struct Shot {
-    uint32_t image = 0;
+    uint32_t image = 0;  // the encoder's image, or the NV12 buffer
     int64_t shown_ns = 0;
     int hud = -1;  // the card it shows
 };
@@ -36,7 +41,21 @@ struct Target {
     VkExtent2D ext{};
     uint32_t rotation = 0;  // the game's swapchain when the recording began
     uint32_t held_max = 0;  // images that may be away from the encoder at once
-    std::vector<VkImage> images;
+    std::vector<VkImage> images;  // the encoder's; the NV12 way has one of its own for all pictures
+    // The NV12 way.
+    bool nv12 = false;
+    vk::VkAllocatedImage picture{};
+    vk::VkAllocatedBuffer planes[kMaxNv12]{};
+    uint32_t slots = 0, row = 0;  // buffers, bytes from line to line in them
+    VkPipeline nv12_pipe = VK_NULL_HANDLE;
+    VkPipelineLayout nv12_layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout nv12_dsl = VK_NULL_HANDLE;
+    VkDescriptorPool nv12_pool = VK_NULL_HANDLE;
+    VkDescriptorSet nv12_sets[kMaxNv12]{};
+
+    uint32_t image_of(uint32_t slot) const { return nv12 ? 0 : slot; }
+    // What a finished picture's image is left as.
+    VkImageLayout done_layout() const { return nv12 ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; }
     VkCommandPool pool = VK_NULL_HANDLE;  // under the queue mutex (copy_locked)
     VkCommandBuffer cmds[kMaxImages]{};
     VkFence copied[kMaxImages]{};
@@ -54,6 +73,9 @@ struct Target {
 
 constexpr uint32_t kHudFs[] = {
 #include "shaders/recorder_hud.frag.spv.inc"
+};
+constexpr uint32_t kNv12Cs[] = {
+#include "shaders/recorder_nv12.comp.spv.inc"
 };
 struct HudPush {
     int32_t target[4];  // quarter turns, the image's width and height
@@ -74,7 +96,7 @@ int g_hud_now = -1;  // g_mtx; the card new pictures show
 std::mutex g_mtx;  // after the queue mutex; everything below but the atomics
 std::condition_variable g_cv;
 Target g_target;               // written by the recorder's thread while g_on is false
-std::vector<uint32_t> g_free;  // images the encoder gave back
+std::vector<uint32_t> g_free;  // images the encoder gave back, or free NV12 buffers
 std::deque<Shot> g_shots;      // being copied, in order
 std::atomic<bool> g_on{false};
 bool g_stop = false;
@@ -92,7 +114,7 @@ void note_shown(int64_t at) {
     g_step_ns.store(s + (step - s) / 16, std::memory_order_relaxed);
 }
 
-// The card over encoder image `i` (COLOR_ATTACHMENT layout, PRESENT_SRC afterwards). Only the card's own pixels are touched.
+// The card over image `i` (COLOR_ATTACHMENT layout, done_layout() afterwards). Only the card's own pixels are touched.
 void draw_hud(VkCommandBuffer cmd, const Target& t, uint32_t i, const HudCard& card) {
     const VkExtent2D upright = present_up::rotated_extent(t.rotation, t.ext);
     const VkRect2D area = present_up::rotated_rect(t.rotation, upright, card.x, card.y, card.w, card.h);
@@ -181,7 +203,7 @@ bool make_hud(Target& t) {
     ad.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     ad.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     ad.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    ad.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    ad.finalLayout = t.done_layout();
     const VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     VkSubpassDescription sub{};
     sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
@@ -294,7 +316,24 @@ bool make_hud(Target& t) {
     return ok;
 }
 
-// The swapchain image about to be shown into the next free encoder image. The caller holds g_swapchain_op_mtx and the queue
+// The picture in t.picture (SHADER_READ_ONLY layout) as NV12 into buffer `i`.
+void make_nv12(VkCommandBuffer cmd, const Target& t, uint32_t i) {
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, t.nv12_pipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, t.nv12_layout, 0, 1, &t.nv12_sets[i], 0, nullptr);
+    const int32_t words = static_cast<int32_t>(t.row / 4), h = static_cast<int32_t>(t.ext.height);
+    const int32_t size[4] = {static_cast<int32_t>(t.ext.width), h, words, words * h};
+    vkCmdPushConstants(cmd, t.nv12_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(size), size);
+    vkCmdDispatch(cmd, (t.row / 4 + 7) / 8, (t.ext.height / 2 + 7) / 8, 1);
+    VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.buffer = t.planes[i].buffer;
+    b.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &b, 0, nullptr);
+}
+
+// The swapchain image about to be shown into the next free encoder image or buffer. The caller holds g_swapchain_op_mtx and the queue
 // mutex, and the image belongs to the swapchain in use. `gpu_done`: the frame is finished on the GPU.
 void copy_locked(uint32_t image_index, int64_t shown_ns, bool gpu_done) {
     std::unique_lock lk(g_mtx);
@@ -306,7 +345,7 @@ void copy_locked(uint32_t image_index, int64_t shown_ns, bool gpu_done) {
     }
     const Target& t = g_target;
     const uint32_t i = g_free.front();
-    const VkImage src = g_vk->swapchain_images()[image_index], dst = t.images[i];
+    const VkImage src = g_vk->swapchain_images()[image_index], dst = t.images[t.image_of(i)];
     const VkExtent2D from = g_vk->swapchain_image_extent();
     const PicturePlace place = place_picture(from.width, from.height, t.ext.width, t.ext.height, ScreenFill::Fit);
     const VkCommandBuffer cmd = t.cmds[i];
@@ -331,8 +370,10 @@ void copy_locked(uint32_t image_index, int64_t shown_ns, bool gpu_done) {
                gpu_done ? 0 : VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT),
         change(dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT)};
     // A finished frame needs no wait: with one the copy would hold up the next frame, which the GPU is working on already.
-    vkCmdPipelineBarrier(cmd, gpu_done ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, before);
+    // The NV12 way has one image for all: the picture before has to be read first.
+    const VkPipelineStageFlags free_after = VK_PIPELINE_STAGE_TRANSFER_BIT | (t.nv12 ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0);
+    vkCmdPipelineBarrier(cmd, gpu_done ? free_after : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                         nullptr, 0, nullptr, 2, before);
     if (place.w < t.ext.width || place.h < t.ext.height) {
         // The surface changed its shape since the recording began: black at the sides.
         const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
@@ -356,12 +397,22 @@ void copy_locked(uint32_t image_index, int64_t shown_ns, bool gpu_done) {
     const int hud = t.hud_pipe ? g_hud_now : -1;
     const VkImageMemoryBarrier after[2] = {
         change(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, 0, 0),
-        change(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-               hud >= 0 ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT,
-               hud >= 0 ? VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0)};
+        change(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, hud >= 0 ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : t.done_layout(),
+               VK_ACCESS_TRANSFER_WRITE_BIT,
+               hud >= 0 ? VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                        : static_cast<VkAccessFlags>(t.nv12 ? VK_ACCESS_SHADER_READ_BIT : 0))};
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 2,
                          after);
-    if (hud >= 0) draw_hud(cmd, t, i, g_hud_cards[hud]);
+    if (hud >= 0) draw_hud(cmd, t, t.image_of(i), g_hud_cards[hud]);
+    if (t.nv12) {
+        if (hud >= 0) {
+            const VkImageMemoryBarrier drawn = change(dst, t.done_layout(), t.done_layout(), VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                                      VK_ACCESS_SHADER_READ_BIT);
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &drawn);
+        }
+        make_nv12(cmd, t, i);
+    }
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
@@ -372,6 +423,111 @@ void copy_locked(uint32_t image_index, int64_t shown_ns, bool gpu_done) {
     g_frames.fetch_add(1, std::memory_order_relaxed);
     lk.unlock();
     g_cv.notify_one();
+}
+
+// A command buffer and a fence for each of `n` pictures under way.
+bool make_slots(Target& t, uint32_t n) {
+    const VkDevice dev = g_vk->device();
+    VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pi.queueFamilyIndex = g_vk->graphics_queue_family();
+    if (vkCreateCommandPool(dev, &pi, nullptr, &t.pool) != VK_SUCCESS) return false;
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = t.pool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = n;
+    if (vkAllocateCommandBuffers(dev, &ai, t.cmds) != VK_SUCCESS) return false;
+    const VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    for (uint32_t i = 0; i < n; ++i) {
+        if (vkCreateFence(dev, &fi, nullptr, &t.copied[i]) != VK_SUCCESS) return false;
+    }
+    return true;
+}
+
+// Buffers of NV12 for pictures of t.ext, about `fps` a second. False: out of memory (free_target takes what was made).
+bool make_nv12_target(Target& t, uint32_t fps) {
+    const VkDevice dev = g_vk->device();
+    t.nv12 = true;
+    t.format = VK_FORMAT_R8G8B8A8_UNORM;
+    // Each is away until the GPU has done it (up to 200 ms after the picture was shown when the game keeps the GPU busy)
+    // and the encoder has it.
+    t.slots = std::clamp(fps / 4, 8u, kMaxNv12);
+    t.row = (t.ext.width + 15) & ~15u;
+    if (!g_vk->create_image(t.ext.width, t.ext.height, 1, 1, t.format,
+                            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                            VK_IMAGE_ASPECT_COLOR_BIT, t.picture)) {
+        return false;
+    }
+    t.images = {t.picture.image};
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(t.row) * t.ext.height * 3 / 2;
+    for (uint32_t i = 0; i < t.slots; ++i) {
+        // Cached: the CPU reads all of it.
+        if (!g_vk->create_buffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                     VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                                 t.planes[i]) ||
+            !t.planes[i].mapped) {
+            return false;
+        }
+    }
+    if (!make_slots(t, t.slots)) return false;
+
+    const VkDescriptorSetLayoutBinding binds[2] = {
+        {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+    VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dl.bindingCount = 2;
+    dl.pBindings = binds;
+    if (vkCreateDescriptorSetLayout(dev, &dl, nullptr, &t.nv12_dsl) != VK_SUCCESS) return false;
+    const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, t.slots}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, t.slots}};
+    VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dp.maxSets = t.slots;
+    dp.poolSizeCount = 2;
+    dp.pPoolSizes = ps;
+    if (vkCreateDescriptorPool(dev, &dp, nullptr, &t.nv12_pool) != VK_SUCCESS) return false;
+    for (uint32_t i = 0; i < t.slots; ++i) {
+        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        da.descriptorPool = t.nv12_pool;
+        da.descriptorSetCount = 1;
+        da.pSetLayouts = &t.nv12_dsl;
+        if (vkAllocateDescriptorSets(dev, &da, &t.nv12_sets[i]) != VK_SUCCESS) return false;
+        const VkDescriptorImageInfo ii{VK_NULL_HANDLE, t.picture.view, t.done_layout()};
+        const VkDescriptorBufferInfo bi{t.planes[i].buffer, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet wr[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+        wr[0].dstSet = wr[1].dstSet = t.nv12_sets[i];
+        wr[0].descriptorCount = wr[1].descriptorCount = 1;
+        wr[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        wr[0].pImageInfo = &ii;
+        wr[1].dstBinding = 1;
+        wr[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wr[1].pBufferInfo = &bi;
+        vkUpdateDescriptorSets(dev, 2, wr, 0, nullptr);
+    }
+    const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+    VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pl.setLayoutCount = 1;
+    pl.pSetLayouts = &t.nv12_dsl;
+    pl.pushConstantRangeCount = 1;
+    pl.pPushConstantRanges = &range;
+    if (vkCreatePipelineLayout(dev, &pl, nullptr, &t.nv12_layout) != VK_SUCCESS) return false;
+    VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    sm.codeSize = sizeof(kNv12Cs);
+    sm.pCode = kNv12Cs;
+    VkShaderModule cs = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(dev, &sm, nullptr, &cs) != VK_SUCCESS) return false;
+    VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, cs, "main", nullptr};
+    cp.layout = t.nv12_layout;
+    const bool ok = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cp, nullptr, &t.nv12_pipe) == VK_SUCCESS;
+    vkDestroyShaderModule(dev, cs, nullptr);
+    if (!ok) {
+        t.nv12_pipe = VK_NULL_HANDLE;
+        return false;
+    }
+    MLR_LOGI(kTag, "Recorder: NV12 pictures %ux%u, %u bytes a line, %u buffers of %.1f MiB", t.ext.width, t.ext.height, t.row, t.slots,
+             static_cast<double>(bytes) / (1 << 20));
+    if (!make_hud(t)) MLR_LOGW(kTag, "Recorder: the HUD cannot be drawn into the pictures; the video goes without it");
+    return true;
 }
 
 // The encoder's surface as a swapchain. Returns "" or why it cannot be.
@@ -431,19 +587,8 @@ std::string make_target(Target& t, ANativeWindow* window, VkFormat like) {
     // Out of the n only as many as were asked for, but one, may be outside: the rest are the encoder's own.
     t.held_max = std::max(1u, std::min(ci.minImageCount - 1, n >= caps.minImageCount ? n - caps.minImageCount + 1 : 1));
 
-    VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-    pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    pi.queueFamilyIndex = g_vk->graphics_queue_family();
-    if (vkCreateCommandPool(dev, &pi, nullptr, &t.pool) != VK_SUCCESS) return "out of memory";
-    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    ai.commandPool = t.pool;
-    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    ai.commandBufferCount = n;
-    if (vkAllocateCommandBuffers(dev, &ai, t.cmds) != VK_SUCCESS) return "out of memory";
-    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    for (uint32_t i = 0; i <= n; ++i) {
-        if (vkCreateFence(dev, &fi, nullptr, i < n ? &t.copied[i] : &t.acquired) != VK_SUCCESS) return "out of memory";
-    }
+    const VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (!make_slots(t, n) || vkCreateFence(dev, &fi, nullptr, &t.acquired) != VK_SUCCESS) return "out of memory";
     MLR_LOGI(kTag, "Recorder: %u encoder images %ux%u (%u asked for), VkFormat %d, usage 0x%x, %u at once outside the encoder", n,
              t.ext.width, t.ext.height, ci.minImageCount, static_cast<int>(format->format), ci.imageUsage, t.held_max);
     if (!(ci.imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || !make_hud(t)) {
@@ -477,6 +622,14 @@ void free_target(Target& t) {
     }
     if (t.acquired) vkDestroyFence(dev, t.acquired, nullptr);
     if (t.pool) vkDestroyCommandPool(dev, t.pool, nullptr);
+    if (t.nv12_pipe) vkDestroyPipeline(dev, t.nv12_pipe, nullptr);
+    if (t.nv12_layout) vkDestroyPipelineLayout(dev, t.nv12_layout, nullptr);
+    if (t.nv12_pool) vkDestroyDescriptorPool(dev, t.nv12_pool, nullptr);
+    if (t.nv12_dsl) vkDestroyDescriptorSetLayout(dev, t.nv12_dsl, nullptr);
+    for (vk::VkAllocatedBuffer& b : t.planes) {
+        if (b.buffer != VK_NULL_HANDLE) g_vk->destroy_buffer(b);
+    }
+    if (t.picture.image != VK_NULL_HANDLE) g_vk->destroy_image(t.picture);
     if (t.swapchain) vkDestroySwapchainKHR(dev, t.swapchain, nullptr);
     if (t.surface) vkDestroySurfaceKHR(g_vk->instance(), t.surface, nullptr);
     t = Target{};
@@ -488,10 +641,45 @@ struct Waits {
     int64_t copy_ns = 0, copy_max = 0, kept_ns = 0, kept_max = 0;
     uint64_t copies = 0, kept = 0;
     int64_t sent[kMaxImages]{};
+    int64_t ready_ns = 0;  // NV12: since when the oldest picture waits for the encoder; 0 = the GPU is not done with it
 } g_waits;
+
+// The oldest NV12 picture to the encoder. Returns "" or why the recording ends.
+std::string pump_nv12() {
+    Target& t = g_target;
+    Shot shot;
+    {
+        std::unique_lock lk(g_mtx);
+        if (g_shots.empty()) g_cv.wait_for(lk, std::chrono::milliseconds(50), [] { return g_stop || !g_shots.empty(); });
+        if (g_shots.empty()) return "";
+        shot = g_shots.front();
+    }
+    if (g_waits.ready_ns == 0) {
+        const VkResult w = vkWaitForFences(g_vk->device(), 1, &t.copied[shot.image], VK_TRUE, 10'000'000);
+        if (w == VK_TIMEOUT) return "";
+        if (w != VK_SUCCESS) return "the GPU was lost";
+        g_waits.ready_ns = mono_now_ns();
+        g_waits.copy_ns += g_waits.ready_ns - shot.shown_ns;
+        g_waits.copy_max = std::max(g_waits.copy_max, g_waits.ready_ns - shot.shown_ns);
+        ++g_waits.copies;
+    }
+    const auto given = media::recorder::give_frame(static_cast<const uint8_t*>(t.planes[shot.image].mapped), t.row, shot.shown_ns);
+    if (given == media::recorder::Given::Busy) return "";
+    if (given == media::recorder::Given::Failed) return "the encoder took no more pictures";
+    vkResetFences(g_vk->device(), 1, &t.copied[shot.image]);
+    const int64_t kept = mono_now_ns() - std::exchange(g_waits.ready_ns, 0);
+    g_waits.kept_ns += kept;
+    g_waits.kept_max = std::max(g_waits.kept_max, kept);
+    ++g_waits.kept;
+    std::lock_guard lk(g_mtx);
+    g_shots.pop_front();
+    g_free.push_back(shot.image);
+    return "";
+}
 
 // Copies that are done go to the encoder, free images come back. Returns "" or why the recording ends.
 std::string pump(uint32_t& held) {
+    if (g_target.nv12) return pump_nv12();
     const VkDevice dev = g_vk->device();
     Target& t = g_target;
     Shot shot;
@@ -569,6 +757,8 @@ void thread_main(RecordOptions options) {
     f.quality = options.quality;
     f.hevc = options.hevc;
     f.microphone = options.microphone;
+    const char* const through_surface = std::getenv("MACHLATOR_RECORD_SURFACE");
+    f.surface = through_surface && through_surface[0] == '1';
     std::string why;
     VkFormat like = VK_FORMAT_UNDEFINED;
     Target t;
@@ -596,15 +786,17 @@ void thread_main(RecordOptions options) {
         f.height = t.ext.height;
         f.turn = static_cast<int>(((4 - t.rotation) & 3) * 90);
         f.fps = static_cast<uint32_t>(std::lround(1e9 / static_cast<double>(std::max<int64_t>(g_step_ns.load(), 4'000'000))));
-        ANativeWindow* const window = media::recorder::open(f, &why);
-        opened = window != nullptr;
-        if (opened) why = make_target(t, window, like);
+        ANativeWindow* window = nullptr;
+        opened = media::recorder::open(f, &window, &why);
+        if (opened && window) why = make_target(t, window, like);
+        else if (opened && !make_nv12_target(t, f.fps)) why = "out of memory";
     }
     if (why.empty()) {
         {
             std::lock_guard lk(g_mtx);
             g_target = t;
             g_free.clear();
+            for (uint32_t i = 0; i < t.slots; ++i) g_free.push_back(i);
             g_shots.clear();
             g_hud_now = -1;
             g_missed_copying = 0;
@@ -657,6 +849,7 @@ void thread_main(RecordOptions options) {
         saved = media::recorder::close(&file_why);  // before the swapchain goes: it may still hold pictures for the encoder
         if (why.empty()) why = file_why;
     }
+    const bool nv12 = t.nv12;
     free_target(t);
     MLR_LOGI(kTag, "Recorder: %llu pictures copied, %llu left out (no free encoder image)%s%s",
              static_cast<unsigned long long>(g_frames.load()), static_cast<unsigned long long>(g_missed.load()),
@@ -669,11 +862,13 @@ void thread_main(RecordOptions options) {
             std::lock_guard lk(g_mtx);
             copying = g_missed_copying;
         }
-        MLR_LOGI(kTag, "Recorder waits: shown to copied by the GPU avg %.1f max %.1f ms | the encoder kept an image avg %.1f max "
-                 "%.1f ms | at a picture left out %.1f images waited for the GPU",
+        MLR_LOGI(kTag, "Recorder waits: shown to copied by the GPU avg %.1f max %.1f ms | %s avg %.1f max %.1f ms | at a picture left "
+                 "out %.1f images waited for the GPU%s",
                  static_cast<double>(g_waits.copy_ns) / static_cast<double>(g_waits.copies) * ms, static_cast<double>(g_waits.copy_max) * ms,
+                 nv12 ? "then until the encoder had taken it" : "the encoder kept an image",
                  g_waits.kept ? static_cast<double>(g_waits.kept_ns) / static_cast<double>(g_waits.kept) * ms : 0.0,
-                 static_cast<double>(g_waits.kept_max) * ms, missed ? static_cast<double>(copying) / static_cast<double>(missed) : 0.0);
+                 static_cast<double>(g_waits.kept_max) * ms, missed ? static_cast<double>(copying) / static_cast<double>(missed) : 0.0,
+                 nv12 ? " or the encoder" : "");
     }
     {
         std::lock_guard lk(g_mtx);

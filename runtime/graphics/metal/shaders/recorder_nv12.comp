@@ -1,0 +1,40 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// A recorded picture as the video encoder takes it (metal_runtime_recorder.inl): NV12, BT.709, limited range. One
+// invocation makes 4 x 2 pixels: a word of luma in two rows and a word of colour (Cb Cr Cb Cr), each pair the mean of 2 x 2.
+//   glslc --target-env=vulkan1.1 -O -mfmt=num recorder_nv12.comp -o recorder_nv12.comp.spv.inc
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D picture;  // as the screen shows it: sRGB values, not linear ones
+layout(std430, set = 0, binding = 1) writeonly buffer Nv12 {
+    uint word[];
+} o;
+layout(push_constant) uniform Params {
+    ivec4 size;  // width, height, words in a row, the first word of the colour rows
+} pc;
+
+void main() {
+    const ivec2 block = ivec2(gl_GlobalInvocationID.xy);
+    if (block.x >= pc.size.z || block.y * 2 >= pc.size.y) return;
+    const ivec2 at = block * ivec2(4, 2);
+    uint luma[2] = uint[2](0u, 0u);
+    uint colour = 0u;
+    for (int pair = 0; pair < 2; ++pair) {
+        vec3 sum = vec3(0.0);
+        for (int i = 0; i < 4; ++i) {
+            const ivec2 in_pair = ivec2(pair * 2 + (i & 1), i >> 1);
+            const vec3 c = texelFetch(picture, min(at + in_pair, pc.size.xy - 1), 0).rgb;
+            sum += c;
+            luma[in_pair.y] |= uint(16.5 + 219.0 * dot(c, vec3(0.2126, 0.7152, 0.0722))) << (8 * in_pair.x);
+        }
+        const vec3 mean = sum * 0.25;
+        const float y = dot(mean, vec3(0.2126, 0.7152, 0.0722));
+        const uint cb = uint(128.5 + 224.0 * (mean.b - y) / 1.8556);
+        const uint cr = uint(128.5 + 224.0 * (mean.r - y) / 1.5748);
+        colour |= (cb | (cr << 8)) << (16 * pair);
+    }
+    const int row = at.y * pc.size.z + block.x;
+    o.word[row] = luma[0];
+    o.word[row + pc.size.z] = luma[1];
+    o.word[pc.size.w + block.y * pc.size.z + block.x] = colour;
+}

@@ -127,8 +127,20 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
          * offered to download WINTERMUTE, which was on the disk, 2026-12-13).
          */
         @Volatile var addOnIds: List<String> = emptyList()
+        /** Steam: the depots there was no key for (not owned), which [content] does not name. */
+        @Volatile var refused: List<Int> = emptyList()
         /** The wrapper of a Windows game (eON, Cider, Wine) the file list shows; null for none. Read once. */
         val wrapper: WrapperCheck.Found? by lazy { WrapperCheck.check(files.map { it.path } + folders) }
+        /**
+         * The wrapper the bundle [app] is in: the files of the game's other programs do not count, as they do not once the
+         * game is installed ([WrapperCheck.checkOnDisk]). Arma 3 holds an old port in a wrapper and a native one beside it.
+         */
+        fun wrapperOf(app: String): WrapperCheck.Found? {
+            fun inside(p: String, bundle: String) = p.equals(bundle, ignoreCase = true) || p.startsWith("$bundle/", ignoreCase = true)
+            val others = StoreListing.bundles(files.map { it.path }, launchApps.map { it.first }).filter { !inside(app, it) && !inside(it, app) }
+            if (others.isEmpty()) return wrapper
+            return WrapperCheck.check((files.map { it.path } + folders).filter { p -> others.none { inside(p, it) } })
+        }
         /** The online services whose libraries the game carries ([StoreListing.notes]). */
         val notes: String by lazy { StoreListing.notes(files.map { it.path }) }
     }
@@ -220,7 +232,8 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
      * RoboCop: Rogue City, an arm64 game, stayed out of the list until its next update).
      */
     fun look(plan: Plan): Look {
-        val exe = mainExecutable(plan)
+        val main = mainExecutable(plan)
+        val exe = main?.first
         val result = when {
             exe == null || !exe.info.isMachO -> StoreListing.NOTHING
             exe.info.hasArm64 -> StoreListing.ARM64
@@ -231,26 +244,38 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             StoreListing.bundles(plan.files.map { it.path }, emptyList()).isEmpty() -> StoreListing.REASON_NO_APP
             else -> "no executable found in the .app"
         }) + plan.leftOut.filter { "not owned" in it }
-        return Look(result, why.joinToString("; "), exe, plan.wrapper, plan.notes)
+        return Look(result, why.joinToString("; "), exe, if (main != null) main.second else plan.wrapper, plan.notes)
     }
 
     /**
      * The main executable of the game and the processors it is built for, read from its first chunk before anything
-     * else is downloaded (Info.plist names it; only that one chunk of it is fetched). Where the game has several
-     * bundles ([StoreListing.bundles]), one with arm64 code wins. Null when the plan holds no .app with an executable
+     * else is downloaded (Info.plist names it; only that one chunk of it is fetched), with the wrapper it is in. Where the
+     * game has several bundles ([StoreListing.bundles]), one with arm64 code wins; of those the store itself starts, one
+     * that is no Windows game in a wrapper comes before one that is. Null when the plan holds no .app with an executable
      * (the reason is logged); an error of the servers is thrown.
      */
-    fun mainExecutable(plan: Plan): Executable? {
+    private fun mainExecutable(plan: Plan): Pair<Executable, WrapperCheck.Found?>? {
         // Names in any case: the game was made for a file system that does not tell them apart.
         val byPath = plan.files.associateBy { it.path.lowercase() }
         val apps = StoreListing.bundles(plan.files.map { it.path }, plan.launchApps.map { it.first })
         if (apps.isEmpty()) { log("download: no .app/Contents/Info.plist among the files"); return null }
-        var best: Executable? = null
+        val started = plan.launchApps.map { it.first.lowercase() }
+        var best: Pair<Executable, WrapperCheck.Found?>? = null
+        var bestRank = 0
         for (app in apps.take(MAX_BUNDLES)) {
+            // An arm64 program is there already: only another one the store starts may be better than it.
+            if (bestRank >= 3 && app.lowercase() !in started) continue
             val e = executableOf(plan, app, byPath) ?: continue
-            if (e.info.hasArm64) return e
-            val b = best
-            if (b == null || (!b.info.isMachO && e.info.isMachO)) best = e
+            val wrapper = plan.wrapperOf(app)
+            val rank = when {
+                !e.info.isMachO -> 1
+                !e.info.hasArm64 -> 2
+                wrapper == null -> 5
+                wrapper.translatesForArm -> 4
+                else -> 3
+            }
+            if (rank > bestRank) { best = e to wrapper; bestRank = rank }
+            if (rank == 5) break
         }
         return best
     }
@@ -1314,16 +1339,15 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         }
 
         /**
-         * Checks a store's file list and makes the plan of it: every chunk in its place, no two names that differ only
-         * in case, the links resolved. [files] hold paths already passed through [cleanPath]; [linkItems] are the
-         * store's symbolic links. Throws with the reason when the list cannot be installed.
+         * Checks a store's file list and makes the plan of it: every chunk in its place, names that differ only in case
+         * made one ([oneCase]), the links resolved. [all] hold paths already passed through [cleanPath]; [linkItems] are
+         * the store's symbolic links. Throws with the reason when the list cannot be installed.
          */
-        fun layOut(name: String, dest: File, journalDir: File, files: Collection<Item>, folders: Collection<String>,
-                   linkItems: List<ImageFs.Item>, leftOut: List<String>, content: String): Plan {
-            if (files.isEmpty()) throw IllegalStateException("no files to download for $name: ${leftOut.joinToString("; ")}")
-            // The phone's shared storage does not tell upper from lower case: two such names would be one file.
-            val seen = HashMap<String, String>()
-            for (f in files) seen.put(f.path.lowercase(), f.path)?.let { throw IllegalStateException("two files differ only in case: $it and ${f.path}") }
+        fun layOut(name: String, dest: File, journalDir: File, all: Collection<Item>, folders: Collection<String>,
+                   linkItems: List<ImageFs.Item>, notDownloaded: List<String>, content: String): Plan {
+            if (all.isEmpty()) throw IllegalStateException("no files to download for $name: ${notDownloaded.joinToString("; ")}")
+            val (files, doubles) = oneCase(all)
+            val leftOut = notDownloaded + doubles
             for (f in files) {
                 var end = 0L
                 for (c in f.chunks) {
@@ -1335,7 +1359,27 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             val tree = folders.map { ImageFs.Item(it, true, false, 0, false, 0, Unit) } +
                 files.map { ImageFs.Item(it.path, false, false, it.size, false, 0, Unit) } + linkItems
             val resolved = BundleLinks.resolve(tree)
-            return Plan(name, dest, journalDir, files.toList(), folders.toList(), resolved.links, resolved.skipped, resolved.bytes, leftOut, content)
+            return Plan(name, dest, journalDir, files, folders.toList(), resolved.links, resolved.skipped, resolved.bytes, leftOut, content)
+        }
+
+        /**
+         * The phone's shared storage does not tell upper from lower case, and neither does a Mac's disk as it comes: names
+         * that differ only in that are one file there, and a game made for the Mac runs with one. So one is downloaded: the
+         * one the list has last where they are not the same, as when both are written one after the other. Up to 0.5.75
+         * such a game could not be installed (Arma 3, for two copies of a list of languages). With what was left out.
+         */
+        fun oneCase(files: Collection<Item>): Pair<List<Item>, List<String>> {
+            val one = LinkedHashMap<String, Item>(files.size * 2)
+            val notes = ArrayList<String>()
+            for (f in files) {
+                val key = f.path.lowercase()
+                val before = one[key]
+                if (before == null) { one[key] = f; continue }
+                val same = before.size == f.size && before.hash.isNotEmpty() && before.hash.contentEquals(f.hash)
+                notes += "${(if (same) f else before).path}: the name of ${(if (same) before else f).path} in another case, ${if (same) "the same file" else "another file of ${before.size} bytes, ${f.size} taken"}"
+                if (!same) one[key] = f
+            }
+            return one.values.toList() to notes
         }
 
         /**

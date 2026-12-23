@@ -21,6 +21,7 @@ object GameGraphics {
     /** The game profiles that have groups here (GameProfiles.hasGraphicsGroups). */
     const val PROFILE_CP2077 = GameProfiles.CP2077
     const val PROFILE_PALWORLD = GameProfiles.PALWORLD
+    const val PROFILE_POE2 = GameProfiles.POE2
     private const val FT = "Developer/FeatureToggles"
     private const val SH = "Rendering/Shadows"
 
@@ -29,19 +30,18 @@ object GameGraphics {
 
     /**
      * One level of a group. [key] (the English label) is what LiveSettings saves, so a saved choice survives a change
-     * of the interface language; [ru] is the Russian label, also accepted when read back (builds before 0.1.207 saved
-     * the Russian one).
+     * of the interface language; its Russian label is also accepted when read back (builds before 0.1.207 saved the
+     * Russian one). [labelId] / [hintId]: R.string texts (gfx_level_*, gfx_hint_*).
      */
-    class Level(val key: String, private val ru: String, private val hintEn: String, private val hintRu: String,
-                val ops: List<Op>, private val uk: String = "", private val hintUk: String = "") {
-        val label: String get() = tr(key, ru, uk.ifEmpty { key })
-        val hint: String get() = tr(hintEn, hintRu, hintUk.ifEmpty { hintEn })
-        fun matches(saved: String): Boolean = saved == key || saved == ru
+    class Level(val key: String, private val labelId: Int, private val hintId: Int, val ops: List<Op>) {
+        val label: String get() = str(labelId)
+        val hint: String get() = str(hintId)
+        fun matches(saved: String): Boolean = saved == key || saved == L10n.textIn(L10n.RU, labelId)
     }
 
-    class Group(val id: String, private val titleEn: String, private val titleRu: String, val levels: List<Level>,
-                private val titleUk: String = "", val profile: String = PROFILE_CP2077) {
-        val title: String get() = tr(titleEn, titleRu, titleUk.ifEmpty { titleEn })
+    /** [atStart]: the game's profile applies it before the program runs ([startVars]), so a change needs a new start. */
+    class Group(val id: String, private val titleId: Int, val levels: List<Level>, val profile: String = PROFILE_CP2077, val atStart: Boolean = false) {
+        val title: String get() = str(titleId)
         val ultra: Int get() = levels.lastIndex
         /** Every variable some level of the group touches. */
         val vars: List<Op> by lazy { levels.flatMap { it.ops }.distinctBy { it.group + "/" + it.name } }
@@ -63,30 +63,18 @@ object GameGraphics {
         "CascadesHeuristicMinMeshSizeInCascade0", "CascadesHeuristicMinMeshSizeInCascade1",
         "CascadesHeuristicMinMeshSizeInCascade2", "CascadesHeuristicMinMeshSizeInCascade3",
     )
-    private val ULTRA = Level("ULTRA", "УЛЬТРА", "as the game set it", "как задала игра", emptyList(),
-                uk = "УЛЬТРА", hintUk = "як задала гра")
+    private val ULTRA = Level("ULTRA", R.string.gfx_level_ultra, R.string.gfx_hint_as_the_game_set_it, emptyList())
 
     val groups: List<Group> = listOf(
-        Group("shadows", "Shadows", "Тени", listOf(
-            Level("OFF", "ВЫКЛ", "no shadows: sun, lamps, distant, contact",
-                "без теней: солнце, лампы, дальние, контактные",
-                off("CascadeShadows", "LocalShadows", "DistantShadows", "ContactShadows"),
-                uk = "ВИМК", hintUk = "без тіней: сонце, лампи, далекі, контактні"),
-            Level("LOW", "НИЗКО", "sun only: cascades half as far, small objects cast none, no filtering",
-                "только солнце: каскады вдвое ближе, мелкие объекты тени не дают, без фильтра",
-                off("LocalShadows", "DistantShadows", "ContactShadows") + on("MacUseUnfilteredShadows") +
-                    scale(SH, 0.5f, *cascadeRanges) + scale(SH, 3f, *cascadeMeshSizes),
-                uk = "НИЗЬКО", hintUk = "лише сонце: каскади вдвічі ближче, дрібні об'єкти тіні не дають, без фільтра"),
-            Level("MEDIUM", "СРЕДНЕ", "sun and lamps: cascades at 3/4 range, no distant or contact shadows",
-                "солнце и лампы: каскады на 3/4 дальности, без дальних и контактных",
-                off("DistantShadows", "ContactShadows") +
-                    scale(SH, 0.75f, *cascadeRanges) + scale(SH, 2f, *cascadeMeshSizes),
-                uk = "СЕРЕДНЬО", hintUk = "сонце й лампи: каскади на 3/4 дальності, без далеких і контактних"),
-            Level("HIGH", "ВЫСОКО", "everything but contact shadows", "всё, кроме контактных теней",
-                off("ContactShadows"),
-                uk = "ВИСОКО", hintUk = "усе, крім контактних тіней"),
+        Group("shadows", R.string.gfx_group_shadows, listOf(
+            Level("OFF", R.string.gfx_level_off, R.string.gfx_hint_no_shadows_sun_lamps_distant_contact, off("CascadeShadows", "LocalShadows", "DistantShadows", "ContactShadows")),
+            Level("LOW", R.string.gfx_level_low, R.string.gfx_hint_sun_only_cascades_half_as_far, off("LocalShadows", "DistantShadows", "ContactShadows") + on("MacUseUnfilteredShadows") +
+                    scale(SH, 0.5f, *cascadeRanges) + scale(SH, 3f, *cascadeMeshSizes)),
+            Level("MEDIUM", R.string.gfx_level_medium, R.string.gfx_hint_sun_and_lamps_cascades_at_3, off("DistantShadows", "ContactShadows") +
+                    scale(SH, 0.75f, *cascadeRanges) + scale(SH, 2f, *cascadeMeshSizes)),
+            Level("HIGH", R.string.gfx_level_high, R.string.gfx_hint_everything_but_contact_shadows, off("ContactShadows")),
             ULTRA,
-        ), titleUk = "Тіні"),
+        )),
         // The game's variables hold one anti-aliasing switch (TAA): the binary has an FXAA render node
         // (CRenderNode_ApplyFXAA) but no variable that selects it. The middle level drops the game's sharpening pass
         // (CAS) that follows TAA. It was removed in 0.1.111 because it made no visible difference on the phone, and
@@ -94,97 +82,50 @@ object GameGraphics {
         // dispatch costs about 0.3 ms of GPU time per frame at 720p, the TAA pass about 0.4 ms. Both flags are read
         // every frame by the function that builds the frame's feature mask (docs/game-cvars.md), so a write while
         // the game runs takes effect.
-        Group("aa", "Anti-aliasing", "Сглаживание", listOf(
-            Level("OFF", "ВЫКЛ", "no TAA and no sharpening: fastest, but with jaggies and shimmering fine detail",
-                "без TAA и резкости: быстрее всего, но с лесенками и мерцанием мелких деталей",
-                off("Antialiasing", "ConstrastAdaptiveSharpening"),
-                uk = "ВИМК", hintUk = "без TAA і різкості: найшвидше, але зі сходинками й мерехтінням дрібних деталей"),
-            Level("TAA NO CAS", "TAA БЕЗ CAS", "TAA without the game's sharpening pass: about −0.3 ms of GPU time " +
-                "per frame at 720p; sharpening is left to the upscaler",
-                "TAA без прохода резкости игры: около −0,3 мс GPU на кадр при 720p; резкость остаётся за апскейлером",
-                off("ConstrastAdaptiveSharpening"),
-                uk = "TAA БЕЗ CAS", hintUk = "TAA без проходу різкості гри: близько −0,3 мс GPU на кадр при 720p; різкість залишається за апскейлером"),
-            Level("TAA", "TAA", "the game's temporal anti-aliasing and its sharpening (its variables offer no other mode)",
-                "временное сглаживание игры и её резкость (другого режима среди её переменных нет)",
-                emptyList(),
-                uk = "TAA", hintUk = "часове згладжування гри та її різкість (іншого режиму серед її змінних немає)"),
-        ), titleUk = "Згладжування"),
+        Group("aa", R.string.gfx_group_aa, listOf(
+            Level("OFF", R.string.gfx_level_off, R.string.gfx_hint_no_taa_and_no_sharpening_fastest, off("Antialiasing", "ConstrastAdaptiveSharpening")),
+            Level("TAA NO CAS", R.string.gfx_level_taa_no_cas, R.string.gfx_hint_taa_without_the_game_s_sharpening, off("ConstrastAdaptiveSharpening")),
+            Level("TAA", R.string.gfx_level_taa, R.string.gfx_hint_the_game_s_temporal_anti_aliasing, emptyList()),
+        )),
         // The groups below are ordered by what switching them off saved in the measured scene.
-        Group("fog", "Fog and clouds", "Туман и облака", listOf(
-            Level("OFF", "ВЫКЛ", "no fog or clouds at all: about −6.7 ms of GPU time per frame",
-                "без тумана и облаков вообще: около −6,7 мс GPU на кадр",
-                off("VolumetricFog", "DistantVolFog", "VolumetricClouds", "DistantFog"),
-                uk = "ВИМК", hintUk = "без туману й хмар узагалі: близько −6,7 мс GPU на кадр"),
-            Level("LOW", "НИЗКО", "only the simple distant fog (it costs nothing): about −6.5 ms",
-                "только простой дальний туман (он бесплатный): около −6,5 мс",
-                off("VolumetricFog", "DistantVolFog", "VolumetricClouds"),
-                uk = "НИЗЬКО", hintUk = "лише простий далекий туман (він безкоштовний): близько −6,5 мс"),
-            Level("MEDIUM", "СРЕДНЕ", "no volumetric fog, clouds stay: about −4.3 ms",
-                "без объёмного тумана, облака остаются: около −4,3 мс", off("VolumetricFog"),
-                uk = "СЕРЕДНЬО", hintUk = "без об'ємного туману, хмари залишаються: близько −4,3 мс"),
+        Group("fog", R.string.gfx_group_fog, listOf(
+            Level("OFF", R.string.gfx_level_off, R.string.gfx_hint_no_fog_or_clouds_at_all, off("VolumetricFog", "DistantVolFog", "VolumetricClouds", "DistantFog")),
+            Level("LOW", R.string.gfx_level_low, R.string.gfx_hint_only_the_simple_distant_fog_it, off("VolumetricFog", "DistantVolFog", "VolumetricClouds")),
+            Level("MEDIUM", R.string.gfx_level_medium, R.string.gfx_hint_no_volumetric_fog_clouds_stay_about, off("VolumetricFog")),
             ULTRA,
-        ), titleUk = "Туман і хмари"),
-        Group("lighting", "Lighting", "Освещение", listOf(
-            Level("OFF", "ВЫКЛ", "no ambient occlusion and no bounced light, a flat image: about −4.7 ms",
-                "без затенения в углах и без отражённого света, картинка плоская: около −4,7 мс",
-                off("SSAO", "DistantGI", "GlobalIllumination"),
-                uk = "ВИМК", hintUk = "без затінення в кутах і без відбитого світла, картинка пласка: близько −4,7 мс"),
-            Level("LOW", "НИЗКО", "no ambient occlusion (SSAO) and no distant bounced light: about −3.2 ms",
-                "без затенения в углах (SSAO) и дальнего отражённого света: около −3,2 мс",
-                off("SSAO", "DistantGI"),
-                uk = "НИЗЬКО", hintUk = "без затінення в кутах (SSAO) і далекого відбитого світла: близько −3,2 мс"),
-            Level("MEDIUM", "СРЕДНЕ", "no ambient occlusion (SSAO): about −2.7 ms",
-                "без затенения в углах (SSAO): около −2,7 мс", off("SSAO"),
-                uk = "СЕРЕДНЬО", hintUk = "без затінення в кутах (SSAO): близько −2,7 мс"),
+        )),
+        Group("lighting", R.string.gfx_group_lighting, listOf(
+            Level("OFF", R.string.gfx_level_off, R.string.gfx_hint_no_ambient_occlusion_and_no_bounced, off("SSAO", "DistantGI", "GlobalIllumination")),
+            Level("LOW", R.string.gfx_level_low, R.string.gfx_hint_no_ambient_occlusion_ssao_and_no, off("SSAO", "DistantGI")),
+            Level("MEDIUM", R.string.gfx_level_medium, R.string.gfx_hint_no_ambient_occlusion_ssao_about_2, off("SSAO")),
             ULTRA,
-        ), titleUk = "Освітлення"),
-        Group("post", "Post-processing", "Постобработка", listOf(
-            Level("OFF", "ВЫКЛ", "no bloom, blur, flares, grain or distortion: about −1.2 ms",
-                "без свечения, размытия, бликов, зерна и искажений: около −1,2 мс",
-                off("Bloom", "DepthOfField", "MotionBlur", "ChromaticAberration", "FilmGrain", "Vignette",
-                    "ImageBasedFlares", "Distortion", "ScreenSpaceHeatHaze", "ScreenSpaceRain"),
-                uk = "ВИМК", hintUk = "без світіння, розмиття, відблисків, зерна й спотворень: близько −1,2 мс"),
+        )),
+        Group("post", R.string.gfx_group_post, listOf(
+            Level("OFF", R.string.gfx_level_off, R.string.gfx_hint_no_bloom_blur_flares_grain_or, off("Bloom", "DepthOfField", "MotionBlur", "ChromaticAberration", "FilmGrain", "Vignette",
+                    "ImageBasedFlares", "Distortion", "ScreenSpaceHeatHaze", "ScreenSpaceRain")),
             ULTRA,
-        ), titleUk = "Постобробка"),
-        Group("reflections", "Reflections", "Отражения", listOf(
-            Level("OFF", "ВЫКЛ", "no screen-space reflections: about −1 ms (can be more on wet streets)",
-                "без экранных отражений: около −1 мс (на мокрых улицах может быть больше)",
-                off("ScreenSpaceReflection", "ScreenSpacePlanarReflection"),
-                uk = "ВИМК", hintUk = "без екранних відбиттів: близько −1 мс (на мокрих вулицях може бути більше)"),
+        )),
+        Group("reflections", R.string.gfx_group_reflections, listOf(
+            Level("OFF", R.string.gfx_level_off, R.string.gfx_hint_no_screen_space_reflections_about_1, off("ScreenSpaceReflection", "ScreenSpacePlanarReflection")),
             ULTRA,
-        ), titleUk = "Відбиття"),
+        )),
         // Texture mip bias of the frame (docs/game-cvars.md, function 0x1046271ac): with the game's upscaler on it is
         // log2(render width / output width) - 1, clamped to [-3, 0], e.g. -2 with FSR "Performance": textures are
         // read from finer mips than the output resolution needs, one level finer even than the output's own. With
         // Editor/MipBias/EnableCustomMipBias the frame uses ForceCustomMipBias instead (read every frame, so the
         // level applies live). Coarser mips mean fewer texture bytes read per pixel and better cache hits; on a phone
         // screen the difference in sharpness is small. Unmeasured (2026-12-04): fps / picture to be checked.
-        Group("mipbias", "Texture sharpness", "Резкость текстур", listOf(
-            Level("+1", "+1", "textures one mip level coarser than the screen needs: least memory traffic, " +
-                "visibly softer up close",
-                "текстуры на уровень грубее, чем нужно экрану: меньше всего чтений памяти, вблизи заметно мягче",
-                mipBias(1f),
-                uk = "+1", hintUk = "текстури на рівень грубіші, ніж потрібно екрану: найменше читань пам'яті, зблизька помітно м'якше"),
-            Level("+0.5", "+0,5", "half a mip level coarser: a little softer",
-                "на полуровня грубее: чуть мягче", mipBias(0.5f),
-                uk = "+0,5", hintUk = "на пів рівня грубіше: трохи м'якше"),
-            Level("0", "0", "mips that fit the screen: without the extra sharpening the game adds with its " +
-                "upscaler (up to 2-3 levels finer); no change without an upscaler",
-                "мипы по экрану: без лишней резкости, которую игра добавляет с апскейлером (до 2–3 уровней " +
-                    "мельче); без апскейлера ничего не меняет",
-                mipBias(0f),
-                uk = "0", hintUk = "міпи за екраном: без зайвої різкості, яку гра додає з апскейлером (до 2–3 рівнів дрібніше); без апскейлера нічого не змінює"),
-            Level("GAME", "ИГРА", "as the game set it", "как задала игра", emptyList(),
-                uk = "ГРА", hintUk = "як задала гра"),
-        ), titleUk = "Різкість текстур"),
-        Group("world", "World detail", "Детали мира", listOf(
-            Level("OFF", "ВЫКЛ", "no hair, decals or weather: about −0.9 ms in an empty scene",
-                "без волос, декалей и погоды: около −0,9 мс в пустой сцене",
-                off("Hair", "DynamicDecals", "RainMap", "Weather", "RuntimeTangentUpdate"),
-                uk = "ВИМК", hintUk = "без волосся, декалей і погоди: близько −0,9 мс у порожній сцені"),
+        Group("mipbias", R.string.gfx_group_mipbias, listOf(
+            Level("+1", R.string.gfx_level_plus_1, R.string.gfx_hint_textures_one_mip_level_coarser_than, mipBias(1f)),
+            Level("+0.5", R.string.gfx_level_plus_0_5, R.string.gfx_hint_half_a_mip_level_coarser_a, mipBias(0.5f)),
+            Level("0", R.string.gfx_level_t_0, R.string.gfx_hint_mips_that_fit_the_screen_without, mipBias(0f)),
+            Level("GAME", R.string.gfx_level_game, R.string.gfx_hint_as_the_game_set_it, emptyList()),
+        )),
+        Group("world", R.string.gfx_group_world, listOf(
+            Level("OFF", R.string.gfx_level_off, R.string.gfx_hint_no_hair_decals_or_weather_about, off("Hair", "DynamicDecals", "RainMap", "Weather", "RuntimeTangentUpdate")),
             ULTRA,
-        ), titleUk = "Деталі світу"),
-    ) + palworldGroups()
+        )),
+    ) + palworldGroups() + poe2Groups()
 
     /** The groups of one game: only they are shown and applied while it runs. */
     fun groupsFor(profileId: String): List<Group> = groups.filter { it.profile == profileId }
@@ -201,68 +142,66 @@ object GameGraphics {
     private fun ue(name: String, value: Float) = Op("ue", name, FLOAT, 0, value)
     private fun farRange(km: Int) = listOf(Op("pal", "far_range_cm", FLOAT, 0, km * 100000f))
     // A getter: `groups` above is built before the properties declared here get their values.
-    private val PAL_GAME get() = Level("GAME", "ИГРА", "as the game set it (after a lower level: from the next start)",
-        "как задала игра (после более низкого уровня: со следующего запуска)", emptyList(),
-        uk = "ГРА", hintUk = "як задала гра (після нижчого рівня: з наступного запуску)")
+    private val PAL_GAME get() = Level("GAME", R.string.gfx_level_game, R.string.gfx_hint_as_the_game_set_it_after, emptyList())
 
     private fun palworldGroups(): List<Group> = listOf(
-        Group("pal_view", "View distance", "Дальность видимости", listOf(
-            Level("30 %", "30 %", "objects disappear at 30 % of their distance", "объекты пропадают на 30 % своей дальности",
-                listOf(ue("r.ViewDistanceScale", 0.3f)), hintUk = "об'єкти зникають на 30 % своєї дальності"),
-            Level("50 %", "50 %", "objects disappear at half their distance", "объекты пропадают на половине своей дальности",
-                listOf(ue("r.ViewDistanceScale", 0.5f)), hintUk = "об'єкти зникають на половині своєї дальності"),
-            Level("65 %", "65 %", "what the game gives handhelds", "как игра ставит портативным консолям",
-                listOf(ue("r.ViewDistanceScale", 0.65f)), hintUk = "як гра ставить портативним консолям"),
-            Level("80 %", "80 %", "a little closer than full", "чуть ближе полной",
-                listOf(ue("r.ViewDistanceScale", 0.8f)), hintUk = "трохи ближче за повну"),
-            Level("100 %", "100 %", "full distance", "полная дальность",
-                listOf(ue("r.ViewDistanceScale", 1f)), hintUk = "повна дальність"),
+        Group("pal_view", R.string.gfx_group_pal_view, listOf(
+            Level("30 %", R.string.gfx_level_t_30_percent, R.string.gfx_hint_objects_disappear_at_30_of_their, listOf(ue("r.ViewDistanceScale", 0.3f))),
+            Level("50 %", R.string.gfx_level_t_50_percent, R.string.gfx_hint_objects_disappear_at_half_their_distance, listOf(ue("r.ViewDistanceScale", 0.5f))),
+            Level("65 %", R.string.gfx_level_t_65_percent, R.string.gfx_hint_what_the_game_gives_handhelds, listOf(ue("r.ViewDistanceScale", 0.65f))),
+            Level("80 %", R.string.gfx_level_t_80_percent, R.string.gfx_hint_a_little_closer_than_full, listOf(ue("r.ViewDistanceScale", 0.8f))),
+            Level("100 %", R.string.gfx_level_t_100_percent, R.string.gfx_hint_full_distance, listOf(ue("r.ViewDistanceScale", 1f))),
             PAL_GAME,
-        ), titleUk = "Дальність видимості", profile = PROFILE_PALWORLD),
-        Group("pal_far", "Far world pieces", "Дальние куски мира", listOf(
-            Level("1 KM", "1 КМ", "far rocks, towers and islands load within 1 km (the game: up to 12 km)",
-                "дальние скалы, башни и острова грузятся в пределах 1 км (игра: до 12 км)", farRange(1),
-                uk = "1 КМ", hintUk = "далекі скелі, вежі й острови вантажаться в межах 1 км (гра: до 12 км)"),
-            Level("2 KM", "2 КМ", "within 2 km", "в пределах 2 км", farRange(2), uk = "2 КМ", hintUk = "у межах 2 км"),
-            Level("4 KM", "4 КМ", "within 4 km", "в пределах 4 км", farRange(4), uk = "4 КМ", hintUk = "у межах 4 км"),
-            Level("8 KM", "8 КМ", "within 8 km", "в пределах 8 км", farRange(8), uk = "8 КМ", hintUk = "у межах 8 км"),
-            Level("GAME", "ИГРА", "as the game set it: up to 12 km", "как задала игра: до 12 км",
-                listOf(Op("pal", "far_range_cm", FLOAT, 0, 0f)), uk = "ГРА", hintUk = "як задала гра: до 12 км"),
-        ), titleUk = "Далекі шматки світу", profile = PROFILE_PALWORLD),
-        Group("pal_lod", "Mesh detail (LOD)", "Детализация мешей (LOD)", listOf(
-            Level("LOWEST", "МИНИМУМ", "simple models four times closer, characters one level simpler",
-                "простые модели вчетверо ближе, персонажи на уровень проще",
-                listOf(ue("r.StaticMeshLODDistanceScale", 4f), ue("r.SkeletalMeshLODBias", 1f)),
-                uk = "МІНІМУМ", hintUk = "прості моделі вчетверо ближче, персонажі на рівень простіші"),
-            Level("LOW", "НИЗКО", "simple models twice closer (what the game gives handhelds)",
-                "простые модели вдвое ближе (как игра ставит портативным консолям)",
-                listOf(ue("r.StaticMeshLODDistanceScale", 2f), ue("r.SkeletalMeshLODBias", 0f)),
-                uk = "НИЗЬКО", hintUk = "прості моделі вдвічі ближче (як гра ставить портативним консолям)"),
-            Level("MEDIUM", "СРЕДНЕ", "simple models one and a half times closer", "простые модели в полтора раза ближе",
-                listOf(ue("r.StaticMeshLODDistanceScale", 1.5f), ue("r.SkeletalMeshLODBias", 0f)),
-                uk = "СЕРЕДНЬО", hintUk = "прості моделі в півтора раза ближче"),
-            Level("FULL", "ПОЛНАЯ", "the models' own distances", "собственные дальности моделей",
-                listOf(ue("r.StaticMeshLODDistanceScale", 1f), ue("r.SkeletalMeshLODBias", 0f)),
-                uk = "ПОВНА", hintUk = "власні дальності моделей"),
+        ), profile = PROFILE_PALWORLD),
+        Group("pal_far", R.string.gfx_group_pal_far, listOf(
+            Level("1 KM", R.string.gfx_level_t_1_km, R.string.gfx_hint_far_rocks_towers_and_islands_load, farRange(1)),
+            Level("2 KM", R.string.gfx_level_t_2_km, R.string.gfx_hint_within_2_km, farRange(2)),
+            Level("4 KM", R.string.gfx_level_t_4_km, R.string.gfx_hint_within_4_km, farRange(4)),
+            Level("8 KM", R.string.gfx_level_t_8_km, R.string.gfx_hint_within_8_km, farRange(8)),
+            Level("GAME", R.string.gfx_level_game, R.string.gfx_hint_as_the_game_set_it_up, listOf(Op("pal", "far_range_cm", FLOAT, 0, 0f))),
+        ), profile = PROFILE_PALWORLD),
+        Group("pal_lod", R.string.gfx_group_pal_lod, listOf(
+            Level("LOWEST", R.string.gfx_level_lowest, R.string.gfx_hint_simple_models_four_times_closer_characters, listOf(ue("r.StaticMeshLODDistanceScale", 4f), ue("r.SkeletalMeshLODBias", 1f))),
+            Level("LOW", R.string.gfx_level_low, R.string.gfx_hint_simple_models_twice_closer_what_the, listOf(ue("r.StaticMeshLODDistanceScale", 2f), ue("r.SkeletalMeshLODBias", 0f))),
+            Level("MEDIUM", R.string.gfx_level_medium, R.string.gfx_hint_simple_models_one_and_a_half, listOf(ue("r.StaticMeshLODDistanceScale", 1.5f), ue("r.SkeletalMeshLODBias", 0f))),
+            Level("FULL", R.string.gfx_level_full, R.string.gfx_hint_the_models_own_distances, listOf(ue("r.StaticMeshLODDistanceScale", 1f), ue("r.SkeletalMeshLODBias", 0f))),
             PAL_GAME,
-        ), titleUk = "Деталізація мешів (LOD)", profile = PROFILE_PALWORLD),
-        Group("pal_foliage", "Foliage", "Листва", listOf(
-            Level("LOWEST", "МИНИМУМ", "grass and bushes simplify at 40 % of the distance, small ones are not drawn",
-                "трава и кусты упрощаются на 40 % дальности, мелкие не рисуются",
-                listOf(ue("foliage.LODDistanceScale", 0.4f), ue("foliage.MinimumScreenSize", 0.2f)),
-                uk = "МІНІМУМ", hintUk = "трава й кущі спрощуються на 40 % дальності, дрібні не малюються"),
-            Level("LOW", "НИЗКО", "60 % of the distance, small plants cut as on handhelds",
-                "60 % дальности, мелкая растительность отсекается как на портативных консолях",
-                listOf(ue("foliage.LODDistanceScale", 0.6f), ue("foliage.MinimumScreenSize", 0.1f)),
-                uk = "НИЗЬКО", hintUk = "60 % дальності, дрібна рослинність відсікається як на портативних консолях"),
-            Level("MEDIUM", "СРЕДНЕ", "80 % of the distance", "80 % дальности",
-                listOf(ue("foliage.LODDistanceScale", 0.8f), ue("foliage.MinimumScreenSize", 0.02f)),
-                uk = "СЕРЕДНЬО", hintUk = "80 % дальності"),
-            Level("FULL", "ПОЛНАЯ", "full distance, every plant drawn", "полная дальность, рисуется всё",
-                listOf(ue("foliage.LODDistanceScale", 1f), ue("foliage.MinimumScreenSize", 0.000005f)),
-                uk = "ПОВНА", hintUk = "повна дальність, малюється все"),
+        ), profile = PROFILE_PALWORLD),
+        Group("pal_foliage", R.string.gfx_group_pal_foliage, listOf(
+            Level("LOWEST", R.string.gfx_level_lowest, R.string.gfx_hint_grass_and_bushes_simplify_at_40, listOf(ue("foliage.LODDistanceScale", 0.4f), ue("foliage.MinimumScreenSize", 0.2f))),
+            Level("LOW", R.string.gfx_level_low, R.string.gfx_hint_t_60_of_the_distance_small_plants, listOf(ue("foliage.LODDistanceScale", 0.6f), ue("foliage.MinimumScreenSize", 0.1f))),
+            Level("MEDIUM", R.string.gfx_level_medium, R.string.gfx_hint_t_80_of_the_distance, listOf(ue("foliage.LODDistanceScale", 0.8f), ue("foliage.MinimumScreenSize", 0.02f))),
+            Level("FULL", R.string.gfx_level_full, R.string.gfx_hint_full_distance_every_plant_drawn, listOf(ue("foliage.LODDistanceScale", 1f), ue("foliage.MinimumScreenSize", 0.000005f))),
             PAL_GAME,
-        ), titleUk = "Листя", profile = PROFILE_PALWORLD),
+        ), profile = PROFILE_PALWORLD),
+    )
+
+    // ---- Path of Exile 2 (owner, 2026-12-22: "no way to switch the shadows off") ----------------------------------------
+    // Its own menu ends at shadows "Low", and a phone still draws 24 million indices a frame, three quarters of them in
+    // four plants that are drawn three times: before the picture for its depth, into the shadow map, into the picture.
+    // These are not variables of the game: the runtime leaves the draws out (runtime/graphics/metal/
+    // metal_runtime_scene_detail.hpp; group "scene", "shadows" 0 - 4 and "plants" 1 - 4 quarters), so they apply at once.
+    private fun scene(name: String, value: Int) = listOf(Op("scene", name, FLOAT, 0, value.toFloat()))
+
+    private fun poe2Groups(): List<Group> = listOf(
+        Group("poe2_shadows", R.string.gfx_group_shadows, listOf(
+            Level("OFF", R.string.gfx_level_off, R.string.gfx_hint_nothing_casts_a_shadow, scene("shadows", 0)),
+            Level("MOVING", R.string.gfx_level_moving, R.string.gfx_hint_only_heroes_and_monsters, scene("shadows", 1)),
+            Level("NO PLANTS", R.string.gfx_level_no_plants, R.string.gfx_hint_grass_bushes_and_trees_cast, scene("shadows", 2)),
+            Level("THIN PLANTS", R.string.gfx_level_thin_plants, R.string.gfx_hint_plants_cast_a_thinner_shadow, scene("shadows", 3)),
+            Level("GAME", R.string.gfx_level_game, R.string.gfx_hint_as_the_game_set_it, emptyList()),
+        ), profile = PROFILE_POE2),
+        Group("poe2_plants", R.string.gfx_group_plants, listOf(
+            Level("25 %", R.string.gfx_level_t_25_percent, R.string.gfx_hint_a_quarter_of_the_leaves, scene("plants", 1)),
+            Level("50 %", R.string.gfx_level_t_50_percent, R.string.gfx_hint_half_of_the_leaves, scene("plants", 2)),
+            Level("75 %", R.string.gfx_level_t_75_percent, R.string.gfx_hint_three_quarters_of_the_leaves, scene("plants", 3)),
+            Level("GAME", R.string.gfx_level_game, R.string.gfx_hint_as_the_game_set_it, emptyList()),
+        ), profile = PROFILE_POE2),
+        // runtime/profiles/pathofexile/poe_weather_find.hpp
+        Group("poe2_weather", R.string.gfx_group_weather, listOf(
+            Level("OFF", R.string.gfx_level_off, R.string.gfx_hint_no_weather_around_the_hero, listOf(Op("start", "weather", BOOL, 0, 0f))),
+            Level("GAME", R.string.gfx_level_game, R.string.gfx_hint_weather_as_the_game_set_it, emptyList()),
+        ), profile = PROFILE_POE2, atStart = true),
     )
 
     // ---- population: a slider instead of an on / off group --------------------------------------------------
@@ -294,6 +233,7 @@ object GameGraphics {
      * (0 = everything applied); -1 while the game has not created its config system yet.
      */
     fun apply(group: Group, level: Int): Int {
+        if (group.atStart) return 0
         if (!MachlatorJni.nativeGameVarsReady()) return -1
         val lv = group.levels[level.coerceIn(0, group.ultra)]
         val wanted = lv.ops.associateBy { it.group + "/" + it.name }
@@ -305,6 +245,10 @@ object GameGraphics {
         }
         return missing
     }
+
+    /** The saved levels of the groups that apply at the start, "name=value name=value" (RunnerConfig::start_vars). */
+    fun startVars(live: LiveSettings, profileId: String): String =
+        groupsFor(profileId).filter { it.atStart }.flatMap { it.levels[live.gfxLevel(it)].ops }.joinToString(" ") { "${it.name}=${it.value.toInt()}" }
 
     /**
      * Applies the saved level of every group of the running game ([profileId]). False while the game is not ready

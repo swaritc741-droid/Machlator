@@ -27,7 +27,7 @@ def main() -> int:
         rt / "frameworks" / "frameworks_ext.cpp", rt / "frameworks" / "host_net_util.cpp",
         rt / "loader" / "symbol_resolver.cpp", rt / "loader" / "macho_parser.cpp", rt / "loader" / "macho_mapper.cpp",
         "-o", exe)], check=True)
-    cmd = [str(exe)] if sys.platform != "win32" else ["wsl", "-e", str(exe)]
+    cmd = [str(exe)] if sys.platform != "win32" else ["wsl", "-e", f"/mnt/{exe.drive[0].lower()}{exe.as_posix()[2:]}"]
     rc = subprocess.run(cmd).returncode
     print("Layer test:", "PASS" if rc == 0 else f"FAIL (exit code {rc})")
     return rc

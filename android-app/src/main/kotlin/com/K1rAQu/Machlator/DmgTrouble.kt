@@ -41,7 +41,7 @@ enum class DmgTrouble {
             "EFBIG" in m -> FILE_TOO_LARGE
             "EIO (" in m || "EREMOTEIO" in m || "EUCLEAN" in m || "EBADMSG" in m -> DRIVE
             listOf("ENOENT", "ENODEV", "ENXIO", "ENOTCONN", "ESTALE", " is gone").any { it in m } -> GONE
-            listOf("EACCES", "EPERM", "EROFS", "cannot create").any { it in m } -> REFUSED
+            listOf("EACCES", "EPERM", "EROFS", "cannot create", "cannot delete", "cannot rename").any { it in m } -> REFUSED
             "no UDIF trailer" in m || "not a disk image" in m || "the image ends before" in m -> CUT_SHORT
             "encrypted" in m -> ENCRYPTED
             // Before the damage: "... not supported" names a thing that is whole and unknown to this version.

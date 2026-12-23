@@ -44,6 +44,41 @@ private:
     int64_t last_ = INT64_MIN / 2;
 };
 
+// Which of two encoders a recording goes on with: the phone's encoder block (0) or the one on the processor (1). For the first
+// two seconds both get every picture. Path of Exile 2 (log 212135) keeps the GPU 100 % busy; the block then finished 19 pictures
+// a second of 37, idle it does over 200, and the phone's report had each picture in it for 0.9 s. Why is not known.
+class EncoderContest {
+public:
+    static constexpr int64_t kWarmNs = 1'000'000'000;     // the first pictures only fill the encoders
+    static constexpr int64_t kLookNs = 1'200'000'000;     // then they are counted for so long,
+    static constexpr int64_t kLongestNs = 6'000'000'000;  // longer when the game shows few
+    static constexpr uint64_t kFewest = 15;
+
+    // `since`: since the first picture. `pictures`: given out so far; `block`, `cpu`: finished so far. -1: not decided yet.
+    int look(int64_t since, uint64_t pictures, uint64_t block, uint64_t cpu, bool ends) {
+        if (!warm_ && since >= kWarmNs) {
+            warm_ = true;
+            from_ = {pictures, block, cpu};
+        }
+        if (!warm_) return ends ? 0 : -1;
+        counted = {pictures - from_.pictures, block - from_.block, cpu - from_.cpu};
+        const bool enough = since >= kWarmNs + kLookNs && counted.pictures >= kFewest;
+        if (!enough && !ends && since < kLongestNs) return -1;
+        // The block costs the game less: it stays while it keeps up, or while the other is not clearly better.
+        if (counted.pictures < kFewest || counted.block * 10 >= counted.pictures * 9) return 0;
+        return counted.cpu * 100 > counted.block * 115 ? 1 : 0;
+    }
+
+    struct Counts {
+        uint64_t pictures = 0, block = 0, cpu = 0;
+    };
+    Counts counted;  // for the log
+
+private:
+    Counts from_;
+    bool warm_ = false;
+};
+
 // Every stream the game plays (each with its own rate) on one 48 kHz stereo track. A stream is laid where the clock says it
 // was played and goes on from there without a seam; a small drift of its device's clock is taken up by a pitch change too
 // small to hear, a pause starts it at the clock's place again.

@@ -41,6 +41,66 @@ struct PassAttList {
     const T* end() const { return items.data() + n; }
 };
 
+// probe_skip (set_probe_skip; found by the OdinPunk project in Cyberpunk 2077's braindances): the game renders small
+// probe views at 256x256 / 512x512 (color[0] RGBA8, depth, several colours) and, next to the main scene view, a second
+// full view at 960x540 (color[0] A2R10G10B10) with its lighting, composite passes and compute work. No visible use of
+// them was found; without them the benchmark's worst second went from 24.6 to 37.3 fps there. A main view of 960x540
+// (1080p at half resolution) looks the same, so the second view is skipped only while a main view of another size is
+// drawn beside it. A skipped encoder returns before its Vulkan render pass begins: its draws drop themselves.
+namespace probe_skip {
+std::atomic<bool> g_on{false};
+std::atomic<uint64_t> g_seen{0}, g_skipped{0};
+// Present count + 1 of the last frame whose 960x540 G-buffer view was skipped (0 = never). The rest of that view's
+// 960x540 work is skipped only while this is recent: in a frame without that view nothing is touched.
+std::atomic<uint64_t> g_v960_at1{0};
+std::atomic<uint64_t> g_main_at1{0};  // the same for a main scene view of another size
+std::atomic<uint64_t> g_x_pass{0}, g_x_disp{0};
+
+bool on() { return g_on.load(std::memory_order_relaxed); }
+void set_on(bool v) { g_on.store(v, std::memory_order_relaxed); }
+
+bool recent(const std::atomic<uint64_t>& at1) {
+    const uint64_t a = at1.load(std::memory_order_relaxed);
+    return a != 0 && g_present_count.load(std::memory_order_relaxed) + 1 <= a + 2;
+}
+bool v960_recent() { return recent(g_v960_at1) && recent(g_main_at1); }
+
+// The other render passes of the view: any 960x540 pass that cannot itself be the frame going to the screen.
+// Upstream's frame generation / composite path may use an offscreen drawable backing instead of a swapchain image,
+// so "not swapchain" alone is no longer a safe invisibility test here.
+bool skip_x_pass(bool frame_target, VkExtent2D ext, const RtSignature& sig, uint32_t n_color) {
+    if (!on() || frame_target || ext.width != 960 || ext.height != 540 || !v960_recent()) return false;
+    const uint64_t n = g_x_pass.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 24 || (n & 0xFFFu) == 0) {
+        MLR_LOGI(kTag, "probe_skip(off960x): pass #%llu skipped: 960x540 fmt0=%d n_color=%u ds=%d",
+                 static_cast<unsigned long long>(n), static_cast<int>(sig.color[0]), n_color, static_cast<int>(sig.ds));
+    }
+    return true;
+}
+
+bool skip_pass(MlrMTLRenderPassColorAttachment* const* catts, const RtSignature& sig, uint32_t n_color, bool has_ds,
+               bool swap, VkExtent2D ext) {
+    if (!on() || swap || !has_ds || n_color < 3 || !catts[0] || !catts[0]->texture) return false;
+    const bool small = sig.color[0] == VK_FORMAT_R8G8B8A8_UNORM &&
+                       ((ext.width == 256 && ext.height == 256) || (ext.width == 512 && ext.height == 512));
+    const bool scene = sig.color[0] == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+    const bool v960 = scene && ext.width == 960 && ext.height == 540;
+    if (scene && !v960 && ext.width >= 640) {
+        g_main_at1.store(g_present_count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    }
+    if (!small && !(v960 && recent(g_main_at1))) return false;
+    if (v960) g_v960_at1.store(g_present_count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    const uint64_t n = g_seen.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t k = g_skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 4 || (n & 0xFFFu) == 0) {
+        MLR_LOGI(kTag, "probe_skip(off960x): %llu G-buffer passes seen, %llu skipped | last %ux%u fmt0=%d load=%llu",
+                 static_cast<unsigned long long>(n), static_cast<unsigned long long>(k), ext.width, ext.height,
+                 static_cast<int>(sig.color[0]), static_cast<unsigned long long>(catts[0]->load_action));
+    }
+    return true;
+}
+}  // namespace probe_skip
+
 // Occlusion query pools (VisQueryPool, see enc_set_visibility_result_mode): free list under g_vis_mtx, which also
 // guards the encoders' vis_slots lists. Lock order: a recording lock (RecGuard) before g_vis_mtx.
 std::mutex g_vis_mtx;
@@ -350,7 +410,10 @@ void store(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncoder::MsaaResolv
     const VkImageAspectFlags daspect = vk_attachment_aspect(di.format);
     const VkImageLayout src_home = tex_home_layout(src), dst_home = tex_home_layout(dst);
     VkCommandBuffer cmd = cb->cmd;
-    if (dst->is_swapchain_image) cb->swapchain_transitioned = true;
+    if (dst->is_swapchain_image) {
+        if (!cb_uses_swapchain_locked(cb, dst)) return skip("the drawable's swapchain is gone");
+        cb->swapchain_transitioned = true;
+    }
     g_stat_layout_site[kLaySiteTexCopy].fetch_add(2, std::memory_order_relaxed);
     {
         ScopedBarrierBatch both(cmd);
@@ -398,6 +461,18 @@ void store(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncoder::MsaaResolv
     }
 }
 }  // namespace msaa_resolve
+
+// Variable rate shading test (g_vrs_size): the rate a new render pass draws with. g_vrs_size where the test is on and the
+// pass has a depth attachment and colour targets and is not the screen's (the game's 3D scene); 1 otherwise, so
+// post-processing, 2D UI and the screen's pass stay sharp. Depth-only passes run few or no fragment shaders: left at 1.
+uint8_t vrs_rate_for_pass(const RtSignature& sig, bool swapchain_pass, uint32_t w, uint32_t h) {
+    if (g_vrs_size < 2 || swapchain_pass || !vk_format_has_depth(sig.ds) || sig.color_count() == 0) return 1;
+    if (g_vrs_passes.fetch_add(1, std::memory_order_relaxed) == 0) {
+        MLR_LOGW(kTag, "Variable rate shading: first pass at %ux%u (%ux%u, %u colour targets)", g_vrs_size, g_vrs_size, w,
+                 h, sig.color_count());
+    }
+    return static_cast<uint8_t>(g_vrs_size);
+}
 
 // parallel: root of a parallelRenderCommandEncoder. Its render pass is begun with SECONDARY_COMMAND_BUFFERS
 // contents: the sub-encoders record into secondary command buffers, executed in creation order at its end.
@@ -690,6 +765,15 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     }
     // Skinning statistics (skin_stats): G-buffer = depth + 3 or more colors, depth only = shadow maps / depth passes.
     enc->pass_kind = (dsv != VK_NULL_HANDLE && n_color >= 3) ? 1 : (dsv != VK_NULL_HANDLE && n_color == 0) ? 2 : 0;
+    enc->shadow_map = enc->pass_kind == 2 && is_shadow_map(ext.width, ext.height);
+    // probe_skip/off960x: before any Vulkan or frame-generation state of this pass is mutated. The encoder object is
+    // still returned; with no render pass begun, every draw on it drops itself and endEncoding no-ops.
+    if (probe_skip::skip_pass(catts.data(), sig, n_color, dsv != VK_NULL_HANDLE, swap_tex != nullptr, ext)) return enc;
+    bool frame_target = swap_tex != nullptr;
+    for (uint32_t i = 0; i < kMaxColorAttachments && !frame_target; ++i) {
+        frame_target = catts[i] && catts[i]->texture && catts[i]->texture->fg_drawable;
+    }
+    if (probe_skip::skip_x_pass(frame_target, ext, sig, n_color)) return enc;
     // Auto-HUDLess: what this pass leaves in its colour texture (fsr_note_pass_end). A drawable counts with a depth
     // attachment too: the scene may be drawn straight into it.
     if (catts[0] && catts[0]->texture && catts[0]->level == 0 &&
@@ -820,6 +904,9 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     ui_audit::on_pass_begin(enc, catts.data(), sig, da, sa, dsv != VK_NULL_HANDLE ? ds_tex : nullptr, ext);
     if (swap_tex) {
         HeldExclusively ex(lock);
+        // The views above were taken before this lock: the swapchain may have gone while this thread waited for it
+        // (surface_lost on the activity's thread). Then the pass is left out, like one without attachments.
+        if (!cb_uses_swapchain_locked(cb, swap_tex)) return enc;
         ++cb->swap_passes;
         // The first command buffer writing the drawable must wait for vkAcquireNextImageKHR,
         // even when presentDrawable: is issued on a different command buffer.
@@ -974,10 +1061,11 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     // do not cover pass->pass LOAD chains or render-to-texture->sample.
     constexpr VkPipelineStageFlags kDsStages =
         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    VkSubpassDependency deps[4]{};
+    VkSubpassDependency deps[5]{};
     uint32_t n_deps = 2;
     if (g_split_wait) deps[n_deps++] = kSplitSelfDep;  // barriers between indexed draw chunks
     if (sig.fetch) deps[n_deps++] = kFetchSelfDep;     // by-region barriers between fetch draws
+    if (g_metal4_family.load(std::memory_order_relaxed)) deps[n_deps++] = kOrderSelfDep;
     deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
     deps[0].dstSubpass = 0;
     // Vertex shaders write too (storage buffers): an earlier pass's vertex-shader writes are a source, and data
@@ -1124,6 +1212,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     }
     enc->active_render_pass = rp;
     enc->active_sig = sig;
+    enc->vrs_rate = vrs_rate_for_pass(sig, enc->is_swapchain_pass, ext.width, ext.height);
     enc->fetch_set = VK_NULL_HANDLE;
     if (sig.fetch) {
         VkImageView in_views[kMaxColorAttachments]{};
@@ -1322,12 +1411,14 @@ void enc_set_viewport(MlrMTLRenderCommandEncoder* enc, objc::SEL, MTLViewport vp
         vp.width *= k;
         vp.height *= k;
     }
-    float h = static_cast<float>(vp.height);
+    // Metal's y points up in clip space, Vulkan's down: the same rectangle from its other edge, whatever the height's sign.
+    // Up to 0.5.63 a negative height (a program that draws upside down on purpose) was passed on as it was, which turned
+    // the picture over once more.
     VkViewport v{
         static_cast<float>(vp.originX),
-        h > 0.0f ? static_cast<float>(vp.originY + vp.height) : static_cast<float>(vp.originY),
+        static_cast<float>(vp.originY + vp.height),
         static_cast<float>(vp.width),
-        h > 0.0f ? -h : h,
+        static_cast<float>(-vp.height),
         static_cast<float>(vp.znear),
         static_cast<float>(vp.zfar)};
     // cur_vp is always either recorded (this encoder owns rec), pending (vp_pending: the next draw records it) or
@@ -1474,6 +1565,19 @@ void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc) MLR_REQUIRES_SHA
         }
     }
     enc->rec->raster_owner = enc;
+    // Variable rate shading test: the pass's rate, once per encoder and again whenever another encoder or an internal pass
+    // recorded into rec->cmd since (every game pipeline takes it as dynamic state, GfxFixedState).
+    if (g_vrs_size) {
+        const uint8_t want = enc->vrs_rate ? enc->vrs_rate : 1;
+        if (owner_changed || enc->vrs_sent != want) {
+            const VkExtent2D size{want, want};
+            const VkFragmentShadingRateCombinerOpKHR ops[2] = {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+                                                                VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
+            g_pfn_set_shading_rate(cmd, &size, ops);
+            enc->vrs_sent = want;
+            ++calls;
+        }
+    }
     if (!g_dyn_ds.ok || (!r.dirty && !owner_changed && enc->dyn_valid)) {
         if (calls) hot_add(kHotDynCalls, calls);
         return;
@@ -1742,7 +1846,8 @@ void resolve_draw_push_constants(MlrMTLRenderCommandEncoder* enc, PushConstantsD
 
 // EXP kExpQcomUboCbuffers (metal_shaders.hpp kUboSet): pushes the uniform buffers a pipeline's shaders read. `mask`
 // bit b = binding b; bindings 0-7 are slots 0-7 of `lo` (vertex or compute stage, addresses `lo_bda`), 8-15 those of
-// `hi` (fragment stage). Each is bound at its address rounded down to kUboAlign, as the shaders expect. A slot whose
+// `hi` (fragment stage). Each is bound at its address rounded down to kUboAlign (ubo_cbuffers_exact: at its address, a
+// multiple of kUboExactAlign), as the shaders expect. A slot whose
 // buffer is unknown or not bound gets the null buffer (reads zero, like a nil pointer through the address guard).
 // `cache` (render encoders): skip the push when it would write what this encoder last pushed into `cmd`; the caller
 // clears cache->valid when it is not known what set kUboSet holds.
@@ -1753,6 +1858,11 @@ void push_ubo_descriptors_locked(VkCommandBuffer cmd, VkPipelineBindPoint bp, ui
     VkDescriptorBufferInfo infos[2 * kPcInlineBufs];
     VkWriteDescriptorSet writes[2 * kPcInlineBufs];
     uint32_t n = 0;
+    // Note: in ubo_vec4_layout (selective loop-UBO mode on Turnip, Debug switch MACHLATOR_TURNIP_LOOP_UBO),
+    // emit_root_load divides delta by 4 words (16-byte stride). It does so only for loads at align >= 16, which Metal
+    // promises with the buffer's own address; warn (8 times) if a bound address breaks that promise.
+    static std::atomic<uint32_t> s_ubo_align_warn{0};
+    const bool exact = ubo_cbuffers_exact();
     for (uint32_t m = mask; m != 0; m &= m - 1) {
         const uint32_t b = static_cast<uint32_t>(__builtin_ctz(m));
         if (b >= 2 * kPcInlineBufs) break;
@@ -1760,12 +1870,18 @@ void push_ubo_descriptors_locked(VkCommandBuffer cmd, VkPipelineBindPoint bp, ui
         const uint32_t s = frag ? b - kPcInlineBufs : b;
         const UboSlot& u = frag ? hi[s] : lo[s];
         const uint64_t bda = frag ? hi_bda[s] : lo_bda[s];
-        const uint64_t aligned = bda & ~static_cast<uint64_t>(kUboAlign - 1);
+        const uint64_t aligned = bda & ~static_cast<uint64_t>((exact ? kUboExactAlign : kUboAlign) - 1);
+        if (bda != 0 && (bda & 15u) != 0 && (exact || ubo_cbuffers_dyn_only()) && s_ubo_align_warn.fetch_add(1) < 8) {
+            MLR_LOGW(kTag, "Constant buffers as UBOs: %s slot %u address 0x%llx is not 16-byte aligned",
+                     frag ? "fragment" : "vertex/compute", s, static_cast<unsigned long long>(bda));
+        }
         VkDescriptorBufferInfo& di = infos[n];
         if (bda != 0 && u.buf != VK_NULL_HANDLE && aligned >= u.start && bda < u.start + u.size) {
             di.buffer = u.buf;
             di.offset = aligned - u.start;
-            di.range = std::min<VkDeviceSize>(kUboWords * 4ull, u.size - di.offset);
+            // Whole vectors: the last one of a buffer whose length is no multiple of 16 is read too (create_buffer makes
+            // the Vulkan buffer that long).
+            di.range = std::min<VkDeviceSize>(kUboWords * 4ull, (exact ? (u.size + 15u) & ~uint64_t{15} : u.size) - di.offset);
         } else {
             if (bda != 0) {
                 g_stat_ubo_unknown.fetch_add(1, std::memory_order_relaxed);

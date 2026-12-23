@@ -1,4 +1,5 @@
 #include "game_runner.hpp"
+#include "../core/boot_phase.hpp"
 #include "cpu_compat.hpp"
 #include "cpu_profiler.hpp"
 #include "engine_module.hpp"
@@ -29,6 +30,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <poll.h>
 #include <sstream>
 #include <string>
@@ -622,6 +624,11 @@ void write_fault_report(int sig, void* info_raw, void* uctx_raw, const char* fol
         }
     }
     emit_crash_line(hdr);
+    {
+        char where[192], line[224];
+        std::snprintf(line, sizeof(line), "[start-up: %s]\n", boot::describe(where, sizeof(where)));
+        emit_crash_line(line);
+    }
 #if defined(__aarch64__)
     // Every general register: a bad pointer usually sits in a callee-saved one (table base, loop cursor), and x0/x1
     // alone did not say which slot of the game's registry was garbage in the 0.1.106 benchmark crash.
@@ -694,6 +701,13 @@ void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
     // Memory the runtime backs at its first touch (sparse placement heaps): backed now, the access runs again.
     if (sig == SIGSEGV && info && info->si_code == SEGV_ACCERR) {
         if (auto hook = core::g_memory_fault_hook.load(std::memory_order_acquire); hook && hook(info->si_addr)) {
+            errno = saved_errno;
+            return;
+        }
+    }
+    // The program's memory on its way into GPU memory: the access waited, now it runs again.
+    if ((sig == SIGSEGV || sig == SIGBUS) && info) {
+        if (auto hook = core::g_memory_moving_hook.load(std::memory_order_acquire); hook && hook(info->si_addr)) {
             errno = saved_errno;
             return;
         }
@@ -857,6 +871,114 @@ std::string thread_name(pid_t tid) {
     return name;
 }
 
+// Interrupts one thread and waits up to `wait_ms` for its call chain (g_sample).
+bool capture_thread(pid_t tid, int wait_ms) {
+    // Drain stale bytes a late handler might have left in the probe pipe.
+    uintptr_t junk[2];
+    while (::read(g_probe_pipe[0], junk, sizeof(junk)) > 0) {}
+    g_sample.count = 0;
+    g_sample.tid.store(tid, std::memory_order_release);
+    g_sample.state.store(1, std::memory_order_release);
+    if (syscall(SYS_tgkill, getpid(), tid, sample_signal()) != 0) {
+        g_sample.state.store(0, std::memory_order_release);
+        return false;
+    }
+    bool captured = false;
+    for (int i = 0; i < wait_ms && !captured; ++i) {
+        captured = g_sample.state.load(std::memory_order_acquire) == 2;
+        if (!captured) usleep(1000);
+    }
+    g_sample.state.store(0, std::memory_order_release);
+    return captured;
+}
+
+// What the kernel counts for a thread (/proc/self/task/<tid>/stat, schedstat, wchan).
+struct ThreadTimes {
+    char state = '?';
+    int64_t user_ms = 0, kernel_ms = 0;
+    uint64_t faults = 0, disk_faults = 0;
+    int64_t queued_ms = 0;  // ready to run, but no core was free
+    std::string waits_in;
+    bool ok = false;
+};
+ThreadTimes thread_times(pid_t tid) {
+    ThreadTimes t;
+    char path[64], line[512];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", static_cast<int>(tid));
+    if (FILE* f = std::fopen(path, "re")) {
+        if (std::fgets(line, sizeof(line), f)) {
+            // The name is in brackets and may hold anything: the fields are counted from the last bracket.
+            const char* p = std::strrchr(line, ')');
+            unsigned long long minor = 0, major = 0, user = 0, kernel = 0;
+            if (p && std::sscanf(p + 1, " %c %*d %*d %*d %*d %*d %*u %llu %*u %llu %*u %llu %llu", &t.state, &minor, &major,
+                                 &user, &kernel) == 5) {
+                static const int64_t s_tick_ms = 1000 / std::max(1L, sysconf(_SC_CLK_TCK));
+                t.user_ms = static_cast<int64_t>(user) * s_tick_ms;
+                t.kernel_ms = static_cast<int64_t>(kernel) * s_tick_ms;
+                t.faults = minor;
+                t.disk_faults = major;
+                t.ok = true;
+            }
+        }
+        std::fclose(f);
+    }
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/schedstat", static_cast<int>(tid));
+    if (FILE* f = std::fopen(path, "re")) {
+        unsigned long long ran = 0, queued = 0;
+        if (std::fscanf(f, "%llu %llu", &ran, &queued) == 2) t.queued_ms = static_cast<int64_t>(queued / 1'000'000);
+        std::fclose(f);
+    }
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/wchan", static_cast<int>(tid));
+    if (FILE* f = std::fopen(path, "re")) {
+        if (std::fgets(line, sizeof(line), f) && line[0] != '0') t.waits_in = line;
+        std::fclose(f);
+    }
+    return t;
+}
+
+// The whole stall as the game's main thread spends it. One sample of every thread at its start said for Path of Exile 2's
+// 9 s before the intro (0.5.66) only that the main thread was at work and did not answer: not whether that was one long wait
+// or the game's own loading.
+class MainThreadWatch {
+public:
+    void begin(int64_t now) {
+        left_ = kSamples;
+        from_ = last_ = now;
+        before_ = {};
+    }
+    void look(int64_t now) {
+        const auto tid = static_cast<pid_t>(darwin::placement::main_tid());
+        if (tid == 0 || left_ == 0) return;
+        --left_;
+        const ThreadTimes t = thread_times(tid);
+        const bool captured = capture_thread(tid, 60);
+        std::string line;
+        for (int i = 0; captured && i < std::min(g_sample.count, 12); ++i) {
+            if (i) line += i == 1 ? " | " : " < ";
+            line += short_addr(g_sample.frames[i], nullptr, nullptr);
+        }
+        char times[200] = "";
+        if (t.ok && before_.ok) {
+            std::snprintf(times, sizeof(times), " of %lld ms: %lld its code, %lld the kernel, %lld no core free, %llu page faults (%llu from storage)",
+                          static_cast<long long>((now - last_) / 1'000'000), static_cast<long long>(t.user_ms - before_.user_ms),
+                          static_cast<long long>(t.kernel_ms - before_.kernel_ms),
+                          static_cast<long long>(t.queued_ms - before_.queued_ms),
+                          static_cast<unsigned long long>(t.faults - before_.faults + t.disk_faults - before_.disk_faults),
+                          static_cast<unsigned long long>(t.disk_faults - before_.disk_faults));
+        }
+        MLR_LOGW(kTag, "Stall, main thread, +%.2f s%s; state %c%s%s: %s", static_cast<double>(now - from_) * 1e-9, times, t.state,
+                 t.waits_in.empty() ? "" : " in ", t.waits_in.c_str(), captured ? line.c_str() : "no reply to the signal");
+        before_ = t;
+        last_ = now;
+    }
+
+private:
+    static constexpr int kSamples = 40;  // 10 s and more
+    int left_ = 0;
+    int64_t from_ = 0, last_ = 0;
+    ThreadTimes before_;
+};
+
 void dump_all_thread_stacks(double stall_s, uint64_t frame, bool compiling) {
     std::vector<pid_t> tids;
     if (DIR* d = opendir("/proc/self/task")) {
@@ -885,25 +1007,7 @@ void dump_all_thread_stacks(double stall_s, uint64_t frame, bool compiling) {
                 continue;
             }
         }
-        // Drain stale bytes a late handler might have left in the probe pipe.
-        uintptr_t junk[2];
-        while (::read(g_probe_pipe[0], junk, sizeof(junk)) > 0) {}
-        g_sample.count = 0;
-        g_sample.tid.store(tid, std::memory_order_release);
-        g_sample.state.store(1, std::memory_order_release);
-        if (syscall(SYS_tgkill, getpid(), tid, sample_signal()) != 0) {
-            g_sample.state.store(0, std::memory_order_release);
-            continue;
-        }
-        bool captured = false;
-        for (int i = 0; i < 100; ++i) {  // up to ~100 ms
-            if (g_sample.state.load(std::memory_order_acquire) == 2) {
-                captured = true;
-                break;
-            }
-            usleep(1000);
-        }
-        g_sample.state.store(0, std::memory_order_release);
+        const bool captured = capture_thread(tid, 100);
         const std::string name = thread_name(tid);
         if (!captured) {
             ++silent;
@@ -927,9 +1031,57 @@ void dump_all_thread_stacks(double stall_s, uint64_t frame, bool compiling) {
              silent, others.c_str());
 }
 
-void stall_sampler_main() {
+// Performance diagnostics: the shorter pauses of the first minutes as well. Path of Exile 2's intro stands still twice for
+// 1.2 s (0.5.69, log 185125): below kStallNs, so the log showed the files it opened and not what its threads did.
+class PauseWatch {
+public:
+    static constexpr useconds_t kPollUs = 100 * 1000;
+    bool active() const { return left_ > 0 || in_; }
+    void look(const gfx::metal::MetalPerfStats& ps, int64_t now) {
+        if (!first_frame_) first_frame_ = ps.last_present_ns;
+        const int64_t gap = now - ps.last_present_ns;
+        if (in_ && ps.last_present_ns != from_) {
+            in_ = false;
+            const darwin::FileUse f = darwin::file_use();
+            MLR_LOGW(kTag, "Pause ended: %.2f s without a frame. All threads together: %llu files opened in %.0f ms, %llu reads of "
+                     "%.1f MiB in %.0f ms", static_cast<double>(ps.last_present_ns - from_) * 1e-9,
+                     static_cast<unsigned long long>(f.opens - before_.opens), static_cast<double>(f.open_ns - before_.open_ns) * 1e-6,
+                     static_cast<unsigned long long>(f.reads - before_.reads),
+                     static_cast<double>(f.read_bytes - before_.read_bytes) / 1048576.0,
+                     static_cast<double>(f.read_ns - before_.read_ns) * 1e-6);
+        }
+        if (ps.surface_lost) return;
+        if (in_) {
+            if (gap < kStallNs) main_.look(now);  // from there on it is a stall, with samples of its own
+        } else if (gap >= kPauseNs && left_ > 0) {
+            in_ = true;
+            from_ = ps.last_present_ns;
+            --left_;
+            main_.begin(from_);
+            main_.look(now);
+            if (left_ >= kPauses - kWithAllThreads) dump_all_thread_stacks(static_cast<double>(gap) * 1e-9, ps.total_frames, ps.compiling_pipeline);
+        } else if (gap < kPauseNs / 2) {
+            before_ = darwin::file_use();
+        }
+        if (now - first_frame_ > kFirstNs) left_ = 0;
+    }
+
+private:
+    static constexpr int64_t kPauseNs = 350'000'000, kFirstNs = 240'000'000'000;
+    static constexpr int kPauses = 8, kWithAllThreads = 3;
+    int left_ = kPauses;
+    bool in_ = false;
+    int64_t from_ = 0, first_frame_ = 0;
+    darwin::FileUse before_;
+    MainThreadWatch main_;
+};
+
+void stall_sampler_main(bool short_pauses) {
+    std::optional<PauseWatch> pauses;
+    if (short_pauses) pauses.emplace();
     int dumps = 0;
     bool in_stall = false;
+    MainThreadWatch main_thread;
     int64_t stall_from = 0;  // last_present_ns when the stall was detected
     // A slow stretch is sampled too: frames still come, but at 3 a second or fewer for 30 s (Civilization VI 1.4.6
     // loads a map for many minutes at an even 2 fps while one thread spins in TBB, 0.2.90). Up to 3 such samples.
@@ -948,7 +1100,7 @@ void stall_sampler_main() {
                                 std::chrono::steady_clock::now().time_since_epoch())
                                 .count();
     while (dumps < kMaxStallDumps || in_stall || slow_dumps < 3) {
-        usleep(250 * 1000);
+        usleep(pauses && pauses->active() ? PauseWatch::kPollUs : 250 * 1000);
         gfx::metal::MetalPerfStats ps;
         gfx::metal::get_perf_stats(ps);
         const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -970,6 +1122,7 @@ void stall_sampler_main() {
             MLR_LOGI(kTag, "First frame shown about %.0f s after the start", static_cast<double>(ps.last_present_ns - started) * 1e-9);
             no_frame_dumps = 0;
         }
+        if (pauses && pauses->active()) pauses->look(ps, now);
         if (window_from == 0) {
             window_from = now;
             window_frames = ps.total_frames;
@@ -991,6 +1144,9 @@ void stall_sampler_main() {
             stall_from = ps.last_present_ns;
             ++dumps;
             dump_all_thread_stacks(static_cast<double>(gap) * 1e-9, ps.total_frames, ps.compiling_pipeline);
+            main_thread.begin(ps.last_present_ns);
+        } else if (in_stall && ps.last_present_ns == stall_from) {
+            if (!ps.surface_lost) main_thread.look(now);
         } else if (in_stall && ps.last_present_ns != stall_from) {
             in_stall = false;
             MLR_LOGW(kTag, "Frame stall ended: %.2f s between frames %llu and %llu",
@@ -1002,7 +1158,7 @@ void stall_sampler_main() {
     MLR_LOGI(kTag, "Frame-stall sampler finished (%d dumps)", dumps);
 }
 
-void start_stall_sampler() {
+void start_stall_sampler(bool short_pauses) {
     if (pipe2(g_probe_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
         MLR_LOGW(kTag, "Frame-stall sampler disabled: pipe2 failed (errno=%d)", errno);
         return;
@@ -1015,7 +1171,8 @@ void start_stall_sampler() {
         MLR_LOGW(kTag, "Frame-stall sampler disabled: sigaction(%d) failed (errno=%d)", sample_signal(), errno);
         return;
     }
-    std::thread(stall_sampler_main).detach();
+    darwin::set_file_timing(short_pauses);
+    std::thread(stall_sampler_main, short_pauses).detach();
     MLR_LOGI(kTag, "Frame-stall sampler armed (signal %d, threshold %.1f s, up to %d dumps)", sample_signal(),
              static_cast<double>(kStallNs) * 1e-9, kMaxStallDumps);
 }
@@ -1372,7 +1529,9 @@ void on_process_end() {
         } else {
             MLR_LOGW(kTag, "Game ended after asking for another app, but no launcher takes the request (%s)", file.c_str());
         }
+        return;  // the app that follows syncs the saves at its start
     }
+    frameworks::steam_cloud_after_game();  // last: it may take a while, and the player may cut it short
 }
 
 // --- exec: a program of the game starts another one in its place ------------------------------------------------------
@@ -1441,14 +1600,13 @@ void exec_commit() {
 // game expects to run beside it still gets macOS's error for a program that cannot run.
 std::string bundle_main_program(const std::string& app) {
     std::string name;
-    if (FILE* f = std::fopen((app + "/Contents/Info.plist").c_str(), "rb")) {
-        std::string text(64 * 1024, '\0');
-        text.resize(std::fread(text.data(), 1, text.size(), f));
-        std::fclose(f);
-        name = xml_plist_string(text, "CFBundleExecutable");
+    if (std::ifstream f(app + "/Contents/Info.plist", std::ios::binary); f) {
+        std::stringstream text;
+        text << f.rdbuf();
+        name = frameworks::info_plist_string(text.str(), "CFBundleExecutable");
     }
     if (name.empty() || name.find('/') != std::string::npos) {
-        // A binary Info.plist, or none: the only program in Contents/MacOS, if there is just one.
+        // No Info.plist that names it: the only program in Contents/MacOS, if there is just one.
         if (DIR* d = ::opendir((app + "/Contents/MacOS").c_str())) {
             int count = 0;
             while (dirent* e = ::readdir(d)) {
@@ -1542,13 +1700,27 @@ int spawn_prepare(const std::string& host, const std::vector<std::string>& argv)
     return 0;
 }
 
+// A Mac program whose main() is SwiftUI's (@main struct ...: App): its windows are made by a framework that is not
+// here, so main() returns at once and nothing is ever drawn. Said in one line: such a log otherwise ends without a
+// reason (2026-12-22: the window of a build tool started as if it were the game).
+void note_swiftui_program(const loader::SymbolResolver& resolver, const std::string& path) {
+    for (const std::string& name : resolver.unresolved_log()) {
+        if (name.find("$s7SwiftUI3AppPAAE4main") == std::string::npos) continue;
+        MLR_LOGE(kTag, "'%s' is a Mac program built on SwiftUI, not a game: its window cannot be shown here and it will "
+                 "end at once. If it installs or starts a game, add that game's own .app instead", path.c_str());
+        return;
+    }
+}
+
 void run_game_on_stack(void* p) {
     auto* g = static_cast<GameStart*>(p);
     MLR_LOGI(kTag, "Running static initializers...");
     g->dyld->run_all_initializers();
+    boot::phase(boot::Phase::kInitializersDone);
     MLR_LOGI(kTag, "Static initializers completed! Trampoline stubs: %zu", g->trampolines->stub_count());
     gfx::metal::set_startup_stage(gfx::metal::StartupStage::GameStarting);
     MLR_LOGI(kTag, "Calling LC_MAIN entry @ %p (64 MiB stack)...", reinterpret_cast<void*>(g->entry));
+    boot::phase(boot::Phase::kGameEntered);
     if (setjmp(g_exec.back) == 0) {
         g_exec.tid = gettid();
         g->ret = g->entry(g->argc, g->argv, g->envp, g->apple);
@@ -1610,7 +1782,7 @@ void set_program_identity(GamePaths& paths, const RunnerConfig& cfg, GameProfile
         std::ifstream f(plist_path, std::ios::binary);
         std::stringstream text;
         text << f.rdbuf();
-        const std::string id = xml_plist_string(text.str(), "CFBundleIdentifier");
+        const std::string id = frameworks::info_plist_string(text.str(), "CFBundleIdentifier");
         if (!id.empty()) bundle_id = id;
     }
     frameworks::set_app_paths(paths.bundle_dir, cfg.data_dir);
@@ -1840,6 +2012,12 @@ std::string compiler_cache_tag(const RunnerConfig& cfg, const std::string& ir3) 
     return tag;
 }
 
+// The launcher's name of the driver package: its folder. Part of the names of the folders a driver keeps its own cache in,
+// which the launcher removes with the package (DriverCaches.kt).
+std::string driver_package(const RunnerConfig& cfg) {
+    return cfg.vk_driver_lib.empty() ? std::string() : std::filesystem::path(cfg.vk_driver_dir).filename().string();
+}
+
 // Options of the Metal layer: shader dump folder, launcher switches, A/B switches, markers, the RelaxedPrecision
 // experiment and the shader / pipeline cache folders.
 void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfile* profile, const TurnipOptions& tu) {
@@ -1940,6 +2118,7 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
         mdo.pipeline_cache_path = cache_dir + (suffix.empty() ? "/vk_pipeline_cache.bin"
                                                               : "/vk_pipeline_cache_ir3-" + suffix + ".bin");
     }
+    if (!cfg.vk_driver_lib.empty() && !cfg.vk_driver_dir.empty()) mdo.driver_ids_path = cfg.vk_driver_dir + "/mlr_cache_ids.txt";
     // Version independent (init_shader_disk_cache only prunes v<N> folders): survives translator bumps.
     mdo.pso_library_dir = cfg.data_dir + "/shader_cache/pso_library";
     ::unlink((cfg.data_dir + "/vk_pipeline_cache.bin").c_str());  // pre-versioning location
@@ -2022,12 +2201,25 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
     // driver reads only the shaders a run uses and writes each one as it is compiled, so nothing is lost when the process
     // is killed. Our one VkPipelineCache file is read into memory whole and written whole (RoboCop, 0.4.14: 300 MiB, three
     // times in eight minutes). Used only after the driver has shown that it works (driver_keeps_pipelines_itself); other
-    // drivers read none of these. The entries are found by driver, SPIR-V and state, so one folder serves every Turnip
-    // build and outlives a change of the translator. Of its own folder: IR3_SHADER_DEBUG is not part of Mesa's key.
+    // drivers read none of these. The entries are found by driver, SPIR-V and state, so a folder outlives a
+    // change of the translator. One per driver package: no entry serves two builds, and the launcher removes a driver's with
+    // the driver (up to 0.5.58 one folder for all: the first Turnip to run takes it over). IR3_SHADER_DEBUG is not part of
+    // Mesa's key, so it has a folder of its own too.
     if (turnip) {
         std::string dir = cfg.data_dir + "/shader_cache/driver_cache";
-        if (const std::string tag = compiler_cache_tag(cfg, tu.ir3); !tag.empty()) dir += "_ir3-" + tag;
+        const std::string tag = compiler_cache_tag(cfg, tu.ir3), package = driver_package(cfg);
         std::error_code ec;
+        if (const std::string shared = tag.empty() ? dir : dir + "_ir3-" + tag; package.empty()) {
+            dir = shared;
+        } else {
+            dir += "@" + package + (tag.empty() ? "" : "@ir3-" + tag);
+            if (std::filesystem::exists(shared, ec) && !std::filesystem::exists(dir, ec)) {
+                std::filesystem::rename(shared, dir, ec);
+                MLR_LOGI(kTag, "Turnip: the shader cache of all Turnip drivers is this one's now: %s%s", dir.c_str(),
+                         ec ? " [could not be renamed, starts empty]" : "");
+            }
+            ec.clear();
+        }
         std::filesystem::create_directories(dir, ec);
         if (ec) {
             MLR_LOGW(kTag, "Turnip: no folder for the driver's own shader cache, %s (%s)", dir.c_str(), ec.message().c_str());
@@ -2044,7 +2236,8 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
     } else {
         // An OpenGL game with the phone's own driver: Zink (Mesa too) keeps its compiled programs the same way, and off by
         // default on Android as well, so every start compiled them all again. With Turnip both use the folder above.
-        const std::string dir = cfg.data_dir + "/shader_cache/zink_cache";
+        const std::string package = driver_package(cfg);
+        const std::string dir = cfg.data_dir + "/shader_cache/zink_cache" + (package.empty() ? "" : "@" + package);
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         if (!ec) {
@@ -2053,6 +2246,9 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
             ::setenv("MESA_SHADER_CACHE_MAX_SIZE", "256M", 0);
         }
     }
+    // Debug switch, Turnip only (an argument about its compiler, see spirv_relaxed.hpp). Measured by its author in
+    // Cyberpunk 2077 on an Adreno 830: +0.3 fps, within the noise.
+    if (const char* v = std::getenv("MACHLATOR_SG_FENCE_DROP"); turnip && v && *v == '1') gfx::metal::set_sg_fence_drop(true);
     if (tu.trace_passes) {
         ::setenv("MESA_GPU_TRACES", "print", 1);
         // Only the render pass tracepoints (u_trace toggle of tu_tracepoints.py, env TU_GPU_TRACEPOINT): with all of
@@ -2194,10 +2390,23 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     // the report alone.
     const char* addr_report = std::getenv("MACHLATOR_ADDRESS_REPORT");
     vk_ctx.set_address_report_requested(cfg.gpu_breadcrumbs || (addr_report && std::strcmp(addr_report, "1") == 0));
+    // Variable rate shading test (launcher Debug, Runtime switches): MACHLATOR_VRS=1 2x2, MACHLATOR_VRS_4X4=1 4x4.
+    {
+        const auto on = [](const char* n) {
+            const char* v = std::getenv(n);
+            return v && std::strcmp(v, "1") == 0;
+        };
+        vk_ctx.set_vrs_requested(on("MACHLATOR_VRS_4X4") ? 4u : on("MACHLATOR_VRS") ? 2u : 0u);
+    }
     vk_ctx.set_robust_buffer_on((cfg.ab_flags & RunnerConfig::kExpRobustBuffer) != 0);
     vk_ctx.set_ubo_cbuffers_requested((cfg.ab_flags & RunnerConfig::kExpNoUboCbuffers) == 0);
     if ((cfg.ab_flags & RunnerConfig::kExpNoUboCbuffers) != 0) {
         MLR_LOGW(kTag, "Debug switch: constant buffers through device addresses, no push-descriptor UBOs (A/B)");
+    }
+    if (const char* lu = std::getenv("MACHLATOR_TURNIP_LOOP_UBO"); lu && std::strcmp(lu, "1") == 0) {
+        vk_ctx.set_turnip_loop_ubo_requested(true);
+        MLR_LOGW(kTag, "Debug switch MACHLATOR_TURNIP_LOOP_UBO: on Turnip, constant buffers a loop indexes as 16-byte "
+                 "vectors are read as push-descriptor UBOs (PR #118)");
     }
     // A game that draws with Vulkan through MoltenVK: its calls go straight to this device (mvk_direct.hpp), so it is made
     // with what the game expects. robustBufferAccess: such games ask for it, and Apple's GPUs never fault on a bad read.
@@ -2512,6 +2721,7 @@ loader::LoadedImage* load_game_image(const std::string& exe_path, loader::DyldRu
         MLR_LOGE(kTag, "FAIL load_image: %s", err.c_str());
         return nullptr;
     }
+    boot::phase(boot::Phase::kImagesLoaded);
     frameworks::report_discord_stub_unknown(dyld.resolver());
     apply_cpu_compat_patches(main_img);
     gfx::mvk::patch_image(*main_img);
@@ -2698,6 +2908,7 @@ void set_hdr_output_setting(bool on) {
 }
 
 int run_game(const RunnerConfig& cfg) {
+    boot::phase(boot::Phase::kRunnerStarted);
     const std::string log_dir = start_logging(cfg);
     g_run_log_path = cfg.log_file_path;
     GameProfile* const profile = find_profile(cfg.profile_id);
@@ -2742,8 +2953,21 @@ int run_game(const RunnerConfig& cfg) {
         loader::SymbolResolver resolver;
         loader::DyldRuntime dyld{resolver};
     };
+    // An app whose main program is only a shell in front of the game's (engine_module.hpp): the game's own is started.
+    StartProgram first;
+    bool other_first = run_start_program_hooks(paths.exe_path, first);
+    if (other_first) {
+        vfs::ensure_file(first.path);
+        if (const ProgramKind kind = probe_program(first.path); kind != ProgramKind::kArm64) {
+            MLR_LOGE(kTag, "'%s' cannot be started in place of the app's main program: %s", first.path.c_str(),
+                     program_kind_text(kind));
+            other_first = false;
+        }
+    }
+
     auto world = std::make_unique<GameWorld>();
     gfx::vk::VkContext& vk_ctx = world->vk_ctx;
+    if (other_first) vk_ctx.set_placed_maps_requested(first.gpu_in_game_memory);
     if (!init_vulkan(cfg, markers, vk_driver, paths, vk_ctx)) return 1;
 
     TrampolinePool& trampolines = world->trampolines;
@@ -2780,7 +3004,7 @@ int run_game(const RunnerConfig& cfg) {
         run_classes_hooks(img);
         MLR_LOGI(kTag, "ObjC metadata of %s registered", img.parsed.path.c_str());
     });
-    // The Mac's en0 address for a Mac App Store game's receipt check (game setting; empty = no en0).
+    // The Mac's en0 address for a Mac App Store game's receipt check (game setting; empty = no en0 in IOKit).
     frameworks::set_mac_address(cfg.mac_address);
     // Steam DRM-free: the offline Steam API shim pretends init succeeded (game setting; before register_host_symbols).
     frameworks::set_steam_drm_free(cfg.steam_drm_free);
@@ -2805,8 +3029,16 @@ int run_game(const RunnerConfig& cfg) {
     // HTTP, certificate checks and the keychain on the host's network (frameworks_net.inl): last, so they replace the
     // offline fallbacks of the same names above.
     frameworks::register_host_net_shims(resolver);
-    if (warm_up_pso_library(cfg, engine ? engine->shader_libraries(paths.bundle_dir) : std::vector<std::string>{})) return 0;
-    // Steam Cloud saves into the home before the game reads them (MACHLATOR_CLOUD_SAVES=download, Steam mode only).
+    if (warm_up_pso_library(cfg, engine ? engine->shader_libraries(paths.bundle_dir) : std::vector<std::string>{})) {
+        // As after a game's main(): a thread may still be inside the driver's compiler with a kernel that takes it half a
+        // minute, and the device must not go from under it (SIGABRT in Mali's driver, "mutex_lock called on a destroyed
+        // mutex", 2026-12-22). The launcher ends the process.
+        (void)world.release();
+        gfx::metal::shutdown_flush();
+        gfx::vk::restore_gpu_power();
+        return 0;
+    }
+    // Steam Cloud saves sync before the game reads them (MACHLATOR_CLOUD_SAVES, Steam mode only).
     frameworks::steam_cloud_before_start(cfg.data_dir);
     if (!markers.no_shader_pretranslate) {
         // After the warm-up (which needs the cores) and in parallel with the game's start: every shader of the shader
@@ -2829,7 +3061,7 @@ int run_game(const RunnerConfig& cfg) {
     }
     disable_heap_pointer_tags();
     install_crash_handlers(cfg.alarm_seconds);
-    start_stall_sampler();
+    start_stall_sampler(cfg.perf_diagnostics);
     // SIGRTMIN + 7: the stall sampler; + 9, + 10: darwin_libsystem_ext.cpp.
     if (cfg.ab_flags & RunnerConfig::kExpCpuProfile) cpu_profiler::start(SIGRTMIN + 8, g_va_mask);
 
@@ -2838,8 +3070,17 @@ int run_game(const RunnerConfig& cfg) {
     darwin::set_process_end_hook(&on_process_end);
     int ret = -1;
     ExecRequest exec;
-    for (bool by_exec = false;; by_exec = true) {
+    if (other_first) {
+        exec.path = first.path;
+        exec.argv = first.argv;
+        enter_exec_program(exec, cfg, profile, paths, resolver, dyld, engine);
+        gfx::metal::share_game_memory(first.gpu_in_game_memory);
+        if (first.metal4) gfx::metal::offer_metal4(resolver);
+        if (const uint32_t* g = first.thread_group; g[0]) gfx::metal::set_usual_thread_group(g[0], g[1], g[2]);
+    }
+    for (bool by_exec = other_first;; by_exec = true) {
         loader::LoadedImage* main_img = load_game_image(paths.exe_path, dyld, vk_ctx, cfg, markers, profile);
+        if (main_img) note_swiftui_program(resolver, paths.exe_path);
         if (!main_img || !run_game_main(main_img, paths.exe_path, markers, by_exec ? &exec : nullptr, dyld, trampolines, ret)) {
             // Code of a program that already ran may still be reached (see GameWorld): its world stays.
             if (by_exec) (void)world.release();
@@ -2868,6 +3109,10 @@ int run_game(const RunnerConfig& cfg) {
     gfx::vk::restore_gpu_power();
     std::fflush(stdout);
     std::fflush(stderr);
+    // A game whose main() returned (one that calls exit() comes by on_process_end): its changed saves go to Steam Cloud,
+    // after everything a process killed meanwhile would lose.
+    if (!g_relaunch_requested.load()) frameworks::steam_cloud_after_game();
+    machlator::flush_log();
     return ret;
 }
 

@@ -31,7 +31,7 @@ bool safe_rel(const std::string& rel);
 bool unreadable(const std::error_code& ec);
 std::string cloud_saves_mode();
 bool write_file(const std::string& path, const std::vector<uint8_t>& data);
-bool cloud_rules(const fs::path& client, uint32_t appid, const std::string& account, std::vector<CloudRule>& out);
+bool cloud_rules(uint32_t appid, const std::string& account, std::vector<CloudRule>& out);
 
 // How the Windows build's saves are taken: only where the home has no file of the name, all of them over the home's
 // (the player asked for them, MACHLATOR_CLOUD_SAVES=import), or none, only looking whether there are any.
@@ -40,8 +40,8 @@ std::string account_of(const fs::path& client, const fs::path& user);
 fs::path windows_saves_folder(const fs::path& client, const std::string& app);
 bool has_files(const fs::path& dir);
 fs::path resolve(const fs::path& home, const std::string& rel);
-bool import_by_cloud_rules(const fs::path& home, const fs::path& client, const std::string& app, const fs::path& user,
-                           Take take, bool& failed);
+bool import_by_cloud_rules(const fs::path& home, const fs::path& user, const std::string& app,
+                           const std::vector<CloudRule>& rules, Take take, bool& failed);
 
 // Before the game starts: true when the data folder syncs the game's Auto-Cloud files two-way (it has cloud.autocloud),
 // then synced, or enters that mode now (MACHLATOR_CLOUD_SAVES=sync; `archive_pull` runs first, so the saves another

@@ -1,9 +1,16 @@
 #pragma once
 
-// The screen recorder's file: the phone's video encoder fed through a surface, the game's own sound encoded beside it, both
-// written to an MP4. The frames are put into the surface by the Metal runtime (metal_runtime_recorder.inl), which also
-// decides when a recording starts and ends; the sound is handed over by every output of the runtime (audio_shim.cpp,
-// av_media.cpp) with tap_sound. Android only: elsewhere open() fails and nothing is tapped.
+// The screen recorder's file: the phone's video encoder, the game's own sound encoded beside it, both written to an MP4.
+// The frames come from the Metal runtime (metal_runtime_recorder.inl), which also decides when a recording starts and ends;
+// the sound is handed over by every output of the runtime (audio_shim.cpp, av_media.cpp) with tap_sound. Android only:
+// elsewhere open() fails and nothing is tapped.
+//
+// The encoder takes the frames as NV12 from memory (give_frame). Through its surface it gets RGBA, which it turns into YUV
+// itself; Qualcomm's does that one picture at a time and, it seems, on the GPU: with a game that keeps the GPU busy every
+// picture waited for its turn behind the game's frames, and a file of Path of Exile 2 had 9 frames a second of 34 (logs of
+// 2026-12-22, 185125 and 205523). The surface is left for encoders that take nothing else. From memory it was 19 of 37 (log
+// 212135): so Android's own H.264 encoder, which works on the processor, gets the first two seconds as well, and the recording
+// goes on with the one that keeps up (EncoderContest).
 
 #include <atomic>
 #include <cstdint>
@@ -21,14 +28,20 @@ struct Format {
     uint32_t quality = 1;       // 0 small file, 1 good, 2 best
     bool hevc = false;
     bool microphone = false;    // the player's voice over the game's sound (the app holds RECORD_AUDIO)
+    bool surface = false;       // only through the encoder's surface (Debug switch)
 };
 
-// Starts the encoders. Returns the surface the frames go into (owned by the recorder, valid until close()), or null with the
-// reason in *error. One recording at a time.
-ANativeWindow* open(const Format& format, std::string* error);
+// Starts the encoders. False with the reason in *error. One recording at a time. *surface: null when the frames go through
+// give_frame; else the surface they are drawn into (owned by the recorder, valid until close()).
+bool open(const Format& format, ANativeWindow** surface, std::string* error);
 
-// The frame shown at `shown_ns` was queued into the surface between `from_ns` and `to_ns` (CLOCK_MONOTONIC). The first
-// one is the beginning of the file.
+// The frame shown at `shown_ns` (CLOCK_MONOTONIC): NV12 in BT.709, limited range, `row` bytes a line, the colour right after
+// the lines of luma. Waits a few milliseconds at most. Busy: the encoder has no room yet, the same frame is to come again.
+// The first frame is the beginning of the file.
+enum class Given { Taken, Busy, Failed };
+Given give_frame(const uint8_t* nv12, uint32_t row, int64_t shown_ns);
+
+// The frame shown at `shown_ns` was queued into the surface between `from_ns` and `to_ns`.
 void frame_sent(int64_t from_ns, int64_t to_ns, int64_t shown_ns);
 
 // "" while all is well; else why the recording cannot go on (an encoder or the storage failed).

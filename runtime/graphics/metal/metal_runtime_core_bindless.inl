@@ -442,6 +442,8 @@ bool ensure_bindless_infra() {
     // compute: bindings 0-7, fragment: 8-15); set 1 stays empty (ray tracing layouts use it for structures, and their
     // kernels get no UBOs). Must be known before the first shader is translated (its own cache variant).
     set_ubo_cbuffers(g_vk->ubo_cbuffers());
+    set_ubo_cbuffers_dyn_only(g_vk->ubo_cbuffers() && g_vk->is_mesa_turnip());
+    set_ubo_cbuffers_exact(g_vk->ubo_cbuffers() && g_vk->ubo_cbuffers_exact());  // Mali: bound at the buffer's own address
     set_clip_distance_emulated(g_vk->clip_distance_emulated());  // Mali: no shaderClipDistance
     set_aligned_word_loads(device::gpu_vendor_id() == 0x13B5);  // Mali: vector loads need the alignment stated
     VkDescriptorSetLayout set_layouts[3] = {g_bindless_set_layout, VK_NULL_HANDLE, VK_NULL_HANDLE};
@@ -464,11 +466,17 @@ bool ensure_bindless_infra() {
             vkCreateDescriptorSetLayout(dev, &pdl, nullptr, &set_layouts[2]) == VK_SUCCESS) {
             n_set_layouts = 3;
             MLR_LOGI(kTag, "Constant buffers as UBOs (EXP): pipeline layout set %u = %u push-descriptor uniform "
-                     "buffers; constant [[buffer(0..7)]] loads at constant offsets read them", kUboSet,
-                     2 * kPcInlineBufs);
+                     "buffers; %s", kUboSet, 2 * kPcInlineBufs,
+                     ubo_cbuffers_dyn_only()
+                         ? "Turnip selective mode (loop-indexed vec4 loads from constant [[buffer(0..7)]])"
+                     : ubo_cbuffers_exact()
+                         ? "constant [[buffer(0..7)]] of 16-byte aligned types read them, bound at their own address"
+                         : "constant [[buffer(0..7)]] loads at constant offsets read them");
         } else {
             MLR_LOGE(kTag, "Constant buffers as UBOs: descriptor set layouts failed; experiment off");
             set_ubo_cbuffers(false);
+            set_ubo_cbuffers_dyn_only(false);
+            set_ubo_cbuffers_exact(false);
         }
     }
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};

@@ -30,6 +30,12 @@ class ControlPainter {
     var unit = 1f
     /** The editor: areas (touchpads, floating-stick zones) are outlined and named, nothing is hidden. */
     var editing = false
+    /**
+     * A layout as a small picture: what tells one from another has to be seen at a glance, so controls and areas are filled,
+     * and a label smaller than [leastText] pixels is left out.
+     */
+    var preview = false
+    var leastText = 0f
     /** The shift layer is on: buttons with an alternative show its name. */
     var layerOn = false
 
@@ -70,7 +76,7 @@ class ControlPainter {
     private fun rimOf(el: ControlElement, alpha: Int): Int =
         if (el.color == ControlColors.NEUTRAL) c(WHITE, alpha * 2 / 3) else c(el.color, alpha)
 
-    private fun hairline(): Float = max(0.34f * unit, 1.5f)
+    private fun hairline(): Float = max((if (preview) 0.6f else 0.34f) * unit, 1.5f)
 
     /** Draws one control. [active]: ControlsEngine.active; [radius]: ControlsEngine.stickRadius for a stick. */
     fun draw(canvas: Canvas, it: ControlsEngine.Item, active: Boolean, radius: Float) {
@@ -123,11 +129,12 @@ class ControlPainter {
         fill.color = when {
             touched -> c(accent, 0xEB)
             active -> c(accent, 0x4D)
+            preview -> if (el.color == ControlColors.NEUTRAL) c(WHITE, 0x2B) else c(el.color, 0x66)
             else -> c(GLASS, 0x73)
         }
         canvas.drawRoundRect(rect, r, r, fill)
         stroke.strokeWidth = if (active && !touched) 0.55f * unit else hairline()
-        stroke.color = if (active) c(accent, 0xFF) else rimOf(el, 0x7A)
+        stroke.color = if (active) c(accent, 0xFF) else rimOf(el, if (preview) 0xD0 else 0x7A)
         canvas.drawRoundRect(rect, r, r, stroke)
         return when {
             touched -> Ui.alpha(Ui.onColor(accent), (255 * am).toInt())
@@ -138,7 +145,7 @@ class ControlPainter {
 
     private fun drawLabel(canvas: Canvas, it: ControlsEngine.Item, label: String, sub: String, fg: Int, lift: Float) {
         val m = min(it.hw, it.hh)
-        var size = (m * 0.6f).coerceIn(2.1f * unit, 5f * unit)
+        var size = if (preview) m * 0.95f else (m * 0.6f).coerceIn(2.1f * unit, 5f * unit)
         text.textSize = size
         val maxW = (if (it.el.shape == ControlElement.Shape.CIRCLE) m else it.hw) * 1.66f
         val tw = text.measureText(label)
@@ -146,9 +153,10 @@ class ControlPainter {
             size *= maxW / tw
             text.textSize = size
         }
+        if (size < leastText) return
         text.color = fg
         val cy = it.cy - lift
-        val showSub = sub.isNotEmpty() && sub != label && m >= 4.2f * unit
+        val showSub = !preview && sub.isNotEmpty() && sub != label && m >= 4.2f * unit
         if (!showSub) {
             canvas.drawText(label, it.cx, cy - (text.ascent() + text.descent()) / 2f, text)
         } else {
@@ -168,16 +176,17 @@ class ControlPainter {
         val m = min(it.hw, it.hh)
         val alt = el.alt
         val showAlt = layerOn && alt != null && el.bind != ControlElement.Bind.MACRO
-        val label = if (showAlt) alt.name else el.label
-        val marked = el.press != ControlElement.Press.HOLD || el.bind == ControlElement.Bind.MACRO || it.isWheel
+        val label = if (showAlt) alt.name else el.shownLabel
+        val marked = !preview && (el.press != ControlElement.Press.HOLD || el.bind == ControlElement.Bind.MACRO || it.isWheel)
         // The mark sits under the label, so the label moves up a little to keep the pair centred.
-        drawLabel(canvas, it, label, if (showAlt) "" else el.sub, fg, if (marked && m >= 3.4f * unit) m * 0.08f else 0f)
+        drawLabel(canvas, it, label, if (showAlt) "" else el.shownSub, fg, if (marked && m >= 3.4f * unit) m * 0.08f else 0f)
         val my = it.cy + m * 0.66f
         val ms = (m * 0.1f).coerceIn(0.35f * unit, 0.7f * unit)
         stroke.strokeWidth = max(0.3f * unit, 1.3f)
         stroke.color = fg
         fill.color = fg
         when {
+            !marked -> {}
             it.isWheel -> {
                 // A radial menu: a ring of dots, one per choice.
                 val n = el.steps.size.coerceIn(1, 12)
@@ -388,9 +397,30 @@ class ControlPainter {
         }
     }
 
+    /** An area in a small picture: a tinted field, named when there is room for the word. */
+    private fun drawField(canvas: Canvas, it: ControlsEngine.Item, color: Int, name: String) {
+        val r = 4f * unit
+        val e = 1.2f * unit
+        rect.set(it.cx - it.hw + e, it.cy - it.hh + e, it.cx + it.hw - e, it.cy + it.hh - e)
+        val quiet = color == WHITE
+        fill.color = c(color, if (quiet) 0x10 else 0x24)
+        canvas.drawRoundRect(rect, r, r, fill)
+        stroke.strokeWidth = hairline()
+        stroke.color = c(color, if (quiet) 0x30 else 0x59)
+        canvas.drawRoundRect(rect, r, r, stroke)
+        text.textSize = max(leastText, 5.4f * unit)
+        if (name.isEmpty() || text.measureText(name) > rect.width() * 0.5f) return
+        text.color = c(WHITE, 0xB8)
+        canvas.drawText(name, it.cx, it.cy - it.hh * 0.4f, text)
+    }
+
     private fun drawTouchpad(canvas: Canvas, it: ControlsEngine.Item) {
+        if (preview) {
+            drawField(canvas, it, accentOf(it.el), it.el.shownLabel)
+            return
+        }
         if (editing) {
-            drawZone(canvas, it, it.el.label)
+            drawZone(canvas, it, it.el.shownLabel)
             return
         }
         // In the game the camera area is four faint corners: it tells where it is and stays out of the picture.
@@ -418,14 +448,15 @@ class ControlPainter {
         val el = s.el
         val held = s.pointer >= 0
         val accent = accentOf(el)
-        if (s.isFloating && editing) drawZone(canvas, s, tr("Stick area", "Зона стика", "Зона стіка"))
+        if (s.isFloating && editing) drawZone(canvas, s, str(R.string.stick_area))
         // A floating stick rests faint in the middle of its area and comes up under the thumb.
-        val quiet = if (s.isFloating && !held && !editing) 0.45f else 1f
+        val quiet = if (s.isFloating && !held && !editing && !preview) 0.45f else 1f
+        if (preview && s.isFloating) drawField(canvas, s, WHITE, "")
         val keep = am
         am *= quiet
         val ox = if (held) s.ox else s.cx
         val oy = if (held) s.oy else s.cy
-        fill.color = c(GLASS, 0x52)
+        fill.color = if (preview) c(WHITE, 0x1A) else c(GLASS, 0x52)
         canvas.drawCircle(ox, oy, radius, fill)
         val atEdge = s.edgeHeld != null
         stroke.strokeWidth = if (atEdge) 0.7f * unit else hairline()
@@ -439,7 +470,7 @@ class ControlPainter {
             stroke.color = c(accent, 0x40)
             canvas.drawCircle(kx, ky, knob + 0.7f * unit, stroke)
         }
-        fill.color = if (held) c(accent, 0xEB) else c(GLASS, 0x99)
+        fill.color = if (held) c(accent, 0xEB) else if (preview) c(WHITE, 0x2B) else c(GLASS, 0x99)
         canvas.drawCircle(kx, ky, knob, fill)
         stroke.strokeWidth = hairline()
         stroke.color = if (held) c(accent, 0xFF) else rimOf(el, 0xB4)
@@ -450,7 +481,7 @@ class ControlPainter {
             val maxW = knob * 1.7f
             val tw = text.measureText(el.label)
             if (tw > maxW && tw > 0f) text.textSize *= maxW / tw
-            canvas.drawText(el.label, kx, ky - (text.ascent() + text.descent()) / 2f, text)
+            if (text.textSize >= leastText) canvas.drawText(el.label, kx, ky - (text.ascent() + text.descent()) / 2f, text)
         }
         am = keep
     }
@@ -470,7 +501,7 @@ class ControlPainter {
         val round = CornerPathEffect(a * 0.5f)
         fill.pathEffect = round
         stroke.pathEffect = round
-        fill.color = c(GLASS, 0x73)
+        fill.color = if (preview) c(WHITE, 0x2B) else c(GLASS, 0x73)
         canvas.drawPath(path, fill)
         fill.pathEffect = null
         // Arms: up, down, left, right as (direction x, direction y on screen, pressed).

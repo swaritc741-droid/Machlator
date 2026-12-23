@@ -19,7 +19,7 @@ import host_load  # noqa: E402
 
 WORK = ROOT / "work" / "test_store_files"
 KT = ROOT / "android-app" / "src" / "main" / "kotlin" / "com" / "K1rAQu" / "Machlator"
-SOURCES = [*[KT / n for n in ("StoreDownload.kt", "StoreListing.kt", "StoragePaths.kt", "Plist.kt", "MacBundle.kt", "LaunchScript.kt", "Lzfse.kt",
+SOURCES = [*[KT / n for n in ("StoreDownload.kt", "SteamBuild.kt", "StoreListing.kt", "StoragePaths.kt", "Plist.kt", "MacBundle.kt", "LaunchScript.kt", "Lzfse.kt",
                               "ImageSource.kt", "DmgImage.kt", "ApfsVolume.kt", "ImageFs.kt")],
            Path(__file__).resolve().parent / "StoreFilesTest.kt"]
 

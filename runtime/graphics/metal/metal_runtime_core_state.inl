@@ -200,6 +200,7 @@ std::atomic<uint64_t> g_stat_new_buffers{0}, g_stat_new_buffer_bytes{0};
 // newBuffer* by MTLResourceOptions: [storage mode Shared/Managed/Private/Memoryless][CPU cache Default/WriteCombined].
 // Evidence for the memory type choice (every MTLBuffer is HOST_VISIBLE|HOST_COHERENT, uncached on Turnip).
 std::atomic<uint64_t> g_stat_buf_opt_n[4][2]{}, g_stat_buf_opt_bytes[4][2]{};
+std::atomic<uint64_t> g_stat_buf_came_zeroed{0}, g_stat_buf_came_zeroed_bytes{0};  // not cleared: the kernel's zeroes (came_zeroed)
 std::atomic<uint64_t> g_stat_buf_gpu_zeroed{0};  // Private buffers zeroed by vkCmdFillBuffer instead of memset
 std::atomic<uint64_t> g_stat_buf_heap_stale{0};  // MTLHeap buffers in memory the heap gave out before: not zeroed
 // Textures in a range of the GPU allocator, zeroed in the init batch at creation (phase 3 M1).
@@ -345,6 +346,7 @@ std::atomic<int32_t> g_pipeline_compile_depth{0};  // threads currently inside v
 std::atomic<int32_t> g_hud_building_gfx{0}, g_hud_building_cs{0};
 std::atomic<bool> g_skip_compiling{false};  // the player wants the game now (skip_startup_compiling)
 std::atomic<int32_t> g_cs_game_waits{0};  // threads of the game whose dispatch waits for its pipeline (compute_variant)
+std::atomic<int64_t> g_cs_wait_made_ns{0}, g_cs_wait_end_ns{0};  // when the kernel of the last such wait was made; its end (AheadRule)
 std::atomic<uint64_t> g_hud_done_cached{0}, g_hud_done_compiled{0};
 std::atomic<uint32_t> g_hud_q_background{0};
 std::atomic<int64_t> g_hud_last_ms_x10{0};
@@ -755,8 +757,10 @@ struct BufRange {
     // The MTLBuffer's Vulkan buffer (live while the range is registered): a Private buffer without a mapping is mapped
     // on demand (VkContext::map_lazily) when a DEVICE_LOST report reads its indices.
     vk::VkAllocatedBuffer* vkb = nullptr;
+    void* obj = nullptr;  // the MlrMTLBuffer itself, as long as vkb (metal_runtime_mtl4.inl: Metal 4 names buffers by address)
 };
 std::map<uint64_t, BufRange> g_buf_ranges;  // base -> range
+std::atomic<uint64_t> g_buf_range_gen{1};   // grows with every change of the map
 // Ring of the most recently destroyed buffers (guarded by g_buf_range_mtx), for use-after-free diagnosis.
 struct FreedRange {
     uint64_t base = 0, size = 0;
@@ -767,7 +771,7 @@ constexpr size_t kFreedRangeHistory = 8192;
 std::vector<FreedRange> g_freed_ranges;
 size_t g_freed_ranges_next = 0;
 void register_buffer_range(uint64_t base, uint64_t size, std::string label, const void* mapped = nullptr,
-                           vk::VkAllocatedBuffer* vkb = nullptr) {
+                           vk::VkAllocatedBuffer* vkb = nullptr, void* obj = nullptr) {
     if (!base || !size) return;
     // The translator's pointer guard (air_lower_memory.cpp) treats addresses >= 1 TiB as wild (reads go to the null
     // buffer).
@@ -805,7 +809,8 @@ void register_buffer_range(uint64_t base, uint64_t size, std::string label, cons
     // A buffer placed at offset 0 of a placement heap starts where the buffer over the whole heap does: the larger one
     // keeps the entry (lookups by address then name the whole-heap buffer for both).
     if (auto it = g_buf_ranges.find(base); it != g_buf_ranges.end() && it->second.size > size) return;
-    g_buf_ranges[base] = {size, std::move(label), mapped, vkb};
+    g_buf_ranges[base] = {size, std::move(label), mapped, vkb, obj};
+    g_buf_range_gen.fetch_add(1, std::memory_order_acq_rel);
 }
 // "args=(x,y,z) in <buffer>": the threadgroup counts at a dispatchIndirect argument address, read through the
 // buffer's host mapping (what the GPU reads, once the writing work has finished).
@@ -851,6 +856,31 @@ bool read_gpu_qword(uint64_t addr, uint64_t& out, std::string* label = nullptr) 
     std::memcpy(&out, static_cast<const uint8_t*>(it->second.mapped) + (addr - it->first), 8);
     if (label) *label = it->second.label;
     return true;
+}
+// The live buffer that holds [addr, addr + len): its Vulkan buffer, where the range starts in it, and the host mapping of
+// it (null: not mapped). The frame probe compares what the CPU and the GPU see there.
+struct GpuBytes {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+    const uint8_t* host = nullptr;
+};
+bool find_gpu_bytes(uint64_t addr, uint64_t len, GpuBytes& out) {
+    std::lock_guard lock(g_buf_range_mtx);
+    auto it = g_buf_ranges.upper_bound(addr);
+    if (it == g_buf_ranges.begin()) return false;
+    --it;
+    const uint64_t at = addr - it->first;
+    if (at + len > it->second.size || !it->second.vkb || it->second.vkb->buffer == VK_NULL_HANDLE) return false;
+    out = {it->second.vkb->buffer, at, it->second.mapped ? static_cast<const uint8_t*>(it->second.mapped) + at : nullptr};
+    return true;
+}
+// The GPU address a live MTLBuffer starts at, 0 when `buffer` is none.
+uint64_t gpu_address_of(VkBuffer buffer) {
+    std::lock_guard lock(g_buf_range_mtx);
+    for (const auto& [base, r] : g_buf_ranges) {
+        if (r.vkb && r.vkb->buffer == buffer) return base;
+    }
+    return 0;
 }
 // Per-draw breadcrumbs (dump_pass_draws): one buffer argument of the unfinished draw, at DEVICE_LOST time. Names the
 // live buffer that starts at `base` (size, and whether `addr` lies past its end), else the live buffer holding `addr`,
@@ -1131,6 +1161,14 @@ std::atomic<bool> g_depth_clamp_allowed{true};
 // saw broken lighting in the benchmark's bar on that driver). Set by init_dynamic_topology.
 bool g_static_depth_clamp = false;
 std::atomic<uint64_t> g_clamp_variants_built{0};
+// Variable rate shading test (launcher Debug: MACHLATOR_VRS 2x2, MACHLATOR_VRS_4X4 4x4; VkContext::vrs_size). Non-zero:
+// every game pipeline takes the fragment shading rate as dynamic state (GfxFixedState), and a pass with a depth
+// attachment that is not the screen's draws one fragment shader invocation per g_vrs_size x g_vrs_size pixels
+// (vrs_rate_for_pass, apply_raster_state_locked); every other pass keeps 1x1, so post-processing and 2D UI stay sharp.
+// Set by init_dynamic_topology; 0 also where the dynamic depth/stencil set is off (the rate rides on it).
+uint32_t g_vrs_size = 0;
+PFN_vkCmdSetFragmentShadingRateKHR g_pfn_set_shading_rate = nullptr;
+std::atomic<uint64_t> g_vrs_passes{0};  // passes begun with the coarse rate (vrs_rate_for_pass; the first is logged)
 
 void init_dynamic_topology() {
     VkPhysicalDeviceProperties props{};
@@ -1155,6 +1193,13 @@ void init_dynamic_topology() {
                       g_dyn_ds.depth_bias_enable;
     }
     g_static_depth_clamp = !g_dyn_ds.depth_clamp_enable && g_vk->depth_clamp_enabled();
+    if (g_vk->vrs_size() >= 2) {
+        g_pfn_set_shading_rate = reinterpret_cast<PFN_vkCmdSetFragmentShadingRateKHR>(
+            vkGetDeviceProcAddr(g_vk->device(), "vkCmdSetFragmentShadingRateKHR"));
+        g_vrs_size = (g_pfn_set_shading_rate && g_dyn_ds.ok) ? g_vk->vrs_size() : 0u;
+        MLR_LOGW(kTag, "Variable rate shading: %s", g_vrs_size ? "on in passes with a depth attachment (not the screen's)"
+                                                          : "off (no vkCmdSetFragmentShadingRateKHR or no dynamic state)");
+    }
     MLR_LOGI(kTag, "Dynamic depth/stencil/cull state: %s (depthClampDyn=%s)",
              g_dyn_ds.ok ? "on" : "OFF (depth test, stencil and culling disabled)",
              g_dyn_ds.depth_clamp_enable ? "on"
@@ -1262,6 +1307,12 @@ constexpr VkPipelineStageFlags kSplitWaitStages = VK_PIPELINE_STAGE_VERTEX_SHADE
 // Subpass 0 -> subpass 0, execution only (no access masks), not BY_REGION: vertex-stage source and destination are
 // not framebuffer-space stages, and the source is not logically later than the destination (VUID 00867 / 02285).
 constexpr VkSubpassDependency kSplitSelfDep{0, 0, kSplitWaitStages, kSplitWaitStages, 0, 0, 0};
+// The barrier a Metal 4 program sets between two draws of a pass (metal_runtime_mtl4.inl): what vertex shaders did before
+// anything later does. Every pass of such a program is made with it. Vertex fetch cannot be named as a destination: it comes
+// before the vertex shader, and Vulkan has no barrier back to an earlier stage inside a pass.
+constexpr VkSubpassDependency kOrderSelfDep{0, 0, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                                            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, 0};
 
 void init_indexed_draw_split(const MetalDebugOptions& opts) {
     uint32_t driver_version = 0;

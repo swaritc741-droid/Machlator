@@ -1,6 +1,6 @@
 #pragma once
 
-// Where Path of Exile for macOS keeps its controller support. The Mac program holds all of
+// Where Path of Exile and Path of Exile 2 for macOS keep their controller support. The Mac programs hold all of
 // it - the settings, the interface for a controller, the skills on its buttons - but its Mac build is compiled with a
 // device driver that has no devices and with "a controller can be chosen" answered no. Both places are found by their code
 // (game/code_signature.hpp), so an update of the game that leaves them alone changes nothing here, and one that does not
@@ -45,43 +45,101 @@ struct Places {
     uint64_t allocate = 0;           // the game's allocator: (tag, bytes, alignment, 0, 1)
     uint32_t allocate_tag = 0;       // what the game allocates its driver under
     std::array<CodeWrite, 8> code{};
+    size_t code_count = 0;           // of them used
 };
 
 namespace detail {
 
 enum { kModes, kManager, kDriver, kPieceCount };
 
-// Offsets in words from the start of each piece.
-constexpr size_t kModesConfigKey = 14;      // adrp + add: L"user_input_mode"
-constexpr size_t kModesGamepadText = 60;    // adrp + add: L"gamepad"
-constexpr size_t kModesReturn = 88;         // `mov w0, #1` at the end of the path that frees the long text
-constexpr size_t kModesAnswer = 100;        // IsInputModeAvailable: cmp w0, #1; cset w0, eq; ret
-constexpr size_t kManagerAllocate = 21;     // bl allocate(0x6a, 0x108, 0x10, 0, 1)
+// Offsets in words from the start of the controller manager's piece, the same in both games.
 constexpr size_t kManagerTag = 16;          // mov w0, #tag
+constexpr size_t kManagerAllocate = 21;     // bl allocate(tag, 0x108, 0x10, 0, 1)
 constexpr size_t kManagerDriverTable = 36;  // adrp + add: the driver's table
-constexpr size_t kDriverDevices = 76;       // stp xzr, xzr, [x8]; str xzr, [x8, #0x10]; ret
-constexpr size_t kDriverConnected = 79;     // mov w0, #0; ret
-constexpr size_t kDriverType = 81;          // mov x0, #0; ret
-constexpr size_t kDriverState = 83;         // strb wzr, [x8]; strb wzr, [x8, #0x1c]; ret
-
-// Written down by `run_poe_gamepad_test.py --print` from the program of 2026-12-14.
-constexpr game::code::Piece kPieces[kPieceCount] = {
-    {"input modes", 103, 47, 0x52800242u, 0x3b660cc52e581952ull},
-    {"controller manager", 46, 17, 0x52802101u, 0x74ee7d226979515aull},
-    {"controller driver", 90, 14, 0xF9402521u, 0xfdbcebd4e762770cull},
-};
 
 }  // namespace detail
 
-inline Places find_places(const Program& p) {
+// A word of the input modes' piece and what it becomes.
+struct Change {
+    size_t word;
+    uint32_t expected, replacement;
+};
+
+// One of the two games. The pieces are written down by `run_poe_gamepad_test.py --print`.
+struct Build {
+    const char* name;
+    game::code::Piece pieces[detail::kPieceCount];
+    // Offsets in words from the start of the input modes' piece: adrp + add of the texts.
+    size_t config_key;    // L"user_input_mode"
+    size_t gamepad_text;  // L"gamepad"
+    // From the start of the driver's piece: its empty methods.
+    size_t devices;       // stp xzr, xzr, [x8]; str xzr, [x8, #0x10]; ret
+    size_t connected;     // mov w0, #0; ret
+    size_t type;          // mov x0, #0; ret
+    size_t state;         // strb wzr, [x8]; strb wzr, [x8, #0x1c]; ret
+    size_t choice_changes;  // the first of `changes`: "a controller can be chosen"; the others: "the choice is kept"
+    size_t change_count;
+    Change changes[8];
+};
+
+// Path of Exile, the program of 2026-12-14.
+constexpr Build kPathOfExile = {
+    "Path of Exile",
+    {{"input modes", 103, 47, 0x52800242u, 0x3b660cc52e581952ull},
+     {"controller manager", 46, 17, 0x52802101u, 0x74ee7d226979515aull},
+     {"controller driver", 90, 14, 0xF9402521u, 0xfdbcebd4e762770cull}},
+    14, 60, 76, 79, 81, 83, 3, 8,
+    {
+        // "Can this input mode be chosen" (cmp w0, #1 ; cset w0, eq ; ret): yes for 1 (mouse and keyboard) and for 2
+        // (controller), no for 0 (none) and 3 (touch); the bits of the mode as a Gray code, the lowest one counts.
+        //     eor w0, w0, w0, lsr #1 ; and w0, w0, #1 ; ret
+        {100, 0x7100041Fu, 0x4A400400u},
+        {101, 0x1A9F17E0u, 0x12000000u},
+        {102, 0xD65F03C0u, 0xD65F03C0u},
+        // The mode the settings name is compared with every name and then answered as 1 all the same. The end of the
+        // path that a long name takes has room for the missing answer, 2 when the name has the 7 letters of "gamepad"
+        // (the other names have 4, 5 and 18), and goes on through the other path's end.
+        //     ldr w8, [sp, #0x10] ; cmp w8, #7 ; cset w0, eq ; add w0, w0, #1 ; b <ldp x29, x30 ...>
+        {88, 0x52800020u, 0xB94013E8u},
+        {89, 0xA9437BFDu, 0x71001D1Fu},
+        {90, 0xA9424FF4u, 0x1A9F17E0u},
+        {91, 0x910103FFu, 0x11000400u},
+        {92, 0xD65F03C0u, 0x17FFFFF6u},
+    }};
+
+// Path of Exile 2, the program of 2026-12-22. It has a fifth mode, 4 (the keys WASD), and its question "can this mode be
+// chosen" lies right behind the reader of the setting.
+constexpr Build kPathOfExile2 = {
+    "Path of Exile 2",
+    {{"input modes", 142, 48, 0x52800242u, 0x98427a9ca9dcc744ull},
+     {"controller manager", 46, 17, 0x52802101u, 0x7e8d11e3790c701aull},
+     {"controller driver", 98, 14, 0xF9402521u, 0xd3274d29c8310e51ull}},
+    14, 61, 84, 87, 89, 91, 3, 7,
+    {
+        // It makes the list {1, 4}, looks the mode up in it and frees the list (cmp x8, #2 ; cset w19, ne ; bl free ;
+        // mov x0, x19). Now the bits 1, 2 and 4 of a number are the modes that can be chosen.
+        //     mov w8, #0b10110 ; lsr w19, w8, w19 ; bl free ; and w0, w19, #1
+        {135, 0xF100091Fu, 0x528002C8u},
+        {136, 0x1A9F07F3u, 0x1AD32513u},
+        {138, 0xAA1303E0u, 0x12000260u},
+        // The reader compares the setting with "gamepad" and "touch" and forgets the result. "touch" is not offered, so
+        // its place takes the missing answer.
+        //     b.ne <"wasd"> ... cbnz w0, <"wasd"> ; mov w19, #2 ; b <the end>
+        {57, 0x54000101u, 0x540002C1u},
+        {65, 0x39407FE9u, 0x350001C0u},
+        {66, 0x13001D28u, 0x52800053u},
+        {67, 0xF9400BEAu, 0x1400001Eu},
+    }};
+
+inline Places find_places(const Program& p, const Build& build) {
     using namespace detail;
     namespace code = game::code;
     Places out;
     code::Found found[kPieceCount];
-    code::find(p.text, p.text_words, kPieces, found);
+    code::find(p.text, p.text_words, build.pieces, found);
     for (size_t k = 0; k < kPieceCount; ++k) {
         if (found[k].once()) continue;
-        out.missing += (out.missing.empty() ? "" : ", ") + std::string(kPieces[k].name) + " (" +
+        out.missing += (out.missing.empty() ? "" : ", ") + std::string(build.pieces[k].name) + " (" +
                        std::to_string(found[k].matches) + " matches)";
     }
     if (!out.missing.empty()) return out;
@@ -92,39 +150,30 @@ inline Places find_places(const Program& p) {
         return code::page_address(p.text, found[piece].at + w, at(piece, w));
     };
     // The hash leaves out what the addresses point at: read it.
-    if (p.wide(p.ctx, page(kModes, kModesConfigKey), 16) != U"user_input_mode" ||
-        p.wide(p.ctx, page(kModes, kModesGamepadText), 8) != U"gamepad") {
+    if (p.wide(p.ctx, page(kModes, build.config_key), 16) != U"user_input_mode" ||
+        p.wide(p.ctx, page(kModes, build.gamepad_text), 8) != U"gamepad") {
         out.missing = "the names of the input modes";
         return out;
     }
     out.driver_table = page(kManager, kManagerDriverTable);
     const uint64_t devices = p.pointer(p.ctx, out.driver_table + 8 * kDevices);
-    if (devices != at(kDriver, kDriverDevices) ||
-        p.pointer(p.ctx, out.driver_table + 8 * kConnected) != at(kDriver, kDriverConnected) ||
-        p.pointer(p.ctx, out.driver_table + 8 * kType) != at(kDriver, kDriverType) ||
-        p.pointer(p.ctx, out.driver_table + 8 * kState) != at(kDriver, kDriverState)) {
+    if (devices != at(kDriver, build.devices) ||
+        p.pointer(p.ctx, out.driver_table + 8 * kConnected) != at(kDriver, build.connected) ||
+        p.pointer(p.ctx, out.driver_table + 8 * kType) != at(kDriver, build.type) ||
+        p.pointer(p.ctx, out.driver_table + 8 * kState) != at(kDriver, build.state)) {
         out.missing = "the driver's methods in their table";
         return out;
     }
     out.allocate = code::branch_target(word(kManager, kManagerAllocate), at(kManager, kManagerAllocate));
     out.allocate_tag = word(kManager, kManagerTag) >> 5 & 0xFFFFu;
 
-    // "Can this input mode be chosen": yes for 1 (mouse and keyboard) and for 2 (controller), no for 0 (none) and 3
-    // (touch); the bits of the mode as a Gray code, the lowest one counts.
-    //     eor w0, w0, w0, lsr #1 ; and w0, w0, #1 ; ret
-    out.code[0] = {at(kModes, kModesAnswer), 0x7100041Fu, 0x4A400400u};
-    out.code[1] = {at(kModes, kModesAnswer + 1), 0x1A9F17E0u, 0x12000000u};
-    out.code[2] = {at(kModes, kModesAnswer + 2), 0xD65F03C0u, 0xD65F03C0u};
-    // The mode the settings name is compared with every name and then answered as 1 all the same. The end of the path
-    // that a long name takes has room for the missing answer, 2 when the name has the 7 letters of "gamepad" (the other
-    // names have 4, 5 and 18), and goes on through the other path's end.
-    //     ldr w8, [sp, #0x10] ; cmp w8, #7 ; cset w0, eq ; add w0, w0, #1 ; b <ldp x29, x30 ...>
-    constexpr uint32_t kOld[5] = {0x52800020u, 0xA9437BFDu, 0xA9424FF4u, 0x910103FFu, 0xD65F03C0u};
-    constexpr uint32_t kNew[5] = {0xB94013E8u, 0x71001D1Fu, 0x1A9F17E0u, 0x11000400u, 0x17FFFFF6u};
-    for (size_t i = 0; i < 5; ++i) out.code[3 + i] = {at(kModes, kModesReturn + i), kOld[i], kNew[i]};
-    for (const CodeWrite& w : out.code) {
-        const uint32_t now = p.text[(w.at - p.text_at) / 4];
-        if (now != w.expected) {
+    for (size_t i = 0; i < build.change_count; ++i) {
+        const Change& c = build.changes[i];
+        out.code[i] = {at(kModes, c.word), c.expected, c.replacement};
+    }
+    out.code_count = build.change_count;
+    for (size_t i = 0; i < build.change_count; ++i) {
+        if (word(kModes, build.changes[i].word) != build.changes[i].expected) {
             out.missing = "the words to change";
             return out;
         }

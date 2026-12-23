@@ -87,6 +87,8 @@ int spawn_program(pid_t* pid, const char* path, char* const* argv, bool search, 
 // child's part now - what a real child would do to its own copy of the process (chdir, close, dup2) must not reach
 // this one. end_fork_child_on_exit: called first thing by exit / _exit; in the child's part it does not return.
 bool in_fork_child();
+// The calling thread is the one the game's main() runs on.
+bool on_game_main_thread();
 void end_fork_child_on_exit(const char* what, int code);
 
 }  // namespace machlator::darwin

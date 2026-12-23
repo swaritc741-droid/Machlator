@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """PC test of the launcher's launch-script reading (LaunchScript.kt), per-store installed state (StoreInstalls.kt),
 the library's keys (LibraryIds.kt), the words of the running-game notification (RunningGameNotice.kt), the choice
-of an update (AppRelease.kt), the files for the NPU (NpuFiles.kt, NpuPacks.kt) and the variables field (RuntimeVars.kt).
+of an update (AppRelease.kt), the order of the library (LibraryOrder.kt), the files for the NPU (NpuFiles.kt, NpuPacks.kt) and the variables field (RuntimeVars.kt).
 
 Compiles the Android-free sources with tests/test_library/LauncherLogicTest.kt and runs them on this machine's JVM.
 No game files are read: the script samples are in the test. Run after any change of LaunchScript.kt, StoreInstalls.kt,
-LibraryIds.kt, RunningGameNotice.kt, AppRelease.kt, NpuFiles.kt, NpuPacks.kt or RuntimeVars.kt.
+LibraryIds.kt, RunningGameNotice.kt, AppRelease.kt, NpuFiles.kt, NpuPacks.kt, RuntimeVars.kt, GameOptions.kt,
+CarouselMath.kt or PadGeometry.kt.
 
 Usage: python tests/test_library/run_launcher_logic_test.py
 Outputs go to work/test_launcher_logic/ (ignored by git).
@@ -21,11 +22,13 @@ sys.path.insert(0, str(ROOT / "tools"))
 import toolchain  # noqa: E402
 import host_load  # noqa: E402
 import steam_libs  # noqa: E402
+import launcher_strings  # noqa: E402
 
 WORK = ROOT / "work" / "test_launcher_logic"
 KT = ROOT / "android-app" / "src" / "main" / "kotlin" / "com" / "K1rAQu" / "Machlator"
 SOURCES = [KT / "LaunchScript.kt", KT / "StoreInstalls.kt", KT / "LibraryIds.kt", KT / "RunningGameNotice.kt", KT / "AppRelease.kt",
-           KT / "NpuFiles.kt", KT / "NpuPacks.kt", KT / "RuntimeVars.kt", KT / "GameProfiles.kt", KT / "RecordNames.kt", KT / "RecordedHudPlace.kt",
+           KT / "NpuFiles.kt", KT / "NpuPacks.kt", KT / "RuntimeVars.kt", KT / "GameProfiles.kt", KT / "RecordNames.kt", KT / "RecordedHudPlace.kt", KT / "LibraryOrder.kt",
+           KT / "GameOptions.kt", KT / "DriverCaches.kt", KT / "CarouselMath.kt", KT / "PadGeometry.kt",
            Path(__file__).resolve().parent / "LauncherLogicTest.kt"]
 
 
@@ -53,7 +56,10 @@ def main() -> int:
     libs = sep.join(str(steam_libs.one(a)) for a in ("xz", "zstd-jni"))  # NpuPacks.kt unpacks with them
     args = WORK / "kotlinc.args"  # kotlinc.bat takes a ";" on its command line for a separator
     args.write_text('-classpath "' + libs.replace("\\", "\\\\") + '"\n', encoding="utf-8")
-    cmd = [str(tc.kotlinc), "-jvm-target", "17", "-nowarn", f"@{args}", "-d", str(jar), *[str(s) for s in SOURCES]]
+    strings_kt = WORK / "R.kt"  # R.string, str() and the launcher's texts (RunningGameNotice's words)
+    launcher_strings.test_kotlin(strings_kt)
+    cmd = [str(tc.kotlinc), "-jvm-target", "17", "-nowarn", f"@{args}", "-d", str(jar),
+           *[str(s) for s in SOURCES + [strings_kt]]]
     print(">>", " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True, env=tc.env())
     java = Path(tc.env()["JAVA_HOME"]) / "bin" / ("java.exe" if sys.platform == "win32" else "java")

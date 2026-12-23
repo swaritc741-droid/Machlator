@@ -1,7 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "../core/logger.hpp"
@@ -65,12 +68,27 @@ struct RunnerConfig {
     bool hdr_output = false;
     // Game setting "Mac's network address" (games from the Mac App Store, empty by default): the en0 address of the Mac
     // the game was downloaded on, "aa:bb:cc:dd:ee:ff". The game checks its App Store receipt against it
-    // (frameworks::set_mac_address); empty = no en0.
+    // (frameworks::set_mac_address); empty = no en0 in IOKit.
     std::string mac_address;
     // Game setting "The game's own controller support" (off by default): a game whose Mac program contains controller
     // support that its Mac build does not offer gets it connected to the runtime's virtual controller, in memory
     // (GameProfile::set_own_gamepad; Path of Exile). Off = the program stays as it is.
     bool game_gamepad = false;
+    // Settings of a game's own page that its profile applies before the program runs, "name=value name=value"
+    // (GameProfile::patch_image reads them with start_var). Path of Exile 2: "weather=0".
+    std::string start_vars;
+    // The value of `name` in start_vars, `otherwise` when it is not there.
+    int start_var(std::string_view name, int otherwise) const {
+        for (size_t at = 0; at < start_vars.size();) {
+            const size_t end = std::min(start_vars.find(' ', at), start_vars.size());
+            const std::string_view one = std::string_view(start_vars).substr(at, end - at);
+            if (one.size() > name.size() && one.substr(0, name.size()) == name && one[name.size()] == '=') {
+                return std::atoi(std::string(one.substr(name.size() + 1)).c_str());
+            }
+            at = end + 1;
+        }
+        return otherwise;
+    }
 
     // Custom Vulkan driver (launcher "Drivers" section). Empty driver_lib = system driver.
     std::string vk_driver_dir;

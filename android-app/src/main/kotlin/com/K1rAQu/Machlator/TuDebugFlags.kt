@@ -7,82 +7,68 @@ package com.K1rAQu.Machlator
  * drivers ignore TU_DEBUG entirely.
  *
  * Descriptions are short paraphrases of what the flag name controls; see Mesa's freedreno docs for details.
- * Each is given in English and Russian; [Flag.hint] / [Group.title] follow the interface language (L10n).
+ * The texts are R.string tu_*, tu_autotune_*, ir3_* (strings.xml); [Flag.hint] / [Group.title] follow the interface
+ * language (L10n).
  */
 object TuDebugFlags {
-    data class Flag(val name: String, private val en: String, private val ru: String = en) {
-        val hint: String get() = tr(en, ru, en)
+    data class Flag(val name: String, private val hintId: Int) {
+        val hint: String get() = str(hintId)
     }
 
-    data class Group(private val en: String, private val ru: String, val flags: List<Flag>) {
-        val title: String get() = tr(en, ru, en)
+    data class Group(private val titleId: Int, val flags: List<Flag>) {
+        val title: String get() = str(titleId)
     }
 
     val GROUPS = listOf(
-        Group(
-            "Rendering / compatibility", "Рендер / совместимость",
-            listOf(
-                Flag("sysmem", "Force rendering to system memory (no tiled GMEM)",
-                    "Принудительный рендер в системную память (без тайлового GMEM)"),
-                Flag("gmem", "Force tiled rendering through GMEM", "Принудительный тайловый рендер через GMEM"),
-                Flag("nobin", "Disable the binning pass", "Отключить binning-проход"),
-                Flag("forcebin", "Force the binning pass", "Принудительный binning-проход"),
-                Flag("nobinmerging", "Do not merge bins", "Не объединять бины"),
-                Flag("nocb", "Disable concurrent binning", "Отключить concurrent binning"),
-                Flag("forcecb", "Force concurrent binning", "Принудительный concurrent binning"),
-                Flag("noubwc", "Disable UBWC image compression", "Отключить UBWC-сжатие изображений"),
-                Flag("nolrz", "Disable LRZ (early Z test)", "Отключить LRZ (ранний Z-тест)"),
-                Flag("nolrzfc", "Disable LRZ fast clear", "Отключить fast-clear для LRZ"),
-                Flag("nomultipos", "Disable multi-position output", "Отключить multi-position вывод"),
-                Flag("nofdm", "Disable the fragment density map", "Отключить fragment density map"),
-                Flag("noconcurrentresolves", "Disable concurrent resolves", "Отключить параллельные resolve"),
-                Flag("noconcurrentunresolves", "Disable concurrent unresolves", "Отключить параллельные unresolve"),
-                Flag("3d_load", "Load attachments through the 3D path", "Загрузка вложений через 3D-путь"),
-                Flag("unaligned_store", "Unaligned store mode", "Режим unaligned store"),
-                Flag("rast_order", "Enable rasterization-order access", "Включить rasterization order доступ"),
-                Flag("push_consts_per_stage", "Push constants per shader stage",
-                    "Push-константы отдельно для каждой стадии"),
-                Flag("dynamic", "Force dynamic state", "Принудительно динамическое состояние"),
-                Flag("hiprio", "High GPU queue priority", "Высокий приоритет GPU-очереди"),
-                Flag("computeroundrobin", "Round-robin for compute", "Round-robin для compute"),
-                Flag("gmem_warmup", "GMEM warm-up", "GMEM warmup"),
-                Flag("fdm", "Fragment density map (debugging)", "Fragment density map (отладка)"),
-                Flag("fdmoffset", "Fragment density map offset (debugging)", "Fragment density map offset (отладка)"),
-            ),
-        ),
-        Group(
-            "Crash hunting (slow)", "Поиск падений (медленно)",
-            listOf(
-                Flag("flushall", "Flush caches after every command", "Сбрасывать кэши после каждой команды"),
-                Flag("syncdraw", "Wait for the GPU after every draw", "Ждать GPU после каждого draw"),
-                Flag("check_cmd_buffer_status", "Check command buffer status", "Проверять статус командных буферов"),
-            ),
-        ),
-        Group(
-            "Logs and dumps", "Логи и дампы",
-            listOf(
-                Flag("startup", "Driver initialisation log", "Лог инициализации драйвера"),
-                Flag("perf", "Performance warnings", "Предупреждения о производительности"),
-                Flag("perfc", "Performance counters", "Счётчики производительности"),
-                Flag("perfcraw", "Raw performance counters", "Сырые счётчики производительности"),
-                Flag("nir", "Dump shader NIR", "Дамп NIR шейдеров"),
-                Flag("dumpas", "Dump shader assembly", "Дамп ассемблера шейдеров"),
-                Flag("layout", "Image layout log", "Лог раскладки изображений"),
-                Flag("bos", "Buffer object log", "Лог буферных объектов"),
-                Flag("log_skip_gmem_ops", "Log skipped GMEM operations", "Лог пропущенных GMEM-операций"),
-                Flag("rd", "Dump the command stream (RD)", "Дамп командного потока (RD)"),
-                Flag("comm", "comm debugging", "Отладка comm"),
-            ),
-        ),
+        Group(R.string.tu_group_rendering_compatibility, listOf(
+                Flag("sysmem", R.string.tu_sysmem),
+                Flag("gmem", R.string.tu_gmem),
+                Flag("nobin", R.string.tu_nobin),
+                Flag("forcebin", R.string.tu_forcebin),
+                Flag("nobinmerging", R.string.tu_nobinmerging),
+                Flag("nocb", R.string.tu_nocb),
+                Flag("forcecb", R.string.tu_forcecb),
+                Flag("noubwc", R.string.tu_noubwc),
+                Flag("nolrz", R.string.tu_nolrz),
+                Flag("nolrzfc", R.string.tu_nolrzfc),
+                Flag("nomultipos", R.string.tu_nomultipos),
+                Flag("nofdm", R.string.tu_nofdm),
+                Flag("noconcurrentresolves", R.string.tu_noconcurrentresolves),
+                Flag("noconcurrentunresolves", R.string.tu_noconcurrentunresolves),
+                Flag("3d_load", R.string.tu_t_3d_load),
+                Flag("unaligned_store", R.string.tu_unaligned_store),
+                Flag("rast_order", R.string.tu_rast_order),
+                Flag("push_consts_per_stage", R.string.tu_push_consts_per_stage),
+                Flag("dynamic", R.string.tu_dynamic),
+                Flag("hiprio", R.string.tu_hiprio),
+                Flag("computeroundrobin", R.string.tu_computeroundrobin),
+                Flag("gmem_warmup", R.string.tu_gmem_warmup),
+                Flag("fdm", R.string.tu_fdm),
+                Flag("fdmoffset", R.string.tu_fdmoffset),
+            )),
+        Group(R.string.tu_group_crash_hunting_slow, listOf(
+                Flag("flushall", R.string.tu_flushall),
+                Flag("syncdraw", R.string.tu_syncdraw),
+                Flag("check_cmd_buffer_status", R.string.tu_check_cmd_buffer_status),
+            )),
+        Group(R.string.tu_group_logs_and_dumps, listOf(
+                Flag("startup", R.string.tu_startup),
+                Flag("perf", R.string.tu_perf),
+                Flag("perfc", R.string.tu_perfc),
+                Flag("perfcraw", R.string.tu_perfcraw),
+                Flag("nir", R.string.tu_nir),
+                Flag("dumpas", R.string.tu_dumpas),
+                Flag("layout", R.string.tu_layout),
+                Flag("bos", R.string.tu_bos),
+                Flag("log_skip_gmem_ops", R.string.tu_log_skip_gmem_ops),
+                Flag("rd", R.string.tu_rd),
+                Flag("comm", R.string.tu_comm),
+            )),
         // No longer in Mesa main's tu_debug_options[]: only Turnip builds on an older Mesa base / forks read them.
-        Group(
-            "Old Turnip builds", "Старые сборки Turnip",
-            listOf(
-                Flag("noconform", "Expose features that did not pass conformance (old builds)",
-                    "Открывать возможности, не прошедшие conformance (старые сборки)"),
-                Flag("deck_emu", "Steam Deck emulation (old builds)", "Эмуляция Steam Deck (старые сборки)"),
-            ),
-        ),
+        Group(R.string.tu_group_old_turnip_builds, listOf(
+                Flag("noconform", R.string.tu_noconform),
+                Flag("deck_emu", R.string.tu_deck_emu),
+            )),
     )
 
     val ALL: List<Flag> = GROUPS.flatMap { it.flags }
@@ -93,17 +79,12 @@ object TuDebugFlags {
      * without the variable ignore it; unknown values make Turnip warn and keep its default.
      */
     val AUTOTUNE_ALGOS: List<Flag> = listOf(
-        Flag("", "Driver default (bandwidth)", "По умолчанию драйвера (bandwidth)"),
-        Flag("bandwidth", "Estimate memory traffic from the number of draws and attachments",
-            "Оценка трафика памяти по числу draw и вложений"),
-        Flag("profiled", "Time every pass on the GPU in both modes and pick the faster",
-            "Замер времени GPU каждого пасса в обоих режимах, выбор быстрого"),
-        Flag("profiled_imm", "Like profiled, but decide right after measuring",
-            "Как profiled, но решение принимается сразу после замера"),
-        Flag("prefer_sysmem", "Always sysmem until GMEM is clearly faster",
-            "Всегда sysmem, пока GMEM не окажется явно быстрее"),
-        Flag("prefer_gmem", "Always GMEM until sysmem is clearly faster",
-            "Всегда GMEM, пока sysmem не окажется явно быстрее"),
+        Flag("", R.string.tu_autotune_default),
+        Flag("bandwidth", R.string.tu_autotune_bandwidth),
+        Flag("profiled", R.string.tu_autotune_profiled),
+        Flag("profiled_imm", R.string.tu_autotune_profiled_imm),
+        Flag("prefer_sysmem", R.string.tu_autotune_prefer_sysmem),
+        Flag("prefer_gmem", R.string.tu_autotune_prefer_gmem),
     )
 
     fun autotuneLabel(value: String): String =
@@ -116,25 +97,21 @@ object TuDebugFlags {
      * 1.2 s with it (RE Village did not get to its menu), so it tested nothing; a saved one is dropped at the load.
      */
     val IR3_DEBUG_OPTIONS: List<Flag> = listOf(
-        Flag("", "Not set (normal compilation)", "Не задано (обычная компиляция)"),
-        Flag("nopreamble", "No preamble: uniform loads stay in the shader body (tests the cost of a draw)",
-            "Без preamble: uniform-загрузки остаются в теле шейдера (тест стоимости draw)"),
-        Flag("noearlypreamble", "Late preamble only, no early one", "Preamble только поздний, без раннего"),
+        Flag("", R.string.ir3_default),
+        Flag("nopreamble", R.string.ir3_nopreamble),
+        Flag("noearlypreamble", R.string.ir3_noearlypreamble),
         // BioSensor MK-V (a Turnip on which RE Village's new game is said not to crash) carries an
         // alias_tex_no_gpr_reuse quirk that no other Turnip build has; this is Mesa's own way to keep alias.tex out.
         // PS_Forward (RE Village's suspect): 472 alias.tex -> 0, 8679 -> 8505 instructions, no spills (PC check).
-        Flag("noaliastex", "No alias.tex: texture coordinates set up without register aliases (tests a GPU lost in big pixel shaders on Adreno 8xx)",
-            "Без alias.tex: координаты текстур без псевдонимов регистров (тест потери GPU в больших пиксельных шейдерах на Adreno 8xx)"),
-        Flag("nodescprefetch", "No descriptor prefetch in the preamble", "Без предвыборки дескрипторов в preamble"),
-        Flag("fullsync", "Wait after every memory and texture read (slower; tests a GPU that is lost at random)",
-            "Ждать после каждого чтения памяти и текстур (медленнее; тест при случайной потере GPU)"),
-        Flag("fullnop", "Pauses before every instruction (much slower; the same test, for the order of instructions)",
-            "Паузы перед каждой инструкцией (намного медленнее; тот же тест, порядок инструкций)"),
+        Flag("noaliastex", R.string.ir3_noaliastex),
+        Flag("nodescprefetch", R.string.ir3_nodescprefetch),
+        Flag("fullsync", R.string.ir3_fullsync),
+        Flag("fullnop", R.string.ir3_fullnop),
     )
 
     fun ir3DebugLabel(value: String): String =
         IR3_DEBUG_OPTIONS.firstOrNull { it.name == value }
-            ?.let { if (it.name.isEmpty()) tr("not set", "не задано", "не задано") else it.name } ?: value
+            ?.let { if (it.name.isEmpty()) str(R.string.not_set) else it.name } ?: value
 
     fun parse(value: String): Set<String> =
         value.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()

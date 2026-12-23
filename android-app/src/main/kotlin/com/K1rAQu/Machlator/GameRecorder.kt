@@ -65,14 +65,13 @@ class GameRecorder(private val activity: Activity, private val live: LiveSetting
         stopping = false
         asked = MachlatorJni.nativeStartRecording(target.absolutePath, live.recordSize, live.recordQuality, live.recordHevc,
             live.recordMic && hasMicrophone())
-        if (!asked) say(tr("The recording did not start: the game shows no picture yet.", "Запись не началась: игра ещё не показывает картинку.",
-            "Запис не почався: гра ще не показує картинку."))
+        if (!asked) say(str(R.string.the_recording_did_not_start_the))
     }
 
     /** "0:42 · 1576x720 · 61 MB", for the overlay's row and, the time alone, for the mark. */
     fun status(): String {
-        val parts = mutableListOf(time(), "${state[5]}x${state[6]}", tr("${state[4] shr 20} MB", "${state[4] shr 20} МБ", "${state[4] shr 20} МБ"))
-        if (state[7] != 0L) parts += tr("microphone", "микрофон", "мікрофон")
+        val parts = mutableListOf(time(), "${state[5]}x${state[6]}", str(R.string.mb_3, state[4] shr 20))
+        if (state[7] != 0L) parts += str(R.string.microphone)
         return parts.joinToString(" · ")
     }
 
@@ -93,7 +92,7 @@ class GameRecorder(private val activity: Activity, private val live: LiveSetting
         mark.visibility = View.VISIBLE
         mark.text = android.text.SpannableStringBuilder("● ").apply {
             setSpan(android.text.style.ForegroundColorSpan(Ui.DANGER), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            append(if (stopping || state[0] == SAVING) tr("saving", "сохраняю", "зберігаю") else time())
+            append(if (stopping || state[0] == SAVING) str(R.string.saving) else time())
         }
     }
 
@@ -112,14 +111,12 @@ class GameRecorder(private val activity: Activity, private val live: LiveSetting
         if (saved && f != null) {
             MediaScannerConnection.scanFile(activity.applicationContext, arrayOf(f.absolutePath), arrayOf("video/mp4"), null)
             val place = "Movies/Machlator/${f.name}"
-            say(if (why.isEmpty()) tr("Video saved: $place", "Видео сохранено: $place", "Відео збережено: $place")
-                else tr("The recording stopped by itself ($why). What was recorded is saved: $place",
-                    "Запись остановилась сама ($why). Записанное сохранено: $place", "Запис зупинився сам ($why). Записане збережено: $place"))
+            say(if (why.isEmpty()) str(R.string.video_saved, place)
+                else str(R.string.the_recording_stopped_by_itself_what, why, place))
         } else if (why == "HDR") {
-            say(tr("HDR output is not recorded: switch it off on the Picture page first.", "Вывод HDR не записывается: сначала выключите его на странице «Картинка».",
-                "Вивід HDR не записується: спершу вимкніть його на сторінці «Картинка»."))
+            say(str(R.string.hdr_output_is_not_recorded_switch))
         } else {
-            say(tr("The video was not saved: $why", "Видео не сохранено: $why", "Відео не збережено: $why"))
+            say(str(R.string.the_video_was_not_saved, why))
         }
     }
 

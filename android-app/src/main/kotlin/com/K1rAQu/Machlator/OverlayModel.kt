@@ -5,13 +5,14 @@ import kotlin.math.abs
 // The in-game overlay (the panel behind the gear) as data: which sections it has, what stands in each and in what
 // order, what needs a restart, the choices of the picture's selects, how the sheet answers a swipe. Nothing here uses an Android
 // class: GameSettingsPanel and the Overlay*Page files only draw what this file describes, and the PC test
-// (tests/test_overlay) runs it as it is; the only outside name is tr() (L10n.kt; the test brings its own).
+// (tests/test_overlay) runs it as it is; the only outside names are str() and R.string (strings.xml; the test
+// compiles them from tools/launcher_strings.py).
 
 /**
- * The destinations of the overlay's rail, in the order they are shown. (The HUD had a section of its own up to 0.2.x;
- * since 2026-12-10 it stands on the first page, which held only copies of other pages' settings before.)
+ * The destinations of the overlay's rail, in the order they are shown. The HUD has a section of its own again since
+ * 2026-12-22 (owner: it has very many settings); from 2026-12-10 to then it stood on the first page.
  */
-enum class OverlaySection { GAME, PICTURE, PERFORMANCE, CONTROLS, GAME_GRAPHICS, DEBUG }
+enum class OverlaySection { GAME, HUD, PICTURE, PERFORMANCE, CONTROLS, GAME_GRAPHICS, DEBUG }
 
 /** The frame generation select's choices (user, 2026-12-10). */
 enum class FrameGenChoice { OFF, LSFG, FSR }
@@ -105,6 +106,7 @@ class OverlayItem(
 object OverlayModel {
 
     private val G = OverlaySection.GAME
+    private val H = OverlaySection.HUD
     private val P = OverlaySection.PICTURE
     private val F = OverlaySection.PERFORMANCE
     private val C = OverlaySection.CONTROLS
@@ -118,12 +120,13 @@ object OverlayModel {
      * of the run (render size, driver, memory) are in Debug → "This run" only.
      */
     val ITEMS: List<OverlayItem> = listOf(
-        // The game: the HUD over it and how this panel behaves.
-        OverlayItem("hud_mode", G),
-        OverlayItem("hud_place", G),
-        // The video recorder (user, 2026-12-19): the frames as they are shown, generated ones included.
+        // The game: the video recorder (user, 2026-12-19: the frames as they are shown, generated ones included) and how
+        // this panel behaves.
         OverlayItem("record", G, shown = { !it.warmupRun }),
         OverlayItem("panel", G),
+        // The HUD over the game: what it says, then how it looks and where it stands.
+        OverlayItem("hud_mode", H),
+        OverlayItem("hud_place", H),
         // The picture. The upscaler: the implementation of the game's MetalFX upscaler once the game has run it, until
         // then the present-time FSR 1 / SGSR 1 (user, 2026-12-10 and 2026-12-14).
         OverlayItem("upscaler", P),
@@ -203,29 +206,30 @@ object OverlayModel {
     fun sections(f: OverlayFacts): List<OverlaySection> = OverlaySection.values().filter { items(it, f).isNotEmpty() }
 
     fun title(s: OverlaySection, f: OverlayFacts = OverlayFacts()): String = when (s) {
-        OverlaySection.GAME -> tr("Game", "Игра", "Гра")
-        OverlaySection.PICTURE -> tr("Picture", "Изображение", "Зображення")
-        OverlaySection.PERFORMANCE -> tr("Performance", "Производительность", "Продуктивність")
-        OverlaySection.CONTROLS -> tr("Controls", "Управление", "Керування")
-        OverlaySection.GAME_GRAPHICS -> if (GameProfiles.graphicsPageIsProfile(f.profileId)) tr("Game profile", "Профиль игры", "Профіль гри")
-            else tr("Game graphics", "Графика игры", "Графіка гри")
-        OverlaySection.DEBUG -> tr("Debug", "Отладка", "Налагодження")
+        OverlaySection.GAME -> str(R.string.game_2)
+        OverlaySection.HUD -> "HUD"
+        OverlaySection.PICTURE -> str(R.string.picture_2)
+        OverlaySection.PERFORMANCE -> str(R.string.performance)
+        OverlaySection.CONTROLS -> str(R.string.controls)
+        OverlaySection.GAME_GRAPHICS -> if (GameProfiles.graphicsPageIsProfile(f.profileId)) str(R.string.game_profile)
+            else str(R.string.game_graphics)
+        OverlaySection.DEBUG -> str(R.string.debug)
     }
 
     /** The name under a section's icon on the rail: one short word. */
     fun railTitle(s: OverlaySection, f: OverlayFacts = OverlayFacts()): String = when (s) {
-        OverlaySection.PICTURE -> tr("Picture", "Картинка", "Картинка")
-        OverlaySection.PERFORMANCE -> tr("Speed", "Скорость", "Швидкість")
-        OverlaySection.GAME_GRAPHICS -> if (GameProfiles.graphicsPageIsProfile(f.profileId)) tr("Profile", "Профиль", "Профіль")
-            else tr("Graphics", "Графика", "Графіка")
+        OverlaySection.PICTURE -> str(R.string.picture)
+        OverlaySection.PERFORMANCE -> str(R.string.speed)
+        OverlaySection.GAME_GRAPHICS -> if (GameProfiles.graphicsPageIsProfile(f.profileId)) str(R.string.profile)
+            else str(R.string.graphics)
         else -> title(s)
     }
 
     /** The mark on a block whose change does not (or may not) take effect while the game runs; "" = it does. */
     fun applyLabel(a: OverlayApply): String = when (a) {
         OverlayApply.LIVE -> ""
-        OverlayApply.MAYBE_NEXT_START -> tr("may need a restart", "может потребовать перезапуска", "може знадобитися перезапуск")
-        OverlayApply.NEXT_START -> tr("after a restart", "после перезапуска", "після перезапуску")
+        OverlayApply.MAYBE_NEXT_START -> str(R.string.may_need_a_restart)
+        OverlayApply.NEXT_START -> str(R.string.after_a_restart)
     }
 
     /**
@@ -240,16 +244,14 @@ object OverlayModel {
         val frame = "$fw×$fh"
         val shown = when {
             by != 0 -> (if (by == 1) "FSR 1" else "SGSR 1") + " → $sw×$sh"
-            sw > fw || sh > fh -> tr("plain stretching → $sw×$sh", "простое растягивание → $sw×$sh", "просте розтягування → $sw×$sh")
-            else -> tr("stretched by the phone", "растягивает телефон", "розтягує телефон")
+            sw > fw || sh > fh -> str(R.string.plain_stretching, sw, sh)
+            else -> str(R.string.stretched_by_the_phone)
         }
-        val now = tr("Now: ", "Сейчас: ", "Зараз: ")
-        if (cw <= 0 || ch <= 0) return now + tr("frame", "кадр", "кадр") + " $frame, $shown."
-        val scene = now + tr("scene", "сцена", "сцена") + " $cw×$ch, " + tr("frame", "кадр", "кадр") + " $frame, $shown."
+        val now = str(R.string.now)
+        if (cw <= 0 || ch <= 0) return now + str(R.string.frame) + " $frame, $shown."
+        val scene = now + str(R.string.scene) + " $cw×$ch, " + str(R.string.frame) + " $frame, $shown."
         if (cw * 50L >= fw * 49L) return scene
-        return scene + " " + tr("The game itself draws the scene smaller: its dynamic resolution or its own upscaler.",
-            "Сцену уменьшает сама игра: её динамическое разрешение или её апскейлер.",
-            "Сцену зменшує сама гра: її динамічна роздільність або її апскейлер.")
+        return scene + " " + str(R.string.the_game_itself_draws_the_scene)
     }
 
     /** "1920×1080 (16:9)" for the run's render size; the aspect is named when it is a common one. */
@@ -270,9 +272,6 @@ object OverlayModel {
         if (label.isEmpty() || label.any { it.isLowerCase() }) return label
         return label.substring(0, 1) + label.substring(1).lowercase()
     }
-
-    /** The HUD's one button steps through its modes: off, compact, detailed, off again (user, 2026-12-10). */
-    fun nextHudMode(mode: Int): Int = (mode.coerceIn(0, 2) + 1) % 3
 
     /** A page this wide (dp) splits its block into two columns (a tablet's wider sheet). */
     const val TWO_COLUMNS_DP = 560
@@ -362,7 +361,7 @@ object OverlayGesture {
     fun sheetWidthDp(screenDp: Int): Int =
         // A tablet (1100 dp and wider) gets a sheet that holds two columns of settings; still at most 55 % of the screen.
         if (screenDp >= 1100) minOf(760, (screenDp * 0.55f).toInt())
-        else minOf(440, (screenDp * 0.55f).toInt()).coerceAtLeast(300).coerceAtMost(screenDp)
+        else minOf(470, (screenDp * 0.55f).toInt()).coerceAtLeast(300).coerceAtMost(screenDp)
 
     /**
      * A finger moved by ([dx], [dy]) since it came down: does it start dragging the sheet shut? [dir] is the way out:

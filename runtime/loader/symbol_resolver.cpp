@@ -109,16 +109,27 @@ void SymbolResolver::reserve_macho_exports(size_t strong, size_t weak) {
 
 void SymbolResolver::forget_macho_exports(const std::vector<std::pair<uintptr_t, uintptr_t>>& ranges) {
     WriteLock lock(tables_lock_);
-    macho_strong_exports_.clear();
-    macho_weak_exports_.clear();
+    const auto in_images = [&ranges](const void* p) {
+        const auto a = reinterpret_cast<uintptr_t>(p);
+        for (const auto& [start, end] : ranges) {
+            if (a >= start && a < end) return true;
+        }
+        return false;
+    };
+    // The runtime's own weak names (operator new and delete of the libc++ bridge) are in these tables too, and stay. Up to
+    // 0.5.60 both tables were emptied: a program started through exec that looks operator new up weakly (dmhost of
+    // nxnative, log of 2026-12-22) got the stub that answers 0. A key may be a view into an old image, which the next
+    // program may be mapped over: the names that stay are copied.
+    for (auto* table : {&macho_strong_exports_, &macho_weak_exports_}) {
+        std::vector<std::pair<std::string_view, void*>> stay;
+        for (const auto& [name, addr] : *table) {
+            if (!in_images(addr)) stay.emplace_back(interned_names_.emplace_back(name), addr);
+        }
+        table->clear();
+        table->insert(stay.begin(), stay.end());
+    }
     for (auto& [lib, symbols] : lib_symbols_) {
-        std::erase_if(symbols, [&ranges](const auto& entry) {
-            const auto a = reinterpret_cast<uintptr_t>(entry.second);
-            for (const auto& [start, end] : ranges) {
-                if (a >= start && a < end) return true;
-            }
-            return false;
-        });
+        std::erase_if(symbols, [&in_images](const auto& entry) { return in_images(entry.second); });
     }
 }
 

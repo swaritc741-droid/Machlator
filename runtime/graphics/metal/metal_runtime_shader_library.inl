@@ -57,8 +57,10 @@ void* dev_new_library_with_data(MlrMTLDevice*, objc::SEL, void* dispatch_data, v
 // A file that is missing or holds no functions gives nil and an error, as on a Mac (up to 0.3.7: a library without
 // functions, so the game went on to a nil function and stopped far from the cause).
 void* dev_new_library_with_file(MlrMTLDevice*, objc::SEL, void* ns_path, void** error) {
-    auto* path_str = objc::mlr_objc_msgSend(ns_path, objc::register_selector("UTF8String"));
-    const char* path = reinterpret_cast<const char*>(path_str);
+    auto* guest = reinterpret_cast<const char*>(objc::mlr_objc_msgSend(ns_path, objc::register_selector("UTF8String")));
+    // Resolved like the game's other file calls: Unreal asks for its libraries by their lower-case names.
+    const std::string host = darwin::remap_darwin_path(guest);
+    const char* path = guest ? host.c_str() : nullptr;
     MLR_LOGI(kTag, "newLibraryWithFile: %s", path ? path : "<null>");
     auto* lib = alloc_mtl_library();
     std::string err = "the file cannot be read";

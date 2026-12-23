@@ -75,12 +75,8 @@ class GameEntry(
 
     /** [problem] for the player, in the interface language. */
     fun shownProblem(): String = when {
-        wrapper.isNotEmpty() -> tr("A Windows game in a $wrapper wrapper (eON, Cider or Wine): Machlator will not run it.",
-            "Windows-игра в обёртке $wrapper (eON, Cider или Wine): Machlator её не запустит.",
-            "Windows-гра в обгортці $wrapper (eON, Cider або Wine): Machlator її не запустить.")
-        L10n.russian && problemRu.isNotEmpty() -> problemRu
-        L10n.ukrainian && problemUk.isNotEmpty() -> problemUk
-        else -> problem
+        wrapper.isNotEmpty() -> str(R.string.a_windows_game_in_a_wrapper, wrapper)
+        else -> localizedProblem(problem, problemRu, problemUk)
     }
 
     enum class Verdict { SUPPORTED, TRY, BROKEN, MISSING }
@@ -177,6 +173,7 @@ object GameLibrary {
     /** Bundle id of Cyberpunk 2077 (GOG): the game the single-game builds up to 0.1.1 were for (see [migrateLegacy]). */
     const val CP2077_ID = "com.cdprojektred.cyberpunk.gog"
     private const val KEY_LAST_GAME = "last_game_id"
+    private const val KEY_PLAYED = "last_played_"
     /**
      * 1: the wrapper check (eON, Cider, Wine) was added to the reading of a bundle. 2: launch scripts (0.2.17).
      * 3: Aspyr Game Guide launchers: the executable is the one GameGuide names (Civilization VI, 2026-12-10).
@@ -271,11 +268,18 @@ object GameLibrary {
     fun lastGameId(ctx: Context): String? =
         ctx.getSharedPreferences(LogStorage.PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_LAST_GAME, null)
 
+    /** When the game was last started, in ms; 0 = never (or before 0.5.53, which first kept it). */
+    fun played(ctx: Context, id: String): Long =
+        ctx.getSharedPreferences(LogStorage.PREFS_NAME, Context.MODE_PRIVATE).getLong(KEY_PLAYED + id, 0L)
+
+    fun notePlayed(ctx: Context, id: String) =
+        ctx.getSharedPreferences(LogStorage.PREFS_NAME, Context.MODE_PRIVATE).edit().putLong(KEY_PLAYED + id, System.currentTimeMillis()).apply()
+
     /**
      * Games the player confirmed playable on the phone (2026-12-07: Cyberpunk 2077, Lies of P, Control; 2026-12-10:
      * Civilization VI; 2026-12-14: the others; 2026-12-15: Path of Exile, Fallout: New Vegas; 2026-12-16: Resident
-     * Evil Village; 2026-12-17: Death Stranding; 2026-12-20: No Man's Sky, Valheim, RoboCop: Rogue City, Dead Island 2), by bundle id;
-     * Cyberpunk 2077 in its GOG copy.
+     * Evil Village; 2026-12-17: Death Stranding; 2026-12-20: No Man's Sky, Valheim, RoboCop: Rogue City, Dead Island 2;
+     * 2026-12-23: Path of Exile 2), by bundle id; Cyberpunk 2077 in its GOG copy.
      * The README's table names the same games. Others are shown as experimental.
      */
     val CONFIRMED: Set<String> = setOf(
@@ -291,6 +295,7 @@ object GameLibrary {
         "com.zaumstudio.discoelysium",  // Disco Elysium
         "com.Realm-Archive.Death-Must-Die",
         "com.GGG.PathOfExile",
+        "com.GGG.PathOfExile2",
         "dev.fnvmac.game",              // Fallout: New Vegas, a fan-made native Mac port
         "jp.co.capcom.VillageUS",       // Resident Evil Village
         "com.505games.deathstranding",  // Death Stranding Director's Cut (Mac App Store)
@@ -312,7 +317,7 @@ object GameLibrary {
 
     /** What a game's line in the library says of it: version, engine, "CPU + GPU native" and, where asked for, the store. */
     fun about(e: GameEntry, store: Boolean = true): String = listOf(e.version, e.engine,
-        if (isNativeGpu(e)) tr("CPU + GPU native", "CPU + GPU нативно", "CPU + GPU нативно") else "",
+        if (isNativeGpu(e)) str(R.string.cpu_gpu_native) else "",
         if (store) e.store else "").filter { it.isNotEmpty() }.joinToString(" · ")
 
     /** The runtime's profile id for a bundle id, "" for none (also when the native library cannot be loaded here). */
@@ -484,8 +489,10 @@ object GameLibrary {
             dir.listFiles()?.forEach { if (it.name != data.name) GameRemoval.deleteTree(it) }
             // The automatic backups taken before a save import (SavesUi.backupDir) are saves too.
             data.listFiles()?.forEach { if (it.name != saves.name && it.name != "save_backups") GameRemoval.deleteTree(it) }
-            // An empty saves folder is no saves at all: nothing is left behind then.
-            if (saves.list().isNullOrEmpty()) GameRemoval.deleteTree(dir)
+            // The saves folder is the game's whole home: its caches and logs lie there too.
+            SaveArchive.cacheFolders(saves).forEach { GameRemoval.deleteTree(it) }
+            // A saves folder without a file is no saves at all: nothing is left behind then.
+            if (!SaveArchive.holdsFiles(data)) GameRemoval.deleteTree(dir)
         }
         ctx.deleteSharedPreferences(prefsName(id))
         SavesDocumentsProvider.notifyRoots(ctx)  // the Files app: free space, and the game's folder is gone
@@ -620,9 +627,15 @@ object GameLibrary {
             if (e.installedBy in TITLED_STORES && e.installDir.isNotEmpty() && (perDir[e.installDir] ?: 0) > 1) {
                 val label = bundleLabel(e.appDir, e.installDir)
                 // The one bundle at the top of the installation is the game the store names (The Long Dark's tld.app,
-                // shown as "tld" up to 0.3.60); several bundles there keep their own names, which tell them apart.
-                val atTop = games.count { it.installDir == e.installDir && bundleLabel(it.appDir, it.installDir).isEmpty() }
-                if (label.isEmpty() && e.name.isNotEmpty() && atTop > 1) return@map e
+                // shown as "tld" up to 0.3.60); several bundles there keep their own names, which tell them apart; where they
+                // do not, the names of the .app (Arma 3: "ArmA3" and "ArmA3 AS Native").
+                val atTop = games.filter { it.installDir == e.installDir && bundleLabel(it.appDir, it.installDir).isEmpty() }
+                if (label.isEmpty() && e.name.isNotEmpty() && atTop.size > 1) {
+                    val file = File(e.appDir).name.removeSuffix(".app")
+                    if (file == e.name || atTop.count { it.name == e.name } < 2) return@map e
+                    renamed += "${e.name} -> $file"
+                    return@map e.withStoreTitle(file)
+                }
                 val base = runCatching { storeTitleOf(ctx, e) }.getOrNull()?.trim().orEmpty().ifEmpty { e.storeTitle.substringBefore(" (").ifEmpty { e.name } }
                 val tag = if (label.isEmpty()) "" else if (base.contains(label, ignoreCase = true)) e.version else label
                 val title = if (tag.isEmpty()) base else "$base ($tag)"

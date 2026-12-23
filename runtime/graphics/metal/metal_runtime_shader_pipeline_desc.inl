@@ -283,6 +283,42 @@ bool bitcode_links_stage_in(const std::vector<uint8_t>& bc) {
     return std::search(bc.begin(), bc.end(), kRef, kRef + sizeof(kRef) - 1) != bc.end();
 }
 
+// --- Modules of translated shaders ---
+
+// The size of the device's subgroups where it is less than Metal's SIMD-group of 32 (Mali: 16), else 0.
+uint32_t narrow_lanes() {
+    const uint32_t lanes = g_vk ? g_vk->translated_subgroup_size() : 0;
+    return lanes >= 2 && lanes < 32 ? lanes : 0;
+}
+
+// The words the driver is to get (metal_runtime_group_rules.hpp, rule 3). The shader cache keeps the translator's.
+void fit_simd_groups(std::vector<uint32_t>& words) {
+    const uint32_t lanes = narrow_lanes();
+    if (!lanes) return;
+    const group_rules::Narrowed n = group_rules::narrow_simd_groups(words, lanes);
+    if (!n.changed()) return;
+    static std::atomic<uint64_t> s_n{0};
+    const uint64_t nth = s_n.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((nth & (nth - 1)) == 0) {
+        MLR_LOGI(kTag, "SIMD-groups: shader #%llu fitted to the %u threads this GPU runs together (%u reductions, %u numbers of "
+                 "the group)", static_cast<unsigned long long>(nth), lanes, n.reductions, n.numbers);
+    }
+}
+
+VkResult make_translated_module(const std::vector<uint32_t>& spirv, VkShaderModule* out) {
+    std::vector<uint32_t> own;
+    const std::vector<uint32_t>* words = &spirv;
+    if (narrow_lanes()) {
+        own = spirv;
+        fit_simd_groups(own);
+        words = &own;
+    }
+    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smci.codeSize = words->size() * sizeof(uint32_t);
+    smci.pCode = words->data();
+    return vkCreateShaderModule(g_vk->device(), &smci, nullptr, out);
+}
+
 // --- The function index (function_index.hpp) ---
 FunctionIndex g_fn_index;
 std::atomic<uint64_t> g_stat_fn_known{0};  // functions made from it: no SPIR-V read, no shader module made
@@ -310,9 +346,14 @@ void open_function_index() {
     for (uint32_t i = 0; i < VK_UUID_SIZE; ++i) {
         std::snprintf(algorithm + 2 * i, 3, "%02x", static_cast<unsigned>(ids.shaderModuleIdentifierAlgorithmUUID[i]));
     }
-    const std::string path = (std::filesystem::path(g_debug_opts.pipeline_cache_path).parent_path() /
-                              (std::string("functions.") + algorithm + shader_variant_suffix() + ".k" +
-                               std::to_string(kKernelKindVersion) + ".idx")).string();
+    const auto index_path = [&](int kinds) {
+        return (std::filesystem::path(g_debug_opts.pipeline_cache_path).parent_path() /
+                (std::string("functions.") + algorithm + shader_variant_suffix() +
+                 (narrow_lanes() ? ".sg" + std::to_string(narrow_lanes()) : std::string()) +  // names of other modules
+                 ".k" + std::to_string(kinds) + ".idx")).string();
+    };
+    for (int kinds = 1; kinds < kKernelKindVersion; ++kinds) ::unlink(index_path(kinds).c_str());  // of earlier versions
+    const std::string path = index_path(kKernelKindVersion);
     const int64_t t0 = steady_now_ns();
     if (!g_fn_index.open(path)) {
         MLR_LOGW(kTag, "Function index: %s cannot be opened (%s): every shader is read again when the game asks for it",
@@ -447,10 +488,7 @@ MlrMTLFunction* make_function_object(const MetallibFunction& f) {
         read_shader_facts(fn_obj->spirv, f.stage, /*of_the_game=*/!fn_obj->is_fallback && !fn_obj->is_passthrough);
     particles::recognise(fn_obj, f);
     if (g_vk && g_vk->device() != VK_NULL_HANDLE) {
-        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        smci.codeSize = fn_obj->spirv.size() * sizeof(uint32_t);
-        smci.pCode = fn_obj->spirv.data();
-        if (vkCreateShaderModule(g_vk->device(), &smci, nullptr, &fn_obj->module) != VK_SUCCESS) {
+        if (make_translated_module(fn_obj->spirv, &fn_obj->module) != VK_SUCCESS) {
             MLR_LOGE(kTag, "vkCreateShaderModule failed for '%s'", f.name.c_str());
         }
     }
@@ -529,6 +567,29 @@ const std::vector<FunctionConstantValue>* fn_const_values_of(void* o) {
     static const std::vector<FunctionConstantValue> kNone;
     const auto* v = static_cast<FnConstValues*>(o)->vals;
     return v ? v : &kNone;
+}
+
+// The values as bytes, in the order of their indices and names: two MTLFunctionConstantValues with the same are equal
+// (-isEqual:), and so is a dictionary's key of them (frameworks::set_key_contents).
+std::string fn_const_values_key(const void* o) {
+    const std::vector<FunctionConstantValue>* vals = fn_const_values_of(const_cast<void*>(o));
+    if (!vals) return {};
+    std::vector<const FunctionConstantValue*> sorted;
+    for (const FunctionConstantValue& v : *vals) sorted.push_back(&v);
+    std::sort(sorted.begin(), sorted.end(), [](const FunctionConstantValue* a, const FunctionConstantValue* b) {
+        return a->index != b->index ? a->index < b->index : a->name < b->name;
+    });
+    std::string s;
+    const auto put = [&s](uint32_t v) { s.append(reinterpret_cast<const char*>(&v), sizeof(v)); };
+    for (const FunctionConstantValue* v : sorted) {
+        put(v->index);
+        put(static_cast<uint32_t>(v->name.size()));
+        s += v->name;
+        put(v->type);
+        put(static_cast<uint32_t>(v->bytes.size()));
+        s.append(reinterpret_cast<const char*>(v->bytes.data()), v->bytes.size());
+    }
+    return s;
 }
 
 std::string fn_const_values_text(const std::vector<FunctionConstantValue>& vals) {

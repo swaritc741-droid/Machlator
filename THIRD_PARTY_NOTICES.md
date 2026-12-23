@@ -466,3 +466,8 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## SQLite: public domain
+
+`runtime/third_party/sqlite3/` (SQLite 3.50.4, `libmlr_sqlite3.so`). The authors of SQLite have dedicated the code to the
+public domain (https://sqlite.org/copyright.html); no notice is required.

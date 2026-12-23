@@ -47,6 +47,9 @@ struct VkAllocatedBuffer {
     uint64_t suballoc = 0;         // its range in a GpuAllocator block (0: not sub-allocated)
     bool host_mappable = false;    // its memory type is host-visible: map_lazily() can give a host address
     bool lazily_mapped = false;    // `mapped` came from map_lazily()
+    // Its memory came straight from the kernel, which hands out zeroed pages only. Turnip alone: its source shows that it
+    // keeps no released memory for the next allocation; of other drivers that is not known.
+    bool zeroed = false;
     // Where the buffer is bound, whoever owns that memory (its own, a placer's or the allocator's block), and the memory
     // type: create_linear_alias_image binds images over the buffer's bytes there. Null memory: not known.
     VkDeviceMemory bound_memory = VK_NULL_HANDLE;
@@ -165,6 +168,8 @@ public:
     bool has_filter_cubic() const { return has_filter_cubic_; }
     // Vulkan 1.2 drawIndirectCount is on and vkCmdDraw(Indexed)IndirectCount resolved (Metal indirect command buffers).
     bool has_draw_indirect_count() const { return has_draw_indirect_count_ && vkCmdDrawIndirectCount && vkCmdDrawIndexedIndirectCount; }
+    // An indirect draw may hold more than one command.
+    bool has_multi_draw_indirect() const { return has_multi_draw_indirect_; }
     // VK_GOOGLE_display_timing is on: presents carry ids and a "Display timing" line reports their times on screen.
     bool has_display_timing() const { return has_display_timing_; }
     // The swapchain's refresh cycle (vkGetRefreshCycleDurationGOOGLE), ns; 0 = unknown.
@@ -293,6 +298,9 @@ public:
     // Constant buffers through push-descriptor UBOs (Qualcomm's driver only; on by default since 0.1.279, +2-3 fps measured
     // by the user; the launcher A/B switch of 0.1.272-0.1.278 is gone); read in init().
     void set_ubo_cbuffers_requested(bool on) { ubo_cbuffers_requested_ = on; }
+    // Debug switch MACHLATOR_TURNIP_LOOP_UBO (PR #118): push-descriptor UBOs on Turnip too, for the constant buffers a loop
+    // indexes as 16-byte vectors only (ubo_cbuffers_dyn_only); read in init().
+    void set_turnip_loop_ubo_requested(bool on) { turnip_loop_ubo_requested_ = on; }
     // Launcher A/B experiment (EXP 0x100000): robustImageAccess left off. It makes out-of-bounds image access defined (the
     // 1x1 fallback descriptors), and may cost texture instructions on Qualcomm's driver; read in init().
     void set_robust_image_off(bool on) { robust_image_off_ = on; }
@@ -303,6 +311,15 @@ public:
     // lies for the GPU, so a fault report names images and freed memory too (gpu_addresses.hpp); read in init().
     void set_address_report_requested(bool on) { address_report_requested_ = on; }
     bool address_report_requested() const { return address_report_requested_; }
+    // Launcher Debug switches MACHLATOR_VRS / MACHLATOR_VRS_4X4 (test, 2026-12-21): one fragment shader invocation per
+    // `size` x `size` pixels in the game's 3D passes (VK_KHR_fragment_shading_rate, pipeline rate as dynamic state).
+    // 0 = off. Set before init(); vrs_size() is what the device allows (0 when it does not offer it).
+    void set_vrs_requested(uint32_t size) { vrs_requested_ = size; }
+    // Before init(): GPU memory mapped at addresses the caller names (map_block_at), without sparse heaps. placed_maps():
+    // whether this device can.
+    void set_placed_maps_requested(bool on) { placed_maps_requested_ = on; }
+    bool placed_maps() const { return placed_maps_; }
+    uint32_t vrs_size() const { return vrs_size_; }
     // The game itself calls Vulkan (it carries MoltenVK) and shares this device: mvk_direct.hpp. The device is then
     // created with everything MoltenVK offers on a Mac and this driver has. Set before init(); off changes nothing.
     void set_game_vulkan(bool on) { game_vulkan_ = on; }
@@ -435,6 +452,13 @@ public:
     bool hdr_refused() const { return hdr_refused_.load(std::memory_order_acquire); }
     bool hdr_output_wanted() const { return want_hdr_.load(std::memory_order_acquire); }
     bool hdr_output_active() const { return hdr_active_.load(std::memory_order_acquire); }
+    // sRGB SDR swapchain (BGRA8_SRGB / RGBA8_SRGB): set when the game's CAMetalLayer uses an sRGB pixelFormat
+    // (MTLPixelFormatBGRA8Unorm_sRGB / RGBA8Unorm_sRGB) so direct draws into swapchain images perform hardware
+    // linear->sRGB encoding instead of writing raw linear values into a UNORM swapchain.
+    bool srgb_surface() const { return srgb_surface_.load(std::memory_order_acquire); }
+    void set_srgb_swapchain(bool on) { want_srgb_.store(on, std::memory_order_release); }
+    bool srgb_swapchain_wanted() const { return want_srgb_.load(std::memory_order_acquire); }
+    bool srgb_swapchain_active() const { return srgb_active_.load(std::memory_order_acquire); }
     void set_hdr_luminance(float max_nits, float max_avg_nits, float min_nits) {
         hdr_max_nits_ = max_nits;
         hdr_max_avg_nits_ = max_avg_nits;
@@ -541,6 +565,7 @@ public:
     // Constant buffers as UBOs is on (requested, Qualcomm's driver, every feature present); buffers with uniform usage
     // are then 256-byte aligned.
     bool ubo_cbuffers() const { return ubo_cbuffers_; }
+    bool ubo_cbuffers_exact() const { return ubo_cbuffers_exact_; }  // Mali (metal_shaders.hpp set_ubo_cbuffers_exact)
     // No shaderClipDistance (Mali): the translator emulates [[clip_distance]] (metal_shaders.hpp).
     bool clip_distance_emulated() const { return clip_distance_emulated_; }
     // Uniform texel buffers in an update-after-bind, dynamically / non-uniformly indexed bindless array (native
@@ -616,6 +641,7 @@ private:
     // Address report (set_address_report_requested).
     void note_memory(VkDeviceMemory mem, VkDeviceSize size, uint32_t mem_type);
     bool address_report_requested_ = false, address_report_ = false;
+    uint32_t vrs_requested_ = 0, vrs_size_ = 0;  // set_vrs_requested
 
     std::string driver_label_;
 
@@ -680,6 +706,7 @@ private:
     bool update_unused_while_pending_ = false;
     bool has_mirror_clamp_ = false;
     bool has_draw_indirect_count_ = false;
+    bool has_multi_draw_indirect_ = false;
     bool has_headless_ = false;
     bool has_swapchain_colorspace_ = false;  // VK_EXT_swapchain_colorspace (instance): HDR / wide-gamut color spaces
     bool surface_formats_logged_ = false;    // every format / color space of the surface, logged at the first swapchain
@@ -689,6 +716,10 @@ private:
     std::atomic<bool> want_hdr_{false};
     std::atomic<bool> hdr_refused_{false};
     std::atomic<bool> hdr_active_{false};
+    // sRGB SDR swapchain (set_srgb_swapchain): surface offers BGRA8/RGBA8_SRGB + SRGB_NONLINEAR.
+    std::atomic<bool> srgb_surface_{false};
+    std::atomic<bool> want_srgb_{false};
+    std::atomic<bool> srgb_active_{false};
     ANativeWindow* window_ = nullptr;  // the surface's window (init / replace_surface): HDR10 dataspace check
     bool has_hdr_metadata_ = false;
     PFN_vkSetHdrMetadataEXT set_hdr_metadata_ = nullptr;
@@ -700,6 +731,8 @@ private:
     bool has_dmabuf_export_ = false;
     bool has_memory_fd_ = false;  // VK_KHR_external_memory_fd is enabled
     bool sparse_heaps_ = false;              // see sparse_heaps()
+    bool placed_maps_requested_ = false;
+    bool placed_maps_ = false;               // see placed_maps(); always on with sparse_heaps_
     VkDeviceSize placed_map_align_ = 4096;   // see placed_map_alignment()
     PFN_vkVoidFunction map_memory2_ = nullptr;    // vkMapMemory2KHR (own structures in vk_context.cpp: older headers)
     PFN_vkVoidFunction unmap_memory2_ = nullptr;  // vkUnmapMemory2KHR
@@ -714,6 +747,7 @@ private:
     bool module_ids_requested_ = true;
     bool has_module_ids_ = false;
     bool ubo_cbuffers_requested_ = true;
+    bool turnip_loop_ubo_requested_ = false;
     bool clip_distance_emulated_ = false;
     bool texel_buffer_views_ = false;
     bool storage_texel_buffers_ = false;
@@ -725,6 +759,7 @@ private:
     bool game_vulkan_ = false;
     GameVulkanInfo game_vulkan_info_;
     bool ubo_cbuffers_ = false;
+    bool ubo_cbuffers_exact_ = false;
     bool driver_is_qualcomm_ = false;
     PFN_vkCmdPushDescriptorSetKHR push_descriptor_set_ = nullptr;
     PFN_vkGetShaderModuleIdentifierEXT get_module_identifier_ = nullptr;

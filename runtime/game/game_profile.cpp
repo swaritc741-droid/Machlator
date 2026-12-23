@@ -89,6 +89,25 @@ void run_launch_args_hooks(LaunchArgs& la) {
     for (LaunchArgsHook h : launch_args_hooks()) h(la);
 }
 
+namespace {
+std::vector<StartProgramHook>& start_program_hooks() {
+    static std::vector<StartProgramHook> v;
+    return v;
+}
+}  // namespace
+
+void register_start_program_hook(StartProgramHook hook) {
+    if (hook) start_program_hooks().push_back(hook);
+}
+
+bool run_start_program_hooks(const std::string& exe_path, StartProgram& out) {
+    for (StartProgramHook h : start_program_hooks()) {
+        if (h(exe_path, out)) return true;
+        out = {};
+    }
+    return false;
+}
+
 void register_engine(EngineModule* engine) {
     if (engine) engines().push_back(engine);
 }

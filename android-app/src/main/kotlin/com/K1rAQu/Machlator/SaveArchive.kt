@@ -41,6 +41,9 @@ object SaveArchive {
     )
     // Folder name prefixes: shader / pipeline / web caches.
     private val EXCLUDED_DIR_PREFIXES = listOf("shadercache", "pipelinecache", "webcache", "gpucache", "metalcache")
+    // Of the first list, what a game that is deleted has no use for any more ([cacheFolders]). The others hold sign-ins or
+    // what a game may need to go on from where it was.
+    private val CACHE_DIRS = setOf("caches", "logs", "crashes", "crashreportclient", "tmp", "temp", "deriveddatacache")
     // File names that hold credentials (never exported) or are lock / temporary files.
     private val CREDENTIAL_WORDS = listOf("token", "credential", "password", "keychain", "cookie")
 
@@ -56,6 +59,29 @@ object SaveArchive {
         if (CREDENTIAL_WORDS.any { name.contains(it) }) return true
         if (name == ".ds_store" || name.endsWith(".lock") || name.endsWith(".tmp")) return true
         return false
+    }
+
+    /**
+     * The folders under [home] with nothing but shader, pipeline and web caches, logs and temporary files: they go when a
+     * game is deleted and its saves are kept (owner, 2026-12-22). Links are not followed and not named.
+     */
+    fun cacheFolders(home: File): List<File> {
+        val out = ArrayList<File>()
+        fun look(dir: File, depth: Int) {
+            for (f in dir.listFiles().orEmpty()) {
+                if (java.nio.file.Files.isSymbolicLink(f.toPath()) || !f.isDirectory) continue
+                val name = f.name.lowercase(Locale.ROOT)
+                if (name in CACHE_DIRS || EXCLUDED_DIR_PREFIXES.any { name.startsWith(it) }) out += f
+                else if (depth < 32) look(f, depth + 1)
+            }
+        }
+        look(home, 0)
+        return out
+    }
+
+    /** Is there any file, or a link, under [dir]? Only folders are no saves. */
+    fun holdsFiles(dir: File, depth: Int = 0): Boolean = dir.listFiles().orEmpty().any {
+        java.nio.file.Files.isSymbolicLink(it.toPath()) || !it.isDirectory || depth >= 32 || holdsFiles(it, depth + 1)
     }
 
     /**

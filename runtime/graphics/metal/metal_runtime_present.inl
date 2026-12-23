@@ -646,7 +646,10 @@ void record_composite_into(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, uint32_t
     }
     const VkFormat sc_fmt = g_vk->swapchain_format();
     const PictureBlit at = picture_blit(place, sw, sh, ext.width, ext.height);
-    if (src->vk_img.format == sc_fmt && dw == sw && dh == sh) {
+    if ((src->vk_img.format == sc_fmt ||
+         (!src->srgb_image && srgb_to_unorm(src->vk_img.format) == srgb_to_unorm(sc_fmt) &&
+          srgb_to_unorm(src->vk_img.format) == src->vk_img.format)) &&
+        dw == sw && dh == sh) {
         VkImageCopy ic{};
         ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -1023,6 +1026,9 @@ void plan(MlrMTLCommandBuffer* cb, Frame& out) {
         }
     }
     if (!d || !d->composite || (!fsr && !framegen::armed())) return;
+    // Generated frames hold encoded values and an sRGB swapchain would encode them again. next_drawable has it rebuilt
+    // as UNORM (update_srgb_swapchain); this is the one frame acquired before that.
+    if (g_vk->srgb_swapchain_active()) return;
     const char* const engine = fsr ? "FSR 3.1" : framegen::engine_name();
     const auto reset_engines = [] {
         framegen::reset_history();

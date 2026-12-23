@@ -27,6 +27,7 @@
 #include "air_cfg_struct.hpp"
 #include "air_module.hpp"
 #include "metal_shaders.hpp"
+#include "varying_link.hpp"
 
 namespace machlator::gfx::metal::air {
 
@@ -86,6 +87,7 @@ inline void copy_guard(AirValue& d, const AirValue& s) {
     d.guarded_root = s.guarded_root;
     d.guarded_dyn = s.guarded_dyn;
     d.guarded_dyn_signed = s.guarded_dyn_signed;
+    d.guarded_dyn_vec4_reach = s.guarded_dyn_vec4_reach;
     d.guarded_dyn_base = s.guarded_dyn_base;
     d.guard_mask = s.guard_mask;
 }
@@ -97,8 +99,8 @@ inline void copy_guard(AirValue& d, const AirValue& s) {
 // a name (138 in the main cache, 47 in the static one) read its later inputs from the wrong vertex output
 // (fixed in shader cache v32).
 // Names in the game's shaders (vertex-output / fragment-input survey of both metallib corpora): texcoord0..12,
-// sys_texcoord0, sys_texoord0 (sic) and the vertex-only copy sv_clipdistance0. Locations stay at or below 30
-// (Adreno 825 / Turnip: maxFragmentInputComponents = 124). Unknown names return UINT32_MAX (the caller logs them).
+// sys_texcoord0, sys_texoord0 (sic) and the vertex-only copy sv_clipdistance0. Unknown names return UINT32_MAX. What is
+// above kVaryingMaxLocation here is only what the name is known by: assign_varying_locations gives it another Location.
 inline uint32_t varying_location(const std::string& name) {
     struct Prefix {
         const char* prefix;
@@ -157,30 +159,32 @@ inline uint32_t varying_location(const std::string& name) {
     }
     return UINT32_MAX;
 }
-constexpr uint32_t kVaryingMaxLocation = 30;
 // kTranslatorAbLegacyVaryings only: the first Location of the names varying_location() does not know.
 constexpr uint32_t kVaryingFallbackBase = 26;
 // Names varying_location() does not know take a Location derived from the name: kVaryingHashBase + hash % the rest.
 constexpr uint32_t kVaryingHashBase = 20;
 
 // Locations of one stage's [[user(name)]] varyings, in the order of `names` (UINT32_MAX: no Location left). Both
-// stages must reach the same Location for a name while their name lists differ (a fragment shader reads a subset),
+// stages should reach the same Location for a name while their name lists differ (a fragment shader reads a subset),
 // so nothing here depends on the order or on the position of a name:
 //   1. names varying_location() knows take its Location;
 //   2. the others, in name order, take the one their hash picks among base..kVaryingMaxLocation (with linear probing
 //      on collision). When a stage has *only* unknown names (e.g. No Man's Sky's `generated(...)` varyings, 0 known
-//      names and up to 16 per shader), base = 0 so all 31 Locations 0..30 are used instead of crowding into 20..30;
+//      names and up to 16 per shader), base = 0 so all of them are used instead of crowding into 20..27;
 //      when a stage mixes known and unknown names, base = kVaryingHashBase (20) to stay out of 0..19.
+// Where they do not (two names want one Location, or only one stage has a known name), the pipeline moves the vertex
+// function's outputs: varying_link.hpp, by the names `tags` stand for (varying_tag_of). Up to 0.5.59 it did not, and the
+// Locations went up to 30, which Qualcomm's driver does not have.
 // Up to 0.2.33 step 2 numbered the unknown names from 26 in declaration order, per stage: Unity's shader graph names
 // (INTERP0..12, CUSTOM_INSTANCE_ID0) met at one Location only when both stages listed exactly the same names, and a
 // stage with more than five of them lost the rest (Combat Master, Death Must Die, Dredge, Saleblazers: no scene, or
 // a scene with wrong UVs).
-// `clashed` (optional) marks the names that did not get the Location their name alone gives: a taken one (two names
-// of one Location in the stage). Those may differ between the stages; the caller logs them.
-inline std::vector<uint32_t> assign_varying_locations(const std::vector<std::string>& names,
-                                                      std::vector<bool>* clashed = nullptr) {
+inline uint32_t varying_tag_of(const std::string& name) {
+    const uint32_t loc = varying_location(name);
+    return loc != UINT32_MAX ? varying_tag_of_location(loc) : varying_tag_of_name(name);
+}
+inline std::vector<uint32_t> assign_varying_locations(const std::vector<std::string>& names) {
     std::vector<uint32_t> locs(names.size(), UINT32_MAX);
-    if (clashed) clashed->assign(names.size(), false);
     uint32_t used = 0;
     std::vector<size_t> rest;
     for (size_t i = 0; i < names.size(); ++i) {
@@ -190,18 +194,16 @@ inline std::vector<uint32_t> assign_varying_locations(const std::vector<std::str
             used |= 1u << loc;
         } else {
             rest.push_back(i);
-            if (clashed && loc <= kVaryingMaxLocation) (*clashed)[i] = true;
         }
     }
     if (translator_ab() & kTranslatorAbLegacyVaryings) {
         // The numbering before the fix: from kVaryingFallbackBase, in declaration order.
         uint32_t next = kVaryingFallbackBase;
         for (size_t i : rest) {
-            while (next <= kVaryingMaxLocation && (used & (1u << next))) ++next;
-            if (next > kVaryingMaxLocation) break;
+            while (next <= kVaryingLastLocation && (used & (1u << next))) ++next;
+            if (next > kVaryingLastLocation) break;
             locs[i] = next;
             used |= 1u << next;
-            if (clashed) (*clashed)[i] = true;
         }
         return locs;
     }
@@ -214,16 +216,13 @@ inline std::vector<uint32_t> assign_varying_locations(const std::vector<std::str
         uint32_t loc = UINT32_MAX;
         for (uint32_t step = 0; step < span && loc == UINT32_MAX; ++step) {
             const uint32_t s = hash_base + (h % span + step) % span;
-            if (!(used & (1u << s))) {
-                loc = s;
-                if (step != 0 && clashed) (*clashed)[i] = true;
-            }
+            if (!(used & (1u << s))) loc = s;
         }
         for (uint32_t s = hash_base; s-- > 0 && loc == UINT32_MAX;) {
-            if (!(used & (1u << s))) {
-                loc = s;
-                if (clashed) (*clashed)[i] = true;
-            }
+            if (!(used & (1u << s))) loc = s;
+        }
+        for (uint32_t s = kVaryingMaxLocation + 1; s <= kVaryingLastLocation && loc == UINT32_MAX; ++s) {
+            if (!(used & (1u << s))) loc = s;  // more than 28 varyings: a driver with 112 components has no room for them
         }
         if (loc == UINT32_MAX) continue;
         locs[i] = loc;
@@ -233,7 +232,7 @@ inline std::vector<uint32_t> assign_varying_locations(const std::vector<std::str
 }
 // Drivers without shaderClipDistance (Mali; clip_distance_emulated()): every vertex shader writes its first 4
 // [[clip_distance]] values (1.0 = keep where it has none) to a vec4 at this Location, and every fragment shader reads
-// it and demotes the fragment when a value is negative. Above kVaryingMaxLocation, so no game varying uses it.
+// it and demotes the fragment when a value is negative. Above kVaryingLastLocation, so no game varying uses it.
 constexpr uint32_t kClipEmulLocation = 31;
 constexpr uint32_t kClipEmulMax = 4;
 
@@ -480,6 +479,11 @@ private:
     uint32_t out_clip{};  // BuiltIn ClipDistance array, or the kClipEmulLocation vec4 (clip_emul)
     uint32_t out_clip_count{};
     bool clip_emul{};          // clip_distance_emulated() for this vertex / fragment shader
+    // A varying at another Location than its name alone gives says who it is, for the pipeline (varying_link.hpp).
+    void name_varying(uint32_t var, const std::string& name, uint32_t loc) {
+        const uint32_t tag = varying_tag_of(name);
+        if (tag != varying_tag_of_location(loc)) spv.add_name(var, varying_debug_name(tag, name).c_str());
+    }
     uint32_t in_clip_emul{};   // fragment stage: the kClipEmulLocation input
     std::unordered_map<uint32_t, FragInputVar> frag_in_locs{};  // arg_idx -> [[stage_in]] fragment input
     // Framebuffer fetch: arg_idx -> input attachment of a [[color(n)]] fragment parameter (set kFetchSet, binding n,
@@ -697,7 +701,11 @@ private:
     uint32_t ubo_slot_var[kPcInlineBufs]{};  // declared in declare_stage_interface (interface list), 0 = none
     void declare_ubo_blocks();
     uint32_t t_ptr_ubo_u32{};  // Uniform uint* (scalar layout, ArrayStride 4)
+    uint32_t t_ptr_ubo_v4u32{};  // Uniform uvec4* (std140/scalar layout, ArrayStride 16)
     uint32_t ubo_block_ptr_t{};
+    bool ubo_vec4_layout = false;  // true in selective-UBO mode: block is uvec4[kUboWords/4] for 128-bit ldc.u.4
+    bool ubo_exact = false;        // ubo_cbuffers_exact(): the same block, bound at the buffer's own address
+    uint32_t emit_exact_ubo_load(uint32_t var, uint32_t words, uint32_t off, uint32_t dyn);
     uint32_t ubo_loads = 0;  // loads that went through a block (statistics)
     // The block of `slot` and the word delta of the parameter's address `bda_u64` ({} = the slot has no block).
     UboRoot make_ubo_root(uint32_t slot, uint32_t bda_u64);
@@ -874,7 +882,7 @@ private:
     uint32_t emit_phys_load(uint32_t spv_val_type, uint64_t align, uint32_t addr_u64, bool already_guarded = false, bool read_only = false);
     uint32_t emit_stage_args_load(uint32_t spv_val_type, uint64_t align, uint32_t addr_u64);
     uint32_t emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t root, uint32_t off, uint32_t dyn = 0, bool read_only = false,
-                            uint64_t align = 4);
+                            uint64_t align = 4, uint32_t dyn_vec4_reach = UINT32_MAX);
     std::pair<uint32_t, uint32_t> first_leaf_ptr(const LocalPtrRef& lp, uint32_t want_bits = 0, uint32_t* steps = nullptr);
     uint32_t multi_elem(const MultiLocalPtr& m);
     std::vector<uint32_t> multi_chains(const MultiLocalPtr& m);
@@ -1017,6 +1025,7 @@ private:
     bool call_dfdx(const AirInst& inst, const std::string& cname);
     bool call_dfdy(const AirInst& inst, const std::string& cname);
     bool call_fwidth(const AirInst& inst, const std::string& cname);
+    bool call_get_sample_position(const AirInst& inst, const std::string& cname);
     bool call_const_query(const AirInst& inst, const std::string& cname);
     bool call_fast_sqrt(const AirInst& inst, const std::string& cname);
     bool call_fast_rsqrt(const AirInst& inst, const std::string& cname);

@@ -14,15 +14,14 @@ object LogStorage {
     const val KEY_SHADER_DEBUG = "shader_debug"
     const val KEY_LAST_LOG = "last_log_path"
     const val KEY_RENDER_HEIGHT = "render_height"
-    // KEY_GPU_TURBO, KEY_HUD_LOG: read once as the starting values of LiveSettings (0.1.98 moved the
-    // values the in-game panel changes into a file of their own); no longer written.
+    // KEY_GPU_TURBO: read once as the starting value of LiveSettings (0.1.98 moved the values the in-game panel
+    // changes into a file of their own); no longer written.
     const val KEY_VK_DRIVER = "vk_driver_id"          // DriverStore id, "" = system driver
     const val KEY_GPU_TURBO = "gpu_turbo"
     const val KEY_PERF_DIAG = "perf_diagnostics"      // GPU profiling / driver stats / ir3 dumps in the log
     const val KEY_GPU_BREADCRUMBS = "gpu_breadcrumbs" // forensic GPU breadcrumbs every run (DEVICE_LOST hunting)
     const val KEY_SPLIT_DRAWS = "split_indexed_draws" // MachlatorJni.SPLIT_DRAWS_*: split large indexed draws (Debug)
     const val KEY_AB_FLAGS = "ab_flags"               // MachlatorJni.AB_* bits: old code paths of the runtime audit (A/B)
-    const val KEY_HUD_LOG = "hud_log_rows"            // last log lines in the in-game HUD
     const val KEY_DEBUG_MODE = "debug_mode"           // the debug tab's switch: off = none of its values is applied
     const val KEY_WIDESCREEN = "widescreen"           // 0.1.102-0.1.103 only; now in LiveSettings (read once from here)
     const val KEY_GAME_RAM_MB = "game_ram_mb"         // memory the game is told the machine has, MiB; 0 = real

@@ -511,7 +511,9 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
     M(g_cls_engine, "playsHapticsOnly", +[](EngineObj* e, SEL) -> bool { return e && e->haptics_only; });
     M(g_cls_engine, "setPlaysAudioOnly:", +[](EngineObj*, SEL, bool) {});
     M(g_cls_engine, "playsAudioOnly", +[](EngineObj*, SEL) -> bool { return false; });
-    M(g_cls_engine, "setIsAutoShutdownEnabled:", +[](EngineObj* e, SEL, bool v) { if (e) e->auto_shutdown = v; });
+    for (const char* sel : {"setIsAutoShutdownEnabled:", "setAutoShutdownEnabled:"}) {
+        M(g_cls_engine, sel, +[](EngineObj* e, SEL, bool v) { if (e) e->auto_shutdown = v; });
+    }
     M(g_cls_engine, "isAutoShutdownEnabled", +[](EngineObj* e, SEL) -> bool { return e && e->auto_shutdown; });
     M(g_cls_engine, "isMutedForHaptics", +[](EngineObj*, SEL) -> bool { return false; });
     M(g_cls_engine, "setIsMutedForHaptics:", +[](EngineObj*, SEL, bool) {});

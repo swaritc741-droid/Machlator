@@ -164,7 +164,7 @@ object UiForms {
                 shape = newShape
                 clearItems()
             }
-            title.text = name.ifEmpty { tr("The game asks", "Игра спрашивает", "Гра питає") }
+            title.text = name.ifEmpty { str(R.string.the_game_asks) }
             val list = form.optJSONArray("items") ?: JSONArray()
             val seen = HashSet<Int>()
             for (i in 0 until list.length()) {

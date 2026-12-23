@@ -4,7 +4,7 @@ import java.util.Locale
 
 /**
  * Numbers as the launcher's texts show them, in one place so that every screen says the same thing the same way.
- * No Android classes: only [tr] and the language.
+ * The words are R.string / R.plurals texts (strings.xml); counted nouns use Android's plural forms per language.
  */
 
 /**
@@ -14,33 +14,45 @@ import java.util.Locale
 fun sizeText(bytes: Long): String {
     val b = bytes.coerceAtLeast(0)
     return when {
-        b >= 1L shl 30 -> String.format(Locale.US, tr("%.1f GB", "%.1f ГБ", "%.1f ГБ"), b / 1073741824.0)
-        b >= 1L shl 20 -> tr("${b shr 20} MB", "${b shr 20} МБ", "${b shr 20} МБ")
-        else -> tr("${b shr 10} KB", "${b shr 10} КБ", "${b shr 10} КБ")
+        b >= 1L shl 30 -> String.format(Locale.US, str(R.string.size_gb), b / 1073741824.0)
+        b >= 1L shl 20 -> str(R.string.size_mb, b shr 20)
+        else -> str(R.string.size_kb, b shr 10)
     }
-}
-
-/** The form of a counted noun in Russian and Ukrainian: 1 файл, 2 файла, 5 файлов (11–14 take the last form). */
-fun ruForm(n: Int, one: String, few: String, many: String): String {
-    val m10 = Math.floorMod(n, 10)
-    val m100 = Math.floorMod(n, 100)
-    return when {
-        m10 == 1 && m100 != 11 -> one
-        m10 in 2..4 && m100 !in 12..14 -> few
-        else -> many
-    }
-}
-
-/**
- * "[n] [noun]" with the noun in the form the number asks for, in the interface language. Ukrainian counts like
- * Russian (one / few / many); without its forms the English ones show.
- */
-fun countText(n: Int, enOne: String, enMany: String, ruOne: String, ruFew: String, ruMany: String,
-              ukOne: String? = null, ukFew: String? = null, ukMany: String? = null): String = when {
-    L10n.russian -> "$n ${ruForm(n, ruOne, ruFew, ruMany)}"
-    L10n.ukrainian && ukOne != null && ukFew != null && ukMany != null -> "$n ${ruForm(n, ukOne, ukFew, ukMany)}"
-    else -> "$n ${if (n == 1) enOne else enMany}"
 }
 
 /** [n] files, in the interface language. */
-fun filesText(n: Int): String = countText(n, "file", "files", "файл", "файла", "файлов", "файл", "файли", "файлів")
+fun filesText(n: Int): String = plural(R.plurals.count_files, n)
+
+/**
+ * The diagnostic stored in a library entry, in the interface language. Entries keep it in English, Russian and
+ * Ukrainian; for the other languages the English templates are read back and said with R.string problem_*.
+ */
+fun localizedProblem(problem: String, ru: String = "", uk: String = ""): String {
+    if (problem.isEmpty()) return problem
+    if (L10n.russian && ru.isNotEmpty()) return ru
+    if (L10n.ukrainian && uk.isNotEmpty()) return uk
+    if (L10n.language != L10n.PT_BR && L10n.language != L10n.ES) return problem
+    fun between(before: String, after: String): String =
+        problem.removePrefix(before).removeSuffix(after)
+    return when {
+        problem == "Info.plist names no executable (CFBundleExecutable)" -> str(R.string.problem_no_executable)
+        problem.startsWith("the launch script ") && problem.endsWith(" could not be read") ->
+            str(R.string.problem_script_unreadable, between("the launch script ", " could not be read"))
+        problem.startsWith("the launch script ") && problem.endsWith(" starts no executable that could be found") ->
+            str(R.string.problem_script_starts_nothing, between("the launch script ", " starts no executable that could be found"))
+        problem.startsWith("the launch script ") && problem.endsWith(", which is missing") -> {
+            val parts = between("the launch script ", ", which is missing").split(" starts ", limit = 2)
+            if (parts.size != 2) problem else str(R.string.problem_script_target_missing, parts[0], parts[1])
+        }
+        problem.startsWith("the executable Contents/MacOS/") && problem.endsWith(" is missing") ->
+            str(R.string.problem_executable_missing, between("the executable ", " is missing"))
+        problem.endsWith(" is not a Mach-O executable") ->
+            str(R.string.problem_not_mach_o, problem.removeSuffix(" is not a Mach-O executable"))
+        problem.startsWith("the executable") && problem.endsWith("an Apple Silicon (arm64) build is needed") -> {
+            val desc = problem.removePrefix("the executable").substringBeforeLast(" is ")
+            val arch = problem.substringAfterLast(" is ").substringBefore(" only:")
+            str(R.string.problem_not_arm64, desc, arch)
+        }
+        else -> problem
+    }
+}

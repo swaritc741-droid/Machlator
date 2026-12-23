@@ -135,6 +135,7 @@ void forget_fn_trace_tag(MlrMTLFunction* fn) {
 // Writes the AIR and SPIR-V of the function behind `tag` to the shader dump folder (defined with the shader dumps).
 void dump_blamed_shader(const std::string& tag);
 void dump_shader_by_tag(const std::string& tag, const char* why);
+void name_barrier_kernels(uint64_t seq);  // metal_runtime_group_parts.inl
 
 // The heaviest shaders of the GPU profile (rows of >= 2 ms a frame among the first 6) are dumped (AIR + SPIR-V, the
 // log names them): their cost on a GPU without driver statistics (ARM Mali: no VK_KHR_pipeline_executable_properties)

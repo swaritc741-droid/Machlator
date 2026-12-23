@@ -17,24 +17,9 @@ internal object FsrFgHint {
     const val NO_FRAMES = 3
 
     fun text(code: Int): String? = when (code) {
-        NO_VECTORS_LSFG -> tr("FSR 3.1 frame generation needs the game's MetalFX upscaler: turn it on in the game's " +
-            "graphics settings. LSFG makes the frames meanwhile.",
-            "Генерации кадров FSR 3.1 нужен апскейлер MetalFX игры: включите его в настройках графики игры. " +
-            "Пока кадры делает LSFG.",
-            "Генерації кадрів FSR 3.1 потрібен апскейлер MetalFX гри: увімкніть його в налаштуваннях графіки гри. Поки " +
-            "кадри робить LSFG.")
-        NO_VECTORS -> tr("FSR 3.1 frame generation needs the game's MetalFX upscaler: turn it on in the game's " +
-            "graphics settings. Until then no frames are added.",
-            "Генерации кадров FSR 3.1 нужен апскейлер MetalFX игры: включите его в настройках графики игры. " +
-            "Пока кадры не добавляются.",
-            "Генерації кадрів FSR 3.1 потрібен апскейлер MetalFX гри: увімкніть його в налаштуваннях графіки гри. Поки " +
-            "кадри не додаються.")
-        NO_FRAMES -> tr("FSR 3.1 frame generation gets the game's motion vectors but makes no frames: this is a " +
-            "Machlator fault, please send the log.",
-            "Генерация кадров FSR 3.1 получает векторы движения игры, но кадры не строит: это ошибка Machlator, " +
-            "пришлите, пожалуйста, лог.",
-            "Генерація кадрів FSR 3.1 отримує вектори руху гри, але кадри не будує: це помилка Machlator, надішліть, будь " +
-            "ласка, лог.")
+        NO_VECTORS_LSFG -> str(R.string.fsr_3_1_frame_generation_needs)
+        NO_VECTORS -> str(R.string.fsr_3_1_frame_generation_needs_2)
+        NO_FRAMES -> str(R.string.fsr_3_1_frame_generation_gets)
         else -> null
     }
 }
@@ -54,13 +39,8 @@ internal object PicturePage {
     @Suppress("UNUSED_PARAMETER")
     private fun hdr(h: OverlayHost, item: OverlayItem) {
         val live = h.live
-        h.switchRow(tr("HDR output", "Вывод HDR", "Виведення HDR"),
-            tr("HDR10 on the screen when the game asks for it. If the picture turns grey or washed out, turn it off. " +
-                "After turning it on, pick HDR in the game's settings again or restart the game.",
-                "HDR10 на экране, когда игра его просит. Если картинка стала серой или блёклой — выключите. " +
-                    "После включения заново выберите HDR в настройках игры или перезапустите её.",
-                "HDR10 на екрані, коли гра його просить. Якщо картинка стала сірою або блідою — вимкніть. " +
-                    "Після ввімкнення знову виберіть HDR у налаштуваннях гри або перезапустіть її."),
+        h.switchRow(str(R.string.hdr_output),
+            str(R.string.hdr10_on_the_screen_when_the),
             live.hdrOutput) { on ->
             live.hdrOutput = on
             MachlatorJni.nativeSetHdrOutput(on && !h.facts.warmupRun)
@@ -98,18 +78,12 @@ internal object PicturePage {
             val wanted = MtlfxUpscaler.label(inUse)
             val sizes = "${st[2]}×${st[3]} → ${st[4]}×${st[5]}"
             val text = when {
-                !active -> tr("Works when MetalFX is the upscaler chosen in the game's graphics menu; not in use now.",
-                    "Работает, когда в графике игры выбран апскейлер MetalFX; сейчас не используется.",
-                    "Працює, коли в графіці гри вибрано апскейлер MetalFX; зараз не використовується.")
-                inUse == MtlfxUpscaler.OFF -> tr("Now: no upscaler, the frame is only enlarged, $sizes",
-                    "Сейчас: без апскейлера, кадр просто увеличивается, $sizes",
-                    "Зараз: без апскейлера, кадр просто збільшується, $sizes")
-                MtlfxUpscaler.isLite(inUse) -> tr("Now: $implName, $sizes", "Сейчас: $implName, $sizes", "Зараз: $implName, $sizes") +
+                !active -> str(R.string.works_when_metalfx_is_the_upscaler)
+                inUse == MtlfxUpscaler.OFF -> str(R.string.now_no_upscaler_the_frame_is, sizes)
+                MtlfxUpscaler.isLite(inUse) -> str(R.string.now_2, implName, sizes) +
                     "\nFSR 4 Lite: " + MtlfxUpscaler.liteLine(lite[0], lite[1], lite[2], liteText, inUse == MtlfxUpscaler.FSR4_LITE_NPU)
-                impl != inUse && inUse != MtlfxUpscaler.OFF -> tr("Now: $implName ($wanted is not possible here, see the log), $sizes",
-                    "Сейчас: $implName ($wanted здесь невозможен, см. лог), $sizes",
-                    "Зараз: $implName ($wanted тут неможливий, див. лог), $sizes")
-                else -> tr("Now: $implName, $sizes", "Сейчас: $implName, $sizes", "Зараз: $implName, $sizes")
+                impl != inUse && inUse != MtlfxUpscaler.OFF -> str(R.string.now_is_not_possible_here_see, implName, wanted, sizes)
+                else -> str(R.string.now_2, implName, sizes)
             }
             row.sub(text, when {
                 !active -> Ui.MUTED
@@ -121,7 +95,7 @@ internal object PicturePage {
             fsrRows.forEach { it.shown = fsr }
             npuRow?.shown = MtlfxUpscaler.isLite(inUse) && npuInstalled
         }
-        val select = h.selectRow(tr("Upscaler", "Апскейлер", "Апскейлер"), "", choices.map { MtlfxUpscaler.label(it) }, chosen()) { i ->
+        val select = h.selectRow(str(R.string.upscaler_2), "", choices.map { MtlfxUpscaler.label(it) }, chosen()) { i ->
             // The Lite starts where its switch below says, also after another upscaler was tried in between.
             live.mtlfxUpscaler = if (choices[i] == MtlfxUpscaler.FSR4_LITE && npuSwitch?.isChecked == true) MtlfxUpscaler.FSR4_LITE_NPU
                 else choices[i]
@@ -131,10 +105,8 @@ internal object PicturePage {
         }
         row = select.row
         // Offered once its files are installed (Components in the launcher), so a phone without them has no dead switch.
-        val npu = h.switchRow(tr("FSR 4 Lite on the NPU", "FSR 4 Lite на NPU", "FSR 4 Lite на NPU"),
-            tr("More FPS, slower controls: the picture comes one frame later. Off: FSR 4 Lite on the GPU, without that delay.",
-                "Больше FPS, но отклик медленнее: картинка выходит на кадр позже. Выключено — FSR 4 Lite на видеоядре, без этой задержки.",
-                "Більше FPS, але відгук повільніший: картинка виходить на кадр пізніше. Вимкнено — FSR 4 Lite на відеоядрі, без цієї затримки."),
+        val npu = h.switchRow(str(R.string.fsr_4_lite_on_the_npu_2),
+            str(R.string.more_fps_slower_controls_the_picture_2),
             live.mtlfxUpscaler == MtlfxUpscaler.FSR4_LITE_NPU) { on ->
             if (MtlfxUpscaler.isLite(live.mtlfxUpscaler)) {
                 live.mtlfxUpscaler = if (on) MtlfxUpscaler.FSR4_LITE_NPU else MtlfxUpscaler.FSR4_LITE
@@ -145,16 +117,14 @@ internal object PicturePage {
         }
         npuRow = npu.first
         npuSwitch = npu.second
-        fsrRows += h.sliderRow(tr("FSR 3.1 sharpness", "Резкость FSR 3.1", "Різкість FSR 3.1"), "", 0, 100, live.fsrSharpness, 5, { "$it %" },
+        fsrRows += h.sliderRow(str(R.string.fsr_3_1_sharpness), "", 0, 100, live.fsrSharpness, 5, { "$it %" },
             onChange = { v ->
                 live.fsrSharpness = v
                 fsrOptions()
             },
             onDone = { h.save() }).first
-        fsrRows += h.switchRow(tr("GPU filter for FSR 3.1", "Фильтр видеоядра для FSR 3.1", "Фільтр відеоядра для FSR 3.1"),
-            tr("Less work for the GPU, nearly the same picture. Off: AMD's own filter.",
-                "Меньше работы видеоядру, картинка почти та же. Выключено — фильтр AMD.",
-                "Менше роботи відеоядру, картинка майже та сама. Вимкнено — фільтр AMD."), live.fsrDeviceFilter) { on ->
+        fsrRows += h.switchRow(str(R.string.gpu_filter_for_fsr_3_1),
+            str(R.string.less_work_for_the_gpu_nearly), live.fsrDeviceFilter) { on ->
             live.fsrDeviceFilter = on
             fsrOptions()
             h.save()
@@ -188,12 +158,7 @@ internal object PicturePage {
         lateinit var sharp: OverlayRow
         lateinit var row: OverlayRow
         // The game's files have a MetalFX upscaler, but it has never run: where the other choices are.
-        val later = if (!f.mfxNamed) "" else "\n" + tr("FSR 3.1 and SGSR 2 come here once the game runs MetalFX: turn it on in " +
-            "its graphics settings if it has it.",
-            "FSR 3.1 и SGSR 2 появятся здесь, когда игра запустит MetalFX: включите его в её настройках графики, если он " +
-                "там есть.",
-            "FSR 3.1 і SGSR 2 з'являться тут, коли гра запустить MetalFX: увімкніть його в її налаштуваннях графіки, якщо " +
-                "він там є.")
+        val later = if (!f.mfxNamed) "" else "\n" + str(R.string.fsr_3_1_and_sgsr_2)
         // What the frames on the screen really went through, as the runtime tells it.
         val state = IntArray(7)
         fun now(): String {
@@ -204,34 +169,23 @@ internal object PicturePage {
             val on = live.spatialUpscaler != LiveSettings.SPATIAL_OFF
             sharp.shown = on && enlarges
             row.sub(when {
-                f.warmupRun -> tr("Not in the shader warm-up run.", "Не в прогреве шейдеров.", "Не в прогріві шейдерів.")
-                !enlarges -> tr("The render size (${gw}×$gh) already fills the screen: nothing to enlarge.",
-                    "Размер рендера (${gw}×$gh) уже не меньше экрана: увеличивать нечего.",
-                    "Розмір рендера (${gw}×$gh) уже не менший за екран: збільшувати нічого.")
-                !on -> tr("${gw}×$gh is stretched by the phone. FSR 1 and SGSR 1 enlarge it to ${ow}×$oh themselves: " +
-                    "sharper edges, a little GPU time.",
-                    "${gw}×$gh растягивает телефон. FSR 1 и SGSR 1 увеличивают его до ${ow}×$oh сами: края чётче, " +
-                    "немного времени GPU.",
-                    "${gw}×$gh розтягує телефон. FSR 1 і SGSR 1 збільшують його до ${ow}×$oh самі: краї чіткіші, трохи " +
-                    "часу GPU.")
+                f.warmupRun -> str(R.string.not_in_the_shader_warm_up)
+                !enlarges -> str(R.string.the_render_size_already_fills_the, gw, gh)
+                !on -> str(R.string.is_stretched_by_the_phone_fsr, gw, gh, ow, oh)
                 live.spatialUpscaler == LiveSettings.SPATIAL_FSR1 ->
-                    tr("${gw}×$gh → ${ow}×$oh: EASU edge-aware scaling, then RCAS sharpening.",
-                        "${gw}×$gh → ${ow}×$oh: масштабирование EASU по краям, затем резкость RCAS.",
-                        "${gw}×$gh → ${ow}×$oh: масштабування EASU по краях, потім різкість RCAS.")
-                else -> tr("${gw}×$gh → ${ow}×$oh in one pass, made for phone GPUs.",
-                    "${gw}×$gh → ${ow}×$oh за один проход, сделан для GPU телефонов.",
-                    "${gw}×$gh → ${ow}×$oh за один прохід, зроблений для GPU телефонів.")
+                    str(R.string.easu_edge_aware_scaling_then_rcas, gw, gh, ow, oh)
+                else -> str(R.string.in_one_pass_made_for_phone, gw, gh, ow, oh)
             } + now() + later)
         }
-        row = h.selectRow(tr("Upscaler", "Апскейлер", "Апскейлер"), "", LiveSettings.SPATIAL_LABELS, live.spatialUpscaler,
+        row = h.selectRow(str(R.string.upscaler_2), "", LiveSettings.SPATIAL_LABELS, live.spatialUpscaler,
             enabled = { i -> i == LiveSettings.SPATIAL_OFF || (enlarges && !f.warmupRun) },
-            onDisabled = { h.toast(tr("Nothing to enlarge in this run", "В этом запуске увеличивать нечего", "У цьому запуску збільшувати нічого")) }) { i ->
+            onDisabled = { h.toast(str(R.string.nothing_to_enlarge_in_this_run)) }) { i ->
             live.spatialUpscaler = i
             h.save()
             h.onUpscaler()
             paint()
         }.row
-        sharp = h.sliderRow(tr("Sharpness", "Резкость", "Різкість"), "", 0, 100, live.spatialSharpness, 5, { "$it %" },
+        sharp = h.sliderRow(str(R.string.sharpness), "", 0, 100, live.spatialSharpness, 5, { "$it %" },
             onChange = { v ->
                 live.spatialSharpness = v
                 h.onUpscaler()
@@ -252,15 +206,13 @@ internal object PicturePage {
         val choices = OverlayModel.frameGenChoices(f)
         val labels = choices.map {
             when (it) {
-                FrameGenChoice.OFF -> tr("Off", "Выкл", "Вимк")
+                FrameGenChoice.OFF -> str(R.string.off_2)
                 FrameGenChoice.LSFG -> "LSFG"
                 FrameGenChoice.FSR -> "FSR 3.1"
             }
         }
         if (f.warmupRun) {
-            h.row(tr("Frame generation", "Генерация кадров", "Генерація кадрів"), tr("Unavailable in this run: the shader warm-up shows no game.",
-                "Недоступна в этом запуске: прогрев шейдеров игру не показывает.",
-                "Недоступна в цьому запуску: прогрів шейдерів гру не показує."), tag = h.tagOf(item))
+            h.row(str(R.string.frame_generation), str(R.string.unavailable_in_this_run_the_shader), tag = h.tagOf(item))
             return
         }
         fun choice() = OverlayModel.frameGenChoice(live.frameGen, live.fgEngine == LiveSettings.FG_ENGINE_FSR, f)
@@ -279,12 +231,10 @@ internal object PicturePage {
             h.save()
             paint()
         }
-        val main = h.selectRow(tr("Frame generation", "Генерация кадров", "Генерація кадрів"), "", labels, choices.indexOf(choice()).coerceAtLeast(0),
+        val main = h.selectRow(str(R.string.frame_generation), "", labels, choices.indexOf(choice()).coerceAtLeast(0),
             enabled = { i -> OverlayModel.frameGenEnabled(choices[i], f) },
             onDisabled = {
-                h.toast(tr("LSFG needs a Lossless.dll chosen in the launcher (Components) before the game starts",
-                    "Для LSFG нужен Lossless.dll, выбранный в лаунчере («Компоненты») до запуска игры",
-                    "Для LSFG потрібен Lossless.dll, вибраний у лаунчері («Компоненти») до запуску гри"), long = true)
+                h.toast(str(R.string.lsfg_needs_a_lossless_dll_chosen), long = true)
             }) { i ->
             when (choices[i]) {
                 FrameGenChoice.OFF -> live.frameGen = 0
@@ -299,43 +249,36 @@ internal object PicturePage {
             }
             apply()
         }.row
-        lsfgRows += h.selectRow(tr("LSFG multiplier", "Множитель LSFG", "Множник LSFG"), "", LiveSettings.LSFG_MULTIPLIERS.map { "×$it" },
+        lsfgRows += h.selectRow(str(R.string.lsfg_multiplier), "", LiveSettings.LSFG_MULTIPLIERS.map { "×$it" },
             LiveSettings.LSFG_MULTIPLIERS.indexOf(live.lsfgMultiplier).coerceAtLeast(0)) { i ->
             live.lsfgMultiplier = LiveSettings.LSFG_MULTIPLIERS[i]
             if (choice() == FrameGenChoice.LSFG) live.frameGen = live.lsfgMultiplier
             apply()
         }.row
-        lsfgRows += h.selectRow(tr("LSFG mode", "Режим LSFG", "Режим LSFG"), "", listOf(tr("Performance", "Скорость", "Швидкість"), tr("Quality", "Качество", "Якість")),
+        lsfgRows += h.selectRow(str(R.string.lsfg_mode), "", listOf(str(R.string.performance_2), str(R.string.quality)),
             if (live.fgPerformance) 0 else 1) { i ->
             live.fgPerformance = i == 0
             apply()
         }.row
-        lsfgRows += h.selectRow(tr("Motion field resolution", "Разрешение поля движения", "Роздільність поля руху"),
-            tr("Lower is faster; higher follows fine motion better.", "Ниже — быстрее, выше — точнее мелкое движение.",
-                "Нижче — швидше, вище — точніший дрібний рух."),
+        lsfgRows += h.selectRow(str(R.string.motion_field_resolution),
+            str(R.string.lower_is_faster_higher_follows_fine),
             LiveSettings.FG_FLOW_VALUES.map { "$it %" }, LiveSettings.FG_FLOW_VALUES.indexOf(live.fgFlow).coerceAtLeast(0)) { i ->
             live.fgFlow = LiveSettings.FG_FLOW_VALUES[i]
             apply()
         }.row
-        fsrRows += h.switchRow(tr("Auto-HUDLess", "Auto-HUDLess", "Auto-HUDLess"),
-            tr("Captures the scene before the first interface pass: a steadier HUD.",
-                "Снимок сцены до первого прохода интерфейса: HUD дрожит меньше.",
-                "Знімок сцени до першого проходу інтерфейсу: HUD тремтить менше."), live.fsrUiHudless) { on ->
+        fsrRows += h.switchRow(str(R.string.auto_hudless),
+            str(R.string.captures_the_scene_before_the_first), live.fsrUiHudless) { on ->
             live.fsrUiHudless = on
             apply()
         }.first
-        fsrRows += h.switchRow(tr("Fast motion search", "Быстрый поиск движения", "Швидкий пошук руху"),
-            tr("At half the frame's size: less GPU work, shadows and particles a little rougher.",
-                "В половину размера кадра: меньше работы видеоядру, тени и частицы чуть грубее.",
-                "У половину розміру кадру: менше роботи відеоядру, тіні й частинки трохи грубіші."), live.fsrHalfFlow) { on ->
+        fsrRows += h.switchRow(str(R.string.fast_motion_search),
+            str(R.string.at_half_the_frame_s_size), live.fsrHalfFlow) { on ->
             live.fsrHalfFlow = on
             MachlatorJni.nativeSetFsr3Options(live.fsrSharpness, live.fsrDeviceFilter, live.fsrHalfFlow)
             h.save()
         }.first
-        fsrRows += h.switchRow(tr("Keep the HUD still", "Удерживать HUD на месте", "Утримувати HUD на місці"),
-            tr("For games without a separate picture of the scene: finds the HUD in the frames so it does not slide with the camera.",
-                "Для игр, где нет отдельной картинки без HUD: находит его в кадрах, чтобы он не ездил за камерой.",
-                "Для ігор, де немає окремої картинки без HUD: знаходить його в кадрах, щоб він не їздив за камерою."),
+        fsrRows += h.switchRow(str(R.string.keep_the_hud_still),
+            str(R.string.for_games_without_a_separate_picture),
             live.fsrHudMask) { on ->
             live.fsrHudMask = on
             apply()
@@ -344,9 +287,7 @@ internal object PicturePage {
         h.ticks += {
             val c = choice()
             val st = when {
-                c == FrameGenChoice.OFF -> tr("Frames between the game's own: smoother motion, one game frame more latency.",
-                    "Кадры между кадрами игры: плавнее, но отклик позже на один кадр.",
-                    "Кадри між кадрами гри: плавніше, але відгук пізніше на один кадр.")
+                c == FrameGenChoice.OFF -> str(R.string.frames_between_the_game_s_own)
                 c == FrameGenChoice.FSR -> FsrFgHint.text(MachlatorJni.nativeGetFsrFgHint())?.let { "! $it" }
                     ?: MachlatorJni.nativeGetFrameGenStatus()
                 else -> MachlatorJni.nativeGetFrameGenStatus()
@@ -363,18 +304,14 @@ internal object PicturePage {
         fun refresh() {
             val st = MachlatorJni.nativeGetGameFgStatus()
             // ". <engine>: <why>" = the chosen engine made no frame (game_fg_status_text, metal_runtime_mtlfx.inl).
-            row.sub(st.ifEmpty { tr("Turned on in the game: Graphics → Frame Generation → MetalFX. Not active now.",
-                "Включается в игре: Графика → Генерация кадров → MetalFX. Сейчас не работает.",
-                "Вмикається в грі: Графіка → Генерація кадрів → MetalFX. Зараз не працює.") },
+            row.sub(st.ifEmpty { str(R.string.turned_on_in_the_game_graphics) },
                 if (st.contains(". LSFG:") || st.contains(". FSR 3.1:")) Ui.WARN else Ui.MUTED)
         }
-        row = h.selectRow(tr("Game frame generation", "Генерация кадров игры", "Генерація кадрів гри"), "", LiveSettings.GAME_FG_LABELS,
+        row = h.selectRow(str(R.string.game_frame_generation), "", LiveSettings.GAME_FG_LABELS,
             LiveSettings.gameFgIndex(live.gameFgEngine),
             enabled = { i -> LiveSettings.GAME_FG_CHOICES[i] != LiveSettings.GAME_FG_LSFG || h.facts.frameGenLaunched },
             onDisabled = {
-                h.toast(tr("LSFG needs a Lossless.dll chosen in the launcher before the game starts",
-                    "Для LSFG нужен Lossless.dll, выбранный в лаунчере до запуска игры",
-                    "Для LSFG потрібен Lossless.dll, вибраний у лаунчері до запуску гри"), long = true)
+                h.toast(str(R.string.lsfg_needs_a_lossless_dll_chosen_2), long = true)
             }) { i ->
             live.gameFgEngine = LiveSettings.GAME_FG_CHOICES[i]
             MachlatorJni.nativeSetGameFg(live.gameFgEngine)
@@ -388,10 +325,8 @@ internal object PicturePage {
     @Suppress("UNUSED_PARAMETER")
     private fun fpsLimit(h: OverlayHost, item: OverlayItem) {
         val live = h.live
-        h.sliderRow(tr("Frame limit", "Лимит кадров", "Ліміт кадрів"),
-            tr("An even pace: less heat and stutter. With frame generation, a little below what the game holds steadily.",
-                "Ровный темп: меньше нагрев и рывки. С генерацией кадров ставьте чуть ниже того, что игра держит стабильно.",
-                "Рівний темп: менше нагріву й ривків. З генерацією кадрів ставте трохи нижче того, що гра тримає стабільно."),
+        h.sliderRow(str(R.string.frame_limit),
+            str(R.string.an_even_pace_less_heat_and),
             LiveSettings.FPS_SLIDER_OFF, LiveSettings.FPS_LIMIT_MAX, LiveSettings.fpsToSlider(live.fpsLimit), LiveSettings.FPS_STEP,
             { LiveSettings.fpsSliderText(it) },
             onChange = { pos ->
@@ -404,10 +339,8 @@ internal object PicturePage {
     /** The screen rate the game is told, next to the limit (user, 2026-12-13: not found in the launcher alone). */
     private fun screenRate(h: OverlayHost, item: OverlayItem) {
         val live = h.live
-        h.selectRow(tr("Screen rate for the game", "Частота экрана для игры", "Частота екрана для гри"),
-            tr("What the game takes for its screen's refresh rate. 60 Hz: less heat. With frame generation it is always 60 Hz.",
-                "Какую частоту экрана видит игра. 60 Гц: меньше нагрев. С генерацией кадров всегда 60 Гц.",
-                "Яку частоту екрана бачить гра. 60 Гц: менше нагріву. З генерацією кадрів завжди 60 Гц."),
+        h.selectRow(str(R.string.screen_rate_for_the_game),
+            str(R.string.what_the_game_takes_for_its_2),
             LiveSettings.SCREEN_RATE_LABELS, live.screenRate, tag = h.tagOf(item)) { i ->
             live.screenRate = i
             h.save()
@@ -418,10 +351,8 @@ internal object PicturePage {
     @Suppress("UNUSED_PARAMETER")
     private fun widescreen(h: OverlayHost, item: OverlayItem) {
         val live = h.live
-        h.switchRow(tr("Full screen", "На весь экран", "На весь екран"),
-            tr("No black bars. A game that follows its screen's size shows more of the picture; another one is enlarged until it covers the screen.",
-                "Без чёрных полос. Игра, которая подстраивается под размер экрана, покажет больше; остальные увеличатся, пока не закроют экран.",
-                "Без чорних смуг. Гра, яка підлаштовується під розмір екрана, покаже більше; інші збільшаться, доки не закриють екран."),
+        h.switchRow(str(R.string.full_screen),
+            str(R.string.no_black_bars_a_game_that),
             live.widescreen) { on ->
             live.aspectMode = ScreenShape.forFullScreen(on, h.facts.launchedAspect)
             h.onAspect(live.aspectMode)
@@ -429,11 +360,9 @@ internal object PicturePage {
             h.rebuild()  // the choice below, and the spatial upscaler's sizes, which follow the new shape
         }
         if (!live.widescreen) return
-        h.selectRow(tr("If the game keeps its shape", "Если игра не подстроилась", "Якщо гра не підлаштувалася"),
-            tr("Cut edges: right proportions, but the top and bottom of the picture, with what the game shows there, are lost. Stretch: everything is seen, but wider than it should be.",
-                "«Обрезать края»: пропорции верные, но верх и низ картинки вместе с тем, что там показывает игра, не видны. «Растянуть»: видно всё, но картинка шире, чем должна быть.",
-                "«Обрізати краї»: пропорції правильні, але верх і низ картинки разом із тим, що там показує гра, не видно. «Розтягнути»: видно все, але картинка ширша, ніж має бути."),
-            listOf(tr("Cut edges", "Обрезать края", "Обрізати краї"), tr("Stretch", "Растянуть", "Розтягнути")),
+        h.selectRow(str(R.string.if_the_game_keeps_its_shape),
+            str(R.string.cut_edges_right_proportions_but_the),
+            listOf(str(R.string.cut_edges), str(R.string.stretch)),
             if (live.fullScreenStretch) 1 else 0) { i ->
             live.fullScreenStretch = i == 1
             MachlatorJni.nativeSetScreenFill(ScreenShape.fill(live.aspectMode, live.fullScreenStretch))
@@ -451,16 +380,13 @@ internal object PerformancePage {
     private fun gpuTurbo(h: OverlayHost, item: OverlayItem) {
         val live = h.live
         lateinit var sel: OverlaySelect
-        sel = h.selectRow("GPU Turbo", tr("Max clock: the highest clock heat allows. Awake: the GPU never powers down. Both heat more.",
-            "«Макс. частота»: самая высокая частота, какую позволяет нагрев. «Не спать»: GPU не выключается. Оба греют сильнее.",
-            "«Макс. частота»: найвища частота, яку дозволяє нагрів. «Не спати»: GPU не вимикається. Обидва гріють сильніше."),
+        sel = h.selectRow("GPU Turbo", str(R.string.max_clock_the_highest_clock_heat),
             LiveSettings.TURBO_LABELS, live.gpuTurbo) { i ->
             if (MachlatorJni.nativeSetGpuTurbo(i)) {
                 live.gpuTurbo = i
                 h.save()
             } else {
-                h.toast(tr("The kernel refused the GPU Turbo request (see the log)", "Ядро отклонило запрос GPU Turbo (см. лог)",
-                    "Ядро відхилило запит GPU Turbo (див. лог)"))
+                h.toast(str(R.string.the_kernel_refused_the_gpu_turbo))
                 // What is in effect after a refusal (gpu_turbo.cpp): a refused "awake" leaves the previous mode, a
                 // refused "max clock" leaves the GPU without a request.
                 if (i == LiveSettings.TURBO_MAX_CLOCK) {
@@ -475,10 +401,8 @@ internal object PerformancePage {
     @Suppress("UNUSED_PARAMETER")
     private fun adpf(h: OverlayHost, item: OverlayItem) {
         val live = h.live
-        h.selectRow(tr("Android performance hints", "Подсказки Android (ADPF)", "Підказки Android (ADPF)"),
-            tr("Android lowers CPU clocks while the CPU keeps up with the GPU. Eco also asks it to save power.",
-                "Android снижает частоты CPU, пока он успевает за GPU. «Эконом» ещё и просит беречь энергию.",
-                "Android знижує частоти CPU, поки він встигає за GPU. «Економ» ще й просить берегти енергію."),
+        h.selectRow(str(R.string.android_performance_hints),
+            str(R.string.android_lowers_cpu_clocks_while_the),
             LiveSettings.ADPF_LABELS, live.adpf) { i ->
             live.adpf = i
             MachlatorJni.nativeSetAdpf(i)
@@ -489,19 +413,15 @@ internal object PerformancePage {
     @Suppress("UNUSED_PARAMETER")
     private fun latency(h: OverlayHost, item: OverlayItem) {
         val live = h.live
-        h.switchRow(tr("Low latency", "Низкая задержка", "Низька затримка"),
-            tr("A faster response without frame generation; costs about 6 fps when the GPU is the limit.",
-                "Отклик быстрее без генерации кадров; стоит около 6 fps, когда упор в GPU.",
-                "Відгук швидший без генерації кадрів; коштує близько 6 fps, коли все впирається в GPU."),
+        h.switchRow(str(R.string.low_latency_2),
+            str(R.string.a_faster_response_without_frame_generation),
             live.lowLatency) { on ->
             live.lowLatency = on
             MachlatorJni.nativeSetLowLatency(on)
             h.save()
         }
-        h.switchRow(tr("Unlock the refresh-rate cap", "Снять лок частоты экрана", "Зняти лок частоти екрана"),
-            tr("Frames go to the screen without waiting for its refresh (no vsync, no tearing).",
-                "Кадры уходят на экран, не дожидаясь его обновления (без vsync, без разрывов).",
-                "Кадри йдуть на екран, не чекаючи його оновлення (без vsync, без розривів)."),
+        h.switchRow(str(R.string.unlock_the_refresh_rate_cap),
+            str(R.string.frames_go_to_the_screen_without),
             live.unlockRefresh) { on ->
             live.unlockRefresh = on
             MachlatorJni.nativeSetPresentUnlocked(on)
@@ -512,10 +432,8 @@ internal object PerformancePage {
     @Suppress("UNUSED_PARAMETER")
     private fun thermal(h: OverlayHost, item: OverlayItem) {
         val live = h.live
-        h.switchRow(tr("Thermal guard", "Тепловая защита", "Тепловий захист"),
-            tr("When the phone is about to overheat, the game is held to 30 fps until it cools down a little.",
-                "Когда телефон близок к перегреву, игра держится на 30 fps, пока он немного не остынет.",
-                "Коли телефон близький до перегріву, гра тримається на 30 fps, доки він трохи не охолоне."),
+        h.switchRow(str(R.string.thermal_guard),
+            str(R.string.when_the_phone_is_about_to),
             live.thermalGuard) { on ->
             live.thermalGuard = on
             // The warm-up run never has the guard (GameActivity starts it the same way).
@@ -529,13 +447,8 @@ internal object PerformancePage {
         val live = h.live
         lateinit var row: OverlayRow
         fun say(refused: Int) {
-            if (refused > 0) row.sub(tr("${live.cpuSummary()}: the system refused some requests ($refused threads, see the log)",
-                "${live.cpuSummary()}: система отклонила часть запросов ($refused потоков, см. лог)",
-                "${live.cpuSummary()}: система відхилила частину запитів ($refused потоків, див. лог)"), Ui.WARN)
-            else row.sub(tr("Available to the game: ${live.cpuSummary()}. Applies at once; the game sizes its thread pools to it at the next start.",
-                "Игре доступны: ${live.cpuSummary()}. Действует сразу; число рабочих потоков игра подстроит при следующем запуске.",
-                "Грі доступні: ${live.cpuSummary()}. Діє одразу; кількість робочих потоків гра підлаштує під час " +
-                "наступного запуску."))
+            if (refused > 0) row.sub(str(R.string.the_system_refused_some_requests_threads, live.cpuSummary(), refused), Ui.WARN)
+            else row.sub(str(R.string.available_to_the_game_applies_at, live.cpuSummary()))
         }
         lateinit var repaint: () -> Unit
         fun apply() {
@@ -543,16 +456,16 @@ internal object PerformancePage {
             h.save()
             say(refused)
         }
-        val all = h.ui.ghost(tr("All", "Все", "Усі"), Ui.ACCENT) {
+        val all = h.ui.ghost(str(R.string.all_3), Ui.ACCENT) {
             live.cpuMask = 0L
             apply()
             repaint()
         }
-        row = h.row(tr("CPU cores for the game", "Ядра CPU для игры", "Ядра CPU для гри"), "", all)
+        row = h.row(str(R.string.cpu_cores_for_the_game), "", all)
         say(0)
         val (grid, rp) = h.ui.chips(LiveSettings.coreLabels(), 4, isOn = { live.coreEnabled(it) }) { i ->
             if (live.toggleCore(i)) apply()
-            else h.toast(tr("At least one core must stay on", "Должно остаться хотя бы одно ядро", "Має залишитися хоча б одне ядро"))
+            else h.toast(str(R.string.at_least_one_core_must_stay))
         }
         repaint = rp
         h.block(grid)
@@ -586,8 +499,7 @@ internal object GameGraphicsPage {
                 refused()
             } else if (on) {
                 row.sub(LiveSettings.OWN_GAMEPAD_TEXT)
-                h.toast(tr("Press any button on the gamepad in the game", "Нажмите в игре любую кнопку геймпада",
-                    "Натисніть у грі будь-яку кнопку геймпада"))
+                h.toast(str(R.string.press_any_button_on_the_gamepad))
             }
         }
         row = made.first
@@ -610,11 +522,8 @@ internal object GameGraphicsPage {
                 val missing = GameGraphics.apply(g, level)
                 val lv = g.levels[level]
                 when {
-                    missing < 0 -> row.sub(tr("${lv.hint}. Applies once the game has loaded.", "${lv.hint}. Применится, когда игра загрузится.",
-                        "${lv.hint}. Застосується, коли гра завантажиться."))
-                    missing > 0 -> row.sub(tr("${lv.hint}. The game did not let $missing variable(s) change (see the log).",
-                        "${lv.hint}. $missing перем. игра не дала изменить (см. лог).",
-                        "${lv.hint}. $missing змін. гра не дала змінити (див. лог)."), Ui.DANGER)
+                    missing < 0 -> row.sub(str(R.string.applies_once_the_game_has_loaded, lv.hint))
+                    missing > 0 -> row.sub(str(R.string.the_game_did_not_let_variable, lv.hint, missing), Ui.DANGER)
                     else -> row.sub(lv.hint)
                 }
             }.row
@@ -624,11 +533,9 @@ internal object GameGraphicsPage {
     @Suppress("UNUSED_PARAMETER")
     private fun population(h: OverlayHost, item: OverlayItem) {
         val live = h.live
-        h.sliderRow(tr("Crowds and traffic", "Толпа и транспорт", "Натовп і транспорт"),
-            tr("Affects people and cars that spawn anew. 100 %: as the game set it.",
-                "Действует на тех, кто появляется заново. 100 % — как задала игра.",
-                "Діє на тих, хто з'являється заново. 100 % — як задала гра."),
-            0, 100, live.population, 5, { if (it == 0) tr("off", "выкл", "вимк") else "$it %" },
+        h.sliderRow(str(R.string.crowds_and_traffic),
+            str(R.string.affects_people_and_cars_that_spawn),
+            0, 100, live.population, 5, { if (it == 0) str(R.string.off) else "$it %" },
             onChange = { v -> live.population = v },
             onDone = {
                 h.save()

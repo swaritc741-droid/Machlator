@@ -1,5 +1,6 @@
 #include "darwin_abi.hpp"
 
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
@@ -550,8 +551,66 @@ struct FaultRange {
     std::atomic<uintptr_t> start{0};  // 0 = free; written last
     uintptr_t end = 0;
 };
-FaultRange g_fault_ranges[4];
+FaultRange g_fault_ranges[64];
 std::mutex g_fault_ranges_mtx;
+std::atomic<bool> g_guest_takes_page_faults{false};
+std::atomic<void (*)(void*, size_t)> g_exec_memory_hook{nullptr};
+
+// Faults whose guest handler is running, for a handler that ends the process instead of coming back
+// (report_fault_being_handled). Taken and left by the faulting thread alone.
+struct RunningFault {
+    std::atomic<pid_t> tid{0};
+    int sig = 0;
+    void* info = nullptr;
+    void* uctx = nullptr;
+};
+RunningFault g_running_faults[32];
+
+struct RunningFaultScope {
+    RunningFault* slot = nullptr;
+    RunningFaultScope(int sig, void* info, void* uctx) {
+        const pid_t tid = gettid();
+        for (RunningFault& f : g_running_faults) {
+            pid_t none = 0;
+            if (!f.tid.compare_exchange_strong(none, -1, std::memory_order_acq_rel)) continue;
+            f.sig = sig;
+            f.info = info;
+            f.uctx = uctx;
+            f.tid.store(tid, std::memory_order_release);
+            slot = &f;
+            return;
+        }
+    }
+    ~RunningFaultScope() {
+        if (slot) slot->tid.store(0, std::memory_order_release);
+    }
+};
+
+// A handler that came back and changed nothing: the access runs again, as on a Mac. Again and again at one place
+// within a moment means nobody makes the page accessible: false, the runtime's crash report follows. (The same
+// instruction at the same address once a frame is the game's ordinary work, hence the time.)
+bool try_access_again(uintptr_t pc, uintptr_t addr) {
+    struct Last {
+        std::atomic<uint64_t> key{0};
+        std::atomic<int64_t> ns{0};
+        std::atomic<uint32_t> n{0};
+    };
+    static Last last[256];
+    const auto tid = static_cast<uint64_t>(gettid());
+    Last& l = last[(tid * 0x9E3779B97F4A7C15ull) >> 56];
+    const uint64_t key = (pc * 31) ^ (static_cast<uint64_t>(addr) << 7) ^ (tid << 44) ^ 1;
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const int64_t now = ts.tv_sec * 1000000000ll + ts.tv_nsec;
+    const bool same = l.key.exchange(key, std::memory_order_relaxed) == key &&
+                      now - l.ns.exchange(now, std::memory_order_relaxed) < 1000000;
+    if (!same) {
+        l.ns.store(now, std::memory_order_relaxed);
+        l.n.store(0, std::memory_order_relaxed);
+        return true;
+    }
+    return l.n.fetch_add(1, std::memory_order_relaxed) < 200;
+}
 
 bool in_guest_fault_range(uintptr_t pc) {
     for (const FaultRange& r : g_fault_ranges) {
@@ -573,6 +632,31 @@ void add_guest_fault_range(uintptr_t start, uintptr_t end) {
     MLR_LOGW(kTag, "No room for another guest fault range (%#lx)", static_cast<unsigned long>(start));
 }
 
+void set_guest_takes_page_faults(bool on) {
+    g_guest_takes_page_faults.store(on, std::memory_order_release);
+    MLR_LOGI(kTag, "Refused memory accesses go to the program's own handler first: %s", on ? "yes" : "no");
+}
+
+void set_exec_memory_hook(void (*hook)(void*, size_t)) { g_exec_memory_hook.store(hook, std::memory_order_release); }
+
+void before_memory_becomes_executable(void* addr, size_t len, int prot) {
+    auto* const hook = g_exec_memory_hook.load(std::memory_order_acquire);
+    if (!hook || !(prot & PROT_EXEC) || (prot & PROT_WRITE) || len == 0) return;
+    const auto start = reinterpret_cast<uintptr_t>(addr);
+    if (darwin_is_jit_address(start)) return;
+    if (!in_guest_fault_range(start) || !in_guest_fault_range(start + len - 1)) add_guest_fault_range(start, start + len);
+    hook(addr, len);
+}
+
+void report_fault_being_handled(const char* follow_up) {
+    const pid_t tid = gettid();
+    for (const RunningFault& f : g_running_faults) {
+        if (f.tid.load(std::memory_order_acquire) != tid) continue;
+        machlator::game::report_fault(f.sig, f.info, f.uctx, follow_up);
+        return;
+    }
+}
+
 bool guest_fault_dispatch(int lsig, void* info_raw, void* uctx_raw) {
 #if defined(__aarch64__)
     if (!(lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGILL || lsig == SIGFPE || lsig == SIGTRAP)) return false;
@@ -582,7 +666,9 @@ bool guest_fault_dispatch(int lsig, void* info_raw, void* uctx_raw) {
     const DarwinSigaction act = g_guest_fatal_actions[lsig];
     if (reinterpret_cast<uintptr_t>(act.handler) <= 1 || !(act.sa_flags & 0x0040 /* SA_SIGINFO */)) return false;
     const auto fault_pc = static_cast<uintptr_t>(uc->uc_mcontext.pc);
-    if (!darwin_is_jit_address(fault_pc) && !in_guest_fault_range(fault_pc)) return false;
+    // A page the program made read-only itself, written by whatever code (set_guest_takes_page_faults).
+    const bool page_fault = (lsig == SIGSEGV || lsig == SIGBUS) && g_guest_takes_page_faults.load(std::memory_order_acquire);
+    if (!page_fault && !darwin_is_jit_address(fault_pc) && !in_guest_fault_range(fault_pc)) return false;
 
     const int dsig = linux_sig_to_darwin(lsig);
     DarwinSiginfo dinfo{};
@@ -625,11 +711,17 @@ bool guest_fault_dispatch(int lsig, void* info_raw, void* uctx_raw) {
     duc.uc_mcontext = &mc;
 
     const uint64_t n = g_guest_faults_handled.fetch_add(1, std::memory_order_relaxed);
-    reinterpret_cast<void (*)(int, DarwinSiginfo*, DarwinUcontext*)>(act.handler)(dsig, &dinfo, &duc);
+    {
+        const RunningFaultScope running(lsig, info_raw, uctx_raw);
+        reinterpret_cast<void (*)(int, DarwinSiginfo*, DarwinUcontext*)>(act.handler)(dsig, &dinfo, &duc);
+    }
 
     const bool gp_changed = std::memcmp(&before.x, &mc.x, offsetof(DarwinMcontext64, v) - offsetof(DarwinMcontext64, x)) != 0;
     const bool fp_changed = std::memcmp(&before.v, &mc.v, sizeof(mc.v) + 8) != 0;
-    if (!gp_changed && !fp_changed) return false;  // not handled: the runtime's crash report follows
+    if (!gp_changed && !fp_changed) {
+        // Not handled: the runtime's crash report follows. A page fault's handler answers by making the page writable.
+        return page_fault && try_access_again(fault_pc, reinterpret_cast<uintptr_t>(info->si_addr));
+    }
     for (int i = 0; i < 29; ++i) uc->uc_mcontext.regs[i] = mc.x[i];
     uc->uc_mcontext.regs[29] = mc.fp;
     uc->uc_mcontext.regs[30] = mc.lr;

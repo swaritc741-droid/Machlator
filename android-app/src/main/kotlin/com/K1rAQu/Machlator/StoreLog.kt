@@ -10,7 +10,7 @@ import java.util.Locale
 /**
  * The launcher's own log: the stores' and the downloads' lines (MLR_STEAM, MLR_GOG, MLR_STORE), to logcat and to
  * Android/data/<package>/files/logs/store_<date>.log, which adb can read without root. The launcher's settings share
- * these files (LauncherLogUi): a file manager on the phone is not let into that folder.
+ * these files (LogPanel): a file manager on the phone is not let into that folder.
  *
  * Why the file (0.1.58): a failed Frostpunk 2 download of 2026-12-06 left nothing to read. On the OPPO phone logcat's
  * main buffer is 256 KiB, and the system's own lines pushed the store's out within two minutes.

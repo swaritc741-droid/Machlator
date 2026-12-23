@@ -5,6 +5,7 @@
 // No message here returns a structure larger than two registers: the x86-64 message stub below has no form for it.
 #include <dlfcn.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -23,6 +24,7 @@
 
 #include "audio/audio_shim.hpp"
 #include "core/logger.hpp"
+#include "darwin/darwin_abi.hpp"
 #include "frameworks/frameworks_core.hpp"
 #include "loader/macho_mapper.hpp"
 #include "loader/symbol_resolver.hpp"
@@ -80,6 +82,9 @@ OpenPlan plan_open(const std::string& p, int, bool) { return {.path = p}; }
 namespace darwin {
 std::string remap_darwin_path(const char* p) { return p ? p : ""; }
 int* darwin_errno_ptr() { return &errno; }
+const char* system_version_plist() {
+    return "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>ProductVersion</key><string>15.5</string></dict></plist>";
+}
 }  // namespace darwin
 namespace audio {
 ChannelLayoutDesc default_channel_layout(uint32_t) { return {}; }
@@ -90,6 +95,12 @@ void register_av_object_classes(objc::ObjcClass*) {}
 }  // namespace frameworks::av
 }  // namespace machlator
 extern "C" int dladdr(const void*, Dl_info*) { return 0; }
+extern "C" int darwin_stat(const char* path, machlator::darwin::DarwinStat* out) {
+    struct stat st{};
+    if (::stat(path, &st) != 0) return -1;
+    out->st_mode = static_cast<decltype(out->st_mode)>(st.st_mode);
+    return 0;
+}
 
 // --- What the frameworks take from the darwin layer: a main queue, blocks -------------------------------------------
 static std::mutex g_queue_mtx;
@@ -101,6 +112,7 @@ void darwin_dispatch_async_f(void*, void* ctx, void (*fn)(void*)) {
     std::lock_guard lock(g_queue_mtx);
     g_queue.emplace_back(ctx, fn);
 }
+void darwin_main_run_loop_perform_f(void* ctx, void (*fn)(void*)) { darwin_dispatch_async_f(nullptr, ctx, fn); }
 void darwin_dispatch_drain_main_queue() {
     for (;;) {
         std::pair<void*, void (*)(void*)> job;
@@ -282,6 +294,113 @@ static std::string file_text(const std::string& path) {
     }
     return s;
 }
+// The values of lists.plist (LIST in run_app_extras_test.py), each of its own type.
+static void check_list(int line, void* d) {
+    const int failed = g_failed;
+    const auto at = [&](const char* k) { return msg(d, "objectForKey:", str(k)); };
+    CHECK(msg<uint64_t>(d, "count") == 10);
+    CHECK_TEXT(text(at("text")), "a <b> & \"c\" \xC3\xA9\xF0\x9F\x98\x80");
+    CHECK(msg<int64_t>(at("minus"), "longLongValue") == -5);
+    CHECK(msg<int64_t>(at("big"), "longLongValue") == 9007199254740993LL);
+    CHECK(msg<double>(at("real"), "doubleValue") == 0.1);
+    CHECK(at("yes") == constant("CoreFoundation", "_kCFBooleanTrue") && msg<bool>(at("yes"), "boolValue"));
+    CHECK(at("no") == constant("CoreFoundation", "_kCFBooleanFalse") && !msg<bool>(at("no"), "boolValue"));
+    CHECK(msg<size_t>(at("bytes"), "length") == 256 && msg<const uint8_t*>(at("bytes"), "bytes")[200] == 200);
+    CHECK(msg<double>(at("date"), "timeIntervalSince1970") == 1750000000.0);
+    CHECK(fw::cf_kind_of(at("list")) == fw::CfKind::kArray && msg<uint64_t>(at("list"), "count") == 20);
+    CHECK_TEXT(text(msg(at("list"), "lastObject")), "last");
+    CHECK(fw::cf_kind_of(at("nested")) == fw::CfKind::kDictionary);
+    CHECK(msg<int>(msg(at("nested"), "objectForKey:", str("wide")), "intValue") == 70000);
+    CHECK(msg<uint64_t>(msg(at("nested"), "objectForKey:", str("empty")), "count") == 0);
+    if (g_failed != failed) std::printf("  (the list of line %d)\n", line);
+}
+// Dictionaries and arrays made from a file or a URL, and the Info.plist of a bundle.
+static void test_lists_in_files(const std::string& dir) {
+    const auto url = [](const std::string& path) { return msg(cls("NSURL"), "fileURLWithPath:", str(path)); };
+    void* const none = nullptr;
+    void* error = nullptr;
+    for (const char* ext : {".plist", ".bin"}) {
+        const std::string dict = dir + "/lists" + ext, array = dir + "/array" + ext;
+        objc::AutoreleasePoolScope pool;
+        check_list(__LINE__, msg(cls("NSDictionary"), "dictionaryWithContentsOfFile:", str(dict)));
+        check_list(__LINE__, msg(cls("NSDictionary"), "dictionaryWithContentsOfURL:", url(dict)));
+        check_list(__LINE__, msg(cls("NSDictionary"), "dictionaryWithContentsOfURL:error:", url(dict), &error));
+        CHECK(!error);
+        for (const char* c : {"NSDictionary", "NSMutableDictionary"}) {
+            void* made = msg(msg(cls(c), "alloc"), "initWithContentsOfFile:", str(dict));
+            CHECK_TEXT(objc::object_class(made)->name, c);
+            check_list(__LINE__, made);
+            msg<void>(made, "release");
+            check_list(__LINE__, msg(msg(cls(c), "alloc"), "initWithContentsOfURL:", url(dict)));
+            check_list(__LINE__, msg(msg(cls(c), "alloc"), "initWithContentsOfURL:error:", url(dict), &error));
+        }
+        void* changed = msg(cls("NSMutableDictionary"), "dictionaryWithContentsOfFile:", str(dict));
+        check_list(__LINE__, changed);
+        msg<void>(changed, "setObject:forKey:", str("v"), str("new"));
+        msg<void>(changed, "removeObjectForKey:", str("list"));
+        CHECK(msg<uint64_t>(changed, "count") == 10);
+        for (void* a : {msg(cls("NSArray"), "arrayWithContentsOfFile:", str(array)), msg(cls("NSArray"), "arrayWithContentsOfURL:", url(array)),
+                        msg(cls("NSArray"), "arrayWithContentsOfURL:error:", url(array), &error),
+                        msg(msg(cls("NSArray"), "alloc"), "initWithContentsOfFile:", str(array)),
+                        msg(msg(cls("NSMutableArray"), "alloc"), "initWithContentsOfURL:", url(array)),
+                        msg(msg(cls("NSMutableArray"), "alloc"), "initWithContentsOfURL:error:", url(array), &error)}) {
+            CHECK(a && msg<uint64_t>(a, "count") == 3);
+            CHECK(msg(a, "objectAtIndex:", uint64_t{0}) == constant("CoreFoundation", "_kCFBooleanTrue"));
+            check_list(__LINE__, msg(a, "objectAtIndex:", uint64_t{1}));
+            CHECK_TEXT(text(msg(a, "lastObject")), "end");
+        }
+        // The other kind at the top.
+        CHECK(msg(cls("NSDictionary"), "dictionaryWithContentsOfFile:", str(array)) == nullptr);
+        CHECK(msg(msg(cls("NSArray"), "alloc"), "initWithContentsOfFile:", str(dict)) == nullptr);
+        // A bundle that is not the game's own.
+        void* b = msg(cls("NSBundle"), "bundleWithPath:", str(dir + "/Other" + ext + ".app"));
+        CHECK(b != nullptr);
+        for (const char* sel : {"infoDictionary", "localizedInfoDictionary"}) {
+            void* info = msg(b, sel);
+            CHECK(msg<bool>(msg(info, "objectForKey:", str("NXOnDevice")), "boolValue"));
+            check_list(__LINE__, msg(info, "objectForKey:", str("More")));
+        }
+        CHECK(msg(b, "objectForInfoDictionaryKey:", str("NXOnDevice")) == constant("CoreFoundation", "_kCFBooleanTrue"));
+        CHECK(msg(b, "objectForInfoDictionaryKey:", str("Nothing")) == nullptr);
+        CHECK_TEXT(text(msg(b, "bundleIdentifier")), "test.other");
+        CHECK(text(msg(b, "executablePath")).find("/Contents/MacOS/other") != std::string::npos);
+    }
+    // Nothing to read, and what is no property list.
+    for (const std::string& path : {dir + "/nothing.plist", dir + "/Game.app", dir + "/bad.plist", dir + "/empty.plist"}) {
+        error = nullptr;
+        CHECK(msg(cls("NSDictionary"), "dictionaryWithContentsOfFile:", str(path)) == nullptr);
+        CHECK(msg(cls("NSDictionary"), "dictionaryWithContentsOfURL:error:", url(path), &error) == nullptr && error);
+        CHECK(msg(msg(cls("NSMutableDictionary"), "alloc"), "initWithContentsOfFile:", str(path)) == nullptr);
+        CHECK(msg(cls("NSArray"), "arrayWithContentsOfFile:", str(path)) == nullptr);
+    }
+    CHECK(msg(cls("NSDictionary"), "dictionaryWithContentsOfFile:", none) == nullptr);
+    void* version = msg(cls("NSDictionary"), "dictionaryWithContentsOfFile:", str("/System/Library/CoreServices/SystemVersion.plist"));
+    CHECK_TEXT(text(msg(version, "objectForKey:", str("ProductVersion"))), "15.5");
+    // The game's own bundle, and an Info.plist that is damaged past its strings.
+    void* info = fw::cf_info_dictionary(file_text(dir + "/lists.bin"));
+    check_list(__LINE__, info);
+    CHECK_TEXT(fw::cf_info_string(info, "text"), "a <b> & \"c\" \xC3\xA9\xF0\x9F\x98\x80");
+    CHECK_TEXT(fw::cf_info_string(info, "yes") + fw::cf_info_string(info, "nothing"), "");
+    info = fw::cf_info_dictionary("<plist><dict><key>CFBundleExecutable</key><string>game</string><key>x</key><what/></dict></plist>");
+    CHECK_TEXT(fw::cf_info_string(info, "CFBundleExecutable"), "game");
+    CHECK(msg<uint64_t>(fw::cf_info_dictionary(""), "count") == 0);
+    for (const char* ext : {".plist", ".bin"}) {
+        const std::string bytes = file_text(dir + "/Other" + ext + ".app/Contents/Info.plist");
+        CHECK_TEXT(fw::info_plist_string(bytes, "CFBundleExecutable"), "other");
+        CHECK_TEXT(fw::info_plist_string(bytes, "CFBundleIdentifier"), "test.other");
+        CHECK_TEXT(fw::info_plist_string(bytes, "NXOnDevice") + fw::info_plist_string(bytes, "text") + fw::info_plist_string(bytes, "nothing"), "");
+        CHECK_TEXT(fw::info_plist_string(file_text(dir + "/lists" + ext), "text"), "a <b> & \"c\" \xC3\xA9\xF0\x9F\x98\x80");
+    }
+    CHECK_TEXT(fw::info_plist_string("", "a") + fw::info_plist_string("bplist00", "a") + fw::info_plist_string("not a list", "a"), "");
+    // The values belong to the dictionary: they outlive the pool of the call and go with the last reference.
+    void* kept = nullptr;
+    {
+        objc::AutoreleasePoolScope pool;
+        kept = msg(msg(cls("NSDictionary"), "dictionaryWithContentsOfFile:", str(dir + "/lists.plist")), "retain");
+    }
+    check_list(__LINE__, kept);
+    msg<void>(kept, "release");
+}
 // lists.plist and lists.bin are one list, written by Python's plistlib; what is written here goes to out.* for it to read.
 static void test_property_lists(const std::string& dir) {
     uint64_t format = 0;
@@ -294,17 +413,7 @@ static void test_property_lists(const std::string& dir) {
     CHECK_TEXT(write_list(from_bin, 100), write_list(from_xml, 100));
     for (void* d : {from_xml, from_bin}) {
         if (!d) continue;
-        const auto at = [&](const char* k) { return msg(d, "objectForKey:", str(k)); };
-        CHECK_TEXT(text(at("text")), "a <b> & \"c\" \xC3\xA9\xF0\x9F\x98\x80");
-        CHECK(msg<int64_t>(at("minus"), "longLongValue") == -5);
-        CHECK(msg<int64_t>(at("big"), "longLongValue") == 9007199254740993LL);
-        CHECK(msg<double>(at("real"), "doubleValue") == 0.1);
-        CHECK(at("yes") == constant("CoreFoundation", "_kCFBooleanTrue"));
-        CHECK(at("no") == constant("CoreFoundation", "_kCFBooleanFalse"));
-        CHECK(msg<size_t>(at("bytes"), "length") == 256 && msg<const uint8_t*>(at("bytes"), "bytes")[200] == 200);
-        CHECK(msg<double>(at("date"), "timeIntervalSince1970") == 1750000000.0);
-        CHECK(msg<uint64_t>(at("list"), "count") == 20);
-        CHECK(msg<uint64_t>(msg(at("nested"), "objectForKey:", str("empty")), "count") == 0);
+        check_list(__LINE__, d);
     }
     for (const auto& [fmt, name] : {std::pair{uint64_t{100}, "/out.plist"}, std::pair{uint64_t{200}, "/out.bin"}}) {
         const std::string out = write_list(from_bin, fmt);
@@ -423,11 +532,121 @@ static void test_tasks_and_pasteboard() {
     CHECK(msg<bool>(pb, "canReadObjectForClasses:options:", classes, static_cast<void*>(nullptr)));
     CHECK_TEXT(text(msg(msg(pb, "readObjectsForClasses:options:", classes, static_cast<void*>(nullptr)), "firstObject")), "exalted");
 
-    void* panel = msg(cls("NSOpenPanel"), "openPanel");
-    msg<void>(panel, "setCanChooseFiles:", true);
-    CHECK(msg<int64_t>(panel, "runModal") == 0);
-    CHECK(msg<uint64_t>(msg(panel, "URLs"), "count") == 0);
     CHECK(msg<uint64_t>(msg(msg(cls("NSFontManager"), "sharedFontManager"), "availableFonts"), "count") == 0);
+}
+
+// NSOpenPanel: without a picker on the other side "cancelled" at once, with one what the player chose there.
+static fw::FilePanelRequest g_asked;
+static int g_asks = 0;
+static int64_t g_panel_said = -1;
+static std::string g_panel_urls;
+static void* g_panel = nullptr;
+static std::string panel_urls(void* panel) {
+    void* urls = msg(panel, "URLs");
+    std::string out;
+    for (uint64_t i = 0; i < msg<uint64_t>(urls, "count"); ++i) {
+        void* u = msg(urls, "objectAtIndex:", i);
+        CHECK(msg<bool>(u, "isFileURL"));
+        out += (i ? "|" : "") + text(msg(u, "path"));
+    }
+    return out;
+}
+static void test_open_panel() {
+    static Block done{.invoke = reinterpret_cast<void*>(+[](Block*, int64_t response) {
+        g_panel_said = response;
+        g_panel_urls = panel_urls(g_panel);
+    })};
+    void* const handler = &done;
+    void* panel = g_panel = msg(cls("NSOpenPanel"), "openPanel");
+    CHECK(msg<bool>(panel, "canChooseFiles") && !msg<bool>(panel, "canChooseDirectories") && !msg<bool>(panel, "allowsMultipleSelection"));
+
+    // No picker (the warm-up run, the Linux tool): the handler hears so on the main run loop, never inside the call.
+    msg<void>(panel, "beginWithCompletionHandler:", handler);
+    CHECK(g_panel_said == -1);
+    darwin_dispatch_drain_main_queue();
+    CHECK(g_panel_said == 0);
+    CHECK(msg<int64_t>(panel, "runModal") == 0);
+    CHECK(!msg(panel, "URL"));
+
+    static bool s_shows = true;
+    fw::set_file_panel_sink(+[](const fw::FilePanelRequest& r) {
+        g_asked = r;
+        ++g_asks;
+        return s_shows;
+    });
+    // Two files, one with a name beyond U+FFFF.
+    msg<void>(panel, "setAllowsMultipleSelection:", true);
+    msg<void>(panel, "setTitle:", str("Open"));
+    msg<void>(panel, "setMessage:", str("Choose prod.keys"));
+    msg<void>(panel, "setPrompt:", str("Take"));
+    msg<void>(panel, "setDirectoryURL:", msg(cls("NSURL"), "fileURLWithPath:", str("/storage/emulated/0/Games")));
+    CHECK_TEXT(text(msg(panel, "message")), "Choose prod.keys");
+    CHECK_TEXT(text(msg(panel, "prompt")), "Take");
+    CHECK_TEXT(text(msg(msg(panel, "directoryURL"), "path")), "/storage/emulated/0/Games");
+    g_panel_said = -1;
+    msg<void>(panel, "beginWithCompletionHandler:", handler);
+    CHECK(g_asks == 1 && g_asked.files && !g_asked.folders && g_asked.multiple);
+    CHECK_TEXT(g_asked.text, "Choose prod.keys");
+    CHECK_TEXT(g_asked.start, "/storage/emulated/0/Games");
+    darwin_dispatch_drain_main_queue();
+    CHECK(g_panel_said == -1);  // the picker is still open
+    // Another panel meanwhile, and an answer to a panel that is not shown.
+    static int64_t s_second = -1;
+    static Block second{.invoke = reinterpret_cast<void*>(+[](Block*, int64_t response) { s_second = response; })};
+    msg<void>(msg(cls("NSOpenPanel"), "openPanel"), "beginSheetModalForWindow:completionHandler:", static_cast<void*>(nullptr), static_cast<void*>(&second));
+    fw::file_panel_answer(g_asked.id + 7, {"/wrong"}, "");
+    darwin_dispatch_drain_main_queue();
+    CHECK(g_asks == 1 && s_second == 0 && g_panel_said == -1);
+    fw::file_panel_answer(g_asked.id, {"/storage/1A2B-3C4D/a b.nsp", "/storage/emulated/0/\U0001f3ae/prod.keys"}, "two");
+    CHECK(g_panel_said == -1);  // on the main run loop, not on the thread that answers
+    fw::file_panel_answer(g_asked.id, {"/late"}, "");  // once only
+    darwin_dispatch_drain_main_queue();
+    CHECK(g_panel_said == 1);
+    CHECK_TEXT(g_panel_urls, "/storage/1A2B-3C4D/a b.nsp|/storage/emulated/0/\U0001f3ae/prod.keys");
+    CHECK_TEXT(text(msg(msg(panel, "URL"), "path")), "/storage/1A2B-3C4D/a b.nsp");
+
+    // The same panel for a folder, closed without a choice: nothing of the last choice is left.
+    msg<void>(panel, "setCanChooseFiles:", false);
+    msg<void>(panel, "setCanChooseDirectories:", true);
+    msg<void>(panel, "setAllowsMultipleSelection:", false);
+    msg<void>(panel, "setMessage:", static_cast<void*>(nullptr));
+    msg<void>(panel, "beginSheetModalForWindow:completionHandler:", static_cast<void*>(nullptr), handler);
+    CHECK(g_asks == 2 && !g_asked.files && g_asked.folders && !g_asked.multiple);
+    CHECK_TEXT(g_asked.text, "Open");
+    fw::file_panel_answer(g_asked.id, {}, "cancelled");
+    darwin_dispatch_drain_main_queue();
+    CHECK(g_panel_said == 0);
+    CHECK_TEXT(g_panel_urls, "");
+    CHECK(!msg(panel, "URL"));
+
+    // -runModal, answered from another thread; what waits on the main run loop goes on meanwhile.
+    static bool s_turned = false;
+    objc::register_class_method(static_cast<ObjcClass*>(cls("NSThread")), "isMainThread", reinterpret_cast<IMP>(+[](ObjcClass*, SEL) { return true; }));
+    darwin_main_run_loop_perform_f(nullptr, +[](void*) { s_turned = true; });
+    std::thread player([] {
+        while (g_asks < 3 || !s_turned) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        fw::file_panel_answer(g_asked.id, {"/storage/emulated/0/Switch"}, "");
+    });
+    CHECK(msg<int64_t>(panel, "runModal") == 1);
+    player.join();
+    CHECK(s_turned);
+    CHECK_TEXT(panel_urls(panel), "/storage/emulated/0/Switch");
+
+    // A picker that does not come up, and a panel that takes nothing.
+    s_shows = false;
+    g_panel_said = -1;
+    msg<void>(panel, "beginWithCompletionHandler:", handler);
+    CHECK(g_asks == 4);
+    darwin_dispatch_drain_main_queue();
+    CHECK(g_panel_said == 0);
+    s_shows = true;
+    msg<void>(panel, "setCanChooseDirectories:", false);
+    CHECK(msg<int64_t>(panel, "runModal") == 0 && g_asks == 4);
+
+    // A new panel has the defaults; saving is still "cancelled" and asks nobody.
+    CHECK(msg<bool>(msg(cls("NSOpenPanel"), "openPanel"), "canChooseFiles"));
+    CHECK(msg<int64_t>(msg(cls("NSSavePanel"), "savePanel"), "runModal") == 0 && g_asks == 4);
+    fw::set_file_panel_sink(nullptr);
 }
 
 static void test_core_functions() {
@@ -880,6 +1099,162 @@ static void on_crash(int, siginfo_t* info, void* raw) {
     _exit(3);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// @protocol(X) of an image: protocol_t and the list of what it adopts.
+struct Proto;
+struct ProtoList {
+    uint64_t count;
+    const Proto* list[2];
+};
+struct Proto {
+    uint64_t isa;
+    const char* name;
+    const ProtoList* adopts;
+    uint64_t rest[8];
+};
+static void test_protocols() {
+    static const Proto resource{0, "MTLResource", nullptr, {}}, heap{0, "MTLHeap", nullptr, {}}, buffer{0, "MTLBuffer", nullptr, {}};
+    static const ProtoList of_resource{1, {&resource, nullptr}};
+    static const Proto texture{0, "MTLTexture", &of_resource, {}}, texture2{0, "MTLTexture", &of_resource, {}};
+    static const Proto enc{0, "MTLCommandEncoder", nullptr, {}}, enc4{0, "MTL4CommandEncoder", nullptr, {}};
+    static const Proto nsobject{0, "NSObject", nullptr, {}}, copying{0, "NSCopying", nullptr, {}};
+    auto* nsobj = static_cast<ObjcClass*>(cls("NSObject"));
+    // The runtime's own Metal classes, told by their names.
+    ObjcClass* tex = objc::register_class("MlrMTLTexture", nsobj, sizeof(ObjcObject));
+    ObjcClass* renc = objc::register_class("MlrMTLRenderCommandEncoder", nsobj, sizeof(ObjcObject));
+    ObjcClass* renc4 = objc::register_class("MlrMTL4RenderCommandEncoder", renc, sizeof(ObjcObject));
+    void* t = objc::alloc_object(tex, sizeof(ObjcObject));
+    void* e = objc::alloc_object(renc, sizeof(ObjcObject));
+    void* e4 = objc::alloc_object(renc4, sizeof(ObjcObject));
+    const auto conforms = [](const void* o, const Proto& p) { return msg<bool>(o, "conformsToProtocol:", static_cast<const void*>(&p)); };
+    CHECK(conforms(t, texture) && conforms(t, texture2) && conforms(t, resource) && conforms(t, nsobject));
+    CHECK(!conforms(t, buffer) && !conforms(t, heap) && !conforms(t, copying));
+    CHECK(conforms(tex, texture) && !conforms(tex, heap));  // +conformsToProtocol:
+    CHECK(conforms(e, enc) && !conforms(e, enc4));
+    CHECK(conforms(e4, enc4) && !conforms(e4, enc));
+    CHECK(!msg<bool>(t, "conformsToProtocol:", static_cast<const void*>(nullptr)));
+    CHECK(conforms(str("a"), copying) && conforms(msg(cls("NSMutableDictionary"), "dictionary"), copying));
+    // A class of the program: what it adds, what that adopts, and its subclasses.
+    const auto pair = sym<ObjcClass* (*)(ObjcClass*, const char*, size_t)>("libobjc", "_objc_allocateClassPair");
+    const auto done = sym<void (*)(ObjcClass*)>("libobjc", "_objc_registerClassPair");
+    const auto add = sym<bool (*)(ObjcClass*, const void*)>("libobjc", "_class_addProtocol");
+    const auto direct = sym<bool (*)(ObjcClass*, const void*)>("libobjc", "_class_conformsToProtocol");
+    ObjcClass* wrap = pair(nsobj, "TestTextureWrapper", 0);
+    done(wrap);
+    ObjcClass* below = pair(wrap, "TestTextureWrapperBelow", 0);
+    done(below);
+    void* w = objc::alloc_object(below, sizeof(ObjcObject));
+    CHECK(!conforms(w, texture));  // asked before it is added: the answer is not kept past the change
+    CHECK(add(wrap, &texture) && !add(wrap, &texture2));
+    CHECK(conforms(w, texture) && conforms(w, resource) && !conforms(w, heap));
+    CHECK(direct(wrap, &texture));
+    CHECK_TEXT(sym<const char* (*)(const void*)>("libobjc", "_protocol_getName")(&texture), "MTLTexture");
+    const auto same = sym<bool (*)(const void*, const void*)>("libobjc", "_protocol_isEqual");
+    CHECK(same(&texture, &texture2) && !same(&texture, &resource));
+    const auto adopts = sym<bool (*)(const void*, const void*)>("libobjc", "_protocol_conformsToProtocol");
+    CHECK(adopts(&texture, &resource) && !adopts(&resource, &texture));
+}
+
+// Keys that are objects: held while they are in, found by their contents when they compare so.
+static int g_keys_gone = 0;
+struct ContentsObj : ObjcObject {
+    int value;
+};
+static ObjcClass* g_contents_cls = nullptr;
+static void* contents_obj(int v) {
+    auto* o = static_cast<ContentsObj*>(objc::alloc_object(g_contents_cls, sizeof(ContentsObj)));
+    o->value = v;
+    objc::set_object_dtor(o, +[](ObjcObject*) { ++g_keys_gone; });
+    return o;
+}
+static void test_dictionary_keys() {
+    auto* nsobj = static_cast<ObjcClass*>(cls("NSObject"));
+    ObjcClass* plain = objc::register_class("TestPlainKey", nsobj, sizeof(ObjcObject));
+    const auto new_plain = [&] {
+        auto* o = static_cast<ObjcObject*>(objc::alloc_object(plain, sizeof(ObjcObject)));
+        objc::set_object_dtor(o, +[](ObjcObject*) { ++g_keys_gone; });
+        return static_cast<void*>(o);
+    };
+    void* d = msg(msg(cls("NSMutableDictionary"), "alloc"), "init");
+    g_keys_gone = 0;
+    {
+        objc::AutoreleasePoolScope pool;
+        void* key = new_plain();
+        msg<void>(d, "setObject:forKey:", str("one"), key);
+        msg<void>(key, "release");
+        CHECK(g_keys_gone == 0);
+        CHECK_TEXT(text(msg(d, "objectForKey:", key)), "one");
+        msg<void>(d, "setObject:forKey:", str("two"), key);  // the same key again: still one reference
+        void* copy = msg(d, "mutableCopy");
+        msg<void>(d, "removeObjectForKey:", key);
+        CHECK(msg<uint64_t>(d, "count") == 0);
+        CHECK_TEXT(text(msg(copy, "objectForKey:", key)), "two");
+        msg<void>(d, "addEntriesFromDictionary:", copy);
+        msg<void>(copy, "release");
+        CHECK_TEXT(text(msg(d, "objectForKey:", key)), "two");
+        msg<void>(d, "removeAllObjects");
+    }
+    CHECK(g_keys_gone == 1);
+    {   // What convenience constructors and -allKeys hand out stays alive here, and so does a key in it.
+        objc::AutoreleasePoolScope pool;
+        void* key = new_plain();
+        void* literal = msg(cls("NSDictionary"), "dictionaryWithObjects:forKeys:", msg(cls("NSArray"), "arrayWithObject:", str("v")),
+                            msg(cls("NSArray"), "arrayWithObject:", key));
+        CHECK_TEXT(text(msg(literal, "objectForKey:", key)), "v");
+        CHECK(msg(msg(literal, "allKeys"), "firstObject") == key);
+        CHECK(msg(msg(msg(literal, "keyEnumerator"), "allObjects"), "firstObject") == key);
+        CHECK(g_keys_gone == 1);
+    }
+    {
+        objc::AutoreleasePoolScope pool;
+        const auto data = [](const std::string& b) { return msg(cls("NSData"), "dataWithBytes:length:", b.data(), uint64_t{b.size()}); };
+        msg<void>(d, "setObject:forKey:", str("bytes"), data(std::string("a\0b", 3)));
+        CHECK_TEXT(text(msg(d, "objectForKey:", data(std::string("a\0b", 3)))), "bytes");
+        CHECK(msg(d, "objectForKey:", data(std::string("a\0c", 3))) == nullptr);
+        CHECK(msg(d, "objectForKey:", data("a")) == nullptr);
+        CHECK(msg<bool>(msg(msg(d, "allKeys"), "firstObject"), "isEqualToData:", data(std::string("a\0b", 3))));
+        CHECK(msg<uint64_t>(data("xy"), "hash") == msg<uint64_t>(data("xy"), "hash"));
+        msg<void>(d, "removeObjectForKey:", data(std::string("a\0b", 3)));
+        CHECK(msg<uint64_t>(d, "count") == 0);
+    }
+    // MTLFunctionConstantValues and the like: equal by contents, the dictionary keeps a copy.
+    g_contents_cls = objc::register_class("TestContentsKey", nsobj, sizeof(ContentsObj));
+    objc::register_method(g_contents_cls, "copyWithZone:", reinterpret_cast<IMP>(+[](ContentsObj* o, SEL, void*) { return contents_obj(o->value); }));
+    fw::set_key_contents(g_contents_cls, +[](const void* o) { return std::to_string(static_cast<const ContentsObj*>(o)->value); });
+    g_keys_gone = 0;
+    {
+        objc::AutoreleasePoolScope pool;
+        void *a = contents_obj(7), *same = contents_obj(7), *other = contents_obj(8);
+        msg<void>(d, "setObject:forKey:", str("seven"), a);
+        static_cast<ContentsObj*>(a)->value = 9;  // the program goes on to use its object for something else
+        CHECK_TEXT(text(msg(d, "objectForKey:", same)), "seven");
+        CHECK(msg(d, "objectForKey:", other) == nullptr && msg(d, "objectForKey:", a) == nullptr);
+        for (void* o : {a, same, other}) msg<void>(o, "release");
+    }
+    CHECK(g_keys_gone == 3);
+    void* again = msg(d, "mutableCopy");
+    msg<void>(d, "release");
+    CHECK(g_keys_gone == 3);  // the copy holds the same key
+    CHECK(static_cast<ContentsObj*>(msg(msg(again, "allKeys"), "firstObject"))->value == 7);
+}
+
+// What the CFSet functions use for an NSSet.
+static void test_set_bridge() {
+    objc::AutoreleasePoolScope pool;
+    void* s = msg(cls("NSMutableSet"), "set");
+    void *a = str("a"), *b = str("b");
+    CHECK(fw::cf_is_ns_set(s) && !fw::cf_is_ns_set(a) && !fw::cf_is_ns_set(nullptr));
+    fw::cf_ns_set_change(s, a, fw::CfSetChange::kAdd);
+    fw::cf_ns_set_change(s, b, fw::CfSetChange::kAdd);
+    fw::cf_ns_set_change(s, str("a"), fw::CfSetChange::kAdd);
+    CHECK(msg<uint64_t>(s, "count") == 2 && fw::cf_ns_set_objects(s).size() == 2);
+    CHECK(fw::cf_ns_set_member(s, str("a")) == a && fw::cf_ns_set_member(s, str("c")) == nullptr);
+    fw::cf_ns_set_change(s, str("a"), fw::CfSetChange::kRemove);
+    CHECK(fw::cf_ns_set_objects(s).size() == 1 && fw::cf_ns_set_member(s, a) == nullptr);
+    fw::cf_ns_set_change(s, nullptr, fw::CfSetChange::kClear);
+    CHECK(msg<uint64_t>(s, "count") == 0);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -896,10 +1271,15 @@ int main(int argc, char** argv) {
     fw::register_foundation_extras(g_resolver);
     objc::AutoreleasePoolScope pool;
     test_literals();
+    test_protocols();
+    test_dictionary_keys();
+    test_set_bridge();
     test_json();
     test_property_lists(std::string(argv[1]) + "/..");
+    test_lists_in_files(std::string(argv[1]) + "/..");
     test_sizes();
     test_tasks_and_pasteboard();
+    test_open_panel();
     test_core_functions();
     test_storyboard();
     test_code_storyboard();

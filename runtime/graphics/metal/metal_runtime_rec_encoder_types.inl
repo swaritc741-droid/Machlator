@@ -73,13 +73,7 @@ inline void ubo_slot_set_ring(UboSlot* slots, uint64_t idx, VkBuffer vb, uint64_
 struct VisQueryPool {
     VkQueryPool pool = VK_NULL_HANDLE;
 };
-inline constexpr uint32_t kVisPoolQueries = 8192;
-inline constexpr uint32_t kVisNoQuery = UINT32_MAX;  // the slot is written "visible" (pool exhausted / no pool)
-struct VisQuery {
-    uint64_t offset;
-    uint32_t mode;   // MTLVisibilityResultMode: 1 Boolean, 2 Counting
-    uint32_t query;  // index in the pass's pool, or kVisNoQuery
-};
+inline constexpr uint32_t kVisPoolQueries = 8192;  // the slots: vis_slots.hpp
 
 // Debug: looks at what every draw reads before it is recorded (draw_bounds_check).
 std::atomic<bool> g_draw_bounds_check{false};
@@ -221,12 +215,17 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     uint64_t skin_verts = 0, static_verts = 0;
     uint32_t skin_draws = 0;
     uint8_t pass_kind = 0;
+    bool shadow_map = false;  // a pass into a shadow map (is_shadow_map, metal_runtime_scene_detail.hpp)
     // LRZ / stencil statistics (lrz_stats): draws by stencil class into a depth-stencil target with stencil, and the
     // stencil write mask of the tagging draws (lrz_tag_mask 0 = none yet, lrz_mask_mixed = two different masks).
     uint32_t lrz_cls[5]{};
     uint8_t lrz_tag_mask = 0;
     bool lrz_mask_mixed = false;
     MlrMTLTexture* fs_tex_obj[4]{};
+    // Metal 4 (metal_runtime_mtl4.inl): the argument tables of the vertex and the fragment stage (not kept: the program
+    // holds them, as Metal 4 asks) and the version of each this encoder has copied.
+    void* m4_table[2]{};
+    uint64_t m4_version[2]{};
     MlrMTLTexture* bg3_copy_src = nullptr;  // bg3fx: the pass's only draw was left out; copied into fg_color0 at its end
     // Phase 2 item 4 (docs/runtime-audit.md). Zero (calloc) = nothing pending / nothing known.
     // R10: g_pass_trace has an entry for this encoder (written by cb_render_encoder_impl or enc_set_pso; a sub-encoder
@@ -238,6 +237,9 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     // R4: the dynamic raster state this encoder last sent to rec->cmd (dyn_valid false = unknown: send everything).
     bool dyn_valid = false;
     DynRasterValues dyn_sent{};
+    // Variable rate shading test (g_vrs_size): the pass's fragment size (vrs_rate_for_pass; 0 = 1) and the one this
+    // encoder last sent to rec->cmd (0 = not sent; sent again when rec->raster_owner changed, apply_raster_state_locked).
+    uint8_t vrs_rate = 0, vrs_sent = 0;
     // Occlusion queries (MTLRenderPassDescriptor visibilityResultBuffer + setVisibilityResultMode:offset:), see
     // enc_set_visibility_result_mode. vis_slots: the result slots this pass enabled, one entry per Vulkan query (a
     // sub-encoder adds to its root's list under g_vis_mtx); after the pass resolve_visibility_results_locked copies
@@ -245,7 +247,7 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     // query pool (its command buffer's), the range [vis_base, vis_base + vis_reset) reset for this pass before it
     // began, and how many queries the pass asked for so far. vis_pool_owner: this encoder gives the pool back when it
     // is freed. vis_active: query index + 1 active in this encoder's rec->cmd (0 = none), for slot vis_active_off in
-    // mode vis_active_mode. Zero (calloc) = none.
+    // mode vis_active_mode. vis_lacks_draw: a draw was left out under it (vis_draw_left_out). Zero (calloc) = none.
     MlrMTLBuffer* vis_buf = nullptr;
     std::vector<VisQuery>* vis_slots = nullptr;
     VisQueryPool* vis_pool = nullptr;
@@ -255,6 +257,7 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     std::atomic<uint32_t> vis_next{0};
     uint32_t vis_active = 0;
     uint32_t vis_active_mode = 0;
+    bool vis_lacks_draw = false;
     uint64_t vis_active_off = 0;
     // Vertex source statistics of this encoder's draws (count_vertex_source), added to the run-wide counters when the
     // encoder ends: a draw only touches its own encoder.
@@ -309,6 +312,8 @@ struct MlrMTLComputeCommandEncoder : objc::ObjcObject {
     bool concurrent = false;
     bool barrier_due = true;
     bool indirect_ready = false;
+    void* m4_table = nullptr;  // Metal 4: as in MlrMTLRenderCommandEncoder
+    uint64_t m4_version = 0;
 };
 
 struct ComputePassDesc : objc::ObjcObject {
@@ -345,6 +350,35 @@ inline bool skip_dispatch(MlrMTLComputeCommandEncoder* enc) {
     return fn && fn->bg3_kind && on_dispatch(enc, fn->bg3_kind);
 }
 }  // namespace bg3fx
+
+// set_shadow_detail, set_plant_detail (metal_runtime_scene_detail.hpp), read by the recording threads. g_scene_less: one of
+// them asks for less than the game draws. And what that left out: whole draws, and their indices with those of plants drawn
+// in part.
+std::atomic<int> g_shadow_detail{static_cast<int>(ShadowDetail::kAll)};
+std::atomic<uint32_t> g_plant_quarters{kWholePlants};
+std::atomic<bool> g_scene_less{false};
+std::atomic<uint64_t> g_scene_draws_out{0}, g_scene_indices_out{0};
+// Less of the scene than the game draws, for its profile's settings.
+namespace scene_detail {
+// How many quarters of its triangles the next draw keeps.
+inline uint32_t quarters(const MlrMTLRenderCommandEncoder* enc) {
+    if (__builtin_expect(!g_scene_less.load(std::memory_order_relaxed), 1)) return kWholePlants;
+    const MlrMTLFunction* vs = enc->active_pso ? enc->active_pso->vertex_fn : nullptr;
+    return quarters_drawn(vs ? vs->kind : KernelKind::None, enc->shadow_map,
+                          static_cast<ShadowDetail>(g_shadow_detail.load(std::memory_order_relaxed)),
+                          g_plant_quarters.load(std::memory_order_relaxed));
+}
+inline void count_out(uint64_t draws, uint64_t indices) {
+    if (draws) g_scene_draws_out.fetch_add(draws, std::memory_order_relaxed);
+    if (indices) g_scene_indices_out.fetch_add(indices, std::memory_order_relaxed);
+}
+// Is the next draw, of so many vertices or indices, left out?
+inline bool skip_draw(const MlrMTLRenderCommandEncoder* enc, uint64_t vertices) {
+    if (quarters(enc) != 0) return false;
+    count_out(1, vertices);
+    return true;
+}
+}  // namespace scene_detail
 
 // Frame probe (defined with the render-pass code): registry of large storage textures (compute outputs).
 namespace frame_probe {

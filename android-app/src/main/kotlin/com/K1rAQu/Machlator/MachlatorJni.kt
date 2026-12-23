@@ -74,6 +74,20 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeUiFormEvent(id: Int, kind: Int, text: String, number: Double)
 
+    // --- NSOpenPanel: the system's own picker (FilePanels) ---
+
+    /** Called by the runtime on the thread that shows the panel. True: an answer will come (nativeFilePanelAnswer). */
+    @JvmStatic
+    fun openPanel(id: Int, files: Boolean, folders: Boolean, multiple: Boolean, text: ByteArray, start: ByteArray): Boolean =
+        FilePanels.open(id, files, folders, multiple, String(text), String(start))
+
+    @JvmStatic
+    external fun nativeSetFilePanelSink(present: Boolean)
+
+    /** What the player chose: the paths in UTF-8, each ended by a zero byte; none = cancelled. [note]: for the log. */
+    @JvmStatic
+    external fun nativeFilePanelAnswer(id: Int, paths: ByteArray, note: String)
+
     /** HostNet, while it reads an answer: how far the body has come ([handle]: the runtime's counter for the request). */
     @JvmStatic
     external fun nativeHttpProgress(handle: Long, received: Long, expected: Long)
@@ -113,6 +127,32 @@ object MachlatorJni {
 
     @JvmStatic
     external fun nativeSetCloudChoiceSink(present: Boolean)
+
+    /** The game screen's picture of an upload to Steam Cloud. */
+    @Volatile private var cloudUploads: ((String) -> Unit)? = null
+
+    /** Before nativeRunGame: the runtime tells [shows] how far an upload of the saves is (steam_cloud.hpp, CloudUploadSink). */
+    fun attachCloudUpload(shows: (String) -> Unit) {
+        cloudUploads = shows
+        nativeSetCloudUploadSink(true)
+    }
+
+    /** Called by the runtime on the thread that uploads: before the game's main(), or as the game ends. */
+    @JvmStatic
+    fun cloudUpload(line: String) {
+        runCatching { cloudUploads?.invoke(line) }
+    }
+
+    @JvmStatic
+    external fun nativeSetCloudUploadSink(present: Boolean)
+
+    /** The player quit: the saves go to Steam Cloud. [done]: the game said it is over (nativeQuitState). Blocks; off the UI thread. */
+    @JvmStatic
+    external fun nativeCloudUpload(done: Boolean)
+
+    /** The player does not wait for the upload: what is not up yet goes at the next start. */
+    @JvmStatic
+    external fun nativeStopCloudUpload()
 
     // Before nativeRunGame: the game's NSURLConnection requests and SecTrust checks go to HostNet (Android's network
     // and the phone's trusted authorities). false = the game has no network (every request fails "not connected").
@@ -237,7 +277,7 @@ object MachlatorJni {
     const val EXP_HEAP_TEXTURES = 0x20  // placement heap textures in the heap's own memory, uncompressed (0.4.70)
     const val EXP_OLD_THREAD_PLACEMENT = 0x1000  // threads on cores and clocks as before 0.3.72
     const val EXP_OLD_WAKES = 0x2000  // a semaphore signal wakes every sleeper itself, as before 0.3.72
-    const val EXP_NO_UBO_CBUFFERS = 0x4000  // Qualcomm driver: constant buffers by address, no push-descriptor UBOs
+    const val EXP_NO_UBO_CBUFFERS = 0x4000  // Qualcomm driver and Mali: constant buffers by address, no push-descriptor UBOs
     const val EXP_FREE_DISPLAY_LINK = 0x8000  // CVDisplayLink ticks from its own timer, not on the screen's refreshes
     const val EXP_UNCACHED_BUFFERS = 0x1000000  // Shared / Managed MTLBuffers in write-combined memory
     const val EXP_RELAXED_MATH = 0x2000000  // 16-bit float maths in every pixel shader where the runtime allows it
@@ -297,6 +337,10 @@ object MachlatorJni {
      */
     @JvmStatic
     external fun nativeSetGameGamepad(on: Boolean): Boolean
+
+    /** Settings of the game's own page that its profile applies before the program runs ([GameGraphics.startVars]); before nativeRunGame. */
+    @JvmStatic
+    external fun nativeSetStartVars(vars: String)
 
     // Touch scheme -> the game's mouse and keyboard (AppKit events, docs/touch_controls.md).
     // Relative move in game view points, +dy = down (turns the camera while the game has locked the cursor).
@@ -496,6 +540,9 @@ object MachlatorJni {
 
     /** Thermal guard (game settings, on by default); the marker machlator_no_thermal_guard turns it off as well. */
     external fun nativeSetThermalGuard(on: Boolean)
+    /** Does the thermal guard hold the game to 30 fps now? */
+    @JvmStatic
+    external fun nativeThermalGuardHolds(): Boolean
     /** Shader compiling: 0 fast, 1 balanced, 2 quiet (LiveSettings.compileMode); before nativeRunGame. */
     @JvmStatic
     external fun nativeSetCompileMode(mode: Int)

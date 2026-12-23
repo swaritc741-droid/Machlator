@@ -227,10 +227,40 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
             if (err) *err = make_ns_error("MTLCounterErrorDomain", 2, "GPU counters are not available");
             return nullptr;
         }));
-    static void* s_counter_set = frameworks::cf_make_string("timestamp");
-    static void* s_counter = frameworks::cf_make_string("GPUTimestamp");
-    reg_mtl("_MTLCommonCounterSetTimestamp", &s_counter_set);
-    reg_mtl("_MTLCommonCounterTimestamp", &s_counter);
+    // The names a game compares a counter set's with, in Apple's texts: weak imports, read without asking for null.
+    static const std::pair<const char*, const char*> kCounterNames[] = {
+        {"_MTLCommonCounterSetTimestamp", "timestamp"}, {"_MTLCommonCounterSetStageUtilization", "stageutilization"},
+        {"_MTLCommonCounterSetStatistic", "statistic"}, {"_MTLCommonCounterTimestamp", "GPUTimestamp"},
+        {"_MTLCommonCounterTessellationInputPatches", "TessellationInputPatches"},
+        {"_MTLCommonCounterVertexInvocations", "VertexInvocations"},
+        {"_MTLCommonCounterPostTessellationVertexInvocations", "PostTessellationVertexInvocations"},
+        {"_MTLCommonCounterClipperInvocations", "ClipperInvocations"},
+        {"_MTLCommonCounterClipperPrimitivesOut", "ClipperPrimitivesOut"},
+        {"_MTLCommonCounterFragmentInvocations", "FragmentInvocations"},
+        {"_MTLCommonCounterFragmentsPassed", "FragmentsPassed"},
+        {"_MTLCommonCounterComputeKernelInvocations", "KernelInvocations"},
+        {"_MTLCommonCounterTotalCycles", "TotalCycles"}, {"_MTLCommonCounterVertexCycles", "VertexCycles"},
+        {"_MTLCommonCounterTessellationCycles", "TessellationCycles"},
+        {"_MTLCommonCounterPostTessellationVertexCycles", "PostTessellationVertexCycles"},
+        {"_MTLCommonCounterFragmentCycles", "FragmentCycles"},
+        {"_MTLCommonCounterRenderTargetWriteCycles", "RenderTargetWriteCycles"},
+    };
+    static void* s_counters[std::size(kCounterNames)];
+    for (size_t i = 0; i < std::size(kCounterNames); ++i) {
+        s_counters[i] = frameworks::cf_make_string(kCounterNames[i].second);
+        reg_mtl(kCounterNames[i].first, &s_counters[i]);
+    }
+    // -[MTLDevice getDefaultSamplePositions:count:]: the standard places, the same as Vulkan's.
+    objc::register_method(g_cls_device, "getDefaultSamplePositions:count:",
+        reinterpret_cast<IMP>(+[](void*, SEL, float (*out)[2], uint64_t count) {
+            static const uint8_t k1[][2] = {{8, 8}}, k2[][2] = {{12, 12}, {4, 4}}, k4[][2] = {{6, 2}, {14, 6}, {2, 10}, {10, 14}},
+                k8[][2] = {{9, 5}, {7, 11}, {13, 9}, {5, 3}, {3, 13}, {1, 7}, {11, 15}, {15, 1}};
+            const auto* const at = count == 1 ? k1 : count == 2 ? k2 : count == 4 ? k4 : count == 8 ? k8 : nullptr;
+            for (uint64_t i = 0; out && at && i < count; ++i) {
+                out[i][0] = static_cast<float>(at[i][0]) / 16.0f;
+                out[i][1] = static_cast<float>(at[i][1]) / 16.0f;
+            }
+        }));
     // Both clocks of the pair are the one the runtime gives everywhere (mach_absolute_time, GPUStartTime).
     objc::register_method(g_cls_device, "sampleTimestamps:gpuTimestamp:",
         reinterpret_cast<IMP>(+[](void*, SEL, uint64_t* cpu, uint64_t* gpu) {
@@ -278,9 +308,10 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
     }
     objc::register_method(g_cls_device, "supportsFunctionPointersFromRender", reinterpret_cast<IMP>(&dev_ret_false));
 
-    // Textures: where a view starts in its parent, where a buffer's texture starts in the buffer.
-    objc::register_method(g_cls_texture, "parentRelativeLevel", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->view_base_mip : 0; }));
-    objc::register_method(g_cls_texture, "parentRelativeSlice", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->view_base_layer : 0; }));
+    // Textures: where a view starts in its parent (parentTexture, itself perhaps a view: not where it starts in the image),
+    // where a buffer's texture starts in the buffer.
+    objc::register_method(g_cls_texture, "parentRelativeLevel", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->parent_level : 0; }));
+    objc::register_method(g_cls_texture, "parentRelativeSlice", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->parent_slice : 0; }));
     objc::register_method(g_cls_texture, "bufferOffset", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->buf_off : 0; }));
     objc::register_method(g_cls_texture, "bufferBytesPerRow", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->buf_bpr : 0; }));
     for (const char* s : {"iosurface", "remoteStorageTexture"}) {

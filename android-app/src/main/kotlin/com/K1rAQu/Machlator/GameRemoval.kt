@@ -60,32 +60,26 @@ object GameRemoval {
 
     /** Null when [dir] may be deleted as the folder of the games whose .app are [own]; else why not, for the player. */
     fun refusal(ctx: Context, dir: File, own: List<File>, library: List<GameEntry>, ownIds: Set<String>): String? {
-        if (Files.isSymbolicLink(dir.toPath())) return tr("the folder is a link", "папка — это ссылка", "папка — це посилання")
-        val c = canon(dir) ?: return tr("its real path cannot be read", "не удаётся прочитать её настоящий путь",
-            "не вдається прочитати її справжній шлях")
-        val parent = dir.absoluteFile.parentFile?.let { canon(it) } ?: return tr("it has no parent folder", "у неё нет родительской папки",
-            "у неї немає батьківської папки")
-        if (c.path != File(parent, dir.name).path) return tr("its path leads through a link", "её путь проходит через ссылку",
-            "її шлях проходить через посилання")
-        if (!c.isDirectory) return tr("it is not a folder", "это не папка", "це не папка")
-        val root = volumeRoot(c.path) ?: return tr("it is not on the shared storage", "она не в общем хранилище", "вона не в спільному сховищі")
+        if (Files.isSymbolicLink(dir.toPath())) return str(R.string.the_folder_is_a_link)
+        val c = canon(dir) ?: return str(R.string.its_real_path_cannot_be_read)
+        val parent = dir.absoluteFile.parentFile?.let { canon(it) } ?: return str(R.string.it_has_no_parent_folder)
+        if (c.path != File(parent, dir.name).path) return str(R.string.its_path_leads_through_a_link)
+        if (!c.isDirectory) return str(R.string.it_is_not_a_folder)
+        val root = volumeRoot(c.path) ?: return str(R.string.it_is_not_on_the_shared)
         val depth = c.path.removePrefix(root).trim('/').split('/').count { it.isNotEmpty() }
-        if (depth == 0) return tr("it is the storage itself", "это само хранилище", "це саме сховище")
+        if (depth == 0) return str(R.string.it_is_the_storage_itself)
         if (depth == 1 && !c.name.endsWith(".app", ignoreCase = true))
-            return tr("it is a top folder of the storage", "это папка верхнего уровня хранилища", "це папка верхнього рівня сховища")
+            return str(R.string.it_is_a_top_folder_of)
         val guarded = gameRoots(ctx, library) + listOfNotNull(canon(File(root, "Android")), canon(ctx.filesDir))
-        for (g in guarded) if (inside(g, c)) return tr("it is, or holds, a folder games are installed into: ${g.path}",
-            "это папка установки игр или она её содержит: ${g.path}",
-            "це папка встановлення ігор або вона її містить: ${g.path}")
+        for (g in guarded) if (inside(g, c)) return str(R.string.it_is_or_holds_a_folder, g.path)
         for (o in own) {
-            val oc = canon(o) ?: return tr("the game's .app cannot be read", "не удаётся прочитать .app игры", "не вдається прочитати .app гри")
-            if (!inside(oc, c)) return tr("the game's .app is not in it", ".app игры не в ней", ".app гри не в ній")
+            val oc = canon(o) ?: return str(R.string.the_game_s_app_cannot_be)
+            if (!inside(oc, c)) return str(R.string.the_game_s_app_is_not)
         }
         for (e in library) {
             if (e.id in ownIds) continue
             val a = canon(File(e.appDir)) ?: continue
-            if (inside(a, c)) return tr("it also holds ${e.name}, another game of the library", "в ней лежит и ${e.name} — другая игра библиотеки",
-                "у ній лежить і ${e.name} — інша гра бібліотеки")
+            if (inside(a, c)) return str(R.string.it_also_holds_another_game_of, e.name)
         }
         return null
     }
@@ -95,8 +89,7 @@ object GameRemoval {
 
     fun targetFor(ctx: Context, e: GameEntry, library: List<GameEntry> = GameLibrary.load(ctx)): Target {
         val app = File(e.appDir)
-        if (!app.isDirectory) return Target(null, false, tr("the game's files are not found at ${e.appDir}", "файлы игры не найдены: ${e.appDir}",
-            "файли гри не знайдено: ${e.appDir}"))
+        if (!app.isDirectory) return Target(null, false, str(R.string.the_game_s_files_are_not, e.appDir))
         val ids = setOf(e.id)
         var why: String? = null
         // The folder Machlator's installation made for it.
@@ -114,9 +107,7 @@ object GameRemoval {
             if (r == null) return Target(holder, false, null)
             why = why ?: r
         } else if (why == null) {
-            why = tr("the folder above it (${e.dataRoot}) is not a game's own folder in a games root",
-                "папка над ней (${e.dataRoot}) — не отдельная папка игры в папке установки игр",
-                "папка над нею (${e.dataRoot}) — не окрема папка гри в папці встановлення ігор")
+            why = str(R.string.the_folder_above_it_is_not, e.dataRoot)
         }
         val r = refusal(ctx, app, listOf(app), library, ids)
         return if (r == null) Target(canon(app), true, why) else Target(null, false, r)
@@ -124,8 +115,7 @@ object GameRemoval {
 
     /** Why the files of [dir] cannot be deleted right now (a game runs, a download or installation works there); null if they can. */
     fun busy(ctx: Context, dir: File?): String? {
-        if (gameRunning(ctx)) return tr("A game is running. Close it first.", "Запущена игра. Сначала закройте её.",
-            "Запущено гру. Спочатку закрийте її.")
+        if (gameRunning(ctx)) return str(R.string.a_game_is_running_close_it)
         return workingIn(ctx, dir)
     }
 
@@ -135,19 +125,13 @@ object GameRemoval {
         fun overlaps(p: String): Boolean { val o = canon(File(p)) ?: return false; return inside(o, c) || inside(c, o) }
         StoreJob.jobs.firstOrNull { overlaps(it.dest) }?.let {
             return if (it.state == StoreJob.State.RUNNING || it.state == StoreJob.State.PREPARING)
-                tr("A download into this folder is running (${it.name}). Stop it first.", "В эту папку идёт загрузка (${it.name}). Сначала остановите её.",
-                    "У цю папку триває завантаження (${it.name}). Спочатку зупиніть його.")
-            else tr("The downloads list holds a download into this folder (${it.name}). Remove it there first.",
-                "В списке загрузок есть загрузка в эту папку (${it.name}). Сначала уберите её там.",
-                "У списку завантажень є завантаження в цю папку (${it.name}). Спочатку приберіть його там.")
+                str(R.string.a_download_into_this_folder_is, it.name)
+            else str(R.string.the_downloads_list_holds_a_download, it.name)
         }
         DmgInstallJob.busyFolders(ctx).firstOrNull { overlaps(it.path) }?.let {
-            return tr("An installation from a disk image works in this folder. Finish or cancel it first.",
-                "В этой папке идёт установка из образа диска. Сначала завершите или отмените её.",
-                "У цій папці триває встановлення з образу диска. Спочатку завершіть або скасуйте його.")
+            return str(R.string.an_installation_from_a_disk_image)
         }
-        jobs.keys.firstOrNull { overlaps(it) }?.let { return tr("This folder is being deleted already.", "Эта папка уже удаляется.",
-            "Ця папка вже видаляється.") }
+        jobs.keys.firstOrNull { overlaps(it) }?.let { return str(R.string.this_folder_is_being_deleted_already) }
         return null
     }
 
@@ -243,10 +227,8 @@ object GameRemoval {
                 failed++
                 log("deleting $name stopped: $t")
             }
-            notice = if (failed == 0) tr("$name: deleted.", "$name: удалено.", "$name: видалено.")
-            else tr("$name: deleted, but $failed files or folders could not be deleted: ${dir.path}",
-                "$name: удалено, но $failed файлов или папок удалить не удалось: ${dir.path}",
-                "$name: видалено, але $failed файлів або папок видалити не вдалося: ${dir.path}")
+            notice = if (failed == 0) str(R.string.deleted, name)
+            else str(R.string.deleted_but_files_or_folders_could, name, failed, dir.path)
             synchronized(this) { jobs = jobs - dir.path }
             listener?.invoke()
         }, "mlr-game-delete").start()
@@ -338,7 +320,7 @@ class RemoveDialog(private val activity: Activity, private val ui: UiKit, privat
                     maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
                 })
                 addView(TextView(activity).apply {
-                    text = if (e != null) tr("Remove the game", "Удалить игру", "Видалити гру") else tr("Not in library", "Нет в библиотеке", "Немає в бібліотеці")
+                    text = if (e != null) str(R.string.remove_the_game) else str(R.string.not_in_library)
                     setTextColor(Ui.MUTED); textSize = 13f
                     setPadding(0, dp(2), 0, 0)
                 })
@@ -358,7 +340,7 @@ class RemoveDialog(private val activity: Activity, private val ui: UiKit, privat
 
         lateinit var action: android.widget.Button
         val buttons = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        buttons.addView(ui.ghost(tr("Cancel", "Отмена", "Скасувати"), Ui.MUTED) { dialog.dismiss() },
+        buttons.addView(ui.ghost(str(R.string.cancel), Ui.MUTED) { dialog.dismiss() },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         action = ui.primary("") {}
         buttons.addView(action, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(10) })
@@ -368,81 +350,65 @@ class RemoveDialog(private val activity: Activity, private val ui: UiKit, privat
             val dir = target.dir
             val sizeLine = when {
                 dir == null -> ""
-                size == null -> tr("On the disk: counting…", "На диске: считаю…", "На диску: рахую…")
-                else -> tr("On the disk: ", "На диске: ", "На диску: ") + sizeText(size!!.bytes)
+                size == null -> str(R.string.on_the_disk_counting)
+                else -> str(R.string.on_the_disk) + sizeText(size!!.bytes)
             }
             where.text = listOfNotNull(
                 sizeLine.takeIf { it.isNotEmpty() },
-                dir?.let { tr("Folder: ", "Папка: ", "Папка: ") + it.path } ?: e?.let { tr("Folder: ", "Папка: ", "Папка: ") + it.dataRoot },
-                if (dir != null && target.onlyApp) tr("Only the .app is deleted: ${target.why}", "Удаляется только .app: ${target.why}",
-                    "Видаляється лише .app: ${target.why}") else null,
-                if (dir == null && target.why != null) tr("Its files cannot be deleted here: ${target.why}",
-                    "Удалить её файлы здесь нельзя: ${target.why}",
-                    "Видалити її файли тут не можна: ${target.why}") else null,
+                dir?.let { str(R.string.folder) + it.path } ?: e?.let { str(R.string.folder) + it.dataRoot },
+                if (dir != null && target.onlyApp) str(R.string.only_the_app_is_deleted, target.why) else null,
+                if (dir == null && target.why != null) str(R.string.its_files_cannot_be_deleted_here, target.why) else null,
             ).joinToString("\n")
 
             options.removeAllViews()
             if (e != null && e.isNet) {
                 // A game from a PC: only the entry, its cache and the files it wrote on the phone go; the PC's folder
                 // is never changed from here.
-                options.addView(option(tr("Remove from library", "Убрать из библиотеки", "Прибрати з бібліотеки"),
-                    tr("The game stays on the PC. Its cache and the files it wrote on the phone are deleted.",
-                        "Игра остаётся на ПК. Её кэш и файлы, которые она записала на телефоне, удаляются.",
-                        "Гра залишається на ПК. Її кеш і файли, які вона записала на телефоні, видаляються."),
+                options.addView(option(str(R.string.remove_from_library),
+                    str(R.string.the_game_stays_on_the_pc),
                     true, Ui.ACCENT, true) {})
             } else if (e != null) {
-                options.addView(option(tr("Only from library", "Только из библиотеки", "Лише з бібліотеки"),
-                    tr("The game's files stay on the phone; the game can be added again later.",
-                        "Файлы игры остаются на телефоне; игру можно будет добавить снова.",
-                        "Файли гри залишаються на телефоні; гру можна буде додати знову."), !deleteFiles, Ui.ACCENT, true) {
+                options.addView(option(str(R.string.only_from_library),
+                    str(R.string.the_game_s_files_stay_on), !deleteFiles, Ui.ACCENT, true) {
                     if (deleteFiles) { deleteFiles = false; deleteData = false; deleteSaves = false }
                     render()
                 })
-                options.addView(option(tr("Delete the game and its files", "Удалить игру вместе с файлами", "Видалити гру разом із файлами"),
-                    tr("Deletes the folder above from the phone. This cannot be undone.",
-                        "Удаляет папку выше с телефона. Это необратимо.",
-                        "Видаляє папку вище з телефона. Це незворотно."), deleteFiles, Ui.DANGER, dir != null) {
+                options.addView(option(str(R.string.delete_the_game_and_its_files),
+                    str(R.string.deletes_the_folder_above_from_the), deleteFiles, Ui.DANGER, dir != null) {
                     deleteFiles = true; render()
                 }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
             } else {
-                options.addView(ui.body(tr("Its files are deleted from the phone. This cannot be undone.",
-                    "Её файлы будут удалены с телефона. Это необратимо.",
-                    "Її файли буде видалено з телефона. Це незворотно."), Ui.DANGER, 13f))
+                options.addView(ui.body(str(R.string.its_files_are_deleted_from_the), Ui.DANGER, 13f))
             }
 
             checks.removeAllViews()
             if (deleteFiles && e != null) deleteData = true
             if (e != null || hasOwnData) {
-                checks.addView(ui.check(tr("Delete Machlator's settings and shader cache for it", "Удалить настройки и кэш шейдеров Machlator для неё",
-                    "Видалити налаштування і кеш шейдерів Machlator для неї"),
-                    if (deleteFiles && e != null) tr("Always deleted with the game's files.", "С файлами игры удаляются всегда.",
-                        "З файлами гри видаляються завжди.") else "",
+                checks.addView(ui.check(str(R.string.delete_machlator_s_settings_and_shader),
+                    if (deleteFiles && e != null) str(R.string.always_deleted_with_the_game_s) else "",
                     deleteData) { v -> deleteData = v; if (!v) deleteSaves = false; render() }.apply { isEnabled = !(deleteFiles && e != null) })
-                checks.addView(ui.check(tr("Delete saves too", "Удалить и сохранения", "Видалити і збереження"),
-                    if (hasSaves) tr("Kept unless ticked: they come back when the game is added again.",
-                        "Без галочки остаются и вернутся, если игру добавить снова.",
-                        "Без позначки залишаються й повернуться, якщо гру додати знову.")
-                    else tr("No saves found.", "Сохранений не найдено.", "Збережень не знайдено."),
+                checks.addView(ui.check(str(R.string.delete_saves_too),
+                    if (hasSaves) str(R.string.kept_unless_ticked_they_come_back)
+                    else str(R.string.no_saves_found),
                     deleteSaves) { v -> deleteSaves = v; render() }.apply { isEnabled = deleteData && hasSaves })
             }
 
             // What stops it now.
             val busy = when {
                 deleteFiles -> GameRemoval.busy(activity, dir)
-                deleteData && GameRemoval.gameRunning(activity) -> tr("A game is running. Close it first.", "Запущена игра. Сначала закройте её.",
-                    "Запущено гру. Спочатку закрийте її.")
+                deleteData && GameRemoval.gameRunning(activity) -> str(R.string.a_game_is_running_close_it)
                 else -> null
             }
             warning.text = busy ?: ""
             warning.visibility = if (busy == null) View.GONE else View.VISIBLE
             val danger = deleteFiles || deleteSaves
             action.text = when {
-                deleteFiles && size != null -> tr("Delete ", "Удалить ", "Видалити ") + sizeText(size!!.bytes)
-                deleteFiles -> tr("Delete", "Удалить", "Видалити")
-                else -> tr("Remove", "Убрать", "Прибрати")
+                deleteFiles && size != null -> str(R.string.delete_2) + sizeText(size!!.bytes)
+                deleteFiles -> str(R.string.delete)
+                else -> str(R.string.remove_2)
             }
             action.background = RoundDrawable(if (busy != null) Ui.SURFACE_HI else if (danger) Ui.DANGER else Ui.ACCENT, 0, 0f, dp(18).toFloat())
-            action.setTextColor(if (busy != null) Ui.DIM else Ui.ON_ACCENT)
+            action.setTextColor(if (busy != null) Ui.DIM else Ui.onColor(if (danger) Ui.DANGER else Ui.ACCENT))
             action.isEnabled = busy == null && (!deleteFiles || dir != null)
             action.setOnClickListener {
                 dialog.dismiss()
@@ -461,9 +427,9 @@ class RemoveDialog(private val activity: Activity, private val ui: UiKit, privat
             })
             window?.apply {
                 setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-                setLayout(minOf(activity.resources.displayMetrics.widthPixels, dp(500)), ViewGroup.LayoutParams.WRAP_CONTENT)
                 setGravity(Gravity.CENTER)
             }
+            WindowWidths.fit(activity, this, 500)
             setCanceledOnTouchOutside(true)
             show()
         }
@@ -487,9 +453,7 @@ class RemoveDialog(private val activity: Activity, private val ui: UiKit, privat
         if (dir == null) {
             ownData()
             onChanged()
-            Toast.makeText(activity, if (e != null) tr("Removed from the library. The game's own files are untouched.",
-                "Убрано из библиотеки. Файлы самой игры не тронуты.",
-                "Прибрано з бібліотеки. Файли самої гри не зачеплено.") else tr("Done.", "Готово.", "Готово."), Toast.LENGTH_SHORT).show()
+            Toast.makeText(activity, if (e != null) str(R.string.removed_from_the_library_the_game) else str(R.string.done_3), Toast.LENGTH_SHORT).show()
             return
         }
         // The checks again, at the moment of the press.

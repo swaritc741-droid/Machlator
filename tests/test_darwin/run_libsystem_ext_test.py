@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import bz2
 import io
+import random
 import shutil
 import subprocess
 import sys
@@ -109,6 +110,17 @@ def check_archives(out: Path) -> int:
     return failures
 
 
+def write_streams(folder: Path) -> None:
+    """Streams of the real libbz2 for the Bzip2 tests: N.bz2 and what is in them, N.raw."""
+    rnd = random.Random(1)
+    words = [b"kernel", b"void", b"float4", b"return", b"\n", b" ", b"{", b"}", b"0.5"]
+    data = [b"", b"a" * 1_000_000, b"".join(rnd.choice(words) for _ in range(400_000)), rnd.randbytes(250_000),
+            bytes(range(256)) * 900, b"".join(bytes([i % 251]) * (i % 600) for i in range(3000))]
+    for i, (raw, level) in enumerate(zip(data, (9, 9, 9, 1, 5, 2))):
+        (folder / f"{i}.raw").write_bytes(raw)
+        (folder / f"{i}.bz2").write_bytes(bz2.compress(raw, level))
+
+
 def build_device() -> Path:
     if not SO.exists():
         run([sys.executable, ROOT / "tools" / "build_apk.py", "--core-only"])
@@ -144,8 +156,12 @@ def main() -> int:
         if out.exists():
             shutil.rmtree(out)
         out.mkdir(parents=True)
+        streams = WORK / "bzip2_in"
+        streams.mkdir(exist_ok=True)
+        write_streams(streams)
         rc = run([exe, "--gtest_color=no"], check=False, env={**__import__("os").environ,
-                                                              "MLR_LIBARCHIVE_OUT": str(out)}).returncode
+                                                              "MLR_LIBARCHIVE_OUT": str(out),
+                                                              "MLR_BZIP2_IN": str(streams)}).returncode
         bad = check_archives(out)
         return rc or (1 if bad else 0)
     exe = build_device()

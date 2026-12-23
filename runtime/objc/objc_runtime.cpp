@@ -878,6 +878,15 @@ void ns_dealloc(ObjcObject* self, SEL) {
 void set_object_lifecycle(bool on) { g_lifecycle.store(on, std::memory_order_relaxed); }
 bool object_lifecycle() { return g_lifecycle.load(std::memory_order_relaxed); }
 
+namespace {
+std::atomic<bool> g_arc_program{false};
+}  // namespace
+void set_arc_program(bool on) {
+    g_arc_program.store(on, std::memory_order_relaxed);
+    set_object_lifecycle(on);
+}
+bool arc_program() { return g_arc_program.load(std::memory_order_relaxed); }
+
 ObjcObject* alloc_object(ObjcClass* cls, size_t size_bytes) {
     cls = normalize_class(cls);  // raw guest class -> host class (lock-free on the new paths)
     size_t cls_sz = cls ? cls->instance_size : sizeof(ObjcObject);
@@ -1181,6 +1190,23 @@ void weak_move(void** dst, void** src) {  // objc_moveWeak: dst takes src's obje
     if (obj) release_object(static_cast<ObjcObject*>(obj));
 }
 
+namespace {
+// make_immortal: far from 0 on both sides, and below what weak_store takes for a dying object (kDeallocatingCount / 2).
+constexpr int32_t kImmortalCount = 1 << 27;
+static_assert(kImmortalCount < kDeallocatingCount / 2);
+[[gnu::noinline]] void note_released_too_often(ObjcObject* obj, const HostObjHeader* hdr, const void* caller) {
+    static std::atomic<uint32_t> s_logs{0};
+    if (s_logs.fetch_add(1, std::memory_order_relaxed) >= 8) return;
+    MLR_LOGW(kTag, "ObjC: %s %p, which lives for the whole run, is released more often than it was retained (caller %p; "
+             "first 8 logged): it stays", hdr->cls && hdr->cls->name ? hdr->cls->name : "?", static_cast<void*>(obj), caller);
+}
+}  // namespace
+
+void make_immortal(ObjcObject* obj) {
+    std::atomic<int32_t>* const count = is_valid_heap_objc_ptr(obj) ? count_of(obj) : nullptr;
+    if (count) count->fetch_add(kImmortalCount, std::memory_order_relaxed);
+}
+
 void release_object(ObjcObject* obj) {
     if (!is_valid_heap_objc_ptr(obj)) return;
     if (GameObjTrailer* const t = game_obj(obj)) {
@@ -1189,7 +1215,9 @@ void release_object(ObjcObject* obj) {
     }
     auto* hdr = reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
     if (hdr->magic == kHostObjMagic) {
-        if (hdr->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        const int32_t before = hdr->refcount.fetch_sub(1, std::memory_order_acq_rel);
+        if (before == kImmortalCount) note_released_too_often(obj, hdr, __builtin_return_address(0));
+        if (before == 1) {
             weak_clear_for(obj);
             if (hdr->cls && hdr->cls->lifecycle_in_chain && g_lifecycle.load(std::memory_order_relaxed)) {
                 // The class's own -dealloc took the object over (no [super dealloc]): its memory is not ours to free.
@@ -1351,7 +1379,7 @@ struct PoolTls {
         ObjcObject* h = rv_handoff;
         rv_handoff = nullptr;
         stat_add(kStRvStale);
-        autorelease_object(h);
+        autorelease_made(h);
     }
     ~PoolTls() {  // thread exit: objc4 also releases what is left
         if (rv_handoff) flush_handoff();
@@ -1607,6 +1635,17 @@ bool owe_to_pool(ObjcObject* obj, HostObjHeader* hdr) {
 }
 }  // namespace
 
+ObjcObject* autorelease_made(ObjcObject* obj) {
+    if (!arc_program() || !autorelease_enabled() || !is_valid_heap_objc_ptr(obj) || header_of(obj)->magic != kHostObjMagic) {
+        return autorelease_object(obj);
+    }
+    PoolTls& t = pool_tls();
+    t.objs.push_back(obj);
+    count_event(kStArAdded, g_ar_added);
+    if (t.depth == 0) count_event(kStArNoPool, g_ar_no_pool);
+    return obj;
+}
+
 ObjcObject* retain_autorelease(ObjcObject* obj, const void* ra) {
     if (!is_valid_heap_objc_ptr(obj)) return obj;
     retain_object(obj);
@@ -1702,20 +1741,20 @@ ObjcObject* autorelease_return_value(ObjcObject* obj, const void* ra) {
     // Constant / static object: autorelease_object ignores it too. One in the game's memory goes to the pool.
     if (hdr->magic != kHostObjMagic) return game_obj(obj) ? autorelease_object(obj) : obj;
     ObjcClass* cls = hdr->cls;
-    if (!cls || !cls->pool_managed.load(std::memory_order_relaxed) || !autorelease_enabled()) {
+    if (!cls || !(cls->pool_managed.load(std::memory_order_relaxed) || arc_program()) || !autorelease_enabled()) {
         stat_add(kStRvNotManaged);
         return autorelease_object(obj);
     }
     const auto ra_u = reinterpret_cast<uintptr_t>(ra);
     if (game_vm_of(ra) == 0 || (ra_u & 3) != 0) {
         stat_add(kStRvOutside);
-        return autorelease_object(obj);
+        return autorelease_made(obj);
     }
     uint32_t insn = 0;
     std::memcpy(&insn, ra, sizeof(insn));  // __TEXT of the game image is mapped r-x
     if (insn != kArcReturnMarker) {
         stat_add(kStRvNoMarker);
-        return autorelease_object(obj);
+        return autorelease_made(obj);
     }
     PoolTls& t = pool_tls();
     if (t.rv_handoff) t.flush_handoff();
@@ -2290,6 +2329,88 @@ struct RawObjcClass {
     uint64_t data;  // pointer to class_ro_t (low bits are flags)
 };
 
+// --- Protocols ---
+struct RawObjcProtocol {
+    uint64_t isa;
+    uint64_t name;       // const char*
+    uint64_t protocols;  // RawObjcProtocolList*: what it adopts
+    // methods, properties and sizes follow
+};
+struct RawObjcProtocolList {
+    uint64_t count;
+    uint64_t list[1];  // RawObjcProtocol*
+};
+std::shared_mutex g_protocol_mtx;
+// What a class lists itself, with everything those protocols adopt.
+std::unordered_map<const ObjcClass*, std::unordered_set<std::string>> g_class_protocols;
+std::unordered_map<std::string, void*> g_protocols;  // of the program's images, by name: the first image's copy
+std::atomic<uint32_t> g_protocol_gen{1};             // one up with every change of the two
+
+const char* protocol_name(const void* protocol) {
+    const auto* p = static_cast<const RawObjcProtocol*>(protocol);
+    return p && p->name ? reinterpret_cast<const char*>(p->name) : nullptr;
+}
+void collect_protocol(const void* protocol, std::unordered_set<std::string>& out);
+void collect_protocols(uint64_t list_addr, std::unordered_set<std::string>& out) {
+    const auto* l = reinterpret_cast<const RawObjcProtocolList*>(list_addr);
+    for (uint64_t i = 0; l && i < l->count && i < 4096; ++i) collect_protocol(reinterpret_cast<const void*>(l->list[i]), out);
+}
+void collect_protocol(const void* protocol, std::unordered_set<std::string>& out) {
+    const char* name = protocol_name(protocol);
+    if (name && out.insert(name).second) collect_protocols(static_cast<const RawObjcProtocol*>(protocol)->protocols, out);
+}
+void note_class_protocols(const ObjcClass* cls, uint64_t list_addr) {
+    if (!cls || !list_addr) return;
+    std::unique_lock lock(g_protocol_mtx);
+    collect_protocols(list_addr, g_class_protocols[cls]);
+    g_protocol_gen.fetch_add(1, std::memory_order_release);
+}
+// The protocol that Metal's protocol `p` adopts; "" for one that adopts NSObject only.
+std::string_view metal_protocol_above(std::string_view p) {
+    static constexpr std::pair<std::string_view, std::string_view> kAdopts[] = {
+        {"MTLTexture", "MTLResource"},
+        {"MTLBuffer", "MTLResource"},
+        {"MTLAccelerationStructure", "MTLResource"},
+        {"MTLIndirectCommandBuffer", "MTLResource"},
+        {"MTLResource", "MTLAllocation"},
+        {"MTLHeap", "MTLAllocation"},
+        {"MTLRenderPipelineState", "MTLAllocation"},
+        {"MTLComputePipelineState", "MTLAllocation"},
+        {"MTLRenderCommandEncoder", "MTLCommandEncoder"},
+        {"MTLParallelRenderCommandEncoder", "MTLCommandEncoder"},
+        {"MTLComputeCommandEncoder", "MTLCommandEncoder"},
+        {"MTLBlitCommandEncoder", "MTLCommandEncoder"},
+        {"MTLAccelerationStructureCommandEncoder", "MTLCommandEncoder"},
+        {"MTL4RenderCommandEncoder", "MTL4CommandEncoder"},
+        {"MTL4ComputeCommandEncoder", "MTL4CommandEncoder"},
+        {"MTLSharedEvent", "MTLEvent"},
+        {"CAMetalDrawable", "MTLDrawable"},
+    };
+    for (const auto& [from, to] : kAdopts) {
+        if (from == p) return to;
+    }
+    return {};
+}
+bool conforms_uncached(const ObjcClass* cls, std::string_view name) {
+    if (name == "NSObject") return true;
+    std::shared_lock lock(g_protocol_mtx);
+    for (const ObjcClass* c = cls; c; c = __atomic_load_n(&c->superclass, __ATOMIC_ACQUIRE)) {
+        if (const auto it = g_class_protocols.find(c); it != g_class_protocols.end() && it->second.count(std::string(name))) {
+            return true;
+        }
+        const std::string_view n = c->name ? c->name : "";
+        if (c->from_game || n.size() < 4 || (n.substr(0, 3) != "Mlr" && n.substr(0, 3) != "MLR")) continue;
+        std::string_view p = n.substr(3);
+        if (p.substr(0, 3) != "MTL" && p != "CAMetalDrawable") continue;
+        for (; !p.empty(); p = metal_protocol_above(p)) {
+            if (p == name) return true;
+        }
+        // The Metal 4 encoders are built on the classic ones, which is nobody's business: they are not those.
+        return false;
+    }
+    return false;
+}
+
 // Base NSObject methods
 // NSObject +allocWithZone: (the zone is ignored, as in objc4).
 ObjcObject* ns_alloc_with_zone(ObjcClass* cls, SEL, void*) {
@@ -2465,7 +2586,11 @@ void rt_objc_release(void* obj) {
 // caller carries the `mov x29, x29` marker, the callee's reference is handed over and both halves are skipped (see
 // autorelease_return_value for where that applies). For classes that are not pool-managed autorelease_object does
 // nothing and the pair leaves one reference for ever, as before 0.1.96, on both paths.
-void* rt_objc_autorelease(void* obj) { return autorelease_from(static_cast<ObjcObject*>(obj), __builtin_return_address(0)); }
+// In an ARC program (set_arc_program) both are honoured for every class: the reference is one the compiler took.
+void* rt_objc_autorelease(void* obj) {
+    if (arc_program()) return autorelease_made(static_cast<ObjcObject*>(obj));
+    return autorelease_from(static_cast<ObjcObject*>(obj), __builtin_return_address(0));
+}
 // The game reaches this through its __stubs (adrp / ldr / br x16), which keep x30: our return address is the one the
 // game's method would have returned to, i.e. the caller's return point when the method tail-called us.
 void* rt_objc_autoreleaseReturnValue(void* obj) {
@@ -2488,6 +2613,10 @@ void* rt_objc_retainAutorelease(void* obj) {
     if (legacy()) {
         rt_objc_retain(obj);
         return autorelease_from(static_cast<ObjcObject*>(obj), __builtin_return_address(0));
+    }
+    if (arc_program()) {
+        rt_objc_retain(obj);
+        return autorelease_made(static_cast<ObjcObject*>(obj));
     }
     return retain_autorelease(static_cast<ObjcObject*>(obj), __builtin_return_address(0));
 }
@@ -2730,7 +2859,12 @@ void rt_objc_setProperty_atomic_copy(void* self, SEL /*cmd*/, void* new_value, p
 void rt_objc_setProperty_nonatomic_copy(void* self, SEL /*cmd*/, void* new_value, ptrdiff_t offset) {
     set_property_owned(self, offset, copy_for_property(new_value), false);
 }
-void* rt_objc_getProtocol(const char* /*name*/) { return nullptr; }
+void* rt_objc_getProtocol(const char* name) {
+    if (!name) return nullptr;
+    std::shared_lock lock(g_protocol_mtx);
+    const auto it = g_protocols.find(name);
+    return it != g_protocols.end() ? it->second : nullptr;
+}
 // Called by fast enumeration when the collection's mutation counter changed under it. Foundation raises
 // NSGenericException ("Collection was mutated while being enumerated"); nothing here can catch that, so this logs the
 // collection and the guest call site, then aborts.
@@ -2946,6 +3080,7 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
             __atomic_store_n(&pc.host->isa->superclass, super_cls->isa, __ATOMIC_RELEASE);
         }
         load_raw_method_list(pc.host, pc.ro->base_methods);
+        note_class_protocols(pc.host, pc.ro->base_protocols);
         if (pc.raw->isa && pc.host->isa) {
             const auto* meta_rc = reinterpret_cast<const RawObjcClass*>(pc.raw->isa);
             const auto* meta_ro = reinterpret_cast<const RawObjcClassRo*>(meta_rc->data & ~0x7ULL);
@@ -3009,8 +3144,9 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
     }
     MLR_LOGI(kTag, "Guest classes with .cxx_construct / .cxx_destruct / -dealloc in their chain: %zu of %zu (constructors "
              "run at +alloc: %zu), with their own +alloc / +allocWithZone: %zu, of them in the game's own memory, with "
-             "their -dealloc: %zu (object life cycle of the others %s)", with_lifecycle, pending.size(), with_ctor,
-             with_custom_alloc, in_game_memory, object_lifecycle() ? "on" : "off");
+             "their -dealloc: %zu (object life cycle of the others %s%s)", with_lifecycle, pending.size(), with_ctor,
+             with_custom_alloc, in_game_memory, object_lifecycle() ? "on" : "off",
+             arc_program() ? "; an ARC program: its autoreleases count for every class" : "");
     // Pass 2b: categories (__objc_catlist), after every class of the image is known. Lies of P (UE4) adds methods to
     // host classes this way (NSThread +gameThread / -isGameThread, NSWindow, NSApplication, NSString helpers), and to
     // its own classes. category_t: name, cls, instanceMethods, classMethods, protocols, instanceProperties. cls is a
@@ -3042,6 +3178,7 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
                 }
                 load_raw_method_list(target, cat->instance_methods);
                 if (target->isa) load_raw_method_list(target->isa, cat->class_methods);
+                note_class_protocols(target, cat->protocols);
                 ++categories;
                 MLR_LOGI(kTag, "ObjC category %s(%s) attached", target->name ? target->name : "?", cat_name);
             }
@@ -3049,6 +3186,17 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
     }
     if (categories || categories_without_class) {
         MLR_LOGI(kTag, "ObjC categories: %zu attached, %zu without a class", categories, categories_without_class);
+    }
+
+    // The image's protocols, for objc_getProtocol.
+    for (const char* seg_name : {"__DATA_CONST", "__DATA"}) {
+        if (const auto* sec = img.parsed.find_section(seg_name, "__objc_protolist")) {
+            auto** list = reinterpret_cast<void**>(img.vm_to_host(sec->addr));
+            std::unique_lock lock(g_protocol_mtx);
+            for (size_t i = 0; list && i < sec->size / sizeof(void*); ++i) {
+                if (const char* name = protocol_name(list[i])) g_protocols.emplace(name, list[i]);
+            }
+        }
     }
 
     // Superclass links changed outside the method tables: cached lookups through these classes may be stale.
@@ -3119,6 +3267,34 @@ void set_legacy_paths(bool legacy_on) {
 }
 
 bool legacy_paths() { return legacy(); }
+
+void add_protocols(ObjcClass* cls, std::initializer_list<const char*> names) {
+    if (!cls) return;
+    std::unique_lock lock(g_protocol_mtx);
+    for (const char* n : names) g_class_protocols[cls].insert(n);
+    g_protocol_gen.fetch_add(1, std::memory_order_release);
+}
+bool class_conforms_to(const ObjcClass* cls, const char* name) {
+    return cls && name && conforms_uncached(normalize_class(const_cast<ObjcClass*>(cls)), name);
+}
+bool class_conforms(const ObjcClass* cls, const void* protocol) {
+    if (!cls || !protocol) return false;
+    // Asked for every encoder and texture by a program that sorts its objects this way: the last answers of this thread.
+    struct Answer {
+        const ObjcClass* cls;
+        const void* protocol;
+        uint32_t gen;
+        bool yes;
+    };
+    static thread_local Answer t_answers[32];
+    const uint32_t gen = g_protocol_gen.load(std::memory_order_acquire);
+    const uintptr_t h = (reinterpret_cast<uintptr_t>(cls) >> 5) ^ (reinterpret_cast<uintptr_t>(protocol) >> 3);
+    Answer& a = t_answers[(h ^ (h >> 7)) & 31];
+    if (a.cls == cls && a.protocol == protocol && a.gen == gen) return a.yes;
+    const bool yes = class_conforms_to(cls, protocol_name(protocol));
+    a = {cls, protocol, gen, yes};
+    return yes;
+}
 
 // --- ObjC runtime reflection API (objc/runtime.h) -------------------------------------------------------------------
 // Resolved eagerly by LWJGL's org.lwjgl.system.macosx.ObjCRuntime$Functions.<clinit> (99 symbols) and used by Cocoa
@@ -3446,8 +3622,24 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     reg("_class_replaceProperty", +[](ObjcClass*, const char*, const void*, unsigned int) {});
     reg("_class_getProperty", +[](ObjcClass*, const char*) -> void* { return nullptr; });
     reg("_class_copyPropertyList", +[](ObjcClass*, unsigned int* out) -> void* { return refl_empty_list(out); });
-    reg("_class_addProtocol", +[](ObjcClass*, void*) -> bool { return false; });
-    reg("_class_conformsToProtocol", +[](ObjcClass*, void*) -> bool { return false; });
+    reg("_class_addProtocol", +[](ObjcClass* c, void* p) -> bool {
+        c = normalize_class(c);
+        if (!c || !protocol_name(p) || class_conforms(c, p)) return false;
+        std::unique_lock lock(g_protocol_mtx);
+        collect_protocol(p, g_class_protocols[c]);
+        g_protocol_gen.fetch_add(1, std::memory_order_release);
+        return true;
+    });
+    // Of the class itself, not of the classes above it (objc/runtime.h).
+    reg("_class_conformsToProtocol", +[](ObjcClass* c, void* p) -> bool {
+        const char* name = protocol_name(p);
+        c = normalize_class(c);
+        if (!c || !name) return false;
+        if (!c->from_game) return class_conforms_to(c, name);
+        std::shared_lock lock(g_protocol_mtx);
+        const auto it = g_class_protocols.find(c);
+        return it != g_class_protocols.end() && it->second.count(name) != 0;
+    });
     reg("_class_copyProtocolList", +[](ObjcClass*, unsigned int* out) -> void* { return refl_empty_list(out); });
     reg("_class_getImageName", +[](ObjcClass*) -> const char* { return nullptr; });
     reg("_ivar_getName", +[](void*) -> const char* { return nullptr; });
@@ -3494,9 +3686,17 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     reg("_property_getAttributes", +[](void*) -> const char* { return nullptr; });
     reg("_property_copyAttributeList", +[](void*, unsigned int* out) -> void* { return refl_empty_list(out); });
     reg("_property_copyAttributeValue", +[](void*, const char*) -> char* { return nullptr; });
-    reg("_protocol_getName", +[](void*) -> const char* { return nullptr; });
-    reg("_protocol_isEqual", +[](void* a, void* b) -> bool { return a == b; });
-    reg("_protocol_conformsToProtocol", +[](void*, void*) -> bool { return false; });
+    reg("_protocol_getName", +[](void* p) -> const char* { return protocol_name(p); });
+    reg("_protocol_isEqual", +[](void* a, void* b) -> bool {
+        const char *x = protocol_name(a), *y = protocol_name(b);
+        return a == b || (x && y && std::strcmp(x, y) == 0);
+    });
+    reg("_protocol_conformsToProtocol", +[](void* p, void* above) -> bool {
+        const char* name = protocol_name(above);
+        std::unordered_set<std::string> all;
+        if (p) collect_protocol(p, all);
+        return name && all.count(name) != 0;
+    });
     reg("_protocol_getMethodDescription", +[](void*, SEL, bool, bool) -> ReflMethodDescription {
         return {nullptr, nullptr};
     });

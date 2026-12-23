@@ -595,6 +595,7 @@ int32_t metal_texture_from_image(void*, void* cache, void* image, void*, uint64_
     *out = nullptr;
     auto* c = static_cast<TextureCacheObj*>(cache);
     PixelBufferView v;
+    pixel_buffer_ready(image);
     if (!c || c->isa != g_tex_cache_cls || !pixel_buffer_view(image, &v) || plane > 1 || (plane == 1 && v.planes != 2)) return -6661;
     // MTLPixelFormatBGRA8Unorm (80) / _sRGB (81), R8Unorm (10) and RG8Unorm (30) for the planes.
     const bool fits = v.planes == 0 ? (pixel_format == 80 || pixel_format == 81) : pixel_format == (plane == 0 ? 10u : 30u);

@@ -108,50 +108,32 @@ object NetHosts {
     /** The cache size block of the launcher (game screen and "Games from a PC"): choices, what they mean, a warning. */
     fun cacheSizeBlock(ctx: Context, ui: UiKit): android.view.View {
         val box = android.widget.LinearLayout(ctx).apply { orientation = android.widget.LinearLayout.VERTICAL }
-        box.addView(ui.label(tr("Cache on the phone, per game", "Кэш на телефоне, на одну игру", "Кеш на телефоні, на одну гру"), top = 4))
         val note = ui.body("", Ui.DIM, 11.5f)
         val warn = ui.body("", Ui.WARN, 12f)
-        fun gb(b: Long) = String.format(java.util.Locale.US, tr("%.1f GB", "%.1f ГБ", "%.1f ГБ"), b / 1073741824.0)
+        fun gb(b: Long) = String.format(java.util.Locale.US, str(R.string.size_gb), b / 1073741824.0)
         fun refresh(choice: Int) {
             val free = freeBytes(ctx)
             val eff = effectiveLimit(choice, free)
-            note.text = (if (choice <= 0) tr("Automatic: half of the free space, 4 to 32 GB. ", "Авто: половина свободного " +
-                "места, от 4 до 32 ГБ. ",
-                "Авто: половина вільного місця, від 4 до 32 ГБ. ") else "") +
-                tr("Now: up to ${gb(eff)} (free on the phone ${gb(free)}). The cache is ordinary files in the app's " +
-                    "storage: it takes only what was read, up to this size, and leaves ${gb(RESERVE)} free in any case. " +
-                    "When full, the parts read longest ago make room; a larger cache means fewer reads from the PC.",
-                    "Сейчас: до ${gb(eff)} (свободно на телефоне ${gb(free)}). Кэш — обычные файлы в памяти " +
-                        "приложения: занимает только прочитанное, до этого размера, и в любом случае оставляет " +
-                        "${gb(RESERVE)} свободными. При заполнении место освобождают давно прочитанные части; чем " +
-                        "больше кэш, тем реже чтение с ПК.",
-                    "Зараз: до ${gb(eff)} (вільно на телефоні ${gb(free)}). Кеш — звичайні файли в пам'яті застосунку: " +
-                    "займає лише прочитане, до цього розміру, і в будь-якому разі залишає ${gb(RESERVE)} вільними. Коли " +
-                    "він заповнюється, місце звільняють давно прочитані частини; що більший кеш, то рідше читання з ПК.")
+            note.text = (if (choice <= 0) str(R.string.automatic_half_of_the_free_space) else "") +
+                str(R.string.now_up_to_free_on_the, gb(eff), gb(free), gb(RESERVE))
             val wanted = if (choice <= 0) 0L else choice.toLong() shl 20
             warn.text = when {
-                free < LOW_SPACE -> tr("Little free space (${gb(free)}): the cache stays small and the game will read " +
-                    "from the PC more often. Free some space on the phone.", "Мало свободного места (${gb(free)}): кэш " +
-                    "останется маленьким, и игра будет чаще читать с ПК. Освободите место на телефоне.",
-                        "Мало вільного місця (${gb(free)}): кеш залишиться малим, і гра частіше читатиме з ПК. Звільніть " +
-                        "місце на телефоні.")
-                wanted > 0 && eff < wanted -> tr("${gb(wanted)} do not fit the free space: the game gets ${gb(eff)}.",
-                    "${gb(wanted)} не помещаются в свободное место: игра получит ${gb(eff)}.",
-                    "${gb(wanted)} не вміщаються у вільне місце: гра отримає ${gb(eff)}.")
+                free < LOW_SPACE -> str(R.string.little_free_space_the_cache_stays, gb(free))
+                wanted > 0 && eff < wanted -> str(R.string.do_not_fit_the_free_space, gb(wanted), gb(eff))
                 else -> ""
             }
             warn.visibility = if (warn.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
         }
         val current = cacheLimitMb(ctx)
-        val labels = CACHE_OPTIONS_MB.map { if (it <= 0) tr("Auto", "Авто", "Авто") else "${it / 1024}" + tr(" GB", " ГБ", " ГБ") }
+        val labels = CACHE_OPTIONS_MB.map { if (it <= 0) str(R.string.auto) else "${it / 1024}" + str(R.string.gb) }
         // An older value off the list (the 2–8 GB slider) shows as the nearest choice until another is picked.
         val sel = CACHE_OPTIONS_MB.indexOf(current).takeIf { it >= 0 }
             ?: CACHE_OPTIONS_MB.indices.drop(1).minByOrNull { kotlin.math.abs(CACHE_OPTIONS_MB[it] - current) } ?: 0
-        val (seg, _) = ui.segmented(labels, sel) { i ->
+        val (row, _) = ui.choice(str(R.string.cache_on_the_phone_per_game), "", labels, sel, usual = 0) { i ->
             setCacheLimitMb(ctx, CACHE_OPTIONS_MB[i])
             refresh(CACHE_OPTIONS_MB[i])
         }
-        box.addView(seg)
+        box.addView(row)
         box.addView(note)
         box.addView(warn)
         refresh(current)
@@ -198,30 +180,15 @@ object NetHosts {
         val code = err.substringBefore(':').trim()
         val detail = err.substringAfter(':', "").trim()
         val text = when (code) {
-            "unreachable" -> tr("The PC does not answer. Is Machlator Host running on it, and are the phone and the PC " +
-                "on the same Wi-Fi network? A firewall on the PC may also block it (TCP 47632, UDP 47631).",
-                "ПК не отвечает. Запущен ли на нём Machlator Host и в одной ли сети Wi-Fi телефон и ПК? Его может " +
-                    "блокировать и брандмауэр ПК (TCP 47632, UDP 47631).",
-                "ПК не відповідає. Чи запущено на ньому Machlator Host і чи в одній мережі Wi-Fi телефон і ПК? Його може " +
-                "блокувати й брандмауер ПК (TCP 47632, UDP 47631).")
-            "unknown_phone", "auth_failed" -> tr("The PC does not recognise this phone any more. Pair again.",
-                "ПК больше не узнаёт этот телефон. Выполните сопряжение заново.",
-                "ПК більше не впізнає цей телефон. Виконайте спарювання заново.")
-            "refused" -> tr("The code was not confirmed on the PC.", "Код не подтверждён на ПК.", "Код не підтверджено на ПК.")
-            "timeout" -> tr("No answer from the PC in time: the code was not typed there.",
-                "ПК не ответил вовремя: код на нём не был введён.",
-                "ПК не відповів вчасно: код на ньому не було введено.")
-            "version" -> tr("Machlator Host on the PC and this app are of different versions. Update both.",
-                "Machlator Host на ПК и это приложение разных версий. Обновите оба.",
-                "Machlator Host на ПК і цей застосунок різних версій. Оновіть обидва.")
-            "no_root" -> tr("The PC no longer shares the folder this game is in.",
-                "ПК больше не открывает папку, в которой лежит эта игра.",
-                "ПК більше не відкриває папку, в якій лежить ця гра.")
-            "bad_reply" -> tr("Something else answered at this address, not Machlator Host.",
-                "По этому адресу отвечает что-то другое, а не Machlator Host.",
-                "За цією адресою відповідає щось інше, а не Machlator Host.")
-            "cancelled" -> tr("Cancelled.", "Отменено.", "Скасовано.")
-            else -> tr("The PC reported an error.", "ПК сообщил об ошибке.", "ПК повідомив про помилку.")
+            "unreachable" -> str(R.string.the_pc_does_not_answer_is)
+            "unknown_phone", "auth_failed" -> str(R.string.the_pc_does_not_recognise_this)
+            "refused" -> str(R.string.the_code_was_not_confirmed_on)
+            "timeout" -> str(R.string.no_answer_from_the_pc_in)
+            "version" -> str(R.string.machlator_host_on_the_pc_and)
+            "no_root" -> str(R.string.the_pc_no_longer_shares_the)
+            "bad_reply" -> str(R.string.something_else_answered_at_this_address)
+            "cancelled" -> str(R.string.cancelled_2)
+            else -> str(R.string.the_pc_reported_an_error)
         }
         return if (detail.isEmpty()) text else "$text\n($detail)"
     }
@@ -234,11 +201,8 @@ object NetHosts {
         val host = find(activity, game.netHost)
         if (host == null) {
             AlertDialog.Builder(activity)
-                .setTitle(tr("The PC is not paired", "ПК не сопряжён", "ПК не спарено"))
-                .setMessage(tr("This game lives on a PC this phone is no longer paired with. Remove the game and add " +
-                    "it again from the PC.", "Эта игра лежит на ПК, с которым телефон больше не сопряжён. Уберите " +
-                    "игру и добавьте её с ПК снова.",
-                        "Ця гра лежить на ПК, з яким телефон більше не спарено. Приберіть гру й додайте її з ПК знову."))
+                .setTitle(str(R.string.the_pc_is_not_paired))
+                .setMessage(str(R.string.this_game_lives_on_a_pc))
                 .setPositiveButton("OK", null)
                 .show()
             return
@@ -246,7 +210,7 @@ object NetHosts {
         val check = {
             val wait = AlertDialog.Builder(activity)
                 .setTitle(game.name)
-                .setMessage(tr("Connecting to ${host.name}…", "Подключение к ${host.name}…", "Підключення до ${host.name}…"))
+                .setMessage(str(R.string.connecting_to, host.name))
                 .setCancelable(false)
                 .show()
             Thread({
@@ -258,7 +222,7 @@ object NetHosts {
                         onReady()
                     } else {
                         AlertDialog.Builder(activity)
-                            .setTitle(tr("${host.name} cannot be reached", "${host.name} недоступен", "${host.name} недоступний"))
+                            .setTitle(str(R.string.cannot_be_reached, host.name))
                             .setMessage(why)
                             .setPositiveButton("OK", null)
                             .show()
@@ -270,15 +234,10 @@ object NetHosts {
             check()
         } else {
             AlertDialog.Builder(activity)
-                .setTitle(tr("Not on Wi-Fi", "Нет Wi-Fi", "Немає Wi-Fi"))
-                .setMessage(tr("A game from a PC is meant for Wi-Fi or Ethernet. Over mobile data the PC is usually " +
-                    "out of reach, and the game's files would go through your data plan.",
-                    "Игра с ПК рассчитана на Wi-Fi или Ethernet. Через мобильную сеть ПК обычно недоступен, а файлы " +
-                        "игры пошли бы через мобильный трафик.",
-                    "Гра з ПК розрахована на Wi-Fi або Ethernet. Через мобільну мережу ПК зазвичай недоступний, а файли " +
-                    "гри пішли б через мобільний трафік."))
-                .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
-                .setPositiveButton(tr("Try anyway", "Всё равно попробовать", "Усе одно спробувати")) { _, _ -> check() }
+                .setTitle(str(R.string.not_on_wi_fi))
+                .setMessage(str(R.string.a_game_from_a_pc_is))
+                .setNegativeButton(str(R.string.cancel), null)
+                .setPositiveButton(str(R.string.try_anyway)) { _, _ -> check() }
                 .show()
         }
     }

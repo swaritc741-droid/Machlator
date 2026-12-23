@@ -80,19 +80,23 @@ class SteamDownload(private val session: SteamSession, private val log: (String)
         }
     }
 
-    /** What of a game the player chose to have beside the game itself. */
-    class Choice(
+    /** What of a game the player chose to have beside the game itself, and which of its branches. */
+    data class Choice(
         /** The add-ons to download: apps of type DLC the account owns, as Steam describes them. */
         val addOns: List<SteamSession.Game> = emptyList(),
         /** Steam's name of the language whose pack is downloaded ("russian"); "" or "english": none (English is the game itself). */
         val language: String = "",
-    )
+        val branch: String = SteamSession.PUBLIC,
+    ) {
+        /** The game as everybody gets it. */
+        val plain: Boolean get() = addOns.isEmpty() && language.isEmpty() && branch == SteamSession.PUBLIC
+    }
 
     /** A depot to download and the app it is asked for under (an add-on's own depots are asked for under the add-on). */
     class Part(val depot: SteamSession.Depot, val appId: Int, val fallbackAppId: Int)
 
     companion object {
-    private fun forMac(d: SteamSession.Depot): Boolean = d.os.split(',').filter { it.isNotEmpty() }.let { it.isEmpty() || "macos" in it }
+    private fun forMac(d: SteamSession.Depot): Boolean = d.forMac
     private fun common(d: SteamSession.Depot): Boolean = d.language.isEmpty() || d.language == "english"
 
     /** The language packs a game (with [addOns]) has for macOS, as Steam names them. */
@@ -109,8 +113,9 @@ class SteamDownload(private val session: SteamSession, private val log: (String)
     /** What an add-on adds to the download, in bytes; 0 when it has no files of its own for macOS (it is part of the game). */
     fun addOnBytes(game: SteamSession.Game, addOn: SteamSession.Game): Long = addOnDepots(game, addOn).distinctBy { it.depot.id }.sumOf { it.depot.bytes }
 
-    /** The depots this download takes, and why each of the others is left out. */
-    fun depotsOf(game: SteamSession.Game, choice: Choice = Choice()): Pair<List<Part>, List<String>> {
+    /** The depots this download takes, and why each of the others is left out. [described]: the game as Steam describes it. */
+    fun depotsOf(described: SteamSession.Game, choice: Choice = Choice()): Pair<List<Part>, List<String>> {
+        val game = described.on(choice.branch)
         val take = ArrayList<Part>()
         val skipped = ArrayList<String>()
         val chosen = choice.addOns.map { it.appId }.toSet()
@@ -125,7 +130,7 @@ class SteamDownload(private val session: SteamSession, private val log: (String)
                 else -> take += Part(d, game.appId, game.appId)
             }
         }
-        for (a in choice.addOns) take += addOnDepots(game, a, choice.language)
+        for (a in choice.addOns) take += addOnDepots(game, a.on(choice.branch), choice.language)
         return take.distinctBy { it.depot.id } to skipped
     }
     }
@@ -163,7 +168,7 @@ class SteamDownload(private val session: SteamSession, private val log: (String)
             var last: Throwable? = null
             var got: DepotManifest? = null
             for (s in servers.take(3)) {
-                try { got = session.manifest(app, d.id, d.manifestId, key, s); break } catch (e: Exception) {
+                try { got = session.manifest(app, d.id, d.manifestId, key, s, branch = d.branch); break } catch (e: Exception) {
                     last = e; log("steam: file list of depot ${d.id} from ${s.host}: $e")
                 }
             }
@@ -179,11 +184,12 @@ class SteamDownload(private val session: SteamSession, private val log: (String)
         return Read(part, app, key, manifest, null)
     }
 
-    fun plan(game: SteamSession.Game, dest: File, journalDir: File, servers: List<Server>, only: List<SteamSession.Depot>? = null,
+    fun plan(described: SteamSession.Game, dest: File, journalDir: File, servers: List<Server>, only: List<SteamSession.Depot>? = null,
              choice: Choice = Choice(), cacheDir: File? = null, prep: StorePrep? = null,
              reconnect: (() -> Pair<SteamSession, List<Server>>)? = null, depotThreads: Int = 4): Prepared {
         if (servers.isEmpty()) throw IllegalStateException("no content server")
-        val (depots, skipped) = if (only != null) only.map { Part(it, game.appId, game.appId) } to emptyList() else depotsOf(game, choice)
+        val game = described.on(choice.branch)
+        val (depots, skipped) = if (only != null) only.map { Part(it, game.appId, game.appId) } to emptyList() else depotsOf(described, choice)
         if (depots.isEmpty()) throw IllegalStateException("no macOS depot to download for ${game.name}")
         val keys = HashMap<String, ByteArray>()
         val apps = HashMap<String, Int>()
@@ -250,9 +256,12 @@ class SteamDownload(private val session: SteamSession, private val log: (String)
         plan.launchApps = game.macLaunch.map { it.app to it.description }
         // The add-ons whose depots were read with a key (Steam gave it: the account owns them) and are part of the plan.
         plan.addOnIds = addOnIds.toList()
+        plan.refused = depots.map { it.depot.id } - used.map { it.id }.toSet()
         log("steam: add-ons in this plan: " + plan.addOnIds.joinToString().ifEmpty { "none" })
         log("steam: launch options for macOS: " + game.macLaunch.joinToString("; ") { "${it.app} '${it.description}' (${it.type})" }.ifEmpty { "none" })
-        log("steam: plan for ${game.name}: ${plan.files.size} files, ${plan.bytes} bytes, $content; left out: $notes; " +
+        if (choice.branch != SteamSession.PUBLIC) log("steam: ${game.name}: branch \"${choice.branch}\"" +
+            if (game === described) ", which is no more or was closed: the public one is taken" else "")
+        log("steam: plan for ${game.name}: ${plan.files.size} files, ${plan.bytes} bytes, $content; left out: ${plan.leftOut}; " +
             "${plan.links.size} links as copies, ${plan.skippedLinks.size} links left out")
         return Prepared(plan, session, keys, servers, apps, reconnect)
     }

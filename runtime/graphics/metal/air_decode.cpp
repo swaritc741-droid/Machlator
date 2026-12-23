@@ -446,6 +446,13 @@ void run_static_init(AirModule& mod, const std::string& fn_name, const std::vect
                     a.global != ~0u) {
                     r.ok = true;
                     r.bits = mod.fc_defined.count(a.global) ? 1 : 0;
+                } else if (cn.rfind("air.normalize_function_constant_predicate.", 0) == 0 && !in.args.empty() &&
+                           get(in.args[0], a) && a.global == ~0u) {
+                    // The predicate of a [[function_constant(c)]] output or parameter, as 0 or 1. Unknown until 0.5.63,
+                    // which left every global of such a module as declared: in the shaders of nxnative (Mario Kart 8) the
+                    // alpha test, the logic operation and the integer targets were off whatever the game asked for.
+                    r.ok = true;
+                    r.bits = a.bits != 0 ? 1 : 0;
                 } else {
                     why = "a call of " + (cn.empty() ? std::string("?") : cn) + " (" + std::to_string(in.args.size()) +
                           " args, first " + (in.args.empty() ? std::string("-") : std::to_string(in.args[0])) +
@@ -641,6 +648,10 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
     std::vector<AirValue> init_values;
     bool init_after_entry = false;  // a static initializer after the entry function: not decoded (logged)
     std::string pending_struct_name;
+    // LLVM 3.x OLD_NODE operands that are values: they have no metadata id of their own, so they become value nodes
+    // after the module's nodes once the walk is done; until then a node names one as kOldNodeValue | its index here.
+    constexpr uint32_t kOldNodeValue = 1u << 31;
+    std::vector<AirMdNode> old_node_values;
     uint32_t cur_const_type = 0;
     bool in_func = false;
     bool entry_func_decoded = false;
@@ -1090,6 +1101,27 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                     mn.elems.reserve(ops.size());
                     for (uint64_t e : ops) mn.elems.push_back(static_cast<uint32_t>(e));
                     mod.md_nodes.push_back(std::move(mn));
+                } else if (rc == 8 /* OLD_NODE: [n x (type, value)] */) {
+                    // A metadata type names a node by its id (not id + 1), void none, any other type a value.
+                    AirMdNode mn;
+                    for (size_t i = 0; i + 1 < ops.size(); i += 2) {
+                        const uint32_t ty = static_cast<uint32_t>(ops[i]);
+                        const uint32_t val = static_cast<uint32_t>(ops[i + 1]);
+                        const AirType::Kind kind = ty < mod.types.size() ? mod.types[ty].kind : AirType::Void;
+                        if (kind == AirType::Metadata) {
+                            mn.elems.push_back(val + 1);
+                        } else if (kind == AirType::Void) {
+                            mn.elems.push_back(0);
+                        } else {
+                            AirMdNode vn;
+                            vn.is_val = true;
+                            vn.val_type = ty;
+                            vn.val_idx = val;
+                            mn.elems.push_back(kOldNodeValue | static_cast<uint32_t>(old_node_values.size()));
+                            old_node_values.push_back(std::move(vn));
+                        }
+                    }
+                    mod.md_nodes.push_back(std::move(mn));
                 } else if (rc == 4 /* NAME */) {
                     pending_struct_name.clear();
                     for (uint64_t c : ops) pending_struct_name.push_back(static_cast<char>(c));
@@ -1102,7 +1134,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                 } else if (rc == 6 /* KIND */ || rc == 11 /* ATTACHMENT */ || rc == 36 /* GLOBAL_DECL_ATTACHMENT */ ||
                            rc == 38 /* INDEX_OFFSET */ || rc == 39 /* INDEX */) {
                     // No metadata id of their own.
-                } else if (rc == 7 /* LOCATION */ || rc == 8 /* OLD_NODE */ || rc == 9 /* OLD_FN_NODE */ ||
+                } else if (rc == 7 /* LOCATION */ || rc == 9 /* OLD_FN_NODE */ ||
                            (rc >= 12 && rc <= 34) /* GENERIC_DEBUG .. MACRO_FILE */ || rc == 37 /* GLOBAL_VAR_EXPR */ ||
                            rc == 40 /* LABEL */ || rc == 41 /* STRING_TYPE */ || (rc >= 44 && rc <= 47)
                            /* COMMON_BLOCK, GENERIC_SUBRANGE, ARG_LIST, ASSIGN_ID */) {
@@ -1163,6 +1195,49 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                     auto it = mod.fwd_ref_types.find(id);
                     return it != mod.fwd_ref_types.end() ? it->second : 0u;
                 };
+                // The type a pointer points to, which LLVM 3.x records leave out (kUnknown: 0 is a type id): an
+                // alloca's or a global's own type, a GEP's source element type walked through its indices, else the
+                // typed pointer's pointee.
+                constexpr uint32_t kUnknown = UINT32_MAX;
+                auto pointee_of = [&](uint32_t id) -> uint32_t {
+                    for (auto it = mod.insts.rbegin(); it != mod.insts.rend(); ++it) {
+                        if (it->val_idx != id) continue;
+                        if (it->rec_code == 19 /* ALLOCA */) {
+                            return id < mod.values.size() ? mod.values[id].local_alloca_elem_air_type : kUnknown;
+                        }
+                        if (it->rec_code != 43 /* GEP */) break;
+                        uint32_t cur = it->explicit_type;
+                        for (size_t k = 2; k < it->args.size(); ++k) {
+                            if (cur >= mod.types.size() || mod.types[cur].elems.empty()) return kUnknown;
+                            const AirType& ct = mod.types[cur];
+                            if (ct.kind == AirType::Struct) {
+                                const uint32_t arg = it->args[k];
+                                const uint64_t f = arg < mod.values.size() ? mod.values[arg].u_val : ~0ull;
+                                if (f >= ct.elems.size()) return kUnknown;
+                                cur = ct.elems[f];
+                            } else if (ct.kind == AirType::Array || ct.kind == AirType::Vector) {
+                                cur = ct.elems[0];
+                            } else {
+                                return kUnknown;
+                            }
+                        }
+                        return cur;
+                    }
+                    if (id < mod.values.size() && mod.values[id].kind == AirValue::Global) {
+                        return mod.values[id].type_id;
+                    }
+                    const uint32_t t = type_of(id);
+                    const bool is_ptr = t < mod.types.size() && mod.types[t].kind == AirType::Pointer;
+                    return is_ptr ? mod.types[t].pointee : kUnknown;
+                };
+                // The pointee an LLVM 3.x record needs; unknown fails the translation rather than guess a type.
+                auto required_pointee = [&](uint32_t id) -> uint32_t {
+                    const uint32_t t = pointee_of(id);
+                    if (t == kUnknown && record_error.empty()) {
+                        record_error = "Record " + std::to_string(rc) + ": the type its pointer points to is unknown";
+                    }
+                    return t;
+                };
 
                 switch (rc) {
                     case 2: /* BINOP: [opval(vt), opval(v), opcode, (flags)] */ {
@@ -1170,6 +1245,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                         inst.args.push_back(vt());
                         inst.args.push_back(v());
                         inst.op_kind = lit();
+                        if (pos < ops.size()) inst.binop_flags = static_cast<uint8_t>(lit());
                         inst.explicit_type = type_of(inst.args[0]);
                         break;
                     }
@@ -1280,21 +1356,28 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                         break;
                     }
                     case 19: /* ALLOCA */ {
+                        // [elem ty, size ty, size, flags]; without the explicit-type bit (LLVM 3.x), ops[0] is the
+                        // pointer type.
+                        uint32_t elem = kUnknown;
                         if (ops.size() >= 4) {
-                            inst.explicit_type = static_cast<uint32_t>(ops[1]);  // pointer type or elem type
-                            uint32_t flags = static_cast<uint32_t>(ops[3]);
-                            if (flags & (1u << 6)) {
-                                // Explicit elem type stored in ops[0]
-                                inst.op_kind = static_cast<uint32_t>(ops[0]);
+                            inst.explicit_type = static_cast<uint32_t>(ops[1]);
+                            if (ops[3] & (1u << 6)) {
+                                elem = static_cast<uint32_t>(ops[0]);
+                            } else if (ops[0] < mod.types.size() && mod.types[ops[0]].kind == AirType::Pointer) {
+                                elem = mod.types[ops[0]].pointee;
                             }
                         }
+                        if (elem == kUnknown && record_error.empty()) {
+                            record_error = "Record 19: an alloca without its element type";
+                        }
+                        inst.op_kind = elem;
                         break;
                     }
                     case 20: /* LOAD */ {
-                        // [ptr(vt), ty, align, vol]
-                        if (ops.size() >= 4) {
+                        // [ptr(vt), ty, align, vol]; LLVM 3.x has no ty: the type is the pointer's pointee.
+                        if (ops.size() >= 3) {
                             inst.args.push_back(vt());
-                            inst.explicit_type = lit();
+                            inst.explicit_type = ops.size() - pos >= 3 ? lit() : required_pointee(inst.args[0]);
                             inst.align = align_lit();
                         }
                         break;
@@ -1386,6 +1469,16 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                             inst.op_kind = lit();        // inbounds
                             inst.explicit_type = lit();  // source element type
                             while (pos < ops.size()) inst.args.push_back(vt());
+                        }
+                        break;
+                    }
+                    case 30: /* INBOUNDS_GEP_OLD: [operands(vt)...] (LLVM 3.x AIR: SDL 2's built-in shaders) */ {
+                        // The modern GEP without its source element type, which is the base pointer's pointee.
+                        if (!ops.empty()) {
+                            inst.rec_code = 43;
+                            inst.op_kind = 1;  // inbounds
+                            while (pos < ops.size()) inst.args.push_back(vt());
+                            inst.explicit_type = required_pointee(inst.args[0]);
                         }
                         break;
                     }
@@ -1484,8 +1577,8 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                     inst.val_idx = real_id;
                     AirValue iv;
                     iv.kind = AirValue::Inst;
-                    iv.type_id = (rc == 19 /* ALLOCA */) ? inst.explicit_type : inst.explicit_type;
-                    if (rc == 19) iv.local_alloca_elem_air_type = inst.op_kind ? inst.op_kind : inst.explicit_type;
+                    iv.type_id = inst.explicit_type;
+                    if (rc == 19) iv.local_alloca_elem_air_type = inst.op_kind;
                     if (rc == 28 /* CMP2 */) {
                         // explicit_type holds the operand type; the value itself is i1 / <N x i1>.
                         uint32_t n = 0;
@@ -1513,6 +1606,15 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
         },
         out_error);
 
+    if (!old_node_values.empty()) {
+        const uint32_t base = static_cast<uint32_t>(mod.md_nodes.size());
+        for (AirMdNode& n : mod.md_nodes) {
+            for (uint32_t& e : n.elems) {
+                if (e & kOldNodeValue) e = base + (e & ~kOldNodeValue) + 1;
+            }
+        }
+        for (AirMdNode& v : old_node_values) mod.md_nodes.push_back(std::move(v));
+    }
     if (ok && mod.version == 0) {
         // Version 0 numbers operands absolutely; every instruction reader here takes them as relative (version 1+).
         out_error = "Bitcode module version 0 (absolute value ids) is not supported";
@@ -1584,6 +1686,18 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                 const uint32_t vid = mod.md_nodes[one_based_id - 1].val_idx;
                 return vid < mod.values.size() ? static_cast<uint32_t>(mod.values[vid].u_val) : 0;
             };
+            // [[function_constant(c)]] on an output or a parameter: !"air.function_constant", !{ptr @predicate, ...}. The
+            // predicate is a function constant or a global the static initializer computed from them. True when it is
+            // known to be false: the function has no such output or parameter.
+            auto switched_off = [&](uint32_t one_based_id) -> bool {
+                if (one_based_id == 0 || one_based_id > mod.md_nodes.size() || mod.md_nodes[one_based_id - 1].elems.empty()) {
+                    return false;
+                }
+                const uint32_t gid = mod.md_nodes[one_based_id - 1].elems[0];
+                if (gid == 0 || gid > mod.md_nodes.size() || !mod.md_nodes[gid - 1].is_val) return false;
+                const auto w = mod.global_init_words.find(mod.md_nodes[gid - 1].val_idx);
+                return w != mod.global_init_words.end() && w->second.size() == 1 && (w->second[0] & 1) == 0;
+            };
             for (size_t k = 3; k < root.elems.size(); ++k) {
                 const uint32_t nid = root.elems[k];
                 if (mod.stage == ShaderStage::Vertex && nid > 0 && nid <= mod.md_nodes.size() &&
@@ -1615,9 +1729,12 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                     const auto& onode = mod.md_nodes[oid - 1];
                     AirOutputMeta om;
                     om.field_idx = fidx;
+                    bool off = false;
                     for (size_t k = 0; k < onode.elems.size(); ++k) {
                         const std::string& s = get_md_str(onode.elems[k]);
-                        if (s == "air.position" || s == "air.depth" || s == "air.sample_mask" || s == "air.stencil" ||
+                        if (s == "air.function_constant" && k + 1 < onode.elems.size()) {
+                            off = switched_off(onode.elems[++k]);
+                        } else if (s == "air.position" || s == "air.depth" || s == "air.sample_mask" || s == "air.stencil" ||
                             s == "air.clip_distance" || s == "air.render_target_array_index" ||
                             s == "air.viewport_array_index" || s == "air.point_size") {
                             om.semantic = s;
@@ -1665,6 +1782,11 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                         MLR_LOGW("AIR2SPV", "%s: output field %u attribute '%s' is not handled (ignored)", fn.name.c_str(),
                                  om.field_idx, om.unknown.c_str());
                     }
+                    // nxnative (Mario Kart 8) declares every colour output three times, float4 / uint4 / int4 at the same
+                    // render target, each behind a function constant. All three were kept: the first took the target's
+                    // Location and the other two the numbers of their fields, so the integer ones wrote to targets that
+                    // were not there. A varying stays declared: the fragment side gives out Locations from the names.
+                    if (off && om.semantic != "air.vertex_output" && om.semantic != "air.position") om.semantic = "air.no_output";
                     mod.output_meta.push_back(std::move(om));
                 }
             }
@@ -1714,9 +1836,16 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                         }
                         return false;
                     };
+                    size_t first = 1;  // where the semantic stands
+                    bool off = false;
                     for (size_t k = 1; k < inode.elems.size(); ++k) {
                         const std::string& s = get_md_str(inode.elems[k]);
                         const uint32_t sub = inode.elems[k];
+                        if (k == 1 && s == "air.function_constant" && k + 1 < inode.elems.size()) {
+                            off = switched_off(inode.elems[++k]);
+                            first = k + 1;
+                            continue;
+                        }
                         if (pm.semantic == "air.patch_control_point_input" && sub > 0 && sub <= mod.md_nodes.size() &&
                             mod.md_nodes[sub - 1].elems.size() >= 2 &&
                             get_md_str(mod.md_nodes[sub - 1].elems[0]) == "air.location_index") {
@@ -1741,7 +1870,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                             }
                         } else if (known(s)) {
                             pm.semantic = s;
-                        } else if (k == 1 && s.rfind("air.", 0) == 0) {
+                        } else if (k == first && s.rfind("air.", 0) == 0) {
                             pm.unknown = s;
                         } else if (s == "air.location_index" && k + 1 < inode.elems.size()) {
                             uint32_t mid = inode.elems[k + 1];
@@ -1825,6 +1954,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                             pm.interp_sample = true;
                         }
                     }
+                    if (off) pm.unused = true;  // nothing is bound to it, and the code reads it nowhere it gets to
                     mod.param_meta.push_back(std::move(pm));
                 }
             }

@@ -27,6 +27,8 @@ void set_enabled(bool on);
 // On the thread that becomes the game's main thread, before the game's code runs and the GPU driver is loaded:
 // remembers the process's threads so far (Android's and the launcher's) and this one, and starts mlr-place.
 void start();
+// The thread that called start(); 0 before that or with the placement switched off.
+int main_tid() noexcept;
 
 // The phone's 10 s thermal forecast, 1.0 = throttling starts (perf_hint::thermal_headroom); NaN when unknown.
 void set_thermal_source(float (*headroom)());

@@ -16,6 +16,9 @@ Usage: python tests/test_dmg/run_dmg_test.py [mode]
   --lzma-only           only LZMA-packed images made by udif_images.py (no image needed)
   --keep-only [IMAGE]   only the installer with the image kept, on a made-up image and on IMAGE (only read; needs room
                         for its game under work/, which is deleted afterwards)
+  --update-only [OLD NEW]
+                        only the installer over an installed version: on a made-up image, and from the image OLD to the
+                        image NEW of the same program (only read; small ones, each is unpacked eight times)
   --inspect IMAGE [hash] [crc]
                         what the readers make of an image that has no unpacked reference; "hash" compares every file
                         with the SHA-256 list of the bundle's code signature, "crc" the partition with its checksum
@@ -45,14 +48,14 @@ import udif_images  # noqa: E402
 KT = ROOT / "android-app" / "src" / "main" / "kotlin" / "com" / "K1rAQu" / "Machlator"
 HERE = Path(__file__).resolve().parent
 SOURCES = [KT / "Plist.kt", KT / "Lzfse.kt", KT / "ImageSource.kt", KT / "DmgImage.kt", KT / "ApfsVolume.kt", KT / "ImageFs.kt", KT / "DmgInstaller.kt",
-           KT / "DmgTrouble.kt", HERE / "KeepInstallTest.kt",
+           KT / "DmgTrouble.kt", HERE / "KeepInstallTest.kt", HERE / "UpdateInstallTest.kt",
            KT / "MacBundle.kt", KT / "LaunchScript.kt", HERE / "XzImageTest.kt",
            HERE / "DmgTest.kt", HERE / "DmgInstallTest.kt", HERE / "LzfseTest.kt", HERE / "DmgInspect.kt", HERE / "LinkTest.kt"]
 # Real LZFSE data for the decoder test (read-only): an asset catalogue with LZFSE-packed images.
 LZFSE_SAMPLES = [Path(r"F:\CP2077\Cyberpunk2077.app\Contents\Resources\Assets.car")]
 # (image, folder that holds the unpacked .app) on the developer's machine, both read-only.
 IMAGES = [(Path(r"D:\Ports\Stray\Stray.v1.5.MacOS-ARM.dmg"), Path(r"D:\Ports\Stray\game"))]
-KNOWN_MODES = {"--full", "--install", "--links-only", "--lzfse-only", "--lzma-only", "--keep-only", "--inspect", "--install-copy", "--install-lzma"}
+KNOWN_MODES = {"--full", "--install", "--links-only", "--lzfse-only", "--lzma-only", "--keep-only", "--update-only", "--inspect", "--install-copy", "--install-lzma"}
 
 
 def lock_folder(work: Path):
@@ -130,6 +133,9 @@ def main() -> int:
 
     (work / "lzma").mkdir()
     udif_images.write_samples(work / "lzma")
+    (work / "update").mkdir()
+    if "--update-only" in sys.argv:
+        return run("UpdateInstallTestKt", str(work / "lzma"), str(work / "update"), *sys.argv[sys.argv.index("--update-only") + 1:])
     rc = run("XzImageTestKt", str(work / "lzma")) if not links_only else 0
     if "--lzma-only" in sys.argv:
         return rc
@@ -138,6 +144,7 @@ def main() -> int:
     rc |= run("KeepInstallTestKt", str(work / "lzma"), str(work / "keep"), *real) if not links_only else 0
     if "--keep-only" in sys.argv:
         return rc
+    rc |= run("UpdateInstallTestKt", str(work / "lzma"), str(work / "update")) if not links_only else 0
     (work / "links").mkdir()
     rc |= run("LinkTestKt", str(work / "links"))
     if links_only:

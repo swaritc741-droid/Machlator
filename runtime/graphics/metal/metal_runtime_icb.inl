@@ -335,10 +335,14 @@ void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf,
     bind_vertex_buffers_locked(enc);
     const VkBuffer b = icb->buf.buffer;
     const uint32_t max = static_cast<uint32_t>(icb->max);
+    // A device without multiDrawIndirect (Arm's own driver) takes one command per call: as many calls as the range can hold.
+    const uint32_t singles = g_vk->has_multi_draw_indirect() ? 0 : range_buf ? max : std::min(max, up.len);
     uint32_t draws = 0;
     if (icb->types & kTypeDraw) {
         if (counted) {
             vkCmdDrawIndirectCount(cmd, b, icb->draw_off, b, icb->count_off, max, 16);
+        } else if (!g_vk->has_multi_draw_indirect()) {
+            for (uint32_t i = 0; i < singles; ++i) vkCmdDrawIndirect(cmd, b, icb->draw_off + i * VkDeviceSize{16}, 1, 16);
         } else {
             vkCmdDrawIndirect(cmd, b, icb->draw_off, max, 16);
         }
@@ -351,6 +355,8 @@ void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf,
             const VkDeviceSize off = t == 0 ? icb->i16_off : icb->i32_off;
             if (counted) {
                 vkCmdDrawIndexedIndirectCount(cmd, b, off, b, icb->count_off, max, 20);
+            } else if (!g_vk->has_multi_draw_indirect()) {
+                for (uint32_t i = 0; i < singles; ++i) vkCmdDrawIndexedIndirect(cmd, b, off + i * VkDeviceSize{20}, 1, 20);
             } else {
                 vkCmdDrawIndexedIndirect(cmd, b, off, max, 20);
             }

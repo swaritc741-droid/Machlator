@@ -1217,9 +1217,11 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         opt(2, 1, pw, sizeof(pw));
         MLR_LOGI(kTag, "MTLBuffer options (run): Shared default-cache %s, Shared write-combined %s, Managed %s, "
                  "Private %s (+%s write-combined), Private zeroed on the GPU %llu, from MTLHeaps used over and over "
-                 "(not zeroed) %llu", sd, sw, md, pd, pw,
+                 "(not zeroed) %llu, zero already as they came from the kernel %llu (%.0f MiB)", sd, sw, md, pd, pw,
                  static_cast<unsigned long long>(g_stat_buf_gpu_zeroed.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_stat_buf_heap_stale.load(std::memory_order_relaxed)));
+                 static_cast<unsigned long long>(g_stat_buf_heap_stale.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_stat_buf_came_zeroed.load(std::memory_order_relaxed)),
+                 static_cast<double>(g_stat_buf_came_zeroed_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0));
         // Run totals of the game's memory queries (docs/runtime-audit.md, M2 / M5 / M8).
         auto pst = [](uint32_t k, char* out, size_t n) {
             auto q = [k](uint32_t s) {
@@ -1408,11 +1410,22 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
             const uint64_t pre_used = g_cs_precompiled_used.load(std::memory_order_relaxed);
             if (disp != s_disp || pre != s_pre || pre_used != s_pre_used) {
                 MLR_LOGI(kTag, "Compute pipelines %.1fs: %llu built at their first dispatch (%.0f ms on the game's "
-                         "threads), %llu built ahead in the background, %llu of those found by a dispatch",
+                         "threads), %llu built ahead in the background, %llu of those found by a dispatch | since the start for "
+                         "the group size their shader tells: %llu built, %llu kernels dispatched with another size",
                          secs, static_cast<unsigned long long>(disp - s_disp), static_cast<double>(disp_ns - s_disp_ns) * 1e-6,
-                         static_cast<unsigned long long>(pre - s_pre), static_cast<unsigned long long>(pre_used - s_pre_used));
+                         static_cast<unsigned long long>(pre - s_pre), static_cast<unsigned long long>(pre_used - s_pre_used),
+                         static_cast<unsigned long long>(g_group_sizes.built()),
+                         static_cast<unsigned long long>(g_cs_told_wrong.load(std::memory_order_relaxed)));
             }
             s_disp = disp, s_disp_ns = disp_ns, s_pre = pre, s_pre_used = pre_used;
+            static uint64_t s_out = 0, s_out_indices = 0;
+            const uint64_t out = g_scene_draws_out.load(std::memory_order_relaxed);
+            const uint64_t out_indices = g_scene_indices_out.load(std::memory_order_relaxed);
+            if (out != s_out || out_indices != s_out_indices) {
+                MLR_LOGI(kTag, "Scene detail %.1fs: %llu draws left out, %.1f million indices of them and of plants drawn in part", secs,
+                         static_cast<unsigned long long>(out - s_out), static_cast<double>(out_indices - s_out_indices) * 1e-6);
+            }
+            s_out = out, s_out_indices = out_indices;
             static uint64_t s_pack = 0;
             if (const uint64_t pack = particles::g_used.load(std::memory_order_relaxed); pack != s_pack) {
                 s_pack = pack;

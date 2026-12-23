@@ -294,6 +294,7 @@ struct StructInfo {
     };
     std::vector<Member> members;
     uint32_t air = ~0u;
+    bool redefined = false;  // a built-in record whose definition the source gave itself (collect_structs)
 };
 
 struct RVal {
@@ -367,7 +368,7 @@ private:
     std::map<std::string, int> type_keys_;
     std::vector<StructInfo> structs_;
     std::map<std::string, int> struct_ids_;
-    std::deque<StructMember> builtin_members_;  // members of the built-in structs (MTL*TessellationFactorsHalf)
+    std::deque<StructMember> builtin_members_;  // members of the built-in structs (MTL*TessellationFactorsHalf, MTL*IndirectArguments)
     std::map<std::string, int> type_alias_;  // template type parameters while a template function is inlined
     std::map<std::string, int> value_alias_;  // template integer parameters (`template <int N>`) likewise
 
@@ -986,10 +987,11 @@ private:
         i.args.insert(i.args.end(), idx.begin(), idx.end());
         return emit(std::move(i), src_air);  // a GEP value carries its source element type (air_decode.cpp)
     }
-    uint32_t i_binop(uint32_t op, uint32_t a, uint32_t b, uint32_t air) {
+    uint32_t i_binop(uint32_t op, uint32_t a, uint32_t b, uint32_t air, uint8_t flags = 0) {
         AirInst i;
         i.rec_code = 2;
         i.op_kind = op;
+        i.binop_flags = flags;
         i.explicit_type = air;
         i.args = {a, b};
         return emit(std::move(i), air);
@@ -1605,12 +1607,58 @@ void Compiler::collect_structs() {
         structs_.push_back(std::move(si));
         struct_ids_[name] = static_cast<int>(structs_.size() - 1);
     }
-    for (const auto& s : prog_.structs) {
-        if (struct_ids_.count(s.name)) fail(s.loc, "redefinition of struct " + s.name);
+    // The argument records of indirect draws and dispatches, with the layouts of Metal's own C structs (what the GPU
+    // reads from the indirect buffer; 32-bit fields, baseVertex signed). A shader names them when it reads or writes
+    // such a buffer: Unreal Engine 4's Metal RHI builds the index copy kernels of its tessellated indirect draws from
+    // source at run time (Main_CopyIndex32, with a `constant MTLDrawIndexedPrimitivesIndirectArguments&` parameter).
+    // Until 2026-12-21 the type was unknown, newLibraryWithSource: answered nil and the engine went on to use the
+    // library (Lies of P: SIGSEGV on RHIThread, log 20261221_064923).
+    struct Field {
+        const char* name;
+        SK scalar;
+        uint32_t count;  // 1: a scalar, more: an array of that many
+    };
+    const std::pair<const char*, std::vector<Field>> kIndirectRecords[] = {
+        {"MTLDrawPrimitivesIndirectArguments",
+         {{"vertexCount", SK::UInt, 1}, {"instanceCount", SK::UInt, 1}, {"vertexStart", SK::UInt, 1}, {"baseInstance", SK::UInt, 1}}},
+        {"MTLDrawIndexedPrimitivesIndirectArguments",
+         {{"indexCount", SK::UInt, 1}, {"instanceCount", SK::UInt, 1}, {"indexStart", SK::UInt, 1},
+          {"baseVertex", SK::Int, 1}, {"baseInstance", SK::UInt, 1}}},
+        {"MTLDrawPatchIndirectArguments",
+         {{"patchCount", SK::UInt, 1}, {"instanceCount", SK::UInt, 1}, {"patchStart", SK::UInt, 1}, {"baseInstance", SK::UInt, 1}}},
+        {"MTLDispatchThreadgroupsIndirectArguments", {{"threadgroupsPerGrid", SK::UInt, 3}}},
+        {"MTLStageInRegionIndirectArguments", {{"stageInOrigin", SK::UInt, 3}, {"stageInSize", SK::UInt, 3}}},
+    };
+    for (const auto& [name, fields] : kIndirectRecords) {
         StructInfo si;
-        si.name = s.name;
-        structs_.push_back(si);
-        const int sid = static_cast<int>(structs_.size() - 1);
+        si.name = name;
+        for (const Field& f : fields) {
+            StructMember& mb = builtin_members_.emplace_back();
+            mb.name = f.name;
+            const int scalar = t_scalar(f.scalar);
+            si.members.push_back({mb.name, f.count == 1 ? scalar : t_array(scalar, f.count), &mb});
+        }
+        structs_.push_back(std::move(si));
+        struct_ids_[name] = static_cast<int>(structs_.size() - 1);
+    }
+    const size_t n_builtin = structs_.size();
+    for (const auto& s : prog_.structs) {
+        const auto known = struct_ids_.find(s.name);
+        // A source that brings its own definition of a built-in record keeps it (its members replace ours): whether the
+        // standard library of the Metal compiler a shader was written for has every one of these names is not known here.
+        const bool own_builtin = known != struct_ids_.end() && static_cast<size_t>(known->second) < n_builtin &&
+                                 !structs_[static_cast<size_t>(known->second)].redefined;
+        if (known != struct_ids_.end() && !own_builtin) fail(s.loc, "redefinition of struct " + s.name);
+        if (own_builtin) {
+            StructInfo& b = structs_[static_cast<size_t>(known->second)];
+            b.members.clear();
+            b.redefined = true;
+        } else {
+            StructInfo si;
+            si.name = s.name;
+            structs_.push_back(si);
+        }
+        const int sid = own_builtin ? known->second : static_cast<int>(structs_.size() - 1);
         struct_ids_[s.name] = sid;
         for (const auto& mb : s.members) {
             int t = -1;
@@ -2178,7 +2226,10 @@ RVal Compiler::arith(const std::string& op, RVal a, RVal b, SrcLoc l) {
         }
         if (folded) return {make_vec_const(t, out), t};
     }
-    return {i_binop(opk, a.v, b.v, air_t(t)), t};
+    // A signed int product may not overflow in MSL (C++), so it carries nsw as Apple's compiler writes it: lower_binop
+    // folds (x * C) / C only for such a product (Unity's HLSLcc instancing index, u_xlati0 * 6 ... / 6).
+    const uint8_t flags = opk == 2 && s == SK::Int ? 2 : 0;
+    return {i_binop(opk, a.v, b.v, air_t(t), flags), t};
 }
 
 RVal Compiler::compare(const std::string& op, RVal a, RVal b, SrcLoc l) {
@@ -4221,6 +4272,8 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
             q.meta.semantic = "air.buffer";
             q.meta.location_idx = static_cast<uint32_t>(slot);
             q.meta.type_name = type_str(mt.elem);
+            // As air.arg_type_align_size of Apple's compiler: what the buffer's address is a multiple of (ubo_cbuffers_exact).
+            q.meta.arg_align = p.type.name.rfind("packed_", 0) == 0 ? 4u : static_cast<uint32_t>(air_type_align(m_, air_t(mt.elem)));
             ps.sym.k = mt.k == MType::BufRef ? Sym::Buffer : Sym::BufPtr;
             ps.sym.t = mt.elem;
             ps.sym.as = mt.as;

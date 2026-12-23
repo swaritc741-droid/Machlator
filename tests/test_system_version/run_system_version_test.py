@@ -19,6 +19,17 @@ sys.path.insert(0, str(ROOT / "tools"))
 import toolchain  # noqa: E402
 
 
+def linux(p: Path) -> str:
+    """[p] as the program sees it: on Windows it runs in WSL."""
+    s = str(p)
+    return f"/mnt/{s[0].lower()}{s[2:]}".replace("\\", "/") if sys.platform == "win32" else s
+
+
+def here(p: str) -> str:
+    """The other way round."""
+    return f"{p[5].upper()}:{p[6:]}" if sys.platform == "win32" and p.startswith("/mnt/") else p
+
+
 def main() -> int:
     tc = toolchain.find()
     WORK.mkdir(parents=True, exist_ok=True)
@@ -35,12 +46,13 @@ def main() -> int:
         bundle, user = Path(d) / "Game.app", Path(d) / "data"
         bundle.mkdir()
         user.mkdir()
-        p = subprocess.run([str(exe), str(bundle), str(user)], capture_output=True, text=True)
+        p = subprocess.run((["wsl", "-e"] if sys.platform == "win32" else []) + [linux(exe), linux(bundle), linux(user)],
+                           capture_output=True, text=True, encoding="utf-8")
         print(p.stdout, end="")
         ok = p.returncode == 0
         path = next((l[5:] for l in p.stdout.splitlines() if l.startswith("PATH ")), "")
         if ok and path:
-            with open(path, "rb") as f:
+            with open(here(path), "rb") as f:
                 pl = plistlib.load(f)  # what platform._mac_ver_xml() does
             v = pl.get("ProductVersion", "")
             good = v == "15.5"

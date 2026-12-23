@@ -23,6 +23,10 @@ bool is_builtin_type_name(const std::string& n) {
                                 // tessellation: factor buffer records, post-tessellation control points
                                 "MTLTriangleTessellationFactorsHalf", "MTLQuadTessellationFactorsHalf",
                                 "patch_control_point",
+                                // the argument records of indirect draws and dispatches (msl_to_air.cpp, collect_structs)
+                                "MTLDrawPrimitivesIndirectArguments", "MTLDrawIndexedPrimitivesIndirectArguments",
+                                "MTLDrawPatchIndirectArguments", "MTLDispatchThreadgroupsIndirectArguments",
+                                "MTLStageInRegionIndirectArguments",
                                 // a helper template's return type, from its return statements (ANGLE)
                                 "auto"};
         for (const char* b : {"bool", "char", "uchar", "short", "ushort", "int", "uint", "long", "ulong", "half",

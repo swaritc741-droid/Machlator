@@ -1,6 +1,6 @@
 // runtime/game/code_signature.hpp and runtime/profiles/pathofexile/poe_gamepad_find.hpp. Without arguments only made-up code is
-// checked. Argument 1: the player's own copy of Path of Exile's program (read only, an arm64 or a universal file): the
-// places are found in it, and again after its code was moved. "--print <file>" writes the hashes for the header.
+// checked. Argument 1: the player's own copy of Path of Exile's or Path of Exile 2's program (read only, an arm64 or a
+// universal file): the places are found in it, and again after its code was moved. "--print <file>" writes the hashes for the header.
 
 #include <cstdio>
 #include <cstring>
@@ -12,6 +12,7 @@
 #include "core/controller_use.hpp"
 #include "profiles/pathofexile/poe_gamepad_find.hpp"
 #include "profiles/pathofexile/poe_gamepad_state.hpp"
+#include "profiles/pathofexile/poe_weather_find.hpp"
 
 using namespace machlator;
 namespace code = machlator::game::code;
@@ -163,7 +164,9 @@ void made_up_code() {
     poe::Program none;
     none.text = text.data();
     none.text_words = text.size();
-    check(!poe::find_places(none).missing.empty(), "other programs have none of it");
+    for (const poe::Build* b : {&poe::kPathOfExile, &poe::kPathOfExile2}) {
+        check(!poe::find_places(none, *b).missing.empty(), "other programs have none of it");
+    }
 }
 
 // What the changed words do, for the four modes and the names' lengths (the instructions by their meaning).
@@ -172,6 +175,18 @@ void changed_words() {
         const uint32_t w = (mode ^ mode >> 1) & 1;
         check(w == (mode == 1 || mode == 2 ? 1u : 0u), "mouse and keyboard, and the controller, can be chosen");
     }
+    // Path of Exile 2: a number's bits.
+    for (uint32_t mode = 0; mode < 5; ++mode) {
+        check(((0x16u >> mode) & 1) == (mode == 1 || mode == 2 || mode == 4 ? 1u : 0u), "and the keys WASD in Path of Exile 2");
+    }
+    const poe::Change* c = poe::kPathOfExile2.changes;
+    check(c[0].replacement == (0x52800000u | 0x16u << 5 | 8), "mov w8, #0x16");
+    check(c[1].replacement == (0x1AC02400u | 19u << 16 | 8u << 5 | 19), "lsr w19, w8, w19");
+    check(c[2].replacement == (0x12000000u | 19u << 5), "and w0, w19, #1");
+    check(c[3].replacement == (0x54000001u | (79u - 57) << 5), "b.ne to the comparison with \"wasd\"");
+    check(c[4].replacement == (0x35000000u | (79u - 65) << 5), "cbnz w0 to it");
+    check(c[5].replacement == (0x52800000u | 2u << 5 | 19), "mov w19, #2");
+    check(c[6].replacement == (0x14000000u | (97u - 67)), "b to the end that frees a long text");
     for (uint32_t letters : {18u, 7u}) check((letters == 7 ? 1u : 0u) + 1 == (letters == 7 ? 2u : 1u), "the mode of a name");
 }
 
@@ -215,16 +230,53 @@ void controller_names() {
 int print(const char* path) {
     File f;
     if (!f.load(path)) return 2;
-    for (const code::Piece& p : poe::detail::kPieces) {
+    for (const poe::Build* build : {&poe::kPathOfExile, &poe::kPathOfExile2}) for (const code::Piece& p : build->pieces) {
         // The piece is looked for by its anchor; every place of it is printed, the right one is known by its address.
         for (size_t i = p.anchor; i + p.words < f.text.size(); ++i) {
             if (f.text[i] != p.anchor_word) continue;
             const size_t first = i - p.anchor;
-            std::printf("%s 0x%llx 0x%016llxull\n", p.name, static_cast<unsigned long long>(f.text_at + 4 * first),
+            std::printf("%s, %s 0x%llx 0x%016llxull\n", build->name, p.name, static_cast<unsigned long long>(f.text_at + 4 * first),
                         static_cast<unsigned long long>(code::hash(&f.text[first], p.words)));
         }
     }
     return 0;
+}
+
+// The keys of the weather: whole texts only, each once.
+void weather_texts() {
+    std::u32string t;
+    const auto put = [&t](std::u32string_view s) {
+        const size_t at = t.size();
+        t += s;
+        t += U'\0';
+        return at;
+    };
+    const auto find = [&t](std::u32string_view s) { return poe::find_whole_text(reinterpret_cast<const uint32_t*>(t.data()), t.size(), s); };
+    put(U"rotate_player_environment_ao");
+    const size_t first = put(U"player_environment_ao"), second = put(U"player_environment_ao2");
+    check(find(poe::kWeatherKeys[0]) == first && find(poe::kWeatherKeys[1]) == second, "a longer text is not the one looked for");
+    check(find(poe::kWeatherKeys[2]) == poe::kNoText, "a text that is not there");
+    const size_t third = put(poe::kWeatherKeys[2]);
+    check(find(poe::kWeatherKeys[2]) == third, "the last text");
+    put(poe::kWeatherKeys[2]);
+    check(find(poe::kWeatherKeys[2]) == poe::kNoText, "a text that is there twice is none");
+}
+
+// Path of Exile 2's program holds each of them once.
+void real_weather(const char* path) {
+    std::ifstream in(path, std::ios::binary);
+    std::vector<uint32_t> w;
+    in.seekg(0, std::ios::end);
+    w.resize(static_cast<size_t>(in.tellg()) / 4);
+    in.seekg(0);
+    in.read(reinterpret_cast<char*>(w.data()), static_cast<std::streamsize>(w.size() * 4));
+    std::printf("weather keys:");
+    for (const std::u32string_view key : poe::kWeatherKeys) {
+        const size_t at = poe::find_whole_text(w.data(), w.size(), key);
+        check(at != poe::kNoText, "a weather key is in the program");
+        std::printf(" 0x%llx", 0x100000000ull + 4ull * at);
+    }
+    std::printf("\n");
 }
 
 void real_program(const char* path) {
@@ -233,13 +285,19 @@ void real_program(const char* path) {
         check(false, "the program can be read");
         return;
     }
-    const poe::Places p = poe::find_places(program(f));
+    const poe::Build* build = &poe::kPathOfExile;
+    if (!poe::find_places(program(f), *build).missing.empty()) build = &poe::kPathOfExile2;
+    check(build == &poe::kPathOfExile || !poe::find_places(program(f), poe::kPathOfExile).missing.empty(), "one of the two games");
+    const poe::Places p = poe::find_places(program(f), *build);
+    std::printf("%s: ", build->name);
     if (!p.missing.empty()) std::printf("not found: %s\n", p.missing.c_str());
     check(p.missing.empty(), "every place is in the program");
     if (!p.missing.empty()) return;
+    if (build == &poe::kPathOfExile2) real_weather(path);
     std::printf("driver's table 0x%llx, allocator 0x%llx (tag 0x%x), changed words:", static_cast<unsigned long long>(p.driver_table),
                 static_cast<unsigned long long>(p.allocate), p.allocate_tag);
-    for (const poe::CodeWrite& w : p.code) std::printf(" %llx", static_cast<unsigned long long>(w.at));
+    check(p.code_count == build->change_count, "every word to change");
+    for (size_t i = 0; i < p.code_count; ++i) if (const poe::CodeWrite& w = p.code[i]; true) std::printf(" %llx", static_cast<unsigned long long>(w.at));
     std::printf("\n");
     check(p.allocate > f.text_at && p.allocate < f.text_at + 4 * f.text.size() && p.allocate % 4 == 0, "the allocator is code");
     check(p.allocate_tag != 0, "the allocator's tag");
@@ -249,22 +307,23 @@ void real_program(const char* path) {
     const size_t by = 0x10000;
     moved.text.insert(moved.text.begin(), by, 0xD503201Fu);
     moved.text_at = f.text_at - 4 * by;
-    const poe::Places q = poe::find_places(program(moved));
+    const poe::Places q = poe::find_places(program(moved), *build);
     check(q.missing.empty() && q.driver_table == p.driver_table && q.code[0].at == p.code[0].at, "the same places after a longer start");
 
     // One different word in a piece, one different name: nothing is changed.
     File other = f;
-    other.text[(p.code[3].at - f.text_at) / 4 - 2] ^= 1u << 10;  // ldr x0, [sp, #8]: another place on the stack
-    check(!poe::find_places(program(other)).missing.empty(), "another input mode function is refused");
+    other.text[(p.code[3].at - f.text_at) / 4 - 2] ^= 1u << 10;  // another place on the stack, another condition
+    check(!poe::find_places(program(other), *build).missing.empty(), "another input mode function is refused");
     other = f;
     other.text[(p.code[0].at - f.text_at) / 4] = 0x52800020u;
-    check(!poe::find_places(program(other)).missing.empty(), "an answer that is already another one is refused");
+    check(!poe::find_places(program(other), *build).missing.empty(), "an answer that is already another one is refused");
 }
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--print") == 0) return print(argv[2]);
     made_up_code();
+    weather_texts();
     changed_words();
     pad_states();
     controller_names();

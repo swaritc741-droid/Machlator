@@ -95,7 +95,7 @@ object EpicStore {
     private fun validNow(ctx: Context): EpicSession.Tokens {
         access?.let { if (it.accessExpiresAt - System.currentTimeMillis() > 5 * 60_000) return it }
         return locked(ctx) {
-            val kept = readKept(ctx) ?: throw IllegalStateException(tr("Not signed in to Epic", "Нет входа в Epic", "Немає входу в Epic"))
+            val kept = readKept(ctx) ?: throw IllegalStateException(str(R.string.not_signed_in_to_epic))
             try {
                 session.refresh(kept.refresh).also { keep(ctx, it) }
             } catch (e: EpicSession.HttpError) {
@@ -106,7 +106,7 @@ object EpicStore {
                     auth = Auth.SIGNED_OUT
                     changed()
                 }
-                throw IllegalStateException(tr("Epic did not renew the sign-in: ", "Epic не продлил вход: ", "Epic не продовжив вхід: ") + e.message)
+                throw IllegalStateException(str(R.string.epic_did_not_renew_the_sign) + e.message)
             }
         }
     }
@@ -252,8 +252,8 @@ object EpicStore {
                 val p = line.split('\t')
                 if (p.size < 3) continue
                 val c = Checked(p[1], p[2].toInt(), p.getOrNull(3) ?: "", p.getOrNull(4) ?: "", p.getOrNull(5) ?: "", p.getOrNull(6)?.toIntOrNull() ?: 1)
-                // "Nothing found" of the older rules may have been a failed request: not believed.
-                if (c.rule >= StoreListing.RULE || c.result != StoreListing.NOTHING) verified[p[0]] = c
+                // What the older rules could not judge is not believed: looked at again.
+                if (StoreListing.believed(c.result, c.wrapper, c.rule)) verified[p[0]] = c
             }
         }.onFailure { log("processor cache: $it") }
     }
@@ -363,7 +363,7 @@ object EpicStore {
             // Null: Epic's servers did not give the executable; that is said in the dialog and not kept.
             val look = runCatching { down.look(epic.plan) }.onFailure { log("executable: $it") }.getOrNull()
             val exe = look?.exe
-            val wrapper = epic.plan.wrapper
+            val wrapper = if (look != null) look.wrapper else epic.plan.wrapper
             if (look != null) { log("prepare: ${game.title}: ${look.describe()}"); remember(app, game, epic.buildVersion, look); onArch?.invoke() }
             if (adopt) {
                 prep?.stage(StorePrep.Stage.EXISTING)
@@ -401,8 +401,7 @@ object EpicStore {
     /** For a download kept from before: the build is read again, then it goes on from what is on disk. */
     private val preparer = StoreJob.Preparer { ctx, job, done ->
         val game = games.firstOrNull { it.appName == job.id }
-        if (game == null) done(null, null, tr("The game is no longer in the list: refresh the library", "Игры уже нет в списке: обновите список",
-            "Гри вже немає у списку: оновіть список"))
+        if (game == null) done(null, null, str(R.string.the_game_is_no_longer_in))
         else worker("resume") {
             try {
                 val p = prepareNow(ctx.applicationContext, game, File(job.dest), job.prep, adopt = false)

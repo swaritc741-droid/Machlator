@@ -3,7 +3,10 @@ package com.K1rAQu.Machlator
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.widget.Toast
 import java.io.File
@@ -11,10 +14,19 @@ import java.io.File
 /**
  * Components shared by every game, kept in the app's own storage: Vulkan driver packages ([DriverStore]) and the
  * player's Lossless.dll for LSFG frame generation. The launcher's Components tab installs and removes them; a game's
- * screen only chooses among what is installed.
+ * screen chooses among what is installed, and can install and remove a driver itself.
  */
 object Components {
     /** The player's own Lossless.dll, copied into the app's data (never part of the APK). */
+    /** Arm's Mali: the GPU's device file. Its own Vulkan driver loses the device in games that PanVK gets through (2026-12-22). */
+    fun hasMali(): Boolean = File("/dev/mali0").exists() || File("/sys/class/misc/mali0").exists()
+
+    /** Where the authors of PanVK builds for Android publish them (the owner's links). */
+    val MALI_DRIVERS = listOf(
+        "PanVK (faux123)" to "https://github.com/faux123/panvk-faux123-driver-rg556/releases",
+        "PanVK (zenithblue)" to "https://github.com/zenithblue-oss/panvk-kbase-android/releases",
+    )
+
     fun lsfgDll(ctx: Context): File = File(GameLibrary.sharedLsfgDir(ctx), "Lossless.dll")
 
     fun displayName(ctx: Context, uri: Uri): String {
@@ -24,51 +36,95 @@ object Components {
         return uri.lastPathSegment?.substringAfterLast('/') ?: "file"
     }
 
-    /** Unpacks an adrenotools driver package picked by the player; [then] runs on the UI thread after either outcome. */
+    /** The system's file picker for a driver package; the answer comes to onActivityResult. */
+    fun pickDriver(activity: Activity, request: Int) = activity.startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+        addCategory(Intent.CATEGORY_OPENABLE)
+        type = "*/*"
+        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
+    }, request)
+
+    /**
+     * Unpacks an adrenotools driver package picked by the player; [then] runs on the UI thread after either outcome, also
+     * when the screen was turned meanwhile and [activity] is gone.
+     */
     fun installDriver(activity: Activity, uri: Uri, then: (DriverStore.Driver?) -> Unit) {
+        val app = activity.applicationContext
         val name = displayName(activity, uri)
         val progress = AlertDialog.Builder(activity)
-            .setTitle(tr("Installing the driver", "Установка драйвера", "Встановлення драйвера"))
-            .setMessage(tr("Unpacking $name…", "Распаковка $name…", "Розпакування $name…"))
+            .setTitle(str(R.string.installing_the_driver))
+            .setMessage(str(R.string.unpacking, name))
             .setCancelable(false)
             .show()
         Thread {
-            val result = runCatching { DriverStore.install(activity, uri, name) }
-            activity.runOnUiThread {
-                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-                progress.dismiss()
+            val result = runCatching { DriverStore.install(app, uri, name) }
+            Handler(Looper.getMainLooper()).post {
+                val there = !activity.isFinishing && !activity.isDestroyed
+                if (there) progress.dismiss()
                 result.onSuccess { d ->
-                    Toast.makeText(activity, tr("Installed: ${d.name}", "Установлен: ${d.name}", "Встановлено: ${d.name}"), Toast.LENGTH_LONG).show()
+                    Toast.makeText(app, str(R.string.installed, d.name), Toast.LENGTH_LONG).show()
                     then(d)
                 }.onFailure { e ->
-                    AlertDialog.Builder(activity)
-                        .setTitle(tr("Could not install", "Не удалось установить", "Не вдалося встановити"))
-                        .setMessage("$name\n\n${e.message ?: e.javaClass.simpleName}")
+                    val why = "$name\n\n${e.message ?: e.javaClass.simpleName}"
+                    if (there) AlertDialog.Builder(activity)
+                        .setTitle(str(R.string.could_not_install))
+                        .setMessage(why)
                         .setPositiveButton("OK", null)
                         .show()
+                    else Toast.makeText(app, why, Toast.LENGTH_LONG).show()
                     then(null)
                 }
             }
         }.start()
     }
 
+    /** What [d] has left in the shader caches of all games. Off the UI thread: folders of thousands of files. */
+    private fun cachesOf(ctx: Context, d: DriverStore.Driver): List<DriverCaches.Found> {
+        fun owner(x: DriverStore.Driver) = DriverCaches.Owner(x.id, x.libraryName, x.isMesa, DriverCaches.idsIn(x.dir))
+        val gone = owner(d)
+        val others = DriverStore.list(ctx).filter { it.id != d.id }.map { owner(it) }
+        return File(ctx.filesDir, "games").listFiles().orEmpty().map { File(it, "data/shader_cache") }.filter { it.isDirectory }
+            .map { DriverCaches.find(it, gone, others) }.filter { !it.nothing }
+    }
+
+    /** Asks, then removes the driver and the shaders and pipelines built for it (user, 2026-12-22); [then] on the UI thread. */
     fun confirmDeleteDriver(activity: Activity, d: DriverStore.Driver, then: () -> Unit) {
-        AlertDialog.Builder(activity)
-            .setTitle(tr("Delete the driver?", "Удалить драйвер?", "Видалити драйвер?"))
-            .setMessage(tr("${d.name}\n\nThe driver's files will be deleted from the app's storage. Games that use it " +
-                "go back to the system driver.",
-                "${d.name}\n\nФайлы драйвера будут удалены из памяти приложения. Игры, которые его используют, " +
-                    "вернутся на системный драйвер.",
-                "${d.name}\n\nФайли драйвера буде видалено з пам'яті застосунку. Ігри, які його використовують, " +
-                "повернуться на системний драйвер."))
-            .setPositiveButton(tr("Delete", "Удалить", "Видалити")) { _, _ ->
-                if (!DriverStore.delete(activity, d.id)) {
-                    Toast.makeText(activity, tr("Could not delete", "Не удалось удалить", "Не вдалося видалити"), Toast.LENGTH_SHORT).show()
-                }
+        val app = activity.applicationContext
+        val text = str(R.string.the_driver_s_files_will_be, d.name)
+        val ask = AlertDialog.Builder(activity)
+            .setTitle(str(R.string.delete_the_driver))
+            .setMessage(text)
+            .setPositiveButton(str(R.string.delete)) { _, _ -> deleteDriver(activity, d, then) }
+            .setNegativeButton(str(R.string.cancel), null)
+            .show()
+        Thread {
+            val bytes = runCatching { cachesOf(app, d).sumOf { it.bytes } }.getOrDefault(0L)
+            if (bytes > 0) activity.runOnUiThread {
+                if (ask.isShowing && !activity.isDestroyed) ask.setMessage(text + "\n\n" + str(R.string.shaders_built_for_it, sizeText(bytes)))
+            }
+        }.start()
+    }
+
+    private fun deleteDriver(activity: Activity, d: DriverStore.Driver, then: () -> Unit) {
+        val app = activity.applicationContext
+        val progress = AlertDialog.Builder(activity).setMessage(str(R.string.deleting_the_driver, d.name)).setCancelable(false).show()
+        Thread {
+            // Its ids stand in its own folder: looked up before that is gone.
+            val left = runCatching { cachesOf(app, d) }.getOrDefault(emptyList())
+            val bytes = left.sumOf { it.bytes }
+            val gone = DriverStore.delete(app, d.id)
+            val clean = gone && left.map { it.remove() }.all { it }
+            Handler(Looper.getMainLooper()).post {
+                val there = !activity.isFinishing && !activity.isDestroyed
+                if (there) progress.dismiss()
+                Toast.makeText(app, when {
+                    !gone -> str(R.string.could_not_delete)
+                    !clean -> str(R.string.some_cache_files_could_not_be)
+                    bytes > 0 -> str(R.string.driver_deleted_with_shaders, sizeText(bytes))
+                    else -> str(R.string.driver_deleted)
+                }, Toast.LENGTH_LONG).show()
                 then()
             }
-            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
-            .show()
+        }.start()
     }
 
     /** Copies the picked file into the app's data after checking that it is a Windows DLL; [then] on the UI thread. */
@@ -79,27 +135,24 @@ object Components {
                 val dir = GameLibrary.sharedLsfgDir(activity).apply { mkdirs() }
                 val tmp = File(dir, "Lossless.dll.tmp")
                 activity.contentResolver.openInputStream(uri)?.use { input -> tmp.outputStream().use { input.copyTo(it) } }
-                    ?: error(tr("the file cannot be opened", "файл не открывается", "файл не відкривається"))
+                    ?: error(str(R.string.the_file_cannot_be_opened))
                 val head = ByteArray(2)
                 tmp.inputStream().use { it.read(head) }
                 if (tmp.length() < 64 * 1024 || head[0] != 'M'.code.toByte() || head[1] != 'Z'.code.toByte()) {
                     tmp.delete()
-                    error(tr("this is not Lossless.dll (no MZ header, or the file is too small)",
-                        "это не Lossless.dll (нет заголовка MZ или файл слишком мал)",
-                        "це не Lossless.dll (немає заголовка MZ або файл замалий)"))
+                    error(str(R.string.this_is_not_lossless_dll_no))
                 }
                 val target = lsfgDll(activity)
                 target.delete()
                 // The translated shaders belong to the previous file.
                 File(dir, "shaders.cache").delete()
-                if (!tmp.renameTo(target)) error(tr("could not save the file", "не удалось сохранить файл", "не вдалося зберегти файл"))
+                if (!tmp.renameTo(target)) error(str(R.string.could_not_save_the_file))
                 target.length()
             }
             activity.runOnUiThread {
                 if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
                 result.onSuccess { size ->
-                    Toast.makeText(activity, tr("$name installed (${sizeText(size)})", "$name установлен (${sizeText(size)})",
-                        "$name встановлено (${sizeText(size)})"),
+                    Toast.makeText(activity, str(R.string.installed_2, name, sizeText(size)),
                         Toast.LENGTH_LONG).show()
                 }.onFailure { e ->
                     AlertDialog.Builder(activity).setTitle("Lossless.dll").setMessage("$name: ${e.message}")
@@ -117,18 +170,13 @@ object Components {
     /** Asks first, like the drivers: the file is the player's own and has to be found again to bring LSFG back. */
     fun confirmDeleteLsfg(activity: Activity, then: () -> Unit) {
         AlertDialog.Builder(activity)
-            .setTitle(tr("Delete Lossless.dll?", "Удалить Lossless.dll?", "Видалити Lossless.dll?"))
-            .setMessage(tr("The file and the shaders translated from it will be deleted from the app's storage. LSFG frame " +
-                "generation will be unavailable until the file is chosen again.",
-                "Файл и переведённые из него шейдеры будут удалены из памяти приложения. Генерация кадров LSFG будет " +
-                    "недоступна, пока файл не выбран снова.",
-                "Файл і перекладені з нього шейдери буде видалено з пам'яті застосунку. Генерація кадрів LSFG буде " +
-                "недоступна, доки файл не вибрано знову."))
-            .setPositiveButton(tr("Delete", "Удалить", "Видалити")) { _, _ ->
+            .setTitle(str(R.string.delete_lossless_dll))
+            .setMessage(str(R.string.the_file_and_the_shaders_translated))
+            .setPositiveButton(str(R.string.delete)) { _, _ ->
                 deleteLsfg(activity)
                 then()
             }
-            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
+            .setNegativeButton(str(R.string.cancel), null)
             .show()
     }
 
@@ -144,9 +192,7 @@ object Components {
     fun npuWarning(arch: String): String? {
         val chip = npuArch()
         return if (chip == null || chip == arch) null
-        else tr("For Hexagon V$arch, and this phone has V$chip: it will most likely not start, and the GPU will do the work",
-            "Для Hexagon V$arch, а в этом телефоне V$chip: скорее всего не запустится, и работать будет видеоядро",
-            "Для Hexagon V$arch, а в цьому телефоні V$chip: найімовірніше не запуститься, і працюватиме відеоядро")
+        else str(R.string.for_hexagon_v_and_this_phone, arch, chip)
     }
 
     /** Which of the installed sets to use. */
@@ -154,18 +200,18 @@ object Components {
         val packs = npuPacks(activity)
         val current = npuPack(activity)?.id
         AlertDialog.Builder(activity)
-            .setTitle(tr("NPU files", "Файлы для NPU", "Файли для NPU"))
+            .setTitle(str(R.string.npu_files))
             .setSingleChoiceItems(packs.map { npuLabel(it) }.toTypedArray(), packs.indexOfFirst { it.id == current }) { dialog, which ->
                 NpuPacks.choose(activity.filesDir, packs[which].id)
                 dialog.dismiss()
                 then()
             }
-            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
+            .setNegativeButton(str(R.string.cancel), null)
             .show()
     }
 
     private fun npuLabel(p: NpuPacks.Pack) =
-        p.title + (if (p.downloaded) "" else tr(" · from a file", " · из файла", " · з файлу"))
+        p.title + (if (p.downloaded) "" else str(R.string.from_a_file))
 
     /** The Hexagon version to download the files for, when the phone's own is not known here or another is to be tried. */
     fun chooseNpuArch(activity: Activity, then: () -> Unit) {
@@ -173,12 +219,12 @@ object Components {
         val archs = NpuFiles.archs
         val items = archs.map {
             "Hexagon V$it · " + sizeText(NpuFiles.downloadBytes(it)) +
-                (if (it == chip) tr(" · this phone", " · этот телефон", " · цей телефон") else "")
+                (if (it == chip) str(R.string.this_phone) else "")
         }
         AlertDialog.Builder(activity)
-            .setTitle(tr("Version of the NPU", "Версия NPU", "Версія NPU"))
+            .setTitle(str(R.string.version_of_the_npu))
             .setItems(items.toTypedArray()) { _, which -> downloadNpu(activity, archs[which], then) }
-            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
+            .setNegativeButton(str(R.string.cancel), null)
             .show()
     }
 
@@ -187,9 +233,9 @@ object Components {
         val name = displayName(activity, uri)
         val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
         val dialog = AlertDialog.Builder(activity)
-            .setTitle(tr("Installing the NPU files", "Установка файлов для NPU", "Встановлення файлів для NPU"))
+            .setTitle(str(R.string.installing_the_npu_files))
             .setMessage(name).setCancelable(false)
-            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати")) { _, _ -> cancelled.set(true) }
+            .setNegativeButton(str(R.string.cancel)) { _, _ -> cancelled.set(true) }
             .show()
         Thread({
             var shown = -1
@@ -198,7 +244,7 @@ object Components {
                     if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else 0L
                 } ?: 0L
                 val input = activity.contentResolver.openInputStream(uri)
-                    ?: error(tr("the file cannot be opened", "файл не открывается", "файл не відкривається"))
+                    ?: error(str(R.string.the_file_cannot_be_opened))
                 val pack = input.use {
                     NpuPacks.install(activity.filesDir, name, it, total, npuArch(), { cancelled.get() || activity.isDestroyed }) { share ->
                         val percent = (share * 100).toInt()
@@ -217,11 +263,11 @@ object Components {
                 if (dialog.isShowing) dialog.dismiss()
                 result.onSuccess { p ->
                     val warning = npuWarning(p.arch)
-                    if (warning == null) Toast.makeText(activity, tr("Installed: ${p.title}", "Установлен: ${p.title}", "Встановлено: ${p.title}"), Toast.LENGTH_LONG).show()
+                    if (warning == null) Toast.makeText(activity, str(R.string.installed, p.title), Toast.LENGTH_LONG).show()
                     else AlertDialog.Builder(activity).setTitle(p.title).setMessage(warning).setPositiveButton("OK", null).show()
                 }.onFailure { e ->
                     if ((e as? NpuPacks.Refused)?.why != NpuPacks.Why.CANCELLED) AlertDialog.Builder(activity)
-                        .setTitle(tr("Could not install", "Не удалось установить", "Не вдалося встановити"))
+                        .setTitle(str(R.string.could_not_install))
                         .setMessage("$name\n\n${npuReason(e)}")
                         .setPositiveButton("OK", null)
                         .show()
@@ -234,15 +280,12 @@ object Components {
     private fun npuReason(e: Throwable): String {
         val r = e as? NpuPacks.Refused ?: return e.message ?: e.javaClass.simpleName
         return when (r.why) {
-            NpuPacks.Why.NOT_ARCHIVE -> tr("This is not an archive the app can read: .tzst, .tar, .tar.gz, .tar.xz, .zip or .aar is needed.",
-                "Это не архив, который приложение умеет читать: нужен .tzst, .tar, .tar.gz, .tar.xz, .zip или .aar.",
-                "Це не архів, який застосунок уміє читати: потрібен .tzst, .tar, .tar.gz, .tar.xz, .zip або .aar.")
-            NpuPacks.Why.MISSING -> tr("The archive has no ${r.what}.", "В архиве нет ${r.what}.", "В архіві немає ${r.what}.")
-            NpuPacks.Why.WRONG_FILE -> tr("${r.what} is not for an Android phone.", "${r.what} не для телефона на Android.",
-                "${r.what} не для телефона на Android.")
-            NpuPacks.Why.DAMAGED -> tr("The archive is damaged. ${r.what}", "Архив повреждён. ${r.what}", "Архів пошкоджено. ${r.what}").trim()
-            NpuPacks.Why.TOO_BIG -> tr("${r.what} is too big.", "${r.what}: слишком большой файл.", "${r.what}: завеликий файл.")
-            NpuPacks.Why.CANCELLED -> tr("Cancelled", "Отменено", "Скасовано")
+            NpuPacks.Why.NOT_ARCHIVE -> str(R.string.this_is_not_an_archive_the)
+            NpuPacks.Why.MISSING -> str(R.string.the_archive_has_no, r.what)
+            NpuPacks.Why.WRONG_FILE -> str(R.string.is_not_for_an_android_phone, r.what)
+            NpuPacks.Why.DAMAGED -> str(R.string.the_archive_is_damaged, r.what).trim()
+            NpuPacks.Why.TOO_BIG -> str(R.string.is_too_big, r.what)
+            NpuPacks.Why.CANCELLED -> str(R.string.cancelled)
         }
     }
 
@@ -251,32 +294,21 @@ object Components {
         val down = sizeText(NpuFiles.downloadBytes(arch))
         val disk = sizeText(NpuFiles.diskBytes(arch))
         AlertDialog.Builder(activity)
-            .setTitle(tr("Download the NPU files?", "Скачать файлы для NPU?", "Завантажити файли для NPU?") + " · V$arch")
-            .setMessage(tr("Qualcomm's QNN runtime ${NpuFiles.VERSION}: $down to download, $disk in the app's storage.\n\n" +
-                "It is Qualcomm's own software, not part of this app. It comes from Maven Central (repo1.maven.org), where " +
-                "Qualcomm publishes it, under the ${NpuFiles.LICENSE_NAME}. By downloading it you accept that licence; its " +
-                "text is on the page of the package and is saved with the files.",
-                "QNN runtime ${NpuFiles.VERSION} от Qualcomm: скачать $down, в памяти приложения займёт $disk.\n\n" +
-                    "Это программа Qualcomm, в приложение она не входит. Скачивается с Maven Central (repo1.maven.org), где её " +
-                    "публикует сама Qualcomm, на условиях ${NpuFiles.LICENSE_NAME}. Скачивая, вы принимаете эту лицензию; её " +
-                    "текст есть на странице пакета и сохранится вместе с файлами.",
-                "QNN runtime ${NpuFiles.VERSION} від Qualcomm: завантажити $down, у пам'яті застосунку займе $disk.\n\n" +
-                    "Це програма Qualcomm, до застосунку вона не входить. Завантажується з Maven Central (repo1.maven.org), де " +
-                    "її публікує сама Qualcomm, на умовах ${NpuFiles.LICENSE_NAME}. Завантажуючи, ви приймаєте цю ліцензію; її " +
-                    "текст є на сторінці пакета і збережеться разом із файлами."))
-            .setPositiveButton(tr("Accept and download", "Принять и скачать", "Прийняти й завантажити")) { _, _ -> fetchNpu(activity, arch, then) }
-            .setNeutralButton(tr("Page of the package", "Страница пакета", "Сторінка пакета")) { _, _ ->
+            .setTitle(str(R.string.download_the_npu_files) + " · V$arch")
+            .setMessage(str(R.string.qualcomm_s_qnn_runtime_to_download, NpuFiles.VERSION, down, disk, NpuFiles.LICENSE_NAME))
+            .setPositiveButton(str(R.string.accept_and_download)) { _, _ -> fetchNpu(activity, arch, then) }
+            .setNeutralButton(str(R.string.page_of_the_package)) { _, _ ->
                 runCatching { activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(NpuFiles.PAGE))) }
             }
-            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
+            .setNegativeButton(str(R.string.cancel), null)
             .show()
     }
 
     private fun fetchNpu(activity: Activity, arch: String, then: () -> Unit) {
         val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
-        val title = tr("Downloading the NPU files", "Скачиваю файлы для NPU", "Завантажую файли для NPU")
+        val title = str(R.string.downloading_the_npu_files)
         val dialog = AlertDialog.Builder(activity).setTitle(title).setMessage("0 %").setCancelable(false)
-            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати")) { _, _ -> cancelled.set(true) }
+            .setNegativeButton(str(R.string.cancel)) { _, _ -> cancelled.set(true) }
             .show()
         val dir = NpuPacks.downloadDir(activity.filesDir, arch)
         Thread({
@@ -297,10 +329,10 @@ object Components {
                 if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
                 if (dialog.isShowing) dialog.dismiss()
                 result.onSuccess {
-                    Toast.makeText(activity, tr("The NPU files are installed", "Файлы для NPU установлены", "Файли для NPU встановлено"), Toast.LENGTH_LONG).show()
+                    Toast.makeText(activity, str(R.string.the_npu_files_are_installed), Toast.LENGTH_LONG).show()
                 }.onFailure { e ->
                     if (!cancelled.get()) AlertDialog.Builder(activity)
-                        .setTitle(tr("Could not download", "Не удалось скачать", "Не вдалося завантажити"))
+                        .setTitle(str(R.string.could_not_download))
                         .setMessage(e.message ?: e.javaClass.simpleName)
                         .setPositiveButton("OK", null)
                         .show()
@@ -312,15 +344,13 @@ object Components {
 
     fun confirmDeleteNpu(activity: Activity, pack: NpuPacks.Pack, then: () -> Unit) {
         AlertDialog.Builder(activity)
-            .setTitle(tr("Delete the NPU files?", "Удалить файлы для NPU?", "Видалити файли для NPU?"))
-            .setMessage(npuLabel(pack) + "\n\n" + tr("Without files for this phone's NPU FSR 4 Lite runs on the GPU.",
-                "Без файлов для NPU этого телефона FSR 4 Lite работает на видеоядре.",
-                "Без файлів для NPU цього телефона FSR 4 Lite працює на відеоядрі."))
-            .setPositiveButton(tr("Delete", "Удалить", "Видалити")) { _, _ ->
+            .setTitle(str(R.string.delete_the_npu_files))
+            .setMessage(npuLabel(pack) + "\n\n" + str(R.string.without_files_for_this_phone_s))
+            .setPositiveButton(str(R.string.delete)) { _, _ ->
                 NpuPacks.delete(activity.filesDir, pack.id)
                 then()
             }
-            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
+            .setNegativeButton(str(R.string.cancel), null)
             .show()
     }
 

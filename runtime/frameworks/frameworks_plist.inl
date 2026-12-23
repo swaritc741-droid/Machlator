@@ -1,5 +1,6 @@
 // Part of frameworks_core.cpp, after frameworks_app_extra.inl (BinaryPlist): NSPropertyListSerialization, both ways and
-// in both formats macOS writes (XML 1.0 and binary "bplist00"). Registered with the other extras.
+// in both formats macOS writes (XML 1.0 and binary "bplist00"), registered with the other extras; the dictionaries and
+// arrays made from a file (part of the core's set) and a bundle's Info.plist.
 //
 // Found with The Witcher: Enhanced Edition (0.5.8 log): eON keeps the Windows registry, the game's settings with it, in
 // one file of this kind, and nothing was ever written.
@@ -262,6 +263,156 @@ void* binary_plist_value(const BinaryPlist& b, uint64_t i, const PlistObjects& m
     }
 }
 
+// The whole list in `bytes`, XML or binary (+1); nullptr with the reason in `why`.
+void* read_property_list(const std::string& bytes, const PlistObjects& make, std::string* why) {
+    if (bytes.compare(0, 6, "bplist") != 0) return XmlPlistReader(bytes, make).read(why);
+    const BinaryPlist b(bytes);
+    size_t budget = 16 * 1024 * 1024;
+    void* const v = b.ok() ? binary_plist_value(b, b.top(), make, 0, budget) : nullptr;
+    if (!v) *why = "a damaged binary list";
+    return v;
+}
+
+// --- files -------------------------------------------------------------------------------------------------------------
+bool read_location(const void* where, std::vector<uint8_t>* out, void** error);  // frameworks_foundation_more.inl
+
+// The property list in the file or at the URL `where` when its top is a `kind` (+1), otherwise nullptr: +[NSDictionary
+// dictionaryWithContentsOfFile:] and the methods like it. Up to 0.5.77 that one gave the top-level strings alone and the
+// others were not there: NxNative marks a game it has prepared with <true/> in an Info.plist and did not find the mark.
+//
+// SystemVersion.plist: No Man's Sky 4.70 crashed without it. PlayFab Party reads /System/Library/CoreServices/
+// SystemVersion.plist for "ProductVersion" and builds a std::string from [[dictionary objectForKey:@"ProductVersion"]
+// UTF8String] with no nil check: a strlen(NULL) in Party's event tracer ~16 s into the game (mac-experiment/recon/
+// 03-boot-log.md, standalone: the framework was linked, so the offline-Party dlsym stub could not answer it). Every Mac
+// has that file and the runtime has no /System, so the standard contents - the version the rest of the runtime reports
+// (kern.osproductversion "15.5", kern.osversion "24F74", -[NSProcessInfo operatingSystemVersion]) - are answered for it
+// when the disk has no copy. The text is darwin::system_version_plist(); remap_darwin_path also serves it as a file.
+void* property_list_at(const void* where, CfKind kind, bool changeable, void** error) {
+    if (error) *error = nullptr;
+    const std::string path = where ? host_path(where) : std::string();
+    if (path.empty()) return nullptr;
+    const char* const what = kind == CfKind::kArray ? "NSArray" : "NSDictionary";
+    std::vector<uint8_t> read;
+    const bool found = read_location(where, &read, error);
+    std::string bytes(read.begin(), read.end());
+    bool synthetic = false;
+    if (bytes.empty() && path == "/System/Library/CoreServices/SystemVersion.plist") {
+        bytes = darwin::system_version_plist();
+        synthetic = true;
+        if (error) *error = nullptr;
+    }
+    if (!found && !synthetic) {
+        MLR_LOGW(kTag, "%s with the contents of '%s': not readable, nil", what, path.c_str());
+        return nullptr;
+    }
+    std::string why;
+    void* v = read_property_list(bytes, PlistObjects(changeable ? kPlistMutableContainers : 0), &why);
+    if (v && cf_kind_of(v) != kind) {
+        why = std::string("its top is ") + objc_class_name(v);
+        release_any(v);
+        v = nullptr;
+    }
+    if (!v) {
+        MLR_LOGW(kTag, "%s with the contents of '%s': %zu bytes, nil: %s", what, path.c_str(), bytes.size(), why.c_str());
+        set_cocoa_error(error, 3840, "The data couldn\xE2\x80\x99t be read because it isn\xE2\x80\x99t in the correct format. " + why);
+        return nullptr;
+    }
+    MLR_LOGI(kTag, "%s with the contents of '%s': %zu value(s)%s", what, path.c_str(),
+             kind == CfKind::kArray ? static_cast<CFArrayObj*>(v)->items.size() : static_cast<CFDictObj*>(v)->kv.size(),
+             synthetic ? " (the standard macOS SystemVersion.plist; the runtime has no /System)" : "");
+    return v;
+}
+// +dictionaryWithContents..., +arrayWithContents...
+void* list_with_contents(const objc::ObjcClass* cls, const void* where, CfKind kind, void** error) {
+    const bool changeable = class_is_kind(cls, kind == CfKind::kArray ? g_cls_nsmutable_array : g_cls_nsmutable_dict);
+    void* const v = property_list_at(where, kind, changeable, error);
+    return v ? objc::autorelease_made(static_cast<objc::ObjcObject*>(v)) : nullptr;
+}
+// -initWithContents...: the values go into the allocated object, which may be of a class of the game's own.
+void* init_dict_with_contents(CFDictObj* self, const void* where, void** error) {
+    if (!self) return nullptr;
+    void* const made = property_list_at(where, CfKind::kDictionary, class_is_kind(self->isa, g_cls_nsmutable_dict), error);
+    if (!made) return release_any(self), nullptr;
+    make_owning_dict(nsdict_init(self, nullptr));
+    for (const auto& [k, v] : static_cast<CFDictObj*>(made)->kv) dict_put(self, k, v);
+    release_any(made);
+    return self;
+}
+void* init_array_with_contents(CFArrayObj* self, const void* where, void** error) {
+    if (!self) return nullptr;
+    void* const made = property_list_at(where, CfKind::kArray, class_is_kind(self->isa, g_cls_nsmutable_array), error);
+    if (!made) return release_any(self), nullptr;
+    make_owning_array(nsarr_init(self, nullptr));
+    for (void* v : static_cast<CFArrayObj*>(made)->items) arr_insert(self, self->items.size(), v);
+    release_any(made);
+    return self;
+}
+// Part of the core's own set (register_framework_shims): games without the extras ask for them too.
+void register_property_list_files() {
+    using objc::IMP;
+    using objc::ObjcClass;
+    using objc::SEL;
+    for (const char* sel : {"dictionaryWithContentsOfFile:", "dictionaryWithContentsOfURL:"}) {
+        objc::register_class_method(g_cls_nsdict, sel, reinterpret_cast<IMP>(+[](ObjcClass* c, SEL, void* where) -> void* {
+            return list_with_contents(c, where, CfKind::kDictionary, nullptr);
+        }));
+    }
+    objc::register_class_method(g_cls_nsdict, "dictionaryWithContentsOfURL:error:",
+        reinterpret_cast<IMP>(+[](ObjcClass* c, SEL, void* where, void** error) -> void* {
+            return list_with_contents(c, where, CfKind::kDictionary, error);
+        }));
+    for (const char* sel : {"arrayWithContentsOfFile:", "arrayWithContentsOfURL:"}) {
+        objc::register_class_method(g_cls_nsarray, sel, reinterpret_cast<IMP>(+[](ObjcClass* c, SEL, void* where) -> void* {
+            return list_with_contents(c, where, CfKind::kArray, nullptr);
+        }));
+    }
+    objc::register_class_method(g_cls_nsarray, "arrayWithContentsOfURL:error:",
+        reinterpret_cast<IMP>(+[](ObjcClass* c, SEL, void* where, void** error) -> void* {
+            return list_with_contents(c, where, CfKind::kArray, error);
+        }));
+    for (const char* sel : {"initWithContentsOfFile:", "initWithContentsOfURL:"}) {
+        objc::register_method(g_cls_nsdict, sel, reinterpret_cast<IMP>(+[](CFDictObj* self, SEL, void* where) -> void* {
+            return init_dict_with_contents(self, where, nullptr);
+        }));
+        objc::register_method(g_cls_nsarray, sel, reinterpret_cast<IMP>(+[](CFArrayObj* self, SEL, void* where) -> void* {
+            return init_array_with_contents(self, where, nullptr);
+        }));
+    }
+    objc::register_method(g_cls_nsdict, "initWithContentsOfURL:error:",
+        reinterpret_cast<IMP>(+[](CFDictObj* self, SEL, void* where, void** error) -> void* {
+            return init_dict_with_contents(self, where, error);
+        }));
+    objc::register_method(g_cls_nsarray, "initWithContentsOfURL:error:",
+        reinterpret_cast<IMP>(+[](CFArrayObj* self, SEL, void* where, void** error) -> void* {
+            return init_array_with_contents(self, where, error);
+        }));
+}
+}  // namespace
+void* cf_info_dictionary(const std::string& bytes) {
+    const PlistObjects make(0);
+    std::string why;
+    void* const v = bytes.empty() ? nullptr : read_property_list(bytes, make, &why);
+    if (v && cf_kind_of(v) == CfKind::kDictionary) return v;
+    release_any(v);
+    CFDictObj* d = make.dict();
+    for (const auto& [k, text] : plist_top_strings(bytes)) d->kv[k] = make_nsstring(text);
+    if (!bytes.empty()) {
+        MLR_LOGW(kTag, "Info.plist: not a dictionary that can be read whole (%s): its %zu strings alone", why.c_str(), d->kv.size());
+    }
+    return d;
+}
+std::string info_plist_string(const std::string& bytes, const std::string& key) {
+    const auto strings = plist_top_strings(bytes);
+    const auto it = strings.find(key);
+    return it != strings.end() ? it->second : std::string();
+}
+std::string cf_info_string(const void* info, const std::string& key) {
+    const auto& kv = static_cast<const CFDictObj*>(info)->kv;
+    const auto it = kv.find(key);
+    return it != kv.end() && cf_is_string(it->second) ? cf_string_utf8(it->second) : std::string();
+}
+namespace {
+
 // --- writing -----------------------------------------------------------------------------------------------------------
 // Calls `w` for the value's kind; false with `why`: no property list can hold it.
 template <class Writer>
@@ -295,7 +446,7 @@ bool plist_visit(const void* v, Writer& w, int depth, std::string& why) {
             const std::map<std::string, void*> sorted(kv.begin(), kv.end());
             const auto mark = w.begin_dict(sorted.size(), depth);
             for (const auto& [key, item] : sorted) {
-                if (!key.empty() && (key[0] == '\x01' || key[0] == '\x02')) return why = "a key that is not a string", false;
+                if (!cf_key_is_string(key)) return why = "a key that is not a string", false;
                 w.key(mark, key, depth);
                 if (!plist_visit(item, w, depth + 1, why)) return false;
             }
@@ -498,20 +649,9 @@ void register_property_lists(loader::SymbolResolver& resolver) {
        +[](ObjcClass*, SEL, CFDataObj* data, uint64_t options, uint64_t* format, void** error) -> void* {
         if (error) *error = nullptr;
         const std::string bytes = data ? std::string(data->bytes.begin(), data->bytes.end()) : std::string();
-        const PlistObjects make(options);
         std::string why;
-        void* v = nullptr;
-        const bool binary = bytes.compare(0, 6, "bplist") == 0;
-        if (binary) {
-            const BinaryPlist b(bytes);
-            size_t budget = 16 * 1024 * 1024;
-            v = b.ok() ? binary_plist_value(b, b.top(), make, 0, budget) : nullptr;
-            if (!v) why = "a damaged binary list";
-        } else {
-            v = XmlPlistReader(bytes, make).read(&why);
-        }
-        if (v) {
-            if (format) *format = binary ? kPlistBinary : kPlistXml;
+        if (void* v = read_property_list(bytes, PlistObjects(options), &why)) {
+            if (format) *format = bytes.compare(0, 6, "bplist") == 0 ? kPlistBinary : kPlistXml;
             return objc::autorelease_object(static_cast<objc::ObjcObject*>(v));
         }
         MLR_LOGW(kTag, "NSPropertyListSerialization: %zu bytes are not a property list: %s", bytes.size(), why.c_str());

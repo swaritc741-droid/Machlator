@@ -55,11 +55,36 @@ void test_names() {
           effect_kernel_named("InitializeParticleItemCS") == KernelKind::EffectStart &&
           effect_kernel_named("PostUpdateCS") == KernelKind::None && effect_kernel_named("") == KernelKind::None, "by name alone");
     check(kernel_kind_threads(KernelKind::EffectStep) == 32 && kernel_kind_threads(KernelKind::EffectStart) == 32, "32 threads");
+    // Path of Exile 2, as in its AIR (0.5.68, 9d13a24d657f0686): 82496 bytes.
+    const std::string filler(kGraphStepBytes, '.');
+    const std::string graph = "dxc(private)..?NodeFN_ParticleIntegration_1@@YAXIV?$vector..";
+    const std::string group = "?gpu_particle_group_data@@3PAV?$vector@I$03@@A.v.1dim";
+    check(kind(graph + group + filler) == KernelKind::GraphStep, "an effect made from a graph");
+    check(kind(filler + group) == KernelKind::GraphStep, "and one whose nodes left no name (0.5.69)");
+    check(kind(graph + filler) == KernelKind::None, "a graph alone is a pixel shader's too");
+    check(kind(group) == KernelKind::None, "a small kernel is built in no time");
+    check(may_be_left_out(KernelKind::GraphStep) && may_be_left_out(KernelKind::Particles) && !may_be_left_out(KernelKind::EffectStep) &&
+          !may_be_left_out(KernelKind::None) && !may_be_left_out(KernelKind::Sort), "which may be left out");
+    check(may_be_graph_step("main", 82496) && !may_be_graph_step("main", 3000) && !may_be_graph_step("mainCS", 82496), "which are read for it");
+    check(build_rank(KernelKind::GraphStep, false, true) == 1 && kernel_kind_threads(KernelKind::GraphStep) == 0, "the start waits for them");
+    // Its large kernels without group memory (0.5.71, log 205523): told with the function's name only.
+    const std::string plain = "air.max_work_group_size..struct.top_level_global_ab..struct.res_desc_heap_ab" + filler;
+    const auto of_name = [](const char* name, const std::string& s) { return kernel_kind(name, reinterpret_cast<const uint8_t*>(s.data()), s.size()); };
+    check(of_name("main", plain) == KernelKind::GraphOther && of_name("main", plain + group) == KernelKind::GraphStep, "one without group memory, one with");
+    check(of_name("mainCS", plain) == KernelKind::None && of_name("main", plain.substr(0, 200)) == KernelKind::None &&
+          of_name("main", "struct.top_level_global_ab" + filler) == KernelKind::None && of_name("main", "air.max_work_group_size" + filler) == KernelKind::None,
+          "not another name, a small one, one that does not say its size, one of another compiler");
+    check(kind(plain) == KernelKind::None && !may_be_left_out(KernelKind::GraphOther), "never without its name, and never left out");
+    check(build_rank(KernelKind::GraphOther, false, true) < build_rank(KernelKind::GraphStep, true, false), "it is built first: the game waits for it");
     const std::string air = "air.arg_type_nameuintair.arg_nameInKeysair.textureOutKeys" + std::string(1, '\0') + "BC";
     const auto text = [&air](size_t n, size_t most) { return argument_text(reinterpret_cast<const uint8_t*>(air.data()), n, most); };
     check(text(air.size(), 240) == "InKeysair.textureOutKeys", "the arguments for the log end with the text");
     check(text(air.size(), 6) == "InKeys" && text(air.size() - 10, 240) == "InKeysair.texture", "or with the room there is");
     check(text(20, 240).empty() && text(0, 240).empty(), "no mark, no text");
+    const auto of = [](const std::string& s, size_t most) { return argument_text(reinterpret_cast<const uint8_t*>(s.data()), s.size(), most); };
+    const std::string msc = "air.arg_namegidstruct.top_level_global_ab";
+    check(of(group + msc + "?other_@@3PAIA?gpu_particle_group_data@@3PAV", 240) == "group memory gpu_particle_group_data other_", "a converted kernel's group memory");
+    check(of(msc, 240) == "no group memory" && of("@@3" + msc + "?@@3 a@@3", 240) == "no group memory" && of(msc + "?abc@@3", 2) == "group memory ab", "or none");
 }
 
 // A module of declarations only: group arrays of the given lengths, and a Private array that must not count.

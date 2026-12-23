@@ -18,8 +18,8 @@
 //      (PassHistory; draw_waits_because in metal_runtime_rec_cmd_buffer.inl has all the conditions). The object appears
 //      a moment later.
 //   4. Every other draw is put off to the end of its pass, which waits there for all the pipelines it lacks at once
-//      (metal_runtime_rec_postponed.inl): full-screen passes, passes rendered once and kept, occlusion queries. Nothing
-//      is missing from their pictures. Who waited, and in which pass: note_draw_wait.
+//      (metal_runtime_rec_postponed.inl): full-screen passes, passes rendered once and kept. Nothing is missing from their
+//      pictures. Who waited, and in which pass: note_draw_wait.
 //   5. The same for the pipelines made at a draw: other pass formats, static depth clamp. Points and lines are not put off:
 //      their draws are left out or wait.
 //   6. Releasing a pipeline state never waits for a build.
@@ -33,10 +33,10 @@ inline bool gfx_no_wait() { return g_gfx_no_wait.load(std::memory_order_relaxed)
 std::atomic<uint64_t> g_gfx_skipped_draws{0};
 
 // Why a draw waits for its pipeline instead of being left out (draw_waits_because).
-enum class DrawWait : uint8_t { kNo, kSwitch, kFetch, kBuffersOnly, kQuery, kScreen, kNoDepth, kKept, kDebugVs, kNoVariant, kCount };
+enum class DrawWait : uint8_t { kNo, kSwitch, kFetch, kBuffersOnly, kScreen, kNoDepth, kKept, kDebugVs, kNoVariant, kCount };
 constexpr const char* kDrawWaitWhy[] = {
     "-", "draws wait for their pipelines (launcher switch)", "it reads the colours under it", "it only writes buffers",
-    "an occlusion query is counting", "it draws on the screen directly", "a pass without a depth buffer",
+    "it draws on the screen directly", "a pass without a depth buffer",
     "a pass that may be rendered once and kept", "the debug vertex stage", "its pipeline for this pass could not be made"};
 static_assert(std::size(kDrawWaitWhy) == static_cast<size_t>(DrawWait::kCount));
 std::atomic<uint64_t> g_draw_waits[std::size(kDrawWaitWhy)]{}, g_draw_wait_ns[std::size(kDrawWaitWhy)]{};

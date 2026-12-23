@@ -924,11 +924,8 @@ void* new_pipeline_state(MlrMTLDevice* dev, MlrMTLFunction* kernel, objc::ObjcOb
     variant->spirv_words = static_cast<uint32_t>(variant->spirv.size());
     variant->rt_linked = true;
     set_fn_trace_tag(variant);
-    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    smci.codeSize = variant->spirv.size() * sizeof(uint32_t);
-    smci.pCode = variant->spirv.data();
     void* pso_v = nullptr;
-    if (vkCreateShaderModule(g_vk->device(), &smci, nullptr, &variant->module) != VK_SUCCESS) {
+    if (make_translated_module(variant->spirv, &variant->module) != VK_SUCCESS) {
         MLR_LOGE(kTag, "RT: vkCreateShaderModule failed for kernel %s", kernel->meta.name.c_str());
     } else {
         pso_v = dev_new_compute_pso(dev, nullptr, variant, err);
@@ -1254,6 +1251,7 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
         MLR_RT_PROP(*cls, FunctionTableDesc, "setFunctionCount:", "functionCount", uint64_t, function_count)
     }
     g_cls_fn_table = objc::register_class("MlrMTLFunctionTable", nsobj, sizeof(FunctionTable));
+    objc::add_protocols(g_cls_fn_table, {"MTLVisibleFunctionTable", "MTLIntersectionFunctionTable", "MTLResource", "MTLAllocation"});
     objc::register_method(g_cls_fn_table, "setFunction:atIndex:", reinterpret_cast<objc::IMP>(+[](FunctionTable* t, objc::SEL, FunctionHandle* h, uint64_t i) {
         table_set(t, i, h && h->isa == g_cls_fn_handle ? h->id : 0);
     }));

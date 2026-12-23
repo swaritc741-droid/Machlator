@@ -24,6 +24,8 @@ std::atomic<bool> g_hdr_allowed{false};
 std::atomic<float> g_hdr_sdr_white_nits{203.0f};
 std::atomic<float> g_hdr_max_nits{1000.0f};
 std::atomic<bool> g_hdr_dirty{false};  // the wanted swapchain kind changed: apply_surface_changes rebuilds it
+std::atomic<bool> g_srgb_dirty{false};  // the wanted swapchain format changed: apply_surface_changes rebuilds it
+std::atomic<bool> g_layer_srgb{false};  // the pixelFormat last set on a layer is an sRGB one
 // set_hdr_output changed g_hdr_allowed while the game runs (overlay "HDR output"): the next nextDrawable runs
 // update_layer_hdr on its layer, so the swapchain follows without waiting for the game to touch the layer.
 std::atomic<bool> g_hdr_reeval{false};
@@ -69,11 +71,44 @@ void update_layer_hdr(MlrCAMetalLayer* l) {
 }
 
 // --- CAMetalLayer & Drawable ---
+// An sRGB layer's swapchain is sRGB too, so that a game drawing straight into its images has them encoded by the
+// hardware. Only while nothing else writes or reads those images as they are stored:
+//   - generated frames (LSFG, FSR 3.1) and the frames of a game that calls Vulkan itself hold encoded values already; an
+//     sRGB image would encode them a second time;
+//   - on Android the screen recorder blits the swapchain image into a UNORM one, which would decode it (a dark video), and
+//     most phones composite anyway (pre-rotation).
+// Without it next_drawable composites the sRGB layer into the UNORM swapchain (srgb_mismatch); the copy shader encodes it.
+// Asked before every drawable, not in setPixelFormat: alone: frame generation is switched while the game runs.
+bool fsr_present_on();  // metal_runtime_mtlfx.inl
+bool srgb_swapchain_fits(bool own_frame) {
+#ifdef __ANDROID__
+    (void)own_frame;
+    return false;
+#else
+    return !own_frame && g_layer_srgb.load(std::memory_order_acquire) && !framegen::wanted() && !fsr_present_on();
+#endif
+}
+void update_srgb_swapchain(bool own_frame) {
+    const bool want = srgb_swapchain_fits(own_frame);
+    if (!g_vk || want == g_vk->srgb_swapchain_wanted()) return;
+    g_vk->set_srgb_swapchain(want);
+    if (g_vk->srgb_surface()) g_srgb_dirty.store(true, std::memory_order_release);
+    MLR_LOGI(kTag, "sRGB swapchain %s (the layer is %s, frame generation %s, the surface %s sRGB)",
+             want ? "asked for" : "no longer asked for", g_layer_srgb.load(std::memory_order_relaxed) ? "sRGB" : "not sRGB",
+             framegen::wanted() || fsr_present_on() ? "on" : "off", g_vk->srgb_surface() ? "offers" : "does not offer");
+}
 void layer_set_device(MlrCAMetalLayer* l, objc::SEL, MlrMTLDevice* d) { if (l) l->device = d; }
 void layer_set_fmt(MlrCAMetalLayer* l, objc::SEL, uint64_t fmt) {
     if (!l) return;
+    static std::atomic<uint32_t> s_logs{0};
+    if (s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        MLR_LOGI(kTag, "CAMetalLayer setPixelFormat: %s (%llu, was %llu)", mtl_pixel_format_name(fmt),
+                 static_cast<unsigned long long>(fmt), static_cast<unsigned long long>(l->pixel_format));
+    }
     l->pixel_format = fmt;
     update_layer_hdr(l);
+    const VkFormat vk_fmt = mtl_pixel_format_to_vk(fmt);
+    g_layer_srgb.store(srgb_to_unorm(vk_fmt) != vk_fmt, std::memory_order_release);
 }
 void layer_set_wants_edr(MlrCAMetalLayer* l, objc::SEL, bool v) {
     if (!l) return;
@@ -124,20 +159,90 @@ std::atomic<uint64_t> g_away_requests{0}, g_away_wait_ns{0};
 // (fg_present::plan for LSFG on presents, the game's MetalFX frame interpolation encode).
 std::atomic<bool> g_fg_stale_present{false}, g_fg_stale_game{false};
 
+// --- Command buffers that record with a swapchain image's own handles (2026-12-21) ---
+// A drawable that needs no composite hands the game a texture that is a swapchain image itself (next_drawable: no
+// pre-rotation, the layer's size is the surface's, no frame generation or HDR). A swapchain change destroys those
+// images, their views and the framebuffers made of them at once, while a command buffer of the game may have recorded a
+// pass, a resolve or a copy with them and not be committed yet: its pass is still open, or it sits between endEncoding
+// and commit, and the surface goes away on the activity's thread whenever Android says so. Until 2026-12-21 that buffer
+// was submitted as it was, with destroyed objects in it, and the frame's later work went on recording with the stale
+// handles. Now:
+//  - the wrappers of the outgoing swapchain's images are emptied (retire_swapchain_wrappers_locked), so a later use
+//    finds no image or view and is left out, like any texture without one;
+//  - every place that records with such a texture asks under the recording lock whether its swapchain is still there
+//    (cb_uses_swapchain_locked) and notes the swapchain's generation in the command buffer;
+//  - the commit of a buffer whose generation is gone submits nothing (cb_swapchain_gone): the buffer completes like
+//    one whose frame was not shown, which is all Metal would tell the game;
+//  - surface_lost() first gives such buffers a moment to be committed (release_lost_swapchain), so that the frame's
+//    other work (uploads, compute) is not lost with the picture.
+// Composited drawables never came here: the game draws into a texture of its own, and the copy into the swapchain
+// image is recorded at commit, under the exclusive lock, after a generation check (fg_present::record,
+// record_drawable_composite).
+std::atomic<uint32_t> g_swap_direct_open{0};  // command buffers not committed yet that recorded with such handles
+
+// Under the recording lock (either mode: a swapchain change holds it exclusively). `tex` is a swapchain image's wrapper
+// or a view of one: its swapchain is gone.
+inline bool swap_image_gone(const MlrMTLTexture* tex) {
+    return tex->vk_img.image == VK_NULL_HANDLE || tex->swap_gen != g_swapchain_gen.load(std::memory_order_relaxed);
+}
+// Under the recording lock, in front of everything that records with `tex` (is_swapchain_image). false: its swapchain
+// is gone and the caller records nothing with it.
+bool cb_uses_swapchain_locked(MlrMTLCommandBuffer* cb, const MlrMTLTexture* tex) {
+    if (swap_image_gone(tex)) {
+        static std::atomic<uint32_t> s_gone{0};
+        const uint32_t n = s_gone.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 4 || (n & (n - 1)) == 0) {
+            MLR_LOGI(kTag, "A pass or copy with a drawable of a swapchain that is gone was left out (x%u)", n);
+        }
+        return false;
+    }
+    if (!cb->swap_direct) {
+        cb->swap_direct = true;
+        cb->swap_direct_open = true;
+        cb->swap_direct_gen = tex->swap_gen;
+        g_swap_direct_open.fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
+}
+// The command buffer is being committed, or goes without a commit: surface_lost() waits for it no longer.
+void cb_swapchain_use_ends(MlrMTLCommandBuffer* cb) {
+    if (std::exchange(cb->swap_direct_open, false)) g_swap_direct_open.fetch_sub(1, std::memory_order_relaxed);
+}
+// At commit, under the recording lock: the buffer holds commands with images of a swapchain that was destroyed since.
+inline bool cb_swapchain_gone(const MlrMTLCommandBuffer* cb) {
+    return cb->swap_direct && cb->swap_direct_gen != g_swapchain_gen.load(std::memory_order_relaxed);
+}
+
 // Releases the swapchain of a surface Android destroyed, with every lock a swapchain change takes. Returns false
 // when there was none (already released, or never made). Sets g_surface_lost again under the locks: a restore that
 // ran between the caller's first store and these locks (apply_surface_changes) cannot leave it cleared.
-bool release_lost_swapchain() {
-    ExclusiveRec lock(g_vk_cmd_mtx, kExSwapchain);
-    std::lock_guard slock(g_swapchain_op_mtx);
-    std::lock_guard qlock(g_vk->queue_mutex());
-    g_surface_lost.store(true, std::memory_order_release);
-    if (g_vk->swapchain() == VK_NULL_HANDLE) return false;
-    vkDeviceWaitIdle(g_vk->device());
-    purge_swapchain_fb_cache_locked();
-    g_vk->release_swapchain();
-    g_swapchain_gen.fetch_add(1, std::memory_order_relaxed);
-    return true;
+// `wait_ns`: how long command buffers that recorded with the swapchain's own images (see above) get to be committed
+// first. Only from another thread than the game's (surface_lost): no drawable is handed out meanwhile
+// (g_surface_lost), the frame on its way is committed within a frame's time, and its present still finds the swapchain.
+bool release_lost_swapchain(int64_t wait_ns = 0) {
+    const int64_t until = mono_now_ns() + wait_ns;
+    for (;;) {
+        {
+            ExclusiveRec lock(g_vk_cmd_mtx, kExSwapchain);
+            std::lock_guard slock(g_swapchain_op_mtx);
+            std::lock_guard qlock(g_vk->queue_mutex());
+            g_surface_lost.store(true, std::memory_order_release);
+            if (g_vk->swapchain() == VK_NULL_HANDLE) return false;
+            const uint32_t open = g_swap_direct_open.load(std::memory_order_relaxed);
+            if (open == 0 || mono_now_ns() >= until) {
+                if (open != 0) {
+                    MLR_LOGI(kTag, "Swapchain released with %u command buffer(s) of the game still recording into its "
+                             "images%s: they will not be submitted", open, wait_ns ? " after the wait" : "");
+                }
+                vkDeviceWaitIdle(g_vk->device());
+                purge_swapchain_fb_cache_locked();
+                g_vk->release_swapchain();
+                g_swapchain_gen.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
 }
 // The Android surface kept its window but changed its buffer size (surface_resized: the in-game panel switched the
 // upscaler on or off). Android reports that as VK_SUBOPTIMAL_KHR at most, and the old swapchain keeps working at the
@@ -231,6 +336,26 @@ void apply_surface_changes() {
         }
         MLR_LOGI(kTag, "HDR output: swapchain %s, VkFormat %d, HDR10 %s", ok ? "recreated" : "FAILED",
                  static_cast<int>(g_vk->swapchain_format()), g_vk->hdr_output_active() ? "ON" : "off");
+        return;
+    }
+    if (g_srgb_dirty.exchange(false, std::memory_order_acq_rel) && !g_surface_lost.load(std::memory_order_acquire) &&
+        g_vk->swapchain() != VK_NULL_HANDLE && !g_vk->hdr_output_active() &&
+        g_vk->srgb_surface() && g_vk->srgb_swapchain_wanted() != g_vk->srgb_swapchain_active()) {
+        // The layer's pixelFormat or frame generation changed (update_srgb_swapchain): rebuild the SDR swapchain in
+        // the matching format so direct draws into the swapchain encode sRGB in hardware with no extra composite pass.
+        bool ok = false;
+        {
+            ExclusiveRec lock(g_vk_cmd_mtx, kExSwapchain);
+            std::lock_guard slock(g_swapchain_op_mtx);
+            std::lock_guard qlock(g_vk->queue_mutex());
+            if (g_surface_lost.load(std::memory_order_acquire) || g_vk->swapchain() == VK_NULL_HANDLE) return;
+            vkDeviceWaitIdle(g_vk->device());
+            purge_swapchain_fb_cache_locked();
+            ok = g_vk->recreate_swapchain(g_vk->swapchain_extent().width, g_vk->swapchain_extent().height);
+            g_swapchain_gen.fetch_add(1, std::memory_order_relaxed);
+        }
+        MLR_LOGI(kTag, "sRGB swapchain: %s, VkFormat %d, sRGB %s", ok ? "recreated" : "FAILED",
+                 static_cast<int>(g_vk->swapchain_format()), g_vk->srgb_swapchain_active() ? "ON" : "off");
         return;
     }
     if (g_present_mode_dirty.exchange(false, std::memory_order_acq_rel) && !g_surface_lost.load(std::memory_order_acquire) &&

@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <string>
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -16,6 +18,7 @@
 #include "../darwin/darwin_tsd.hpp"
 #include "../loader/dyld_compat.hpp"
 #include "stub_pool.hpp"
+#include "tpidrro_inplace.hpp"
 #include "verified_patch.hpp"
 
 namespace machlator::game {
@@ -286,55 +289,135 @@ extern "C" void mlr_tsd_slow();
 
 namespace {
 
-void patch_tpidrro_reads(loader::LoadedImage* img) {
-#if defined(__aarch64__)
-    const auto base = static_cast<uintptr_t>(img->base);
-    struct Site {
-        uintptr_t addr;
-        uint32_t word;
-    };
-    std::vector<Site> sites;
-    size_t skipped = 0;
-    const DataInCode data(img);
-    for (const auto& seg : img->parsed.segments) {
-        for (const auto& sec : seg.sections) {
-            if ((sec.flags & 0x80000400u) == 0 || sec.size < 4) continue;  // S_ATTR_(PURE|SOME)_INSTRUCTIONS
-            auto* host = static_cast<const uint32_t*>(img->vm_to_host(sec.addr));
-            if (!host) continue;
-            const size_t n = static_cast<size_t>(sec.size / 4);
-            for (size_t i = 0; i < n; ++i) {
-                if ((host[i] & 0xFFFFFFE0u) != 0xD53BD060u || data.covers(host + i)) continue;  // mrs Xt, TPIDRRO_EL0
-                if ((host[i] & 31u) >= 30u) {  // x30 is what the stub works with; xzr reads nothing
-                    ++skipped;
-                    continue;
-                }
-                sites.push_back({reinterpret_cast<uintptr_t>(host + i), host[i]});
-            }
-        }
+struct TpidrroSite {
+    uintptr_t addr;
+    uint32_t word;
+};
+
+struct TpidrroCluster {
+    size_t first, count;
+    size_t bytes;
+    uint32_t* pool;
+};
+
+// One pool for every TPIDRRO_EL0 read of Cronos' 376-MiB executable cannot be mapped: 10 reads sit over 26 KiB at
+// +13 MiB, 4 more over 6 KiB at +155 MiB, and the window in branch reach of both ends lies inside the image's own
+// contiguous reservation. The reads are grouped before allocation. A gap of one whole reach is a split point: the pool
+// can no longer be before the lower site or after the upper one (map_stub_pool's tests are strict, and the pool's own
+// bytes count), so sites of one contiguous image would leave it only the reservation between them. The geometric test
+// is the existence condition of that window: hi - lo + bytes must be strictly below twice the reach. Hollow Knight's
+// 118 reads are close together, make one group and take the old one-pool path.
+constexpr intptr_t kTpidrroBranchRange = (128ll << 20) - (1 << 20);  // map_stub_pool's B reach, margin included
+constexpr size_t kTpidrroStubWords = 14;
+
+size_t tpidrro_pool_bytes(size_t count, size_t page_sz) {
+    return ((count * kTpidrroStubWords * 4) + page_sz - 1) & ~(page_sz - 1);
+}
+
+bool tpidrro_pool_possible(uintptr_t lo, uintptr_t hi, size_t bytes) {
+    return static_cast<uint64_t>(hi - lo) + bytes < 2 * static_cast<uint64_t>(kTpidrroBranchRange);
+}
+
+// (first, count) ranges of the sorted sites. Greedy is enough for the geometric part: the first edge that no longer
+// fits is where the next range must start. Ranges that fit and still find no free memory are halved below.
+std::vector<std::pair<size_t, size_t>> plan_tpidrro_clusters(const std::vector<TpidrroSite>& sites, size_t page_sz) {
+    std::vector<std::pair<size_t, size_t>> ranges;
+    size_t first = 0;
+    for (size_t i = 1; i < sites.size(); ++i) {
+        const size_t count = i - first + 1;
+        const bool gap_forces_inside = sites[i].addr - sites[i - 1].addr >= static_cast<uintptr_t>(kTpidrroBranchRange);
+        const bool impossible = !tpidrro_pool_possible(sites[first].addr, sites[i].addr,
+                                                       tpidrro_pool_bytes(count, page_sz));
+        if (!gap_forces_inside && !impossible) continue;
+        ranges.push_back({first, i - first});
+        first = i;
     }
-    if (sites.empty() && skipped == 0) return;
-    if (sites.empty()) {
-        MLR_LOGW(kTag, "Mac thread register: %zu reads of TPIDRRO_EL0 into x30 / xzr are left as they are", skipped);
+    ranges.push_back({first, sites.size() - first});
+    return ranges;
+}
+
+// A range can be geometrically fine and still have no free gap: its whole window may be occupied. Halving it widens
+// the window; a one-site range already has the widest window B allows, so failure there is the real one.
+bool map_tpidrro_cluster(const std::vector<TpidrroSite>& sites, size_t first, size_t count, size_t page_sz,
+                         std::vector<TpidrroCluster>& mapped) {
+    const size_t bytes = tpidrro_pool_bytes(count, page_sz);
+    const uintptr_t lo = sites[first].addr;
+    const uintptr_t hi = sites[first + count - 1].addr;
+    if (uint32_t* pool = map_stub_pool(lo, hi, bytes)) {
+        mapped.push_back({first, count, bytes, pool});
+        return true;
+    }
+    if (count == 1) return false;
+    const size_t left = count / 2;
+    return map_tpidrro_cluster(sites, first, left, page_sz, mapped) &&
+           map_tpidrro_cluster(sites, first + left, count - left, page_sz, mapped);
+}
+
+void unmap_tpidrro_clusters(std::vector<TpidrroCluster>& clusters) {
+    for (TpidrroCluster& c : clusters) {
+        if (c.pool) munmap(c.pool, c.bytes);
+        c.pool = nullptr;
+    }
+}
+
+#if defined(__aarch64__)
+// No stub pool fits (tpidrro_inplace.hpp): every read and its load are rewritten in place, or nothing is.
+void patch_tpidrro_reads_in_place(loader::LoadedImage* img, const std::vector<TpidrroSite>& sites,
+                                  const std::vector<tpidrro::Range>& text, size_t skipped) {
+#ifndef __ANDROID__
+    // glibc keeps no thread id beside the thread pointer (tpidrro_inplace.hpp reads Bionic's).
+    MLR_LOGE(kTag, "Mac thread register: no free memory within branch range of the game's %zu reads of TPIDRRO_EL0; NOT "
+             "patched (the game will stop at the first read)", sites.size());
+    return;
+#endif
+    const auto base = static_cast<uintptr_t>(img->base);
+    std::vector<uintptr_t> addrs;
+    addrs.reserve(sites.size());
+    for (const TpidrroSite& s : sites) addrs.push_back(s.addr);
+    const tpidrro::Result plan = tpidrro::plan_in_place(addrs, text);
+    if (!plan.ok) {
+        MLR_LOGE(kTag, "Mac thread register: no free memory within branch range of the game's %zu reads of TPIDRRO_EL0, "
+                 "and they cannot be rewritten in place (%s%s0x%llx); NOT patched (the game will stop at the first read)",
+                 sites.size(), plan.why ? plan.why : "?", plan.failed_site ? " at +" : ", +",
+                 static_cast<unsigned long long>(plan.failed_site ? plan.failed_site - base : 0));
         return;
+    }
+    std::vector<VerifiedInsnPatch> patches;
+    patches.reserve(plan.patches.size());
+    for (const tpidrro::Patch& p : plan.patches) {
+        patches.push_back({"tpidrro_read_in_place", p.addr - base, p.expected, p.replacement});
+    }
+    const bool ok = apply_patch_group(base, patches.data(), patches.size(), "mac_thread_register");
+    MLR_LOGI(kTag, "Mac thread register: %zu reads of TPIDRRO_EL0 in %s %s (no stub pool in branch range: rewritten in "
+             "place to Bionic's thread id, %zu loads, %zu through outlined code, %zu unused)%s", sites.size(),
+             img->parsed.path.c_str(), ok ? "now get a per-thread value" : "NOT patched (the game will stop at the first read)",
+             plan.loads, plan.outlined, plan.dead, skipped ? "; some reads into x30 / xzr were left" : "");
+}
+#endif
+
+#if defined(__aarch64__)
+// Every read goes through a stub of its own, in pools within branch range. False: there is no room for such a pool and
+// nothing was changed. `writable`: the code is memory the program can still write (nothing runs there yet).
+bool stub_tpidrro_reads(uintptr_t base, const std::string& where, std::vector<TpidrroSite>& sites, size_t skipped,
+                        bool writable) {
+    constexpr uint32_t kNop = 0xD503201Fu;
+    if (sites.empty() && skipped == 0) return true;
+    if (sites.empty()) {
+        MLR_LOGW(kTag, "Mac thread register: %zu reads of TPIDRRO_EL0 into xzr are left as they are", skipped);
+        return true;
     }
     if (!darwin::tsd_slot_usable()) {
         MLR_LOGE(kTag, "Mac thread register: the game reads TPIDRRO_EL0 %zu times, but Android's application TLS slot is "
                  "already in use in this process; NOT patched (the game will stop at the first read)", sites.size());
-        return;
+        return true;
     }
-    uintptr_t lo = sites.front().addr, hi = sites.front().addr;
-    for (const Site& s : sites) {
-        lo = std::min(lo, s.addr);
-        hi = std::max(hi, s.addr);
-    }
-    constexpr size_t kStubWords = 14;
-    const uintptr_t page_sz = static_cast<uintptr_t>(getpagesize());
-    const size_t bytes = ((sites.size() * kStubWords * 4) + page_sz - 1) & ~(page_sz - 1);
-    uint32_t* pool = map_stub_pool(lo, hi, bytes);
-    if (!pool) {
-        MLR_LOGE(kTag, "Mac thread register: no free memory within branch range of the game's %zu reads of TPIDRRO_EL0; "
-                 "NOT patched (the game will stop at the first read)", sites.size());
-        return;
+    std::sort(sites.begin(), sites.end(), [](const TpidrroSite& a, const TpidrroSite& b) { return a.addr < b.addr; });
+    const size_t page_sz = static_cast<size_t>(getpagesize());
+    std::vector<TpidrroCluster> clusters;
+    for (const auto& [first, count] : plan_tpidrro_clusters(sites, page_sz)) {
+        if (map_tpidrro_cluster(sites, first, count, page_sz, clusters)) continue;
+        unmap_tpidrro_clusters(clusters);
+        return false;
     }
     auto branch = [](uintptr_t from, uintptr_t to) {
         return 0x14000000u | (static_cast<uint32_t>((static_cast<intptr_t>(to) - static_cast<intptr_t>(from)) >> 2) &
@@ -343,45 +426,106 @@ void patch_tpidrro_reads(loader::LoadedImage* img) {
     const uint64_t slow = reinterpret_cast<uint64_t>(&mlr_tsd_slow);
     std::vector<VerifiedInsnPatch> patches;
     patches.reserve(sites.size());
-    uint32_t* w = pool;
-    for (const Site& s : sites) {
-        const uint32_t t = s.word & 31u;
-        uint32_t* stub = w;
-        const uint32_t read_tls = 0xD53BD040u | t;                  // mrs Xt, TPIDR_EL0
-        const uint32_t load_slot = 0xF9400800u | (t << 5) | t;      // ldr Xt, [Xt, #16]   (TLS_SLOT_APP)
-        w[0] = read_tls;
-        w[1] = load_slot;
-        w[2] = 0xB5000000u | (9u << 5) | t;                         // cbnz Xt, -> w[11]
-        w[3] = 0xD10403FFu;                                         // sub sp, sp, #0x100  (clear of the red zone)
-        w[4] = 0xF90003FEu;                                         // str x30, [sp]
-        w[5] = 0x58000000u | (7u << 5) | 30u;                       // ldr x30, w[12]
-        w[6] = 0xD63F03C0u;                                         // blr x30             (mlr_tsd_slow)
-        w[7] = 0xF94003FEu;                                         // ldr x30, [sp]
-        w[8] = 0x910403FFu;                                         // add sp, sp, #0x100
-        w[9] = read_tls;
-        w[10] = load_slot;
-        w[11] = branch(reinterpret_cast<uintptr_t>(w + 11), s.addr + 4);
-        w[12] = static_cast<uint32_t>(slow);
-        w[13] = static_cast<uint32_t>(slow >> 32);
-        w += kStubWords;
-        patches.push_back({"tpidrro_read_to_stub", s.addr - base, s.word, branch(s.addr, reinterpret_cast<uintptr_t>(stub))});
+    for (TpidrroCluster& c : clusters) {
+        uint32_t* w = c.pool;
+        const size_t end = c.first + c.count;
+        for (size_t i = c.first; i < end; ++i) {
+            const TpidrroSite& s = sites[i];
+            const uint32_t t = s.word & 31u;
+            uint32_t* stub = w;
+            const uint32_t read_tls = 0xD53BD040u | t;                  // mrs Xt, TPIDR_EL0
+            const uint32_t load_slot = 0xF9400800u | (t << 5) | t;      // ldr Xt, [Xt, #16]   (TLS_SLOT_APP)
+            w[0] = read_tls;
+            w[1] = load_slot;
+            w[2] = 0xB5000000u | (9u << 5) | t;                         // cbnz Xt, -> w[11]
+            w[3] = 0xD10403FFu;                                         // sub sp, sp, #0x100  (clear of the red zone)
+            // A read into x30 itself: what x30 held is gone anyway.
+            w[4] = t == 30u ? kNop : 0xF90003FEu;                       // str x30, [sp]
+            w[5] = 0x58000000u | (7u << 5) | 30u;                       // ldr x30, w[12]
+            w[6] = 0xD63F03C0u;                                         // blr x30             (mlr_tsd_slow)
+            w[7] = t == 30u ? kNop : 0xF94003FEu;                       // ldr x30, [sp]
+            w[8] = 0x910403FFu;                                         // add sp, sp, #0x100
+            w[9] = read_tls;
+            w[10] = load_slot;
+            w[11] = branch(reinterpret_cast<uintptr_t>(w + 11), s.addr + 4);
+            w[12] = static_cast<uint32_t>(slow);
+            w[13] = static_cast<uint32_t>(slow >> 32);
+            w += kTpidrroStubWords;
+            patches.push_back({"tpidrro_read_to_stub", s.addr - base, s.word,
+                               branch(s.addr, reinterpret_cast<uintptr_t>(stub))});
+        }
+        __builtin___clear_cache(reinterpret_cast<char*>(c.pool), reinterpret_cast<char*>(w));
     }
-    __builtin___clear_cache(reinterpret_cast<char*>(pool), reinterpret_cast<char*>(w));
-    if (mprotect(pool, bytes, PROT_READ | PROT_EXEC) != 0) {
+    for (const TpidrroCluster& c : clusters) {
+        if (mprotect(c.pool, c.bytes, PROT_READ | PROT_EXEC) == 0) continue;
         MLR_LOGE(kTag, "Mac thread register: making the stubs executable failed (errno %d); not patched", errno);
-        munmap(pool, bytes);
-        return;
+        unmap_tpidrro_clusters(clusters);
+        return true;
     }
 #if defined(PR_SET_VMA) && defined(PR_SET_VMA_ANON_NAME)
-    prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, reinterpret_cast<uintptr_t>(pool), bytes,
-          reinterpret_cast<uintptr_t>("machlator tsd stubs"));
+    for (const TpidrroCluster& c : clusters) {
+        prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, reinterpret_cast<uintptr_t>(c.pool), c.bytes,
+              reinterpret_cast<uintptr_t>("machlator tsd stubs"));
+    }
 #endif
-    const bool ok = apply_patch_group(base, patches.data(), patches.size(), "mac_thread_register");
-    MLR_LOGI(kTag, "Mac thread register: %zu reads of TPIDRRO_EL0 in %s %s (stubs at %p, %zu bytes)%s", sites.size(),
-             img->parsed.path.c_str(),
-             ok ? "now get this runtime's per-thread table" : "NOT patched (the game will stop at the first read)",
-             static_cast<void*>(pool), bytes, skipped ? "; some reads into x30 / xzr were left" : "");
-    if (!ok) munmap(pool, bytes);  // nothing branches to the stubs: the group is written whole or not at all
+    bool ok = true;
+    if (writable) {
+        for (const VerifiedInsnPatch& p : patches) *reinterpret_cast<uint32_t*>(base + p.vm_off) = p.replacement;
+    } else {
+        ok = apply_patch_group(base, patches.data(), patches.size(), "mac_thread_register");
+    }
+    if (clusters.size() == 1) {
+        const TpidrroCluster& c = clusters.front();
+        MLR_LOGI(kTag, "Mac thread register: %zu reads of TPIDRRO_EL0 in %s %s (stubs at %p, %zu bytes)%s", sites.size(),
+                 where.c_str(),
+                 ok ? "now get this runtime's per-thread table" : "NOT patched (the game will stop at the first read)",
+                 static_cast<void*>(c.pool), c.bytes, skipped ? "; some reads into xzr were left" : "");
+    } else {
+        std::string pool_list;
+        for (const TpidrroCluster& c : clusters) {
+            char one[64];
+            std::snprintf(one, sizeof(one), "%s%p, %zu bytes", pool_list.empty() ? "" : "; ",
+                          static_cast<void*>(c.pool), c.bytes);
+            pool_list += one;
+        }
+        MLR_LOGI(kTag, "Mac thread register: %zu reads of TPIDRRO_EL0 in %s %s (stubs in %zu pools: %s)%s", sites.size(),
+                 where.c_str(),
+                 ok ? "now get this runtime's per-thread table" : "NOT patched (the game will stop at the first read)",
+                 clusters.size(), pool_list.c_str(), skipped ? "; some reads into xzr were left" : "");
+    }
+    if (!ok) unmap_tpidrro_clusters(clusters);  // nothing branches to the stubs: the group is written whole or not at all
+    return true;
+}
+#endif
+
+void patch_tpidrro_reads(loader::LoadedImage* img) {
+#if defined(__aarch64__)
+    const auto base = static_cast<uintptr_t>(img->base);
+    std::vector<TpidrroSite> sites;
+    size_t skipped = 0;
+    std::vector<tpidrro::Range> text;
+    const DataInCode data(img);
+    for (const auto& seg : img->parsed.segments) {
+        for (const auto& sec : seg.sections) {
+            if ((sec.flags & 0x80000400u) == 0 || sec.size < 4) continue;  // S_ATTR_(PURE|SOME)_INSTRUCTIONS
+            auto* host = static_cast<const uint32_t*>(img->vm_to_host(sec.addr));
+            if (!host) continue;
+            const size_t n = static_cast<size_t>(sec.size / 4);
+            text.push_back({reinterpret_cast<uintptr_t>(host), reinterpret_cast<uintptr_t>(host + n)});
+            for (size_t i = 0; i < n; ++i) {
+                if ((host[i] & 0xFFFFFFE0u) != 0xD53BD060u || data.covers(host + i)) continue;  // mrs Xt, TPIDRRO_EL0
+                if ((host[i] & 31u) == 31u) {  // xzr: reads nothing
+                    ++skipped;
+                    continue;
+                }
+                sites.push_back({reinterpret_cast<uintptr_t>(host + i), host[i]});
+            }
+        }
+    }
+    if (stub_tpidrro_reads(base, img->parsed.path, sites, skipped, false)) return;
+    // In place there is no room for a read into x30 (tpidrro_inplace.hpp): those stay.
+    skipped += std::erase_if(sites, [](const TpidrroSite& s) { return (s.word & 31u) == 30u; });
+    if (!sites.empty()) patch_tpidrro_reads_in_place(img, sites, text, skipped);
 #else
     (void)img;
 #endif
@@ -393,6 +537,34 @@ void apply_cpu_compat_patches(loader::LoadedImage* img) {
     patch_eor3_without_sha3(img);
     patch_frint_without_frintts(img);
     patch_tpidrro_reads(img);
+}
+
+void patch_memory_made_executable(void* addr, size_t len) {
+#if defined(__aarch64__)
+    const uintptr_t page = static_cast<uintptr_t>(getpagesize());
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(addr) & ~(page - 1);
+    const uintptr_t hi = (reinterpret_cast<uintptr_t>(addr) + len + page - 1) & ~(page - 1);
+    if (len == 0 || mprotect(reinterpret_cast<void*>(lo), hi - lo, PROT_READ | PROT_WRITE) != 0) return;
+    std::vector<TpidrroSite> sites;
+    size_t skipped = 0;
+    for (auto* w = reinterpret_cast<const uint32_t*>(lo); w < reinterpret_cast<const uint32_t*>(hi); ++w) {
+        if ((*w & 0xFFFFFFE0u) != 0xD53BD060u) continue;  // mrs Xt, TPIDRRO_EL0
+        if ((*w & 31u) == 31u) {
+            ++skipped;
+        } else {
+            sites.push_back({reinterpret_cast<uintptr_t>(w), *w});
+        }
+    }
+    char where[96];
+    std::snprintf(where, sizeof(where), "code the program made itself (%p, %zu KiB)", addr, len / 1024);
+    if (!stub_tpidrro_reads(lo, where, sites, skipped, true)) {
+        MLR_LOGE(kTag, "Mac thread register: no free memory within branch range of the %zu reads of TPIDRRO_EL0 in %s; "
+                 "NOT patched (the program will stop at the first read)", sites.size(), where);
+    }
+#else
+    (void)addr;
+    (void)len;
+#endif
 }
 
 // Clang compiles C++ acquire loads for Apple M1 to LDAPR, which a core may complete before an earlier STLR; an LDAR it

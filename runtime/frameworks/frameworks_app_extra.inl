@@ -3,7 +3,8 @@
 // (register_foundation_extras).
 //
 // Found with Path of Exile (0.3.81 log 075751), from the classes and functions the runtime did not have. Nothing of
-// AppKit is drawn on the phone: panels answer "cancelled", texts go to the log. Compiled nibs are still not decoded;
+// AppKit is drawn on the phone: NSOpenPanel is the phone's own picker, NSSavePanel answers "cancelled", texts go to the
+// log. Compiled nibs are still not decoded;
 // which classes a window, a controller and a view get is read from the class names in them.
 namespace {
 
@@ -15,7 +16,15 @@ void invoke_block(void* blk, A... args) {
     void* fn = *reinterpret_cast<void**>(static_cast<uint8_t*>(blk) + 0x10);
     reinterpret_cast<void (*)(void*, A...)>(fn)(blk, args...);
 }
-// Runs `fn` once at the next turn of the main run loop.
+// Runs `fn` once at the next turn of the main run loop, also of one that runs inside a block of the main queue.
+void on_main_run_loop(std::function<void()> fn) {
+    darwin_main_run_loop_perform_f(new std::function<void()>(std::move(fn)), +[](void* p) {
+        auto* f = static_cast<std::function<void()>*>(p);
+        (*f)();
+        delete f;
+    });
+}
+// The same as a block of the main queue: never inside another one.
 void on_main_queue(std::function<void()> fn) {
     darwin_dispatch_async_f(darwin_dispatch_main_q, new std::function<void()>(std::move(fn)), +[](void* p) {
         auto* f = static_cast<std::function<void()>*>(p);
@@ -325,7 +334,7 @@ bool json_write(const void* v, uint64_t options, int depth, std::string& out, st
             out += '{';
             bool first = true;
             for (const auto& [key, item] : sorted) {
-                if (!key.empty() && (key[0] == '\x01' || key[0] == '\x02')) return why = "Invalid (non-string) key in JSON dictionary", false;
+                if (!cf_key_is_string(key)) return why = "Invalid (non-string) key in JSON dictionary", false;
                 if (!first) out += ',';
                 first = false;
                 new_line(depth + 1);
@@ -657,7 +666,6 @@ std::unordered_set<const void*> g_windows_to_show;               // made, not on
 // A window of a storyboard comes on screen: its content's controller hears that its view appears, not before.
 void window_shown(void* w) {
     if (!g_windows_to_show.erase(w)) return;
-    fw_msg<void>(w, "setIsVisible:", true);
     void* c = fw_msg(w, "contentViewController");
     fw_msg<void>(c, "viewWillAppear");
     fw_msg<void>(c, "viewDidAppear");
@@ -719,7 +727,6 @@ void* new_controller(Storyboard* sb, const std::string& id, int depth = 0) {
                      NSRect{0.0, 0.0, view_w(), view_h()}, kTitledClosableResizable, uint64_t{2}, false);
     fw_msg<void>(c, "setWindow:", w);  // the controller keeps it for good, as the window is on screen for the whole run
     g_window_controller[w] = c;
-    fw_msg<void>(w, "setIsVisible:", false);
     g_windows_to_show.insert(w);
     void* inner = nullptr;
     for (const std::string& s : strings) {  // a nib of its own
@@ -1163,7 +1170,7 @@ void task_launch(TaskObj* t) {
     if (!t->handler) return;
     void* handler = darwin_Block_copy(t->handler);
     objc::retain_object(t);
-    on_main_queue([t, handler] {
+    on_main_run_loop([t, handler] {
         invoke_block(handler, static_cast<void*>(t));
         darwin_Block_release(handler);
         objc::release_object(t);
@@ -1221,6 +1228,128 @@ void* paste_get(const std::string& type) {
         if (t == type) return v;
     }
     return nullptr;
+}
+
+// =====================================================================================================================
+// NSOpenPanel: the phone's own picker (set_file_panel_sink)
+// =====================================================================================================================
+struct OpenPanel {
+    bool files = true, folders = false, multiple = false;  // AppKit's defaults
+    std::string title, message, prompt, start;
+    std::vector<std::string> chosen;  // -URLs: what the player chose when it was last shown
+};
+// The panel on screen, until the Android side answers. One at a time: the picker covers the whole screen.
+struct ShownPanel {
+    int id = 0;               // 0: none is shown
+    void* panel = nullptr;    // retained
+    void* handler = nullptr;  // a copy of the completion handler; null for -runModal
+    bool modal = false;       // -runModal waits for `answered` and ends the panel itself
+    bool answered = false;
+    std::vector<std::string> paths;
+};
+std::mutex g_panels_mtx;
+std::unordered_map<const void*, OpenPanel> g_panels;  // beside the objects: a program's subclass has fields of its own
+ShownPanel g_shown_panel;
+std::atomic<FilePanelSink> g_file_panel_sink{nullptr};
+
+// Shows the panel; false when it cannot be (no picker on this side, or one is on screen already).
+bool show_panel(void* self, void* handler, bool modal) {
+    const FilePanelSink sink = g_file_panel_sink.load(std::memory_order_acquire);
+    FilePanelRequest r;
+    const char* why = sink ? nullptr : "there is no picker here";
+    {
+        std::lock_guard lock(g_panels_mtx);
+        OpenPanel& p = g_panels[self];
+        p.chosen.clear();
+        r.files = p.files;
+        r.folders = p.folders;
+        r.multiple = p.multiple;
+        r.text = p.message.empty() ? p.title : p.message;
+        r.start = p.start;
+        if (!why && !p.files && !p.folders) why = "it takes neither files nor folders";
+        if (!why && g_shown_panel.id) why = "another one is on screen";
+        if (!why) {
+            static int s_last_id = 0;
+            r.id = ++s_last_id;
+            g_shown_panel = ShownPanel{};
+            g_shown_panel.id = r.id;
+            g_shown_panel.modal = modal;
+        }
+    }
+    if (why) {
+        MLR_LOGW(kTag, "NSOpenPanel: %s: cancelled", why);
+        return false;
+    }
+    // Retained and copied outside the lock: both may run the program's code.
+    retain_any(self);
+    void* const copy = handler ? darwin_Block_copy(handler) : nullptr;
+    {
+        std::lock_guard lock(g_panels_mtx);
+        g_shown_panel.panel = self;
+        g_shown_panel.handler = copy;
+    }
+    MLR_LOGI(kTag, "NSOpenPanel %d: asks for %s%s%s%s, '%s', from '%s'", r.id, r.files ? "files" : "",
+             r.files && r.folders ? " or " : "", r.folders ? "folders" : "", r.multiple ? ", several" : "", r.text.c_str(), r.start.c_str());
+    if (sink(r)) return true;
+    MLR_LOGW(kTag, "NSOpenPanel %d: the picker could not be shown: cancelled", r.id);
+    {
+        std::lock_guard lock(g_panels_mtx);
+        g_shown_panel = ShownPanel{};
+    }
+    if (copy) darwin_Block_release(copy);
+    release_any(self);
+    return false;
+}
+// The answered panel leaves the screen: its -URLs are set, then its handler hears NSModalResponseOK (1) or Cancel (0).
+int64_t end_panel() {
+    ShownPanel s;
+    {
+        std::lock_guard lock(g_panels_mtx);
+        std::swap(s, g_shown_panel);  // the handler may show the next one
+        g_panels[s.panel].chosen = s.paths;
+    }
+    const int64_t response = s.paths.empty() ? 0 : 1;
+    if (s.handler) {
+        invoke_block(s.handler, response);
+        darwin_Block_release(s.handler);
+    }
+    release_any(s.panel);
+    return response;
+}
+void answer_panel(int id, std::vector<std::string> paths, const std::string& note) {
+    MLR_LOGI(kTag, "NSOpenPanel %d: %zu chosen%s%s%s%s%s", id, paths.size(), paths.empty() ? "" : ": '", paths.empty() ? "" : paths[0].c_str(),
+             paths.empty() ? "" : "'", note.empty() ? "" : "; ", note.c_str());
+    bool modal = false;
+    {
+        std::lock_guard lock(g_panels_mtx);
+        if (!id || g_shown_panel.id != id || g_shown_panel.answered) return;  // answered already
+        g_shown_panel.paths = std::move(paths);
+        g_shown_panel.answered = true;
+        modal = g_shown_panel.modal;
+    }
+    if (modal) {
+        wake_main_run_loop_now();
+    } else {
+        on_main_run_loop([] { end_panel(); });
+    }
+}
+// -runModal: the program's thread stays in the call until the answer, and the main run loop goes on turning inside it.
+int64_t run_panel(void* self) {
+    if (!show_panel(self, nullptr, true)) return 0;
+    const bool on_main = fw_msg<bool>(objc::lookup_class("NSThread"), "isMainThread");
+    for (;;) {
+        {
+            std::lock_guard lock(g_panels_mtx);
+            if (g_shown_panel.answered) break;
+        }
+        if (on_main) {
+            main_run_loop_tick();
+            main_run_loop_wait(10);
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    return end_panel();
 }
 
 // =====================================================================================================================
@@ -1444,33 +1573,116 @@ void register_app_extras(loader::SymbolResolver& resolver) {
     });
 
     // --- NSSavePanel / NSOpenPanel -------------------------------------------------------------------------------
-    // The answer is "cancelled": there is no window to pick a file in.
+    // Saving under a name the player types: the answer is "cancelled", there is no window for it.
     ObjcClass* save = cls_or_new("NSSavePanel", g_cls_nswindow);
     ObjcClass* open = cls_or_new("NSOpenPanel", save);
     CM(save, "savePanel", +[](ObjcClass* c, SEL) -> void* { return objc::autorelease_object(objc::alloc_object(c, sizeof(ObjcObject))); });
-    CM(open, "openPanel", +[](ObjcClass* c, SEL) -> void* { return objc::autorelease_object(objc::alloc_object(c, sizeof(ObjcObject))); });
     accept(save, {"setCanCreateDirectories:", "setShowsHiddenFiles:", "setExtensionHidden:", "setCanSelectHiddenExtension:",
                   "setAllowsOtherFileTypes:", "setTreatsFilePackagesAsDirectories:", "setShowsTagField:"},
            {"setMessage:", "setPrompt:", "setNameFieldStringValue:", "setNameFieldLabel:", "setAllowedFileTypes:",
             "setAllowedContentTypes:", "setDirectoryURL:", "setAccessoryView:"});
-    accept(open, {"setCanChooseFiles:", "setCanChooseDirectories:", "setAllowsMultipleSelection:", "setResolvesAliases:"}, {});
     M(save, "runModal", +[](ObjcObject* self, SEL) -> int64_t {
-        MLR_LOGW(kTag, "-[%s runModal]: no file panels on the phone: cancelled", objc_class_name(self));
+        MLR_LOGW(kTag, "-[%s runModal]: no panel for saving on the phone: cancelled", objc_class_name(self));
         return 0;  // NSModalResponseCancel
     });
     static void (*const s_cancel)(void*) = +[](void* blk) {
-        MLR_LOGW(kTag, "NSSavePanel / NSOpenPanel: no file panels on the phone: cancelled");
         if (!blk) return;
         void* copy = darwin_Block_copy(blk);
-        on_main_queue([copy] {
+        on_main_run_loop([copy] {
             invoke_block(copy, int64_t{0});
             darwin_Block_release(copy);
         });
     };
-    M(save, "beginWithCompletionHandler:", +[](ObjcObject*, SEL, void* blk) { s_cancel(blk); });
-    M(save, "beginSheetModalForWindow:completionHandler:", +[](ObjcObject*, SEL, void*, void* blk) { s_cancel(blk); });
+    static void (*const s_no_save)(void*) = +[](void* blk) {
+        MLR_LOGW(kTag, "NSSavePanel: no panel for saving on the phone: cancelled");
+        s_cancel(blk);
+    };
+    M(save, "beginWithCompletionHandler:", +[](ObjcObject*, SEL, void* blk) { s_no_save(blk); });
+    M(save, "beginSheetModalForWindow:completionHandler:", +[](ObjcObject*, SEL, void*, void* blk) { s_no_save(blk); });
     M(save, "URL", +[](ObjcObject*, SEL) -> void* { return nullptr; });
-    M(open, "URLs", +[](ObjcObject*, SEL) -> void* { return objc::autorelease_object(new_array()); });
+
+    // Choosing a file or a folder: the phone's own picker (show_panel above). Up to 0.5.74 "cancelled" too. All file
+    // types are offered whatever the program allows: the picker knows types by the phone's names for them only.
+    CM(open, "openPanel", +[](ObjcClass* c, SEL) -> void* {
+        ObjcObject* o = objc::alloc_object(c, std::max<size_t>(sizeof(ObjcObject), c->instance_size));
+        {
+            std::lock_guard lock(g_panels_mtx);
+            g_panels[o] = OpenPanel{};
+        }
+        objc::set_object_dtor(o, +[](ObjcObject* self) {
+            std::lock_guard lock(g_panels_mtx);
+            g_panels.erase(self);
+        });
+        return objc::autorelease_object(o);
+    });
+    M(open, "init", +[](ObjcObject* self, SEL) -> void* {  // a new one at the address of an old one starts afresh
+        std::lock_guard lock(g_panels_mtx);
+        g_panels[self] = OpenPanel{};
+        return self;
+    });
+    accept(open, {"setResolvesAliases:", "setCanDownloadUbiquitousContents:", "setCanResolveUbiquitousConflicts:", "setAccessoryViewDisclosed:"}, {});
+#define PANEL_FLAG(getter, setter, field)                                                                             \
+    M(open, getter, +[](ObjcObject* self, SEL) -> bool { std::lock_guard lock(g_panels_mtx); return g_panels[self].field; }); \
+    M(open, setter, +[](ObjcObject* self, SEL, bool on) { std::lock_guard lock(g_panels_mtx); g_panels[self].field = on; })
+    PANEL_FLAG("canChooseFiles", "setCanChooseFiles:", files);
+    PANEL_FLAG("canChooseDirectories", "setCanChooseDirectories:", folders);
+    PANEL_FLAG("allowsMultipleSelection", "setAllowsMultipleSelection:", multiple);
+#undef PANEL_FLAG
+#define PANEL_TEXT(getter, setter, field)                                                                             \
+    M(open, getter, +[](ObjcObject* self, SEL) -> void* {                                                             \
+        std::string t;                                                                                                \
+        {                                                                                                             \
+            std::lock_guard lock(g_panels_mtx);                                                                       \
+            t = g_panels[self].field;                                                                                 \
+        }                                                                                                             \
+        return new_text(t);                                                                                           \
+    });                                                                                                               \
+    M(open, setter, +[](ObjcObject* self, SEL, void* s) {                                                             \
+        std::string t = s ? cf_string_utf8(s) : std::string();                                                        \
+        std::lock_guard lock(g_panels_mtx);                                                                           \
+        g_panels[self].field = std::move(t);                                                                          \
+    })
+    PANEL_TEXT("title", "setTitle:", title);
+    PANEL_TEXT("message", "setMessage:", message);
+    PANEL_TEXT("prompt", "setPrompt:", prompt);
+#undef PANEL_TEXT
+    // File URLs made by +fileURLWithPath: are NSStrings holding the path (frameworks_core_extra.inl): so are these.
+    M(open, "setDirectoryURL:", +[](ObjcObject* self, SEL, void* url) {
+        void* path = url ? fw_msg(url, "path") : nullptr;
+        std::string t = path ? cf_string_utf8(path) : std::string();
+        std::lock_guard lock(g_panels_mtx);
+        g_panels[self].start = std::move(t);
+    });
+    M(open, "directoryURL", +[](ObjcObject* self, SEL) -> void* {
+        std::string t;
+        {
+            std::lock_guard lock(g_panels_mtx);
+            t = g_panels[self].start;
+        }
+        return t.empty() ? nullptr : new_text(t);
+    });
+    M(open, "URLs", +[](ObjcObject* self, SEL) -> void* {
+        auto* a = static_cast<CFArrayObj*>(make_owning_array(new_array()));
+        std::lock_guard lock(g_panels_mtx);
+        for (const std::string& p : g_panels[self].chosen) a->items.push_back(make_nsstring(p));
+        return objc::autorelease_object(a);
+    });
+    M(open, "URL", +[](ObjcObject* self, SEL) -> void* {
+        std::string t;
+        {
+            std::lock_guard lock(g_panels_mtx);
+            const OpenPanel& p = g_panels[self];
+            if (!p.chosen.empty()) t = p.chosen[0];
+        }
+        return t.empty() ? nullptr : new_text(t);
+    });
+    M(open, "runModal", +[](ObjcObject* self, SEL) -> int64_t { return run_panel(self); });
+    M(open, "beginWithCompletionHandler:", +[](ObjcObject* self, SEL, void* blk) {
+        if (!show_panel(self, blk, false)) s_cancel(blk);
+    });
+    M(open, "beginSheetModalForWindow:completionHandler:", +[](ObjcObject* self, SEL, void*, void* blk) {
+        if (!show_panel(self, blk, false)) s_cancel(blk);
+    });
 
     // --- NSFontManager, NSSecureTextField, NSWorkspaceOpenConfiguration, CAEDRMetadata ---------------------------
     // No fonts of the Mac are here: the lists are empty and there is no font by name, as for an unknown one.
@@ -1506,7 +1718,7 @@ void register_app_extras(loader::SymbolResolver& resolver) {
         MLR_LOGW(kTag, "-[NSWorkspace openApplicationAtURL:'%s']: no other applications here", what.c_str());
         if (!blk) return;
         void* copy = darwin_Block_copy(blk);
-        on_main_queue([copy, what] {
+        on_main_run_loop([copy, what] {
             void* error = nullptr;
             set_cocoa_error(&error, 256 /* NSFileReadUnknownError */, "The application \xE2\x80\x9C" + what + "\xE2\x80\x9D can\xE2\x80\x99t be opened.");
             invoke_block(copy, static_cast<void*>(nullptr), error);

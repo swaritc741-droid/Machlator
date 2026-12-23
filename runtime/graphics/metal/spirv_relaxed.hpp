@@ -39,4 +39,19 @@ bool relaxed_precision_applies(const MetallibFunction& fn);
 // so switching the experiment on or off translates nothing again).
 void maybe_relax_precision(const MetallibFunction& fn, std::vector<uint32_t>& spirv);
 
+
+// The lowering of simdgroup_barrier(mem_threadgroup) emits OpMemoryBarrier(Subgroup, WorkgroupMemory | ordering), up to
+// 137 of them in one of Cyberpunk 2077's kernels, and Turnip's compiler (ir3) turns each into fence.r.w. Inside one wave
+// ir3 already keeps loads and stores of shared memory in program order (Mesa relies on that for TCS patch barriers), so
+// there the fence orders nothing. This drops exactly those: Subgroup scope, no memory but WorkgroupMemory. An argument
+// about ir3 only, and no gain was measured beyond the noise: a Debug switch, off (MACHLATOR_SG_FENCE_DROP).
+void set_sg_fence_drop(bool on);
+
+// Applied after maybe_relax_precision; the disk cache keeps the module with the fences. True: the module was changed.
+bool maybe_drop_subgroup_shared_fences(const MetallibFunction& fn, std::vector<uint32_t>& spirv);
+
+// Drops a texture fence that repeats one of the same block with nothing to order in between; part of the translation
+// (lower_air_bitcode_to_spirv). Returns how many.
+uint32_t merge_image_fences_spirv(std::vector<uint32_t>& words);
+
 }  // namespace machlator::gfx::metal

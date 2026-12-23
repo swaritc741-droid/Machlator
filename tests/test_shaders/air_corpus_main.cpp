@@ -251,6 +251,41 @@ static const char* stage_tag(ShaderStage s) {
     }
 }
 
+// MLR_CORPUS_FC="<index>:<MTLDataType>:<value>,...": every function is specialised with these function constant values
+// (make_specialized_function), e.g. "65535:33:16" (uint 16 at index 65535).
+static bool read_constants(std::vector<machlator::gfx::metal::FunctionConstantValue>& fc_values) {
+    const bool fc_on = std::getenv("MLR_CORPUS_FC") != nullptr;
+    if (fc_on) {
+        std::string spec = std::getenv("MLR_CORPUS_FC");
+        size_t p = 0;
+        while (p < spec.size()) {
+            size_t e = spec.find(',', p);
+            if (e == std::string::npos) e = spec.size();
+            unsigned idx = 0, type = 0;
+            double val = 0;
+            if (std::sscanf(spec.substr(p, e - p).c_str(), "%u:%u:%lf", &idx, &type, &val) == 3) {
+                machlator::gfx::metal::FunctionConstantValue v;
+                v.index = idx;
+                v.type = type;
+                const uint32_t bytes = machlator::gfx::metal::function_constant_bytes(type);
+                v.bytes.resize(bytes);
+                if (type >= 3 && type <= 6) {
+                    const float f = static_cast<float>(val);
+                    for (uint32_t o = 0; o + 4 <= bytes; o += 4) std::memcpy(v.bytes.data() + o, &f, 4);
+                } else {
+                    const int64_t i = static_cast<int64_t>(val);
+                    const uint32_t comp = std::max<uint32_t>(1, bytes / std::max<uint32_t>(
+                        1, machlator::gfx::metal::function_constant_components(type)));
+                    for (uint32_t o = 0; o + comp <= bytes; o += comp) std::memcpy(v.bytes.data() + o, &i, comp);
+                }
+                fc_values.push_back(std::move(v));
+            }
+            p = e + 1;
+        }
+    }
+    return fc_on;
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: %s <dump_dir> <out_dir> [name_filter]\n", argv[0]);
@@ -268,7 +303,11 @@ int main(int argc, char** argv) {
     if (std::getenv("MLR_CORPUS_HELPER_TEX")) machlator::gfx::metal::set_helper_texel_reads(true);
     // MLR_CORPUS_UBO=1: `constant` [[buffer(0..7)]] read as push-descriptor uniform blocks (kUboSet), as the runtime
     // does where VkContext::ubo_cbuffers() is on.
-    if (std::getenv("MLR_CORPUS_UBO")) machlator::gfx::metal::set_ubo_cbuffers(true);
+    // "exact": bound at the buffer's own address (set_ubo_cbuffers_exact, Mali).
+    if (const char* ubo = std::getenv("MLR_CORPUS_UBO")) {
+        machlator::gfx::metal::set_ubo_cbuffers(true);
+        machlator::gfx::metal::set_ubo_cbuffers_exact(std::string(ubo) == "exact");
+    }
     // MLR_CORPUS_ALIGNED_LOADS=1: buffer-root words state the AIR alignment (set_aligned_word_loads, Mali).
     if (std::getenv("MLR_CORPUS_ALIGNED_LOADS")) machlator::gfx::metal::set_aligned_word_loads(true);
     // MLR_CORPUS_AB=<mask>: translator A/B bits (kTranslatorAb*, marker machlator_translator_ab), e.g. 16 =
@@ -361,8 +400,14 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 std::vector<uint32_t> uses;
-                MetallibFunction v1fn;
+                MetallibFunction v1fn, spec;
                 const MetallibFunction* use = &fn;
+                static std::vector<machlator::gfx::metal::FunctionConstantValue> constants;
+                static const bool specialised = read_constants(constants);
+                if (specialised) {
+                    machlator::gfx::metal::make_specialized_function(fn, constants, spec);
+                    use = &spec;
+                }
                 if (std::getenv("MLR_CORPUS_DOWNGRADE_V1")) {
                     v1fn = fn;
                     std::string why;
@@ -413,38 +458,8 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // MLR_CORPUS_FC="<index>:<MTLDataType>:<value>,...": every function of a directory is specialised with these
-    // function constant values (make_specialized_function), e.g. "65535:33:16" (uint 16 at index 65535).
     std::vector<machlator::gfx::metal::FunctionConstantValue> fc_values;
-    const bool fc_on = std::getenv("MLR_CORPUS_FC") != nullptr;
-    if (fc_on) {
-        std::string spec = std::getenv("MLR_CORPUS_FC");
-        size_t p = 0;
-        while (p < spec.size()) {
-            size_t e = spec.find(',', p);
-            if (e == std::string::npos) e = spec.size();
-            unsigned idx = 0, type = 0;
-            double val = 0;
-            if (std::sscanf(spec.substr(p, e - p).c_str(), "%u:%u:%lf", &idx, &type, &val) == 3) {
-                machlator::gfx::metal::FunctionConstantValue v;
-                v.index = idx;
-                v.type = type;
-                const uint32_t bytes = machlator::gfx::metal::function_constant_bytes(type);
-                v.bytes.resize(bytes);
-                if (type >= 3 && type <= 6) {
-                    const float f = static_cast<float>(val);
-                    for (uint32_t o = 0; o + 4 <= bytes; o += 4) std::memcpy(v.bytes.data() + o, &f, 4);
-                } else {
-                    const int64_t i = static_cast<int64_t>(val);
-                    const uint32_t comp = std::max<uint32_t>(1, bytes / std::max<uint32_t>(
-                        1, machlator::gfx::metal::function_constant_components(type)));
-                    for (uint32_t o = 0; o + comp <= bytes; o += comp) std::memcpy(v.bytes.data() + o, &i, comp);
-                }
-                fc_values.push_back(std::move(v));
-            }
-            p = e + 1;
-        }
-    }
+    const bool fc_on = read_constants(fc_values);
 
     std::vector<fs::path> files;
     for (const auto& e : fs::recursive_directory_iterator(in_dir)) {

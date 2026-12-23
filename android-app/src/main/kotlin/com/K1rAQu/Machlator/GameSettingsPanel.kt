@@ -2,6 +2,12 @@ package com.K1rAQu.Machlator
 
 import android.app.Activity
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.ColorFilter
+import android.graphics.Outline
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.drawable.Drawable
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -9,7 +15,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
-import android.view.animation.DecelerateInterpolator
+import android.view.ViewOutlineProvider
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -101,10 +107,13 @@ controls: () -> ControlProfiles,
     recorder: GameRecorder,
 ) {
     private companion object {
-        const val SLIDE_IN_MS = 190L
+        const val SLIDE_IN_MS = 260L
         const val EXIT_CONFIRM_MS = 3000L
-        const val SLIDE_OUT_MS = 150L
+        const val SLIDE_OUT_MS = 180L
+        /** The corners of the sheet's inner side, dp. */
+        const val CORNER = 26
         const val TICK_MS = 500L
+        const val PAGE_SIDE = 18
     }
 
     private val ui = UiKit(activity, touch = true)
@@ -155,7 +164,7 @@ controls: () -> ControlProfiles,
     // No title above the page (user, 2026-12-10): the rail shows which section is open.
     private val page = LinearLayout(activity).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(12), dp(12), dp(12), dp(16))
+        setPadding(dp(PAGE_SIDE), dp(8), dp(PAGE_SIDE), dp(16))
     }
     private val scroll = ScrollView(activity).apply {
         isVerticalScrollBarEnabled = false
@@ -167,9 +176,10 @@ controls: () -> ControlProfiles,
     }
 
     // The rail of sections at the screen's edge where the thumb is: the close button above them, the way out of the
-    // game at the bottom (user, 2026-12-10: it asks first). It scrolls when a short screen cannot hold it all.
+    // game at the bottom (user, 2026-12-10: it asks first), always in sight. The sections keep their size and scroll on a
+    // short screen (user, 2026-12-22); the lower edge fades where there are more of them.
     private val closeButton = ui.iconButton(Icon.CLOSE, Ui.MUTED, filled = false) { hide() }
-    private val railNav = ui.bottomNav(sections.map { railIcon(it) to OverlayModel.railTitle(it, facts) }, vertical = true,
+    private val railNav = ui.rail(sections.map { railIcon(it) to OverlayModel.railTitle(it, facts) },
         top = closeButton) { i -> showSection(sections[i]) }
     // The exit confirms on the button itself (user, 2026-12-10): the first tap turns it into a red "Sure?" for three
     // seconds, a second tap in that time quits.
@@ -179,7 +189,7 @@ controls: () -> ControlProfiles,
         setPadding(dp(19), dp(4), dp(19), dp(4))
     }
     private val exitLabel = TextView(activity).apply {
-        text = tr("Exit", "Выход", "Вихід")
+        text = str(R.string.exit)
         textSize = 11f
         gravity = Gravity.CENTER
         maxLines = 1
@@ -192,7 +202,7 @@ controls: () -> ControlProfiles,
         setPadding(0, dp(5), 0, dp(5))
         addView(exitImage, LinearLayout.LayoutParams(dp(62), dp(28)))
         addView(exitLabel)
-        isClickable = true
+        ui.tappable(this, 18f, Ui.DANGER)
         setOnClickListener {
             if (exitConfirm.tap(SystemClock.elapsedRealtime())) {
                 onExit()
@@ -206,38 +216,60 @@ controls: () -> ControlProfiles,
 
     /** The exit button at rest (a red icon and "Exit") or armed (a red pill: "Sure?", a second tap quits). */
     private fun paintExit(armed: Boolean) {
-        exitImage.setImageDrawable(IconDrawable(Icon.LOGOUT, if (armed) Ui.ON_ACCENT else Ui.DANGER))
-        exitLabel.text = if (armed) tr("Sure?", "Точно?", "Точно?") else tr("Exit", "Выход", "Вихід")
-        exitLabel.setTextColor(if (armed) Ui.ON_ACCENT else Ui.DANGER)
+        exitImage.setImageDrawable(IconDrawable(Icon.LOGOUT, if (armed) Ui.onColor(Ui.DANGER) else Ui.DANGER))
+        exitLabel.text = if (armed) str(R.string.sure) else str(R.string.exit)
+        exitLabel.setTextColor(if (armed) Ui.onColor(Ui.DANGER) else Ui.DANGER)
         exitLabel.typeface = if (armed) Ui.MEDIUM else Ui.REGULAR
-        exitCell.background = if (armed) RoundDrawable(Ui.DANGER, 0, 0f, dp(14).toFloat()) else null
+        exitCell.background = if (armed) RoundDrawable(Ui.DANGER, 0, 0f, dp(18).toFloat()) else null
     }
-    private val rail = ScrollView(activity).apply {
-        isVerticalScrollBarEnabled = false
-        isFillViewport = true
+    private val rail = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
         setBackgroundColor(Ui.BG_DEEP)
-        addView(LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Ui.BG_DEEP)
-            addView(railNav.first.apply { setPadding(0, dp(6), 0, dp(6)) })
-            addView(View(activity), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-            addView(exitCell, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10); leftMargin = dp(8); rightMargin = dp(8) })
-        })
+        railNav.setBackgroundColor(Ui.BG_DEEP)
+        railNav.setPadding(dp(4), dp(6), dp(4), dp(6))
+        val sectionsAt = ScrollView(activity)
+        sectionsAt.isVerticalScrollBarEnabled = false
+        sectionsAt.isVerticalFadingEdgeEnabled = true
+        sectionsAt.setFadingEdgeLength(dp(28))
+        sectionsAt.addView(railNav)
+        addView(sectionsAt, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        addView(exitCell, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10); leftMargin = dp(8); rightMargin = dp(8) })
     }
-    private val edge = View(activity).apply { setBackgroundColor(Ui.LINE) }
 
     private fun railIcon(s: OverlaySection): Icon = when (s) {
-        OverlaySection.GAME -> Icon.GAUGE
+        OverlaySection.GAME -> Icon.PLAY
+        OverlaySection.HUD -> Icon.GAUGE
         OverlaySection.PICTURE -> Icon.DISPLAY
         OverlaySection.PERFORMANCE -> Icon.CHIP
         OverlaySection.CONTROLS -> Icon.GAMEPAD
-        OverlaySection.GAME_GRAPHICS -> Icon.SETTINGS
+        OverlaySection.GAME_GRAPHICS -> Icon.PAINT
         OverlaySection.DEBUG -> Icon.BUG
     }
 
-    /** The width the page's rows get (the sheet without the rail, the edge and the page's padding), px. */
-    private val pageWidthPx: Int get() = sheetWidth - ui.railWidth - dp(1) - dp(24)
+    /** The width the page's rows get (the sheet without the rail and the page's padding), px. */
+    private val pageWidthPx: Int get() = sheetWidth - ui.railWidth - dp(PAGE_SIDE) * 2
+
+    /** The sheet's dark ground with a hairline around it; its corners are round on the inner side only: the rest lies beyond the edge of the screen. */
+    private inner class Ground : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = density }
+        override fun draw(canvas: Canvas) {
+            val beyond = dp(CORNER + 4).toFloat()
+            val l = bounds.left - if (live.overlay.leftSide) beyond else 0f
+            val r = bounds.right + if (live.overlay.leftSide) 0f else beyond
+            val c = dp(CORNER).toFloat()
+            paint.color = Ui.alpha(Ui.BG, 0xF6)
+            line.color = Ui.LINE
+            canvas.drawRoundRect(l, bounds.top.toFloat(), r, bounds.bottom.toFloat(), c, c, paint)
+            val h = density / 2f
+            canvas.drawRoundRect(l + h, bounds.top - h, r - h, bounds.bottom + h, c, c, line)
+        }
+        override fun setAlpha(alpha: Int) {}
+        override fun setColorFilter(colorFilter: ColorFilter?) {}
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
     /**
      * The sheet: the page and the rail side by side. A sideways drag towards the screen's edge moves it and, far or
      * fast enough, closes the panel (OverlayGesture: a slider or a switch under the finger takes its own drag first,
@@ -306,7 +338,14 @@ controls: () -> ControlProfiles,
 
     private val sheet = Sheet(activity).apply {
         orientation = LinearLayout.HORIZONTAL
-        setBackgroundColor(Ui.alpha(Ui.BG, 0xF4))
+        background = Ground()
+        outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                val beyond = dp(CORNER + 4)
+                outline.setRoundRect(if (live.overlay.leftSide) -beyond else 0, 0, view.width + if (live.overlay.leftSide) 0 else beyond, view.height, dp(CORNER).toFloat())
+            }
+        }
+        clipToOutline = true
         // Touches on the sheet's own empty places stay here (they must not close it through the rest of the screen).
         isClickable = true
         isSoundEffectsEnabled = false
@@ -316,34 +355,67 @@ controls: () -> ControlProfiles,
     private fun arrange() {
         sheet.removeAllViews()
         val railLp = LinearLayout.LayoutParams(ui.railWidth, LinearLayout.LayoutParams.MATCH_PARENT)
-        val edgeLp = LinearLayout.LayoutParams(dp(1), LinearLayout.LayoutParams.MATCH_PARENT)
         val contentLp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
         if (live.overlay.leftSide) {
             sheet.addView(rail, railLp)
             sheet.addView(content, contentLp)
-            sheet.addView(edge, edgeLp)
         } else {
-            sheet.addView(edge, edgeLp)
             sheet.addView(content, contentLp)
             sheet.addView(rail, railLp)
         }
         sheet.layoutParams = FrameLayout.LayoutParams(sheetWidth, FrameLayout.LayoutParams.MATCH_PARENT,
             if (live.overlay.leftSide) Gravity.START else Gravity.END)
         sheet.translationX = if (open) 0f else sheetWidth * outDir
+        sheet.invalidateOutline()
+    }
+
+    /** What the open panel takes of a screen [width] wide, from left to right. */
+    fun covers(width: Int): Pair<Int, Int> = if (live.overlay.leftSide) 0 to sheetWidth else width - sheetWidth to width
+
+    // ---------------------------------------------------------------- under a gamepad (PadNav)
+
+    /** Where the ring moves. */
+    val padScope: View get() = sheet
+    /** The section on screen, in a word: the ring returns to where it stood in each. */
+    val padScreen: String get() = "panel " + state.current(sections).name
+    /** Where the ring starts: the first thing of the page, not the rail. */
+    fun padFirst(): View? = firstIn(page)
+    /** The next section (1) or the one before (-1). */
+    fun padSection(dir: Int) {
+        val i = sections.indexOf(state.current(sections)) + dir
+        if (i in sections.indices) showSection(sections[i])
+    }
+    /** The strip of hints, at the foot of the page. */
+    fun padStrip(strip: View) = content.addView(strip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(PadStrip.HIGH)))
+
+    private fun firstIn(v: View): View? {
+        if (v.visibility != View.VISIBLE) return null
+        if (v.hasOnClickListeners() || v is android.widget.SeekBar) return v
+        if (v is android.view.ViewGroup) for (i in 0 until v.childCount) firstIn(v.getChildAt(i))?.let { return it }
+        return null
     }
 
     // ---------------------------------------------------------------- pages
 
     private fun showSection(s: OverlaySection) {
+        val was = sections.indexOf(state.current(sections))
         state.select(s, sections)
         buildPage()
         scroll.scrollTo(0, 0)
+        val dir = sections.indexOf(s) - was
+        if (dir == 0) return
+        page.animate().cancel()
+        page.alpha = 0f
+        page.translationY = dp(if (dir > 0) 18 else -18).toFloat()
+        page.animate().alpha(1f).translationY(0f).setDuration(Motion.PAGE_MS).setInterpolator(Motion.EASE).start()
     }
 
     /** Builds the section on screen from the settings as they are now (cheap: a few dozen views). */
     private fun buildPage() {
+        DropDown.close()  // the row it belongs to goes
         val s = state.current(sections)
-        railNav.second(sections.indexOf(s))
+        railNav.mark(sections.indexOf(s))
+        railNav.post { railNav.reveal(sections.indexOf(s)) }
         OverlayPages.build(host, s, page, pageWidthPx)
         tick()
     }
@@ -370,7 +442,7 @@ controls: () -> ControlProfiles,
     private fun slideIn() {
         // A hardware layer for the length of the slide: the sheet is drawn once and moved by the compositor, so the
         // game's frames are not held up by redrawing it.
-        sheet.animate().translationX(0f).setDuration(SLIDE_IN_MS).setInterpolator(DecelerateInterpolator()).withLayer().start()
+        sheet.animate().translationX(0f).setDuration(SLIDE_IN_MS).setInterpolator(Motion.EASE).withLayer().start()
     }
 
     fun show() {
@@ -391,13 +463,14 @@ controls: () -> ControlProfiles,
         if (!open) return
         open = false
         handler.removeCallbacks(ticker)
+        DropDown.close()
         // An armed exit does not wait for the next opening.
         exitConfirm.reset()
         handler.removeCallbacks(exitDisarm)
         paintExit(false)
         host.ticks.clear()
         sheet.animate().translationX(sheet.width.coerceAtLeast(sheetWidth) * outDir).setDuration(SLIDE_OUT_MS)
-            .setInterpolator(DecelerateInterpolator()).withLayer()
+            .setInterpolator(Motion.EASE).withLayer()
             .withEndAction { if (!open) root.visibility = View.GONE }.start()
         // The game gets its controls and its focus back at once, not when the slide ends.
         onVisibility(false)

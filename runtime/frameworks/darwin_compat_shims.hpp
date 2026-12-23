@@ -24,9 +24,9 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
 // setting "Mac's network address"): six bytes as "aa:bb:cc:dd:ee:ff" ('-' or no separators also read). A Mac App Store
 // game checks its receipt (Contents/_MASReceipt/receipt) against SHA-1(en0's address + the receipt's opaque value +
 // the bundle id), Apple's receipt validation scheme, and quits with exit(173) when it does not match. IOKit then shows
-// one interface en0 (IOBSDNameMatching, IOBuiltin, IOMACAddress) with this address; with none set (or text that is not
-// an address, which is logged) there is no en0, as before. Returns false for text that is not an address. Before the
-// game starts.
+// one interface en0 (IOBSDNameMatching, IOBuiltin, IOMACAddress) with this address, and sysctl's en0 has it too; with
+// none set (or text that is not an address, which is logged) IOKit has no en0, as before. Returns false for text that
+// is not an address. Before the game starts.
 bool set_mac_address(const std::string& text);
 
 // Game setting "Steam DRM-free": the offline Steam API shim pretends SteamAPI_Init succeeded (returns true / OK),

@@ -62,7 +62,7 @@ class GameKeepAliveService : Service() {
             val id = intent?.getStringExtra(EXTRA_ID)?.takeIf { it.isNotBlank() } ?: GameLibrary.current?.id ?: ""
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, tr("Game running", "Игра запущена", "Гру запущено"), NotificationManager.IMPORTANCE_LOW).apply {
+                NotificationChannel(CHANNEL_ID, str(R.string.game_running), NotificationManager.IMPORTANCE_LOW).apply {
                     setShowBadge(false)
                 },
             )
@@ -74,7 +74,7 @@ class GameKeepAliveService : Service() {
             )
             val builder = Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle(RunningGameNotice.title(name))
-                .setContentText(RunningGameNotice.text(name) { en, ru, uk -> tr(en, ru, uk) })
+                .setContentText(RunningGameNotice.text(name))
                 .setSmallIcon(android.R.drawable.ic_media_play)
                 .setOngoing(true)
                 .setContentIntent(open)

@@ -192,6 +192,16 @@ struct DarwinStatvfs {
     uint64_t f_namemax;
 };
 
+// struct if_data (net/if_var.h): getifaddrs' link entries and sysctl NET_RT_IFLIST.
+struct DarwinIfData {
+    uint8_t ifi_type, ifi_typelen, ifi_physical, ifi_addrlen, ifi_hdrlen, ifi_recvquota, ifi_xmitquota, ifi_unused1;
+    uint32_t ifi_mtu, ifi_metric, ifi_baudrate, ifi_ipackets, ifi_ierrors, ifi_opackets, ifi_oerrors, ifi_collisions,
+        ifi_ibytes, ifi_obytes, ifi_imcasts, ifi_omcasts, ifi_iqdrops, ifi_noproto, ifi_recvtiming, ifi_xmittiming;
+    int32_t ifi_lastchange_sec, ifi_lastchange_usec;
+    uint32_t ifi_unused2, ifi_hwassist, ifi_reserved1, ifi_reserved2;
+};
+static_assert(sizeof(DarwinIfData) == 96);
+
 // Darwin mach_timebase_info
 struct DarwinMachTimebaseInfo {
     uint32_t numer;
@@ -251,8 +261,22 @@ struct DarwinPthreadOnce {
 // layouts. true = the guest handled it and the context was updated: return from the signal. Async-signal-safe.
 bool guest_fault_dispatch(int linux_sig, void* siginfo, void* ucontext);
 // The same for faults whose pc is in [start, end): code of a guest library that takes its own faults as answers (the
-// Java VM). Not for a library whose handler only reports crashes. Up to 4 ranges; before that code runs.
+// Java VM). Not for a library whose handler only reports crashes. Up to 64 ranges; before that code runs.
 void add_guest_fault_range(uintptr_t start, uintptr_t end);
+// For a program that finds writes to its memory by making pages read-only and taking the fault: a refused access
+// (SIGSEGV, SIGBUS) goes to its own handler first, whatever code made it (the C library's memcpy, the runtime's). When
+// the handler returns the access runs again, as on a Mac.
+void set_guest_takes_page_faults(bool on);
+// DISPATCH_SOURCE_TYPE_MEMORYPRESSURE fires (memory_pressure.hpp): for a program known to give back what it can then. Off,
+// such a source is kept and stays silent.
+void set_memory_pressure_events(bool on);
+// For a program that maps code itself: called before memory outside MAP_JIT becomes executable (mprotect, vm_protect),
+// with the memory still as it was. Faults in that code go to the program's handler too.
+void set_exec_memory_hook(void (*hook)(void* addr, size_t len));
+void before_memory_becomes_executable(void* addr, size_t len, int prot);
+// _exit from inside a handler that got a fault: the runtime's crash report first (the handler's own text knows nothing
+// of Android). Nothing when the calling thread is not in one.
+void report_fault_being_handled(const char* follow_up);
 
 int linux_errno_to_darwin(int linux_err);
 int darwin_errno_to_linux(int darwin_err);
@@ -289,6 +313,12 @@ const char* system_version_plist();
 // A shim is about to write or make this host path past the darwin_* file calls: the table of the game's folder
 // (darwin_errno_fs.cpp) must not answer for it from before.
 void note_host_path_changed(const std::string& host);
+// open(2) of a game's path for a host library that opens files itself (SQLite): the path mapped, the bundle's table and
+// a network game's overlay kept right. Host flags, host errno.
+int open_game_file(const char* path, int host_flags, int mode);
+// darwin_sqlite.cpp: registers libmlr_sqlite3.so (`lib`, functions found with `sym`) under the Darwin names through
+// `add`; how many functions there are.
+int register_sqlite(void* lib, void* (*sym)(void*, const char*), void (*add)(void*, const char*, void*), void* ctx);
 // A macOS install path of the game ("/Applications/<name>/") that the game opens by its full name: served from the
 // game folder (set_path_mappings' app_bundle_dir). Profiles name it; logged once.
 void add_game_path_alias(const std::string& macos_dir);
@@ -332,5 +362,12 @@ void set_dlsym_fallback(DlsymOverrideFn fn);
 // fixed arrays, no allocation; `emit` gets one finished line at a time.
 void journal_open(const char* path);
 void write_file_io_report(void (*emit)(const char*), bool details);
+
+// What the game's threads together spent in open and read calls, for the report on a pause (performance diagnostics only).
+struct FileUse {
+    uint64_t opens = 0, open_ns = 0, reads = 0, read_ns = 0, read_bytes = 0;
+};
+void set_file_timing(bool on);
+FileUse file_use();
 
 }  // namespace machlator::darwin

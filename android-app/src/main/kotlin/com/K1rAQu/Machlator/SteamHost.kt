@@ -46,6 +46,44 @@ object SteamRuntime {
 
     private fun changed() { onChange?.invoke() }
 
+    /** What a quiet look found may be news; called on any thread. */
+    @Volatile var onLooked: (() -> Unit)? = null
+    /** The version offered in this run of the app. */
+    @Volatile var offered: String? = null
+    @Volatile private var lookedAt = 0L
+    private const val STALE_MS = 3600_000L
+    private const val KEY_LATER = "client_later"
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("machlator_steam", Context.MODE_PRIVATE)
+
+    /** The newest client, when it is not the one downloaded; null = none is known, or there is no client here at all. */
+    fun newer(ctx: Context): SteamRuntimePackage.Package? = available?.takeIf { p -> installedVersion(ctx).let { it != null && it != p.version } }
+
+    /** What is to be offered now: newer, not offered yet and not put off ("Not now"; the settings still name it). */
+    fun toOffer(ctx: Context): SteamRuntimePackage.Package? =
+        newer(ctx)?.takeIf { busy == null && it.version != offered && prefs(ctx).getString(KEY_LATER, "") != it.version }
+    fun putOff(ctx: Context, version: String) = prefs(ctx).edit().putString(KEY_LATER, version).apply()
+
+    /**
+     * The launcher was opened: is the downloaded client still Valve's newest (the owner's wish, 2026-12-22)? Quiet: no answer
+     * is no news. Not again within an hour of the last answer.
+     */
+    fun checkIfStale(ctx: Context) {
+        val app = ctx.applicationContext
+        if (busy != null || lookedAt != 0L && android.os.SystemClock.elapsedRealtime() - lookedAt < STALE_MS) return
+        if (!SteamHost.signedIn(app) || installedVersion(app) == null) return
+        lookedAt = android.os.SystemClock.elapsedRealtime()
+        Thread({
+            runCatching { SteamRuntimePackage.parse(fetchText(SteamRuntimePackage.CDN + SteamRuntimePackage.MANIFEST)) }
+                .onFailure { Log.w(TAG, "steam runtime: manifest: $it"); lookedAt = 0L }
+                .getOrNull()?.let { p ->
+                    available = p
+                    Log.i(TAG, "steam runtime: Valve's newest client ${p.version}, here ${installedVersion(app)}")
+                    changed()
+                    onLooked?.invoke()
+                }
+        }, "mlr-steam-runtime-look").start()
+    }
+
     private fun fetchText(url: String): String {
         val c = URL(url).openConnection() as HttpURLConnection
         c.connectTimeout = 15000; c.readTimeout = 30000
@@ -58,7 +96,7 @@ object SteamRuntime {
     /** Reads Valve's manifest: what the newest client is. On a worker thread. */
     fun check(ctx: Context, then: (() -> Unit)? = null) {
         if (busy != null) return
-        busy = tr("Looking at Valve's server…", "Смотрю сервер Valve…", "Дивлюся сервер Valve…"); lastError = null; changed()
+        busy = str(R.string.looking_at_valve_s_server); lastError = null; changed()
         Thread({
             try {
                 val p = SteamRuntimePackage.parse(fetchText(SteamRuntimePackage.CDN + SteamRuntimePackage.MANIFEST))
@@ -78,7 +116,7 @@ object SteamRuntime {
     fun download(ctx: Context) {
         val app = ctx.applicationContext
         if (busy != null) return
-        busy = tr("Downloading the Steam client from Valve…", "Скачиваю клиент Steam с сервера Valve…", "Завантажую клієнт Steam із сервера Valve…"); lastError = null; progress = 0f; changed()
+        busy = str(R.string.downloading_the_steam_client_from_valve); lastError = null; progress = 0f; changed()
         Thread({
             val zip = File(root(app), "download.zip")
             try {
@@ -106,7 +144,7 @@ object SteamRuntime {
                         }
                     }
                 } finally { c.disconnect() }
-                busy = tr("Checking the download…", "Проверяю скачанное…", "Перевіряю завантажене…"); changed()
+                busy = str(R.string.checking_the_download); changed()
                 if (!SteamRuntimePackage.verify(zip, p)) throw IllegalStateException("the download does not match Valve's checksum")
                 val dir = File(runtimeDir(app), p.version)
                 val names = SteamRuntimePackage.unpack(zip, dir)
@@ -120,7 +158,18 @@ object SteamRuntime {
                 zip.delete()
             }
             busy = null; progress = 0f; changed()
+            if (lastError == null) restartHost(app)
         }, "mlr-steam-runtime").start()
+    }
+
+    /** The host that runs is still the older client: signed in again with the new one, unless a game uses it. */
+    private fun restartHost(app: Context) {
+        if (!SteamHost.alive(app) || GameRemoval.gameRunning(app)) return
+        SteamHost.stop(app)
+        var tries = 0
+        while (SteamHost.alive(app) && tries++ < 50) Thread.sleep(200)
+        SteamHost.startWithApp(app)
+        changed()
     }
 
     fun remove(ctx: Context) {
@@ -210,19 +259,17 @@ object SteamHost {
 
     /** A short line on the host for the launcher. */
     fun describe(ctx: Context): String {
-        if (!alive(ctx)) return tr("Not running", "Не запущен", "Не запущено")
+        if (!alive(ctx)) return str(R.string.not_running)
         val s = status(ctx)
         return when (s["state"]) {
-            "starting" -> tr("Starting…", "Запускается…", "Запускається…")
-            "signing_in" -> tr("Signing in to Steam…", "Вход в Steam…", "Вхід у Steam…")
-            "ownership" -> tr("Signed in; asking Steam for the game's ticket…", "Вход выполнен; запрос билета игры у Steam…",
-                "Вхід виконано; запит квитка гри в Steam…")
-            "ready" -> tr("Signed in, ready for games", "Вход выполнен, готов для игр", "Вхід виконано, готовий для ігор")
-            "reconnecting" -> tr("Connection lost, reconnecting…", "Связь потеряна, переподключение…", "Зв'язок втрачено, перепідключення…")
-            "login_failed" -> tr("Steam refused the sign-in (${s["detail"]})", "Steam отказал во входе (${s["detail"]})",
-                "Steam відмовив у вході (${s["detail"]})")
-            "failed" -> tr("Failed: ${s["detail"]}", "Ошибка: ${s["detail"]}", "Помилка: ${s["detail"]}")
-            "stopped" -> tr("Stopped", "Остановлен", "Зупинено")
+            "starting" -> str(R.string.starting_2)
+            "signing_in" -> str(R.string.signing_in_to_steam)
+            "ownership" -> str(R.string.signed_in_asking_steam_for_the)
+            "ready" -> str(R.string.signed_in_ready_for_games)
+            "reconnecting" -> str(R.string.connection_lost_reconnecting)
+            "login_failed" -> str(R.string.steam_refused_the_sign_in, s["detail"])
+            "failed" -> str(R.string.failed, s["detail"])
+            "stopped" -> str(R.string.stopped_3)
             else -> s["state"] ?: "?"
         }
     }
@@ -265,13 +312,13 @@ object SteamHost {
      * Kept in the launcher's Steam preferences and in the file "persona" next to the host's status, which the host
      * reads when it signs in and once a second after that (a change applies while a game runs).
      */
-    class Persona(val state: Int, val en: String, val ru: String) { val label: String get() = tr(en, ru, en) }
+    class Persona(val state: Int, private val labelId: Int) { val label: String get() = str(labelId) }
     val PERSONAS = listOf(
-        Persona(1, "Online", "В сети"),
-        Persona(3, "Away", "Нет на месте"),
-        Persona(2, "Do not disturb", "Не беспокоить"),
-        Persona(7, "Invisible", "Невидимка"),
-        Persona(0, "Offline", "Не в сети"),
+        Persona(1, R.string.steam_persona_online),
+        Persona(3, R.string.steam_persona_away),
+        Persona(2, R.string.steam_persona_do_not_disturb),
+        Persona(7, R.string.steam_persona_invisible),
+        Persona(0, R.string.steam_persona_offline),
     )
     private const val KEY_PERSONA = "persona_state"
 
@@ -303,10 +350,8 @@ object SteamHost {
      * it cannot be: no client downloaded, not signed in to Steam.
      */
     fun start(ctx: Context, appId: Int, logPath: String?): String? {
-        val lib = SteamRuntime.libDir(ctx) ?: return tr("The Steam client is not downloaded (Steam settings in the store).",
-            "Клиент Steam не скачан (настройки Steam в магазине).",
-            "Клієнт Steam не завантажено (налаштування Steam у магазині).")
-        val (account, token) = credentials(ctx) ?: return tr("Not signed in to Steam.", "Нет входа в Steam.", "Немає входу в Steam.")
+        val lib = SteamRuntime.libDir(ctx) ?: return str(R.string.the_steam_client_is_not_downloaded_3)
+        val (account, token) = credentials(ctx) ?: return str(R.string.not_signed_in_to_steam)
         val steamId = SteamRuntimePackage.jwtSubject(token)?.toLongOrNull() ?: 0L
         if (alive(ctx)) {
             // Started with the app (its log is in the app's private files): what it wrote so far goes next to the
@@ -381,7 +426,7 @@ object SteamHost {
         var seenAlive = false
         var last = ""
         while (System.currentTimeMillis() < until) {
-            if (skipped()) return tr("Skipped.", "Пропущено.", "Пропущено.")
+            if (skipped()) return str(R.string.skipped)
             val s = status(ctx)
             val alive = alive(ctx)
             if (alive) seenAlive = true
@@ -389,14 +434,13 @@ object SteamHost {
                 "ready" -> if (alive) return null
                 "failed", "login_failed", "stopped" -> return describe(ctx)
             }
-            if (seenAlive && !alive) return tr("The Steam host stopped.", "Хост Steam остановился.", "Хост Steam зупинився.")
+            if (seenAlive && !alive) return str(R.string.the_steam_host_stopped)
             // The stage for the game's screen; the host process itself takes a moment to appear.
-            val stage = if (!alive) tr("starting the Steam client…", "запуск клиента Steam…", "запуск клієнта Steam…") else describe(ctx)
+            val stage = if (!alive) str(R.string.starting_the_steam_client_2) else describe(ctx)
             if (onStage != null) { onStage(stage); last = stage }
             Thread.sleep(300)
         }
-        return tr("The Steam host did not get ready in time (last: $last).", "Хост Steam не успел подготовиться (последний этап: $last).",
-            "Хост Steam не встиг підготуватися (останній етап: $last).")
+        return str(R.string.the_steam_host_did_not_get, last)
     }
 
     /** The phone's trusted certificate authorities in one PEM file, for the client's HTTPS. */

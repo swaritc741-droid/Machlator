@@ -96,7 +96,29 @@ int compile_ranked(Ranked& b) {
 }
 }  // namespace
 
+void test_ahead_rule() {
+    constexpr int64_t kS = 1'000'000'000;
+    check(!AheadRule::stands(0, 0, 100 * kS) && AheadRule::stands(1, 0, 100 * kS), "the game stands while a dispatch waits");
+    check(AheadRule::stands(0, 100 * kS, 100 * kS + kS / 2) && !AheadRule::stands(0, 100 * kS, 102 * kS), "and for a second after a long wait");
+    // Log 190210, 19:02:44: ten kernels waited for one after another, all made within 1.5 s, among others of 30 s before.
+    const std::vector<int64_t> made{10, 11, 12, 40, 41, 42, 43, 70, 71};
+    const auto at = [&made](size_t i) { return made[i] * kS; };
+    check(AheadRule::pick(made.size(), 41 * kS, at) == 4, "the one made with what the game waits for");
+    std::vector<int64_t> left = made;
+    std::vector<int64_t> order;
+    while (!left.empty()) {
+        const size_t i = AheadRule::pick(left.size(), 41 * kS, [&left](size_t k) { return left[k] * kS; });
+        order.push_back(left[i]);
+        left.erase(left.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+    check(order[0] == 41 && order[1] + order[2] == 82 && order[3] == 43 && order.back() == 10, "its neighbours next, the far ones last");
+    check(AheadRule::pick(made.size(), 0, at) == 8 && AheadRule::pick(1, 0, at) == 0, "nobody waits: the newest");
+    check(AheadRule::rest_ns(0, kS) == 0 && AheadRule::rest_ns(2, kS) == 0 && AheadRule::rest_ns(3, kS) == kS && AheadRule::rest_ns(4, kS) == 2 * kS,
+          "a hot phone rests at least as long as it worked");
+}
+
 int main() {
+    test_ahead_rule();
     {
         Run r(2);
         Zeroed a;

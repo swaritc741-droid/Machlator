@@ -368,7 +368,8 @@ bool is_bundle_dir(const std::string& path) {
     return false;
 }
 
-// -[NSURL getResourceValue:forKey:error:] -> YES with *value, or NO with *value = nil (the error is not filled in).
+// -[NSURL getResourceValue:forKey:error:] -> YES with *value (nil for a property not available), or NO with
+// *value = nil for a missing file (the error is not filled in).
 bool url_resource_value(const std::string& raw_path, const std::string& key, void** value) {
     *value = nullptr;
     const std::string path = darwin::remap_darwin_path(raw_path.c_str());
@@ -404,10 +405,10 @@ bool url_resource_value(const std::string& raw_path, const std::string& key, voi
     if (key == "NSURLIsPackageKey") { *value = is_bundle_dir(path) ? g_cf_boolean_true_ptr : g_cf_boolean_false_ptr; return true; }
     if (key == "NSURLFileSizeKey" || key == "NSURLTotalFileSizeKey") {
         if (!S_ISREG(st.st_mode)) return true;  // nil value, YES: what Foundation answers for a folder
-        *value = new_number(st.st_size, double(st.st_size), false);
+        *value = objc::autorelease_object(new_number(st.st_size, double(st.st_size), false));
         return true;
     }
-    if (key == "NSURLPathKey") { *value = make_nsstring(raw_path); return true; }
+    if (key == "NSURLPathKey") { *value = objc::autorelease_object(make_nsstring(raw_path)); return true; }
     if (key == "NSURLIsHiddenKey") {
         const size_t slash = path.find_last_of('/');
         const size_t at = slash == std::string::npos ? 0 : slash + 1;
@@ -416,10 +417,11 @@ bool url_resource_value(const std::string& raw_path, const std::string& key, voi
     }
     if (key == "NSURLNameKey") {
         const size_t slash = path.find_last_of('/');
-        *value = make_nsstring(slash == std::string::npos ? path : path.substr(slash + 1));
+        *value = objc::autorelease_object(make_nsstring(slash == std::string::npos ? path : path.substr(slash + 1)));
         return true;
     }
-    return false;
+    log_once_appkit("-[NSURL getResourceValue:forKey:'" + key + "']", "not provided here (YES, value nil)");
+    return true;
 }
 
 // NSAlert's texts and buttons (see register_appkit_files_and_images).
@@ -733,7 +735,7 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
             const bool ok = url_resource_value(path, k, &v);
             if (value) *value = v;
             if (!ok) {
-                log_once_appkit("-[NSURL getResourceValue:forKey:'" + k + "']", "not provided here (NO, value nil)");
+                log_once_appkit("-[NSURL getResourceValue:forKey:'" + k + "']", "no such file (NO, value nil)");
             } else if (k == "NSURLVolumeSupportsCaseSensitiveNamesKey") {
                 MLR_LOGI(kTag, "-[NSURL getResourceValue:forKey:NSURLVolumeSupportsCaseSensitiveNamesKey] '%s' -> %s",
                          path.c_str(), v == g_cf_boolean_true_ptr ? "YES" : "NO");

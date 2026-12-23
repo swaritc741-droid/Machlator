@@ -17,9 +17,13 @@ SOURCES = [
 
 def main():
     WORK.mkdir(parents=True, exist_ok=True)
-    exe = WORK / "cfg_struct_test.exe"
-    cmd = ["zig", "c++", "-target", "x86_64-windows-gnu", "-std=c++20", "-O2", "-g0",
-           "-I", str(ROOT / "runtime")] + [str(s) for s in SOURCES] + ["-o", str(exe)]
+    exe = WORK / ("cfg_struct_test" if sys.platform == "darwin" else "cfg_struct_test.exe")
+    if sys.platform == "darwin":
+        cmd = ["xcrun", "clang++", "-std=c++20", "-O2", "-g0",
+               "-I", str(ROOT / "runtime")] + [str(s) for s in SOURCES] + ["-o", str(exe)]
+    else:
+        cmd = ["zig", "c++", "-target", "x86_64-windows-gnu", "-std=c++20", "-O2", "-g0",
+               "-I", str(ROOT / "runtime")] + [str(s) for s in SOURCES] + ["-o", str(exe)]
     print(">>", " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True)
     return subprocess.run([str(exe)] + sys.argv[1:]).returncode

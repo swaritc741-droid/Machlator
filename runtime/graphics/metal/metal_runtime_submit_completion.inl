@@ -328,6 +328,8 @@ void cmd_buffer_dtor(objc::ObjcObject* o) {
         cb->acquire_sem != VK_NULL_HANDLE || cb->render_done_sem != VK_NULL_HANDLE) {
         cb_drop_unsubmitted(cb);
     }
+    delete std::exchange(cb->readback, nullptr);
+    cb_swapchain_use_ends(cb);  // never committed: surface_lost() does not wait for it (g_swap_direct_open)
     g_open_cbs.close(cb->open);
     if (cb->bg3) bg3fx::drop(cb);
     enqueue_order::forget(cb);
@@ -444,6 +446,13 @@ int64_t gpu_done_ns(uint64_t seq) {
 }
 uint64_t g_next_submit_seq MLR_GUARDED_BY(g_submit_mtx) = 0;  // assigned in cb_commit
 bool g_cq_thread_started = false;
+// Values for events that no command buffer carries (signal_after_submitted): due when submission `seq` is finished. The
+// event is retained. In the order of `seq`; g_cq_mtx.
+struct LateSignal {
+    uint64_t seq = 0;
+    EventSignal s;
+};
+std::deque<LateSignal> g_late_signals;
 
 // Statistics for the periodic "GPU sync" log line.
 std::atomic<uint64_t> g_stat_handlers{0}, g_stat_sched_handlers{0}, g_stat_listeners{0}, g_stat_signals{0};
@@ -972,6 +981,7 @@ void completion_thread_main() {
                 if (g_stat_gpu_errors.fetch_add(1, std::memory_order_relaxed) == 0) {
                     MLR_LOGE(kTag, "GPU: waiting for command buffer #%llu failed: VkResult %d",
                              static_cast<unsigned long long>(pc.seq), static_cast<int>(r));
+                    name_barrier_kernels(pc.seq);
                 }
                 break;
             }
@@ -1005,9 +1015,13 @@ void completion_thread_main() {
             dt.ns.store(done_ns, std::memory_order_relaxed);
             dt.seq.store(pc.seq, std::memory_order_release);
         }
+        std::vector<LateSignal> late_signals;
         {
             std::lock_guard lock(g_cq_mtx);
             g_completed_seq.store(pc.seq, std::memory_order_release);
+            for (; !g_late_signals.empty() && g_late_signals.front().seq <= pc.seq; g_late_signals.pop_front()) {
+                late_signals.push_back(g_late_signals.front());
+            }
         }
         g_done_cv.notify_all();
 
@@ -1015,6 +1029,11 @@ void completion_thread_main() {
             // MTLSharedEvent values only move forward.
             if (s.value && s.value->load(std::memory_order_acquire) < s.target) set_shared_event_value(s.event, s.value, s.target);
             g_stat_signals.fetch_add(1, std::memory_order_relaxed);
+        }
+        for (const LateSignal& l : late_signals) {
+            if (l.s.value->load(std::memory_order_acquire) < l.s.target) set_shared_event_value(l.s.event, l.s.value, l.s.target);
+            g_stat_signals.fetch_add(1, std::memory_order_relaxed);
+            objc::release_object(static_cast<objc::ObjcObject*>(l.s.event));
         }
         if (pc.cb) vis_check_on_complete(pc.cb, status == 4);  // before the game's handlers can read the slots
         if (pc.cb) rb_trace::resolve_args(pc.cb, true);       // diagnostic: argument tables after the GPU ran them
@@ -1192,6 +1211,26 @@ std::vector<Early> g_early;  // waits submitted before their signal, until the s
 std::atomic<uint64_t> g_waits{0}, g_waits_early{0}, g_plain_waits{0}, g_plain_signals{0};
 std::atomic<uint32_t> g_logs{0};
 
+// The event gets the value behind submission `seq`. g_cbsync_mtx held.
+void note_signal_locked(const void* ev, uint64_t target, uint64_t seq) {
+    uint64_t& c = g_committed[ev];
+    if (target > c) c = target;
+    for (auto e = g_early.begin(); e != g_early.end();) {
+        if (e->event != ev || e->target > target) {
+            ++e;
+            continue;
+        }
+        if (g_logs.fetch_add(1, std::memory_order_relaxed) < 60) {
+            MLR_LOGW(kTag, "EVENT ORDER: event %p value %llu signalled by command buffer #%llu, %llu submissions "
+                     "and %.1f ms after command buffer #%llu that waits for it", ev,
+                     static_cast<unsigned long long>(e->target), static_cast<unsigned long long>(seq),
+                     static_cast<unsigned long long>(seq - e->seq),
+                     static_cast<double>(mono_now_ns() - e->ns) / 1e6, static_cast<unsigned long long>(e->seq));
+        }
+        e = g_early.erase(e);
+    }
+}
+
 void on_commit(MlrMTLCommandBuffer* cb, uint64_t seq) MLR_REQUIRES(g_submit_mtx) {
     std::lock_guard lock(g_cbsync_mtx);
     auto it = g_cbsync.find(cb);
@@ -1233,24 +1272,7 @@ void on_commit(MlrMTLCommandBuffer* cb, uint64_t seq) MLR_REQUIRES(g_submit_mtx)
                      static_cast<unsigned long long>(cpu));
         }
     }
-    for (const EventSignal& s : info.signals) {
-        uint64_t& c = g_committed[s.event];
-        if (s.target > c) c = s.target;
-        for (auto e = g_early.begin(); e != g_early.end();) {
-            if (e->event != s.event || e->target > s.target) {
-                ++e;
-                continue;
-            }
-            if (g_logs.fetch_add(1, std::memory_order_relaxed) < 60) {
-                MLR_LOGW(kTag, "EVENT ORDER: event %p value %llu signalled by command buffer #%llu, %llu submissions "
-                         "and %.1f ms after command buffer #%llu that waits for it", s.event,
-                         static_cast<unsigned long long>(e->target), static_cast<unsigned long long>(seq),
-                         static_cast<unsigned long long>(seq - e->seq),
-                         static_cast<double>(mono_now_ns() - e->ns) / 1e6, static_cast<unsigned long long>(e->seq));
-            }
-            e = g_early.erase(e);
-        }
-    }
+    for (const EventSignal& s : info.signals) note_signal_locked(s.event, s.target, seq);
 }
 
 // -setSignaledValue: from the CPU. A wait it satisfies that was already submitted ran on the GPU without waiting.
@@ -1322,6 +1344,34 @@ void cb_queue_event_signal(MlrMTLCommandBuffer* cb, void* ev, std::atomic<uint64
     info.signals.push_back({value, ev, v});
     info.keep.push_back(static_cast<objc::ObjcObject*>(ev));
 }
+
+// The event gets the value once everything submitted so far is finished, at once when it is: what an empty command buffer
+// with that signal would do, without a submission. False = the caller needs that command buffer: a buffer committed before
+// this call may still be held for one enqueued earlier (enqueue_order), so that the submissions do not tell the order.
+bool signal_after_submitted(void* ev, std::atomic<uint64_t>* value, uint64_t v) {
+    if (!ev || !value || enqueue_order::g_used.load(std::memory_order_acquire) != 0) return false;
+    {
+        std::lock_guard submit(g_submit_mtx);  // no submission between its number and its place in g_cq
+        const uint64_t seq = g_next_submit_seq;
+        {
+            std::lock_guard lock(g_cbsync_mtx);
+            ev_order::note_signal_locked(ev, v, seq);
+        }
+        std::lock_guard lock(g_cq_mtx);
+        if (g_completed_seq.load(std::memory_order_acquire) < seq) {
+            objc::retain_object(static_cast<objc::ObjcObject*>(ev));
+            g_late_signals.push_back({seq, {value, ev, v}});
+            return true;
+        }
+    }
+    if (value->load(std::memory_order_acquire) < v) set_shared_event_value(ev, value, v);
+    g_stat_signals.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+// The same for the object a game hands over (set next to -encodeSignalEvent:value:, where its type is known); false for an
+// MTLEvent as well.
+bool (*g_signal_after_submitted)(void* event, uint64_t value) = nullptr;
 
 // host_read_wait (mem_resources, declared there): blocks until submission `seq` completed or `max_ns` passed.
 bool host_read_wait_gpu(uint64_t seq, int64_t max_ns) {

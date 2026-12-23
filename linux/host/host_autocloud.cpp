@@ -600,15 +600,15 @@ public:
         : data_(std::move(data_dir)), home_(fs::path(data_) / "home"), appid_(appid), when_(when) {}
 
     // Signed in, rules read, both sides listed: false (logged) when any of it could not be had in full.
-    bool prepare(const fs::path& client) {
+    bool prepare() {
         if (!svc_.connect()) return false;
         close_left_batch();
-        std::vector<CloudRule> rules;
-        if (!cloud_rules(client, appid_, std::to_string(svc_.account()), rules) || rules.empty()) {
+        if (!cloud_rules(appid_, std::to_string(svc_.account()), rules_)) return false;
+        if (rules_.empty()) {
             say("the game has no Steam Cloud rules for macOS: nothing synced");
             return false;
         }
-        maps_ = mappings(rules);
+        maps_ = mappings(rules_);
         return list_cloud() && list_home();
     }
     uint64_t owner() const { return svc_.steam_id(); }
@@ -626,7 +626,7 @@ public:
             if (!has_files(user / app / "ac") || account_of(client, user) != account) return true;
         }
         bool failed = false;
-        if (!import_by_cloud_rules(home_, client, app, user, Take::kNew, failed)) return true;
+        if (!import_by_cloud_rules(home_, user, app, rules_, Take::kNew, failed)) return true;
         if (failed) {
             say("some of the Windows build's saves could not be taken: they stay in %s", (user / app / "ac").c_str());
         }
@@ -691,6 +691,7 @@ private:
     uint32_t appid_;
     When when_;
     Service svc_;
+    std::vector<CloudRule> rules_;
     std::vector<Mapping> maps_;
     std::map<std::string, Remote> cloud_;
     std::map<std::string, Local> local_;
@@ -1309,9 +1310,8 @@ bool synced_two_way(const std::string& data_dir) {
 
 // A sync of a data folder that syncs two-way.
 void sync(const std::string& data_dir, When when) {
-    const char* client = std::getenv("STEAM_COMPAT_CLIENT_INSTALL_PATH");
     const char* app = std::getenv("SteamAppId");
-    if (!client || !*client || !app || !*app) return;
+    if (!app || !*app) return;
     const std::string path = data_dir + "/" + kState;
     State st;
     if (!load_state(path, st)) {
@@ -1319,7 +1319,7 @@ void sync(const std::string& data_dir, When when) {
         return;
     }
     Sync s(data_dir, static_cast<uint32_t>(std::strtoul(app, nullptr, 10)), when);
-    if (!s.prepare(client)) return;
+    if (!s.prepare()) return;
     if (s.owner() != st.owner) {
         say("these saves are synced with another Steam account's cloud: not synced while signed in as this one");
         return;
@@ -1438,7 +1438,7 @@ bool autocloud_start(const std::string& data_dir, const std::function<void()>& a
     // The home's archive first: the saves another device kept there are in the home before it is compared.
     archive_pull();
     Sync s(data_dir, appid, When::kEnter);
-    if (!s.prepare(client)) return false;  // tried again at the next start
+    if (!s.prepare()) return false;  // tried again at the next start
     State st;
     st.owner = s.owner();
     if (!s.take_windows_saves(client)) return false;  // tried again at the next start

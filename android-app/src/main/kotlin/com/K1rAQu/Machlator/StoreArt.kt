@@ -31,7 +31,10 @@ import java.util.concurrent.Executors
  * 2560x1440 and a megabyte or more - and the old limit of 512 KiB turned every such one away without a word.
  */
 object StoreArt {
-    private val memory = LruCache<String, Bitmap>(160)
+    /** By decoded size: the library's covers are some two megabytes each, a store row's picture a few dozen kilobytes. */
+    private val memory = object : LruCache<String, Bitmap>(40 shl 20) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
+    }
     /** Pictures that could not be had: when it was found (System.currentTimeMillis). */
     private val missing = ConcurrentHashMap<String, Long>()
     private val loading = ConcurrentHashMap.newKeySet<String>()
@@ -56,13 +59,26 @@ object StoreArt {
             minimumHeight = heightPx
             if (urls.isNotEmpty()) {
                 // The addresses are part of the name: a store that names another picture later gets that one.
-                val name = key + "_" + Integer.toHexString(urls.first().hashCode())
+                val name = nameOf(key, urls)
                 tag = name
                 bind(this, name, urls, widthPx, heightPx)
             } else {
                 tag = key
             }
         }
+
+    private fun nameOf(key: String, urls: List<String>) = key + "_" + Integer.toHexString(urls.first().hashCode())
+
+    /** The picture if it is on the phone already, at once; null: it would have to be fetched. */
+    fun kept(ctx: Context, key: String, urls: List<String>, w: Int, h: Int): Bitmap? {
+        if (urls.isEmpty()) return null
+        val name = nameOf(key, urls)
+        memory.get(name)?.let { return it }
+        val file = fileOf(ctx, name)
+        return if (file.length() > 0L) runCatching { decode(file.readBytes(), w, h) }.getOrNull() else null
+    }
+
+    private fun fileOf(ctx: Context, name: String) = File(File(ctx.cacheDir, "store_art"), name.replace(Regex("[^A-Za-z0-9_.-]"), "_") + ".img")
 
     private fun bind(view: ImageView, name: String, urls: List<String>, w: Int, h: Int) {
         memory.get(name)?.let { view.setImageBitmap(it); return }
@@ -77,7 +93,10 @@ object StoreArt {
             loading -= name
             main.post {
                 val views = synchronized(waiting) { waiting.remove(name) }.orEmpty()
-                if (bmp != null) for (v in views) if (v.tag == name) v.setImageBitmap(bmp)
+                if (bmp != null) for (v in views) if (v.tag == name) {
+                    v.setImageBitmap(bmp)
+                    android.animation.ObjectAnimator.ofInt(v, "imageAlpha", 0, 255).setDuration(220L).start()
+                }
             }
         }
     }
@@ -86,8 +105,8 @@ object StoreArt {
     private fun shown(url: String): String = url.substringBefore('?').let { if (it.length > 120) "…" + it.takeLast(110) else it }
 
     private fun load(ctx: Context, name: String, urls: List<String>, w: Int, h: Int): Bitmap? {
-        val dir = File(ctx.cacheDir, "store_art").apply { mkdirs() }
-        val file = File(dir, name.replace(Regex("[^A-Za-z0-9_.-]"), "_") + ".img")
+        val file = fileOf(ctx, name)
+        file.parentFile?.mkdirs()
         if (file.isFile && file.length() > 0L) {
             decode(file.readBytes(), w, h)?.let { return it }
             file.delete()

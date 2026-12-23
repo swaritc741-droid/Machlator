@@ -2,7 +2,6 @@ package com.K1rAQu.Machlator
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PointF
@@ -13,6 +12,7 @@ import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import kotlin.math.hypot
@@ -35,10 +35,13 @@ import kotlin.math.min
  *
  * Editor ([editing] = true): touches no longer reach the game. One finger selects and drags a control (it lines up
  * with the screen's middle, with other controls and with a grid), the handle at its corner or a pinch changes its
- * size; the editor bar (ControlsEditor) adds, changes and removes controls. Every change is written into the
- * profile's elements; the owner saves the profiles.
+ * size; a finger that stays on a control begins to gather several, which then move and scale as one; one that stays on
+ * an empty place asks for something to put there. ControlsEditor adds, changes and removes controls. Every change is
+ * written into the profile's elements; the owner saves the profiles.
+ *
+ * [offline]: the launcher's editor, with no game and no runtime in the process: nothing is sent.
  */
-class ControlsView(ctx: Context) : View(ctx), ControlSink {
+class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ctx), ControlSink {
     private companion object {
         const val FADE_MS = 350L
         const val POLL_MS = 150L
@@ -46,6 +49,8 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
         const val TICK_MS = 8L
         /** The editor's grid, layout units. */
         const val GRID_UNITS = 1f
+        /** How long a finger stays before it means something else than a tap. */
+        const val HOLD_MS = 380L
     }
 
     val engine = ControlsEngine(this)
@@ -54,18 +59,21 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
     var profile: ControlProfile? = null
         set(v) {
             field = v
-            select(null)
+            chosen = emptyList()
+            gathering = false
             engine.setProfile(v)
             applyLayout()
+            onSelectionChanged?.invoke(chosen)
         }
 
     /** The profile's elements changed (added, removed, restyled, reset): build the items again. */
     fun rebuild() {
-        val sel = selected?.el
+        val were = chosen.map { it.el }
         engine.rebuild()
-        selected = engine.items.firstOrNull { it.el === sel }
+        chosen = were.mapNotNull { e -> engine.items.firstOrNull { it.el === e } }
+        if (chosen.isEmpty()) gathering = false
         applyLayout()
-        onSelectionChanged?.invoke(selected)
+        onSelectionChanged?.invoke(chosen)
     }
 
     /** A control's size, look or binding changed in the editor: lay out and draw again (the selection stays). */
@@ -185,14 +193,15 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
 
     // ---------------------------------------------------------------- what the engine sends
 
-    override fun key(code: Int, down: Boolean) = MachlatorJni.nativeKey(code, down)
-    override fun mouseButton(button: Int, down: Boolean) = MachlatorJni.nativeMouseButton(button, down)
-    override fun mouseMove(dx: Float, dy: Float) = MachlatorJni.nativeMouseMove(dx, dy)
-    override fun mouseMoveTo(nx: Float, ny: Float) = MachlatorJni.nativeMouseMoveTo(nx, ny)
-    override fun mousePointer(nx: Float, ny: Float, dnx: Float, dny: Float) = MachlatorJni.nativeMousePointer(nx, ny, dnx, dny)
-    override fun mouseScroll(dx: Float, dy: Float) = MachlatorJni.nativeMouseScroll(dx, dy)
-    override fun pad(buttons: Int, lx: Float, ly: Float, rx: Float, ry: Float, lt: Float, rt: Float) =
-        padOutput.state(buttons, lx, ly, rx, ry, lt, rt)
+    override fun key(code: Int, down: Boolean) { if (!offline) MachlatorJni.nativeKey(code, down) }
+    override fun mouseButton(button: Int, down: Boolean) { if (!offline) MachlatorJni.nativeMouseButton(button, down) }
+    override fun mouseMove(dx: Float, dy: Float) { if (!offline) MachlatorJni.nativeMouseMove(dx, dy) }
+    override fun mouseMoveTo(nx: Float, ny: Float) { if (!offline) MachlatorJni.nativeMouseMoveTo(nx, ny) }
+    override fun mousePointer(nx: Float, ny: Float, dnx: Float, dny: Float) { if (!offline) MachlatorJni.nativeMousePointer(nx, ny, dnx, dny) }
+    override fun mouseScroll(dx: Float, dy: Float) { if (!offline) MachlatorJni.nativeMouseScroll(dx, dy) }
+    override fun pad(buttons: Int, lx: Float, ly: Float, rx: Float, ry: Float, lt: Float, rt: Float) {
+        if (!offline) padOutput.state(buttons, lx, ly, rx, ry, lt, rt)
+    }
 
     override fun service(bind: ControlElement.Bind) {
         when (bind) {
@@ -437,34 +446,53 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
 
     // ---------------------------------------------------------------- editor
 
-    /** The selected control changed (null = none). */
-    var onSelectionChanged: ((ControlsEngine.Item?) -> Unit)? = null
-    /** A control is about to be moved or resized; the key names the gesture (EditHistory: one step per gesture). */
+    /** What is chosen changed: nothing, one control, or several. */
+    var onSelectionChanged: ((List<ControlsEngine.Item>) -> Unit)? = null
+    /** Something is about to be moved or resized; the key names the gesture (EditHistory: one step per gesture). */
     var onBeforeEdit: ((String) -> Unit)? = null
-    /** A control was moved or resized: the profile has unsaved changes. */
-    var onEdited: (() -> Unit)? = null
-    /** The selected control was tapped again without moving it: the editor opens its properties. */
+    /** The chosen control was tapped again without moving it: the editor opens its properties. */
     var onSelectedTap: ((ControlsEngine.Item) -> Unit)? = null
-    /** The handle or a pinch finished changing a control's size. */
-    var onResized: ((ControlsEngine.Item) -> Unit)? = null
-    private var sized = false
-    var selected: ControlsEngine.Item? = null
+    /** A finger stayed on a place with no control: the editor offers what can be put there. */
+    var onHoldEmpty: ((Float, Float) -> Unit)? = null
+    /** A finger moves or sizes something (true), or has let go: what lies over the controls gets out of its way. */
+    var onDragging: ((Boolean) -> Unit)? = null
+
+    /** What is chosen, the one touched last at the end. */
+    var chosen: List<ControlsEngine.Item> = emptyList()
+        private set
+    val selected: ControlsEngine.Item? get() = chosen.lastOrNull()
+    /** Several are being gathered: a tap adds a control or takes it out again. */
+    var gathering = false
         private set
     /** Dragged controls line up with the screen's middle, with each other and with a grid. */
     var snap = true
+    /** A keyboard-and-mouse layout: only what is on screen in the game, or in menus, is shown for editing (BOTH = all of it). */
+    var editMode = ControlElement.Mode.BOTH
+        set(v) {
+            field = v
+            choose(chosen.filter { inView(it) })
+        }
+
+    private fun inView(it: ControlsEngine.Item): Boolean =
+        editMode == ControlElement.Mode.BOTH || !engine.isKbm || it.isService || it.el.mode == ControlElement.Mode.BOTH || it.el.mode == editMode
 
     private enum class Gesture { NONE, DRAG, RESIZE, PINCH }
     private var gesture = Gesture.NONE
     private var dragPointer = -1
-    private var dragDx = 0f
-    private var dragDy = 0f
+    private var under: ControlsEngine.Item? = null
+    private var before: List<ControlsEngine.Item> = emptyList()
+    private var starts: List<ControlSnap.Box> = emptyList()
     private var downX = 0f
     private var downY = 0f
     private var moved = false
-    private var wasSelected = false
+    private var held = false
+    private var added = false
+    /** The first finger is still down and alone: what [hold] waits for. */
+    private var touching = false
     private var startHw = 0f
     private var startHh = 0f
     private var pinchStartDist = 0f
+    private var pinchDone = 1f
     private var guideX = Float.NaN
     private var guideY = Float.NaN
 
@@ -474,79 +502,130 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
             engine.reset()
             field = v
             painter.editing = v
+            removeCallbacks(hold)
             gesture = Gesture.NONE
             dragPointer = -1
             guideX = Float.NaN
             guideY = Float.NaN
-            select(null)
+            gathering = false
+            choose(emptyList())
             wake()
             updatePointer()
             invalidate()
         }
 
-    private fun select(item: ControlsEngine.Item?) {
-        selected = item
-        onSelectionChanged?.invoke(item)
+    private fun choose(items: List<ControlsEngine.Item>) {
+        chosen = items
+        if (items.isEmpty()) gathering = false
+        onSelectionChanged?.invoke(items)
         invalidate()
     }
 
-    fun selectElement(el: ControlElement?) = select(engine.items.firstOrNull { it.el === el })
+    fun selectElement(el: ControlElement?) {
+        gathering = false
+        choose(engine.items.filter { it.el === el })
+    }
+
+    /** Several at once (copies of a group, what was chosen before an undo). */
+    fun selectElements(els: List<ControlElement>) {
+        gathering = els.size > 1
+        choose(engine.items.filter { i -> els.any { it === i.el } })
+    }
 
     /** A circle, a fixed stick, a d-pad: one size for both sides. */
     private fun uniform(item: ControlsEngine.Item): Boolean =
         item.isDpad || (item.isStick && !item.isFloating) || (!item.isStick && !item.isTouchpad && item.el.shape == ControlElement.Shape.CIRCLE)
 
-    private fun resize(item: ControlsEngine.Item, hw: Float, hh: Float) {
+    private fun resize(item: ControlsEngine.Item, hw: Float, hh: Float, even: Boolean = snap) {
         val u = engine.unit
         val lo = ControlElement.MIN_HALF * u
         val hi = (if (item.el.isZone) ControlElement.MAX_ZONE_HALF else ControlElement.MAX_HALF) * u
         var w = hw.coerceIn(lo, min(hi, width / 2f))
         var h = hh.coerceIn(lo, min(hi, height / 2f))
-        if (snap) {
+        if (even) {
             // Sizes in half units: two controls set by eye come out the same.
             w = (Math.round(w / u * 2f) / 2f * u).coerceAtLeast(lo)
             h = (Math.round(h / u * 2f) / 2f * u).coerceAtLeast(lo)
         }
-        sized = true
         item.hw = w
         item.hh = if (uniform(item)) w else h
+        settle(item)
+        onSelectionChanged?.invoke(chosen)
+    }
+
+    /** An item's place and size on screen go into its element. */
+    private fun settle(item: ControlsEngine.Item) {
         engine.clampInside(item)
         engine.commit(item)
         engine.place(item)
         invalidate()
-        onEdited?.invoke()
-        onSelectionChanged?.invoke(item)
     }
 
-    /** Editor bar: size of the selected control times [factor]. */
-    fun scaleSelected(factor: Float) {
-        selected?.let {
-            onBeforeEdit?.invoke("size:${it.el.id}")
-            // A step of the bar's buttons is smaller than the half-unit sizes snap to: no snapping here.
-            val keep = snap
-            snap = false
-            resize(it, it.hw * factor, it.hh * factor)
-            snap = keep
-            sized = false
+    /** Several controls grow or shrink as one picture: their sizes and the room between them. */
+    private fun scaleTogether(k: Float) {
+        val x = (chosen.minOf { it.cx - it.hw } + chosen.maxOf { it.cx + it.hw }) / 2f
+        val y = (chosen.minOf { it.cy - it.hh } + chosen.maxOf { it.cy + it.hh }) / 2f
+        for (it in chosen) {
+            it.hw *= k
+            it.hh *= k
+            it.cx = x + (it.cx - x) * k
+            it.cy = y + (it.cy - y) * k
+            settle(it)
         }
+        onSelectionChanged?.invoke(chosen)
+    }
+
+    /** One step larger ([dir] = 1) or smaller (-1): one control by 1 % of the screen's height, several together. */
+    fun stepSize(dir: Int) {
+        val one = chosen.singleOrNull()
+        if (one == null) {
+            if (chosen.isEmpty()) return
+            onBeforeEdit?.invoke("size:several")
+            scaleTogether(if (dir > 0) 1.05f else 1f / 1.05f)
+            return
+        }
+        onBeforeEdit?.invoke("size:${one.el.id}")
+        val now = one.hw * 2f / engine.unit
+        val k = (Math.round(now) + dir) / now
+        resize(one, one.hw * k, one.hh * k, even = false)
     }
 
     enum class Align { CENTER_X, CENTER_Y, MIRROR }
 
-    /** Editor bar: the selected control to the middle of the screen, or to the same place on the other side. */
-    fun alignSelected(how: Align) {
-        val s = selected ?: return
+    /** What is chosen to the middle of the screen, or to the same place on the other side. */
+    fun align(how: Align) {
+        if (chosen.isEmpty()) return
         onBeforeEdit?.invoke("align")
-        when (how) {
-            Align.CENTER_X -> s.cx = width / 2f
-            Align.CENTER_Y -> s.cy = height / 2f
-            Align.MIRROR -> s.cx = width - s.cx
+        val x = (chosen.minOf { it.cx - it.hw } + chosen.maxOf { it.cx + it.hw }) / 2f
+        val y = (chosen.minOf { it.cy - it.hh } + chosen.maxOf { it.cy + it.hh }) / 2f
+        for (it in chosen) {
+            when (how) {
+                Align.CENTER_X -> it.cx += width / 2f - x
+                Align.CENTER_Y -> it.cy += height / 2f - y
+                Align.MIRROR -> it.cx = width - it.cx
+            }
+            settle(it)
         }
-        engine.clampInside(s)
-        engine.commit(s)
-        engine.place(s)
-        invalidate()
-        onEdited?.invoke()
+    }
+
+    /** A free place for a control of [hw] x [hh] units, the nearest to ([x], [y]); [also]: places taken by something else. */
+    fun freePlace(x: Float, y: Float, hw: Float, hh: Float, also: List<ControlSnap.Box> = emptyList()): Pair<Float, Float> {
+        val u = engine.unit
+        val gap = 0.8f * u
+        return ControlPlace.free(x, y, hw * u + gap, hh * u + gap, boxes() + also, width.toFloat(), height.toFloat(), 1.5f * u)
+    }
+
+    /** The boxes of the controls (not of the areas things may stand on). */
+    fun boxes(): List<ControlSnap.Box> = engine.items.filter { !it.el.isZone }.map(::box)
+
+    private fun box(it: ControlsEngine.Item) = ControlSnap.Box(it.cx, it.cy, it.hw, it.hh)
+
+    /** Puts an element (its item is built already) at a point of the screen. */
+    fun putAt(el: ControlElement, x: Float, y: Float) {
+        val it = engine.items.firstOrNull { it.el === el } ?: return
+        it.cx = x
+        it.cy = y
+        settle(it)
     }
 
     private fun handleX(s: ControlsEngine.Item) = min(s.cx + s.hw + engine.unit, width - 2.4f * engine.unit)
@@ -555,8 +634,25 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
     /** The control under a finger in the editor: things before the areas they stand on, the smaller area first. */
     private fun pick(x: Float, y: Float): ControlsEngine.Item? {
         val slack = engine.unit * 1.5f
-        engine.items.lastOrNull { !it.el.isZone && it.hit(x, y, slack) }?.let { return it }
-        return engine.items.filter { it.el.isZone && it.hit(x, y, 0f) }.minByOrNull { it.hw * it.hh }
+        // Under a finger that lies on two, the nearer middle is the one meant.
+        engine.items.filter { !it.el.isZone && inView(it) && it.hit(x, y, slack) }.minByOrNull { hypot(it.cx - x, it.cy - y) }?.let { return it }
+        return engine.items.filter { it.el.isZone && inView(it) && it.hit(x, y, 0f) }.minByOrNull { it.hw * it.hh }
+    }
+
+    private val hold = Runnable {
+        if (!editing || !touching || moved || gesture == Gesture.PINCH || gesture == Gesture.RESIZE) return@Runnable
+        held = true
+        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        val item = under
+        if (item == null || item.el.isZone) {
+            gesture = Gesture.NONE
+            choose(emptyList())
+            onHoldEmpty?.invoke(downX, downY)
+        } else if (!gathering) {
+            gathering = true
+            choose(before.filter { it !== item && !it.el.isZone } + item)
+            starts = chosen.map(::box)
+        }
     }
 
     private fun editTouch(ev: MotionEvent) {
@@ -568,97 +664,79 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
                 downX = x
                 downY = y
                 moved = false
-                val s = selected
-                if (s != null && hypot(x - handleX(s), y - handleY(s)) <= 3.4f * u) {
+                held = false
+                added = false
+                before = chosen
+                val one = chosen.singleOrNull()
+                if (one != null && !gathering && hypot(x - handleX(one), y - handleY(one)) <= 3.6f * u) {
                     gesture = Gesture.RESIZE
                     dragPointer = ev.getPointerId(0)
-                    startHw = s.hw
-                    startHh = s.hh
+                    startHw = one.hw
+                    startHh = one.hh
                     return
                 }
                 val item = pick(x, y)
-                wasSelected = item != null && item === selected
-                if (item !== selected) select(item)
-                if (item != null) {
+                under = item
+                gesture = Gesture.NONE
+                dragPointer = -1
+                if (gathering) {
+                    if (item != null && item !in chosen) {
+                        added = true
+                        choose(chosen + item)
+                    }
+                } else if (item !== one) choose(listOfNotNull(item))
+                // An area lies under half of the screen: the first touch only chooses it, so that it does not slide away
+                // under a finger that meant something else.
+                if (item != null && (!item.el.isZone || item in before)) {
                     gesture = Gesture.DRAG
                     dragPointer = ev.getPointerId(0)
-                    dragDx = item.cx - x
-                    dragDy = item.cy - y
-                } else {
-                    gesture = Gesture.NONE
-                    dragPointer = -1
+                    starts = chosen.map(::box)
                 }
+                touching = true
+                postDelayed(hold, HOLD_MS)
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
-                val s = selected
-                if (s != null && ev.pointerCount == 2) {
+                touching = false
+                removeCallbacks(hold)
+                if (chosen.isNotEmpty() && ev.pointerCount == 2) {
                     pinchStartDist = hypot(ev.getX(0) - ev.getX(1), ev.getY(0) - ev.getY(1)).coerceAtLeast(1f)
-                    startHw = s.hw
-                    startHh = s.hh
+                    pinchDone = 1f
+                    startHw = chosen.last().hw
+                    startHh = chosen.last().hh
                     gesture = Gesture.PINCH
                     dragPointer = -1
+                    if (!moved) onDragging?.invoke(true)
                     moved = true
                     guideX = Float.NaN
                     guideY = Float.NaN
-                    onBeforeEdit?.invoke("pinch:${s.el.id}")
+                    onBeforeEdit?.invoke("pinch:${chosen.last().el.id}")
                 }
             }
-            MotionEvent.ACTION_MOVE -> {
-                val s = selected ?: return
-                when (gesture) {
-                    Gesture.PINCH -> if (ev.pointerCount >= 2) {
-                        val k = hypot(ev.getX(0) - ev.getX(1), ev.getY(0) - ev.getY(1)) / pinchStartDist
-                        resize(s, startHw * k, startHh * k)
+            MotionEvent.ACTION_MOVE -> when (gesture) {
+                Gesture.PINCH -> if (ev.pointerCount >= 2 && chosen.isNotEmpty()) {
+                    val k = hypot(ev.getX(0) - ev.getX(1), ev.getY(0) - ev.getY(1)) / pinchStartDist
+                    if (chosen.size == 1) resize(chosen[0], startHw * k, startHh * k)
+                    else {
+                        scaleTogether(k / pinchDone)
+                        pinchDone = k
                     }
-                    Gesture.RESIZE -> {
-                        val i = ev.findPointerIndex(dragPointer)
-                        if (i < 0) return
-                        val dx = ev.getX(i) - downX
-                        val dy = ev.getY(i) - downY
-                        if (!moved) {
-                            if (hypot(dx, dy) < 0.5f * u) return
-                            moved = true
-                            onBeforeEdit?.invoke("resize:${s.el.id}")
-                        }
-                        // The handle is the box's lower right corner: half the finger's way goes to each half size.
-                        if (uniform(s)) resize(s, startHw + (dx + dy) / 2f, startHw + (dx + dy) / 2f)
-                        else resize(s, startHw + dx, startHh + dy)
-                    }
-                    Gesture.DRAG -> {
-                        val i = ev.findPointerIndex(dragPointer)
-                        if (i < 0) return
-                        val x = ev.getX(i)
-                        val y = ev.getY(i)
-                        if (!moved) {
-                            if (hypot(x - downX, y - downY) < 0.8f * u) return
-                            moved = true
-                            onBeforeEdit?.invoke("move:${s.el.id}")
-                        }
-                        var cx = x + dragDx
-                        var cy = y + dragDy
-                        guideX = Float.NaN
-                        guideY = Float.NaN
-                        if (snap) {
-                            // Line up with what is on screen with it; an area lines up with areas, a thing with things.
-                            val others = engine.items.filter { it !== s && it.el.isZone == s.el.isZone }
-                                .map { ControlSnap.Box(it.cx, it.cy, it.hw, it.hh) }
-                            val r = ControlSnap.snap(cx, cy, s.hw, s.hh, others, width.toFloat(), height.toFloat(), u, GRID_UNITS)
-                            cx = r.cx
-                            cy = r.cy
-                            guideX = r.guideX
-                            guideY = r.guideY
-                        }
-                        s.cx = cx
-                        s.cy = cy
-                        engine.clampInside(s)
-                        engine.commit(s)
-                        s.ox = s.cx
-                        s.oy = s.cy
-                        invalidate()
-                        onEdited?.invoke()
-                    }
-                    Gesture.NONE -> {}
                 }
+                Gesture.RESIZE -> {
+                    val s = chosen.singleOrNull() ?: return
+                    val i = ev.findPointerIndex(dragPointer)
+                    if (i < 0) return
+                    val dx = ev.getX(i) - downX
+                    val dy = ev.getY(i) - downY
+                    if (!moved) {
+                        if (hypot(dx, dy) < 0.5f * u) return
+                        startMoving("resize:${s.el.id}")
+                    }
+                    // The handle is the box's lower right corner: half the finger's way goes to each half size.
+                    if (uniform(s)) resize(s, startHw + (dx + dy) / 2f, startHw + (dx + dy) / 2f)
+                    else resize(s, startHw + dx, startHh + dy)
+                }
+                Gesture.DRAG -> drag(ev)
+                Gesture.NONE -> if (hypot(ev.x - downX, ev.y - downY) >= 1.5f * u) touching = false
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 // After a pinch the remaining finger does not drag: lift and touch again to move.
@@ -668,23 +746,66 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                val s = selected
-                if (ev.actionMasked == MotionEvent.ACTION_UP && gesture == Gesture.DRAG && !moved && wasSelected && s != null) {
-                    onSelectedTap?.invoke(s)
-                }
-                if (s != null && moved) {
-                    engine.place(s)
-                    onSelectionChanged?.invoke(s)
-                    if (sized) onResized?.invoke(s)
-                }
-                sized = false
+                touching = false
+                removeCallbacks(hold)
+                val item = under
+                val tapped = ev.actionMasked == MotionEvent.ACTION_UP && !moved && !held && gesture != Gesture.RESIZE
                 gesture = Gesture.NONE
                 dragPointer = -1
                 guideX = Float.NaN
                 guideY = Float.NaN
                 invalidate()
+                if (moved) {
+                    for (it in chosen) engine.place(it)
+                    onDragging?.invoke(false)
+                } else if (tapped && gathering) {
+                    if (item == null) choose(emptyList()) else if (!added) choose(chosen.filter { it !== item })
+                } else if (tapped && item != null && item in before) onSelectedTap?.invoke(item)
             }
         }
+    }
+
+    private fun startMoving(key: String) {
+        removeCallbacks(hold)
+        moved = true
+        onBeforeEdit?.invoke(key)
+        onDragging?.invoke(true)
+    }
+
+    /** What is chosen follows the finger, all of it by the same way. */
+    private fun drag(ev: MotionEvent) {
+        val i = ev.findPointerIndex(dragPointer)
+        val at = chosen.indexOf(under)
+        if (i < 0 || at < 0 || at >= starts.size) return
+        var dx = ev.getX(i) - downX
+        var dy = ev.getY(i) - downY
+        val lead = starts[at]
+        if (!moved) {
+            if (hypot(dx, dy) < 0.8f * engine.unit) return
+            startMoving("move:${chosen[at].el.id}")
+        }
+        guideX = Float.NaN
+        guideY = Float.NaN
+        if (snap) {
+            // Line up with what is on screen with it; an area lines up with areas, a thing with things.
+            val others = engine.items.filter { it !in chosen && inView(it) && it.el.isZone == chosen[at].el.isZone }.map(::box)
+            val r = ControlSnap.snap(lead.cx + dx, lead.cy + dy, lead.hw, lead.hh, others, width.toFloat(), height.toFloat(), engine.unit, GRID_UNITS)
+            dx = r.cx - lead.cx
+            dy = r.cy - lead.cy
+            guideX = r.guideX
+            guideY = r.guideY
+        }
+        val (x, y) = ControlPlace.together(starts, dx, dy, width.toFloat(), height.toFloat())
+        chosen.forEachIndexed { n, it ->
+            val from = starts.getOrNull(n) ?: return@forEachIndexed
+            it.cx = from.cx + x
+            it.cy = from.cy + y
+            engine.clampInside(it)
+            engine.commit(it)
+            it.ox = it.cx
+            it.oy = it.cy
+        }
+        invalidate()
     }
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
@@ -708,13 +829,13 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val u = engine.unit
-        if (editing) canvas.drawColor(0x66000000)
+        if (editing && !offline) canvas.drawColor(0x66000000)
         painter.layerOn = engine.layerOn
         // Areas first, so the things standing on them are drawn over their outlines.
         for (pass in 0..1) {
             for (it in engine.items) {
                 if ((pass == 0) != it.el.isZone) continue
-                if (!editing && !engine.shown(it)) continue
+                if (if (editing) !inView(it) else !engine.shown(it)) continue
                 painter.draw(canvas, it, !editing && engine.active(it), engine.stickRadius(it))
             }
         }
@@ -731,33 +852,26 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
             }
             return
         }
-        // The editor: every control in a box, the selected one in the accent with its size handle; guide lines while
-        // a dragged control is in line with something.
-        val dash = DashPathEffect(floatArrayOf(1.2f * u, 0.9f * u), 0f)
-        for (it in engine.items) {
-            if (it === selected || it.el.isZone) continue
-            stroke.color = 0x66FFFFFF
-            stroke.pathEffect = dash
-            stroke.strokeWidth = max(0.24f * u, 1f)
-            val m = 0.9f * u
-            rect.set(it.cx - it.hw - m, it.cy - it.hh - m, it.cx + it.hw + m, it.cy + it.hh + m)
-            canvas.drawRoundRect(rect, 1.6f * u, 1.6f * u, stroke)
-        }
+        // The editor: what is chosen stands in a box of the accent, a single one with its size handle; guide lines while a
+        // dragged control is in line with something.
         stroke.pathEffect = null
         stroke.color = Ui.alpha(Ui.ACCENT, 0xB0)
         stroke.strokeWidth = max(0.22f * u, 1f)
         if (!guideX.isNaN()) canvas.drawLine(guideX, 0f, guideX, height.toFloat(), stroke)
         if (!guideY.isNaN()) canvas.drawLine(0f, guideY, width.toFloat(), guideY, stroke)
-        val s = selected ?: return
-        stroke.color = Ui.ACCENT
-        stroke.strokeWidth = 0.5f * u
         val m = 0.9f * u
-        rect.set(s.cx - s.hw - m, s.cy - s.hh - m, s.cx + s.hw + m, s.cy + s.hh + m)
-        canvas.drawRoundRect(rect, 1.6f * u, 1.6f * u, stroke)
+        for (s in chosen) {
+            stroke.color = Ui.ACCENT
+            stroke.strokeWidth = 0.5f * u
+            rect.set(s.cx - s.hw - m, s.cy - s.hh - m, s.cx + s.hw + m, s.cy + s.hh + m)
+            canvas.drawRoundRect(rect, 1.6f * u, 1.6f * u, stroke)
+        }
+        val s = chosen.singleOrNull() ?: return
+        if (gathering) return
         val hx = handleX(s)
         val hy = handleY(s)
         fill.color = Ui.ACCENT
-        canvas.drawCircle(hx, hy, 1.7f * u, fill)
+        canvas.drawCircle(hx, hy, 1.9f * u, fill)
         stroke.color = Ui.ON_ACCENT
         stroke.strokeWidth = 0.34f * u
         // Two short strokes: the corner grip.

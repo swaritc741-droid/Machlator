@@ -1554,6 +1554,101 @@ struct VOutPostTess { float4 pos [[ position, invariant ]]; float3 N [[ user(N0)
                   .find("outside a post-tessellation vertex function"),
               std::string::npos);
 }
+
+// The argument records of indirect draws and dispatches are types the standard library gives. A kernel that copies
+// the index range an indexed indirect draw names (what an engine runs in front of a tessellated indirect draw), declared
+// ahead of its definition: until 2026-12-21 the record's name was an unknown type and the library was not made.
+TEST(MslTessellation, IndirectArgumentRecords) {
+    const std::string copy = R"(#include <metal_stdlib>
+#include <metal_compute>
+#include <metal_stdlib>
+using namespace metal;
+
+// Runs once for every index of the draw.
+kernel void copy_indices(const device uint* source [[ buffer(0) ]], device uint* dest [[ buffer(1) ]], constant uint2& perGroup [[ buffer(2) ]], constant MTLDrawIndexedPrimitivesIndirectArguments& args [[ buffer(3) ]], uint2 threadgroup_position_in_grid [[ threadgroup_position_in_grid ]], uint2 thread_position_in_threadgroup [[ thread_position_in_threadgroup ]]);
+kernel void copy_indices(const device uint* source [[ buffer(0) ]], device uint* dest [[ buffer(1) ]], constant uint2& perGroup [[ buffer(2) ]], constant MTLDrawIndexedPrimitivesIndirectArguments& args [[ buffer(3) ]], uint2 threadgroup_position_in_grid [[ threadgroup_position_in_grid ]], uint2 thread_position_in_threadgroup [[ thread_position_in_threadgroup ]])
+{
+    const uint i = thread_position_in_threadgroup.x + threadgroup_position_in_grid.x * perGroup.x;
+    if (i < args.indexCount * max(args.instanceCount, 1u)) {
+        const uint index = source[args.indexStart + (i % args.indexCount)];
+        dest[i] = uint(int(index) + args.baseVertex) + args.baseInstance * perGroup.y;
+    }
+}
+)";
+    ASSERT_EQ(spirv("indirect_args_copy_indices", copy), "");
+    air::AirModule m;
+    ASSERT_EQ(compile_air(copy, m), "");
+    EXPECT_EQ(m.stage, ShaderStage::Compute);
+
+    // Every record, with the size Metal's own struct has (what the GPU reads from the indirect buffer).
+    const std::string fill = std::string(kPrelude) + R"(
+kernel void fill_args(device MTLDrawPrimitivesIndirectArguments* draws [[ buffer(0) ]],
+                      device MTLDrawIndexedPrimitivesIndirectArguments* indexed [[ buffer(1) ]],
+                      device MTLDrawPatchIndirectArguments* patches [[ buffer(2) ]],
+                      device MTLDispatchThreadgroupsIndirectArguments* groups [[ buffer(3) ]],
+                      device MTLStageInRegionIndirectArguments* regions [[ buffer(4) ]],
+                      uint3 tid [[ thread_position_in_grid ]])
+{
+    MTLDrawPrimitivesIndirectArguments d;
+    d.vertexCount = 3;
+    d.instanceCount = tid.y;
+    d.vertexStart = 0;
+    d.baseInstance = tid.z;
+    draws[tid.x] = d;
+    indexed[tid.x].indexCount = 6;
+    indexed[tid.x].instanceCount = 1;
+    indexed[tid.x].indexStart = tid.y;
+    indexed[tid.x].baseVertex = -int(tid.z);
+    indexed[tid.x].baseInstance = 0;
+    patches[tid.x].patchCount = draws[tid.x].vertexCount / 3;
+    patches[tid.x].instanceCount = 1;
+    patches[tid.x].patchStart = 0;
+    patches[tid.x].baseInstance = 0;
+    groups[tid.x].threadgroupsPerGrid[0] = 4;
+    groups[tid.x].threadgroupsPerGrid[1] = 1;
+    groups[tid.x].threadgroupsPerGrid[2] = 1;
+    regions[tid.x].stageInOrigin[0] = 0;
+    regions[tid.x].stageInOrigin[1] = 0;
+    regions[tid.x].stageInOrigin[2] = 0;
+    regions[tid.x].stageInSize[0] = tid.y;
+    regions[tid.x].stageInSize[1] = 1;
+    regions[tid.x].stageInSize[2] = 1;
+}
+)";
+    ASSERT_EQ(spirv("indirect_args_fill", fill), "");
+    ASSERT_EQ(compile_air(fill, m), "");
+    std::map<std::string, uint64_t> sizes;
+    for (size_t t = 0; t < m.types.size(); ++t) {
+        if (m.types[t].name.rfind("struct.MTL", 0) == 0) {
+            sizes[m.types[t].name.substr(7)] = air::air_type_byte_size(m, static_cast<uint32_t>(t));
+        }
+    }
+    EXPECT_EQ(sizes["MTLDrawPrimitivesIndirectArguments"], 16u);
+    EXPECT_EQ(sizes["MTLDrawIndexedPrimitivesIndirectArguments"], 20u);
+    EXPECT_EQ(sizes["MTLDrawPatchIndirectArguments"], 16u);
+    EXPECT_EQ(sizes["MTLDispatchThreadgroupsIndirectArguments"], 12u);
+    EXPECT_EQ(sizes["MTLStageInRegionIndirectArguments"], 24u);
+
+    // A source that defines one of them itself keeps its own definition; any other struct defined twice is an error.
+    const std::string own = std::string(kPrelude) + R"(
+struct MTLDispatchThreadgroupsIndirectArguments { uint threadgroupsPerGrid[3]; uint pad; };
+kernel void k(device MTLDispatchThreadgroupsIndirectArguments* groups [[ buffer(0) ]], uint3 tid [[ thread_position_in_grid ]])
+{
+    groups[tid.x].pad = groups[tid.x].threadgroupsPerGrid[2];
+}
+)";
+    ASSERT_EQ(spirv("indirect_args_own_definition", own), "");
+    ASSERT_EQ(compile_air(own, m), "");
+    for (size_t t = 0; t < m.types.size(); ++t) {
+        if (m.types[t].name == "struct.MTLDispatchThreadgroupsIndirectArguments") {
+            EXPECT_EQ(air::air_type_byte_size(m, static_cast<uint32_t>(t)), 16u);
+        }
+    }
+    EXPECT_NE(compile_air(std::string(kPrelude) + "struct S { uint a; };\nstruct S { uint a; };\n"
+                                                  "kernel void k(device S* s [[ buffer(0) ]]) { s[0].a = 1; }\n",
+                          m),
+              "");
+}
 // ---- lowering of what the Metal shader converter's bitcode holds (a module from MSL, changed where the source
 // compiler cannot say it) ----
 
@@ -1891,4 +1986,92 @@ fragment float4 f(depthcube<float> t [[texture(0)]], sampler s [[sampler(0)]], f
     auto n = spv_ops(spv);
     EXPECT_EQ(n[90 /* OpImageSampleDrefExplicitLod */], 1);
     EXPECT_EQ(n[112 /* OpConvertUToF */], 1);
+}
+
+// Constant buffers read as uniform blocks (set_ubo_cbuffers): the same kernel by address, through blocks bound at an address
+// rounded down to 256 (Qualcomm) and through blocks bound at the address itself (Mali). tests/test_shaders/run_ubo_exec_test.py
+// runs the three modules on the PC's software Vulkan driver and compares what they write.
+TEST(UniformBlocks, ThreeWaysOfOneKernel) {
+    const std::string src = std::string(kPrelude) + R"(
+struct U {
+    float4 a;
+    float3 b;
+    float2 c;
+    float d;
+    uint e;
+    float4x4 m;
+    float4 arr[16];
+    float2 pairs[6];
+    uint4 g;
+};
+struct Tight {  // made a packed struct below: q starts at byte 24 and ends in the next vector
+    float4 a;
+    float p;
+    float r;
+    float3 q;
+    float4 z;
+};
+struct Small {
+    float2 v;
+    uint k;
+};
+kernel void ubo_three_ways(constant U& u [[buffer(0)]], constant Tight& t [[buffer(1)]], constant Small& s [[buffer(2)]],
+                           constant float4* list [[buffer(4)]], device float4* out [[buffer(3)]],
+                           uint id [[thread_index_in_threadgroup]]) {
+    out[0] = u.a;
+    out[1] = float4(u.b, u.d);
+    out[2] = float4(u.c.y, u.c.x, float(u.e & 1023u), u.b.y);
+    out[3] = u.m * u.a;
+    out[4] = u.arr[s.k & 15u];
+    out[5] = u.arr[7] + u.arr[u.g.y & 15u];
+    out[6] = float4(u.pairs[u.g.z % 6u], u.pairs[3]);
+    out[7] = float4(t.q, t.r);
+    out[8] = t.z + float4(t.p);
+    out[9] = t.a * 2.0f;
+    out[10] = float4(s.v, float(s.k & 255u), float(u.g.w & 4095u));
+    out[11] = list[2] + list[u.g.x & 7u];
+    float4 sum = float4(0.0f);
+    for (uint i = 0; i < 16u; ++i) sum += u.arr[i];
+    out[12] = sum;
+}
+)";
+    struct Way {
+        const char* name;
+        bool blocks, exact;
+        int variables;
+    };
+    // By address: none. Rounded down: every constant buffer. At the address: not Small, which needs only 8 bytes.
+    for (const Way& w : {Way{"ubo_exec_base", false, false, 0}, Way{"ubo_exec_rounded", true, false, 4}, Way{"ubo_exec_exact", true, true, 3}}) {
+        air::AirModule mod;
+        MetallibFunction fn;
+        std::string err;
+        ASSERT_TRUE(compile_msl_to_air(src, "", MslOptions{}, mod, fn, err)) << err;
+        int packed = 0;
+        for (auto& t : mod.types) {
+            if (t.kind != air::AirType::Struct || t.elems.size() != 5) continue;
+            t.packed = true;
+            ++packed;
+        }
+        ASSERT_EQ(packed, 1);
+        for (auto& in : mod.insts) {
+            if (in.rec_code == 20 /* LOAD */) in.align = 4;  // as Apple's compiler states for a packed member
+        }
+        set_ubo_cbuffers(w.blocks);
+        set_ubo_cbuffers_exact(w.exact);
+        std::vector<uint32_t> spv;
+        const std::string why = lower_and_write(w.name, fn, mod, spv);
+        set_ubo_cbuffers(false);
+        set_ubo_cbuffers_exact(false);
+        ASSERT_EQ(why, "") << w.name;
+        int variables = 0, by_address = 0;
+        std::map<uint32_t, uint32_t> pointer_class;
+        for (size_t i = 5; i < spv.size(); i += std::max<uint32_t>(1, spv[i] >> 16)) {
+            const uint32_t op = spv[i] & 0xFFFF;
+            if (op == 32 /* OpTypePointer */) pointer_class[spv[i + 1]] = spv[i + 2];
+            if (op == 59 /* OpVariable */ && spv[i + 3] == 2 /* Uniform */) ++variables;
+            if (op == 65 /* OpAccessChain */ && pointer_class[spv[i + 1]] == 5349 /* PhysicalStorageBuffer */) ++by_address;
+        }
+        EXPECT_EQ(variables, w.variables) << w.name;
+        std::printf("%s: %zu words, %d uniform blocks, %d reads by address\n", w.name, spv.size(), variables, by_address);
+    }
 }

@@ -36,9 +36,9 @@ object MtlfxUpscaler {
         FSR4 -> "FSR 4"
         FSR4_LITE -> "FSR 4 Lite"
         FSR4_LITE_NPU -> "FSR 4 Lite (NPU)"
-        OFF -> tr("Off", "Выкл", "Вимк")
+        OFF -> str(R.string.off_2)
         // No choice: the runtime's own simple passes, when neither FSR 3.1 nor SGSR 2 can run for the game's scaler.
-        else -> tr("a simple upscaler", "простой апскейлер", "простий апскейлер")
+        else -> str(R.string.a_simple_upscaler)
     }
 
     /**
@@ -62,19 +62,19 @@ object MtlfxUpscaler {
      * [text] is the runtime's: why it cannot run, or what the NPU does ("compiling", "standby", "ready" or a fault).
      */
     fun liteLine(state: Int, gpuUs: Int, npuUs: Int, text: String, wantsNpu: Boolean): String {
-        fun ms(us: Int) = String.format(java.util.Locale.US, "%.1f ", us / 1000.0) + tr("ms", "мс", "мс")
+        fun ms(us: Int) = String.format(java.util.Locale.US, "%.1f ", us / 1000.0) + str(R.string.ms_2)
         val gpu = if (gpuUs > 0) "GPU ${ms(gpuUs)}" else "GPU"
         return when (state) {
             LITE_GPU -> gpu + when {
                 !wantsNpu -> ""
                 text == "compiling" || text == "standby" || text == "ready" ->
-                    tr(", the NPU is being prepared", ", NPU готовится", ", NPU готується")
-                else -> tr(", no NPU: ", ", без NPU: ", ", без NPU: ") + text
+                    str(R.string.the_npu_is_being_prepared)
+                else -> str(R.string.no_npu) + text
             }
             LITE_NPU -> gpu + " + " + if (npuUs > 0) "NPU ${ms(npuUs)}" else "NPU"
-            LITE_BUILDING -> tr("being prepared, FSR 3.1 meanwhile", "готовится, пока работает FSR 3.1", "готується, поки працює FSR 3.1")
-            LITE_FAILED -> tr("not possible, FSR 3.1 runs: ", "не работает, вместо него FSR 3.1: ", "не працює, замість нього FSR 3.1: ") + text
-            else -> tr("waiting for the game's MetalFX upscaler", "ждёт апскейлер MetalFX игры", "чекає апскейлер MetalFX гри")
+            LITE_BUILDING -> str(R.string.being_prepared_fsr_3_1_meanwhile)
+            LITE_FAILED -> str(R.string.not_possible_fsr_3_1_runs) + text
+            else -> str(R.string.waiting_for_the_game_s_metalfx)
         }
     }
 }

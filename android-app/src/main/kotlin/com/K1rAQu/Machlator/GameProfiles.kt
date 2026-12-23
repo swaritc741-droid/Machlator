@@ -9,6 +9,7 @@ object GameProfiles {
     const val CP2077 = "cp2077"
     const val PALWORLD = "palworld"
     const val POE = "pathofexile"
+    const val POE2 = "pathofexile2"
 
     /** The longest side of a texture, and whether the game's heaps are backed only where used, when memory is saved. */
     private class MemoryProfile(val textureSide: Int, val sparseHeaps: Boolean)
@@ -26,11 +27,12 @@ object GameProfiles {
     /** A keyboard-and-mouse template of its own (ControlModel.KBM_CP2077), offered next to the general ones. */
     fun hasOwnKeyboardLayout(id: String?): Boolean = id == CP2077
 
-    /** Groups of engine variables in "Game graphics" (GameGraphics; Cyberpunk 2077's presets, Palworld's view distance). */
-    fun hasGraphicsGroups(id: String?): Boolean = id == CP2077 || id == PALWORLD
+    /** Groups of switches in "Game graphics" (GameGraphics; Cyberpunk 2077's presets, Palworld's view distance, the shadows
+     *  and plants of Path of Exile 2). */
+    fun hasGraphicsGroups(id: String?): Boolean = id == CP2077 || id == PALWORLD || id == POE2
 
-    /** The note on the game's page that the graphics groups are switched in the game (Cyberpunk 2077's presets). */
-    fun hasGraphicsPresetsNote(id: String?): Boolean = id == CP2077
+    /** Settings of its own at all: the game's page has a section for them, the same as the panel's page in the game. */
+    fun hasSettings(id: String?): Boolean = hasGraphicsGroups(id) || hasPopulation(id) || hasOwnGamepadSwitch(id)
 
     /** The crowd density setting (GameGraphics.applyPopulation). */
     fun hasPopulation(id: String?): Boolean = id == CP2077
@@ -39,10 +41,10 @@ object GameProfiles {
     fun hasGameFrameGeneration(id: String?): Boolean = id == CP2077
 
     /** A switch between the game's own gamepad controls and the runtime's pad-as-mouse (Path of Exile). */
-    fun hasOwnGamepadSwitch(id: String?): Boolean = id == POE
+    fun hasOwnGamepadSwitch(id: String?): Boolean = id == POE || id == POE2
 
     /** The in-game "Game graphics" page holds this profile's own settings and is named "Game profile" / "Profile". */
-    fun graphicsPageIsProfile(id: String?): Boolean = id == POE
+    fun graphicsPageIsProfile(id: String?): Boolean = id == POE || id == POE2
 
     /** Its "Memory for the game" setting, with its own text; up to 0.4.12 it was the only game with one (a global one). */
     fun hasOwnMemoryText(id: String?): Boolean = id == CP2077
@@ -85,6 +87,15 @@ object GameProfiles {
         return "-Xms512m $heap-XX:MaxGCPauseMillis=120 -XX:+UseStringDeduplication -XX:MinHeapFreeRatio=10 " +
             "-XX:MaxHeapFreeRatio=20 -XX:ParallelGCThreads=6 -XX:ConcGCThreads=2"
     }
+
+    /**
+     * A Nintendo Switch game packed as a Mac app by nxnative (runtime/engines/nxnative, is_shell): its buttons have that
+     * pad's letters ([PadButtons.nintendo]). Told by the app's files, as each game's bundle has an id of its own.
+     */
+    fun isNintendo(app: java.io.File): Boolean = java.io.File(app, "Contents/MacOS/dmhost").isFile && java.io.File(app, "Contents/Resources/dm").isDirectory
+
+    /** Cyberpunk 2077 from any store (by bundle id): its profile's own Debug switches are offered. */
+    fun isCyberpunk(bundleId: String): Boolean = bundleId.startsWith("com.cdprojektred.cyberpunk", ignoreCase = true)
 
     /** Games whose hero walks after the cursor: the pad-as-mouse scheme starts as WALK (by bundle id). */
     fun walksAfterCursor(bundleId: String): Boolean = bundleId.startsWith("com.GGG.PathOfExile", ignoreCase = true)

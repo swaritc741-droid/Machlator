@@ -1,6 +1,7 @@
 // libarchive's tar.bz2 writer, the part macOS games use (darwin_libarchive.hpp). Written from the formats: POSIX
 // ustar / pax (IEEE Std 1003.1, "pax Interchange Format") and bzip2 1.0's stream (block of BWT + MTF + zero-run
-// coding + Huffman tables, its CRC); no code of libarchive or bzip2 is used.
+// coding + Huffman tables, its CRC); no code of libarchive or bzip2 is used. The other direction too, for libbz2's own
+// one-call functions.
 
 #include "darwin_libarchive.hpp"
 
@@ -255,7 +256,231 @@ std::vector<uint8_t> bzip2_compress(const uint8_t* data, size_t size) {
     return out;
 }
 
+namespace {
+
+struct BitReader {
+    const uint8_t* at;
+    const uint8_t* end;
+    uint64_t buf = 0;
+    int bits = 0;
+    bool cut = false;  // read past the end: zeros
+    uint32_t get(int n) {  // n <= 32, MSB first
+        while (bits < n) {
+            buf = (buf << 8) | (at < end ? *at : 0u);
+            if (at < end) ++at;
+            else cut = true;
+            bits += 8;
+        }
+        bits -= n;
+        return static_cast<uint32_t>((buf >> bits) & ((1ull << n) - 1));
+    }
+};
+
+// Canonical Huffman codes of 1 to 20 bits: the codes of one length are consecutive.
+struct CodeTable {
+    uint32_t first[21] = {}, count[21] = {}, index[21] = {};
+    uint16_t symbol[258] = {};
+    void build(const uint8_t* len, int n) {
+        for (int i = 0; i < n; ++i) ++count[len[i]];
+        uint32_t code = 0, at = 0;
+        for (int l = 1; l <= 20; ++l) {
+            first[l] = code;
+            index[l] = at;
+            code = (code + count[l]) << 1;
+            for (int i = 0; i < n; ++i) {
+                if (len[i] == l) symbol[at++] = static_cast<uint16_t>(i);
+            }
+        }
+    }
+    int read(BitReader& br) const {  // -1: no such code
+        uint32_t code = 0;
+        for (int l = 1; l <= 20; ++l) {
+            code = (code << 1) | br.get(1);
+            if (code >= first[l] && code - first[l] < count[l]) return symbol[index[l] + code - first[l]];
+        }
+        return -1;
+    }
+};
+
+Bzip2Result read_block(BitReader& br, size_t block_max, size_t max_out, std::vector<uint32_t>& tt,
+                       std::vector<uint8_t>& out, uint32_t& block_crc) {
+    constexpr auto kDamaged = Bzip2Result::kDamaged;
+    block_crc = br.get(32);
+    if (br.get(1)) return kDamaged;  // "randomised": written only by versions before 0.9.5 (1999)
+    const uint32_t origin = br.get(24);
+    uint8_t mtf[256];
+    int used = 0;
+    const uint32_t rows = br.get(16);
+    for (int r = 0; r < 16; ++r) {
+        if (!(rows >> (15 - r) & 1)) continue;
+        const uint32_t row = br.get(16);
+        for (int c = 0; c < 16; ++c) {
+            if (row >> (15 - c) & 1) mtf[used++] = static_cast<uint8_t>(r * 16 + c);
+        }
+    }
+    const int alphabet = used + 2;
+    const uint32_t tables = br.get(3), selectors = br.get(15);
+    if (used == 0 || tables < 2 || tables > 6 || selectors == 0) return br.cut ? Bzip2Result::kCut : kDamaged;
+    std::vector<uint8_t> selector(selectors);
+    uint8_t order[6] = {0, 1, 2, 3, 4, 5};
+    for (uint8_t& s : selector) {
+        uint32_t j = 0;
+        while (br.get(1)) {
+            if (++j >= tables) return kDamaged;
+        }
+        s = order[j];
+        std::memmove(order + 1, order, j);
+        order[0] = s;
+    }
+    CodeTable table[6];
+    for (uint32_t t = 0; t < tables; ++t) {
+        uint8_t len[258];
+        uint32_t l = br.get(5);
+        for (int i = 0; i < alphabet; ++i) {
+            for (;;) {
+                if (l < 1 || l > 20) return br.cut ? Bzip2Result::kCut : kDamaged;
+                if (!br.get(1)) break;
+                l = br.get(1) ? l - 1 : l + 1;
+            }
+            len[i] = static_cast<uint8_t>(l);
+        }
+        table[t].build(len, alphabet);
+    }
+
+    size_t n = 0;
+    uint32_t count[256] = {};
+    uint32_t run = 0, run_unit = 1;
+    for (size_t group = 0, end = 0; !end; ++group) {
+        if (br.cut) return Bzip2Result::kCut;
+        if (group >= selector.size()) return kDamaged;
+        const CodeTable& t = table[selector[group]];
+        for (int k = 0; k < 50; ++k) {
+            const int sym = t.read(br);
+            if (sym < 0) return br.cut ? Bzip2Result::kCut : kDamaged;
+            if (sym <= 1) {  // the digits of a run's length, base 2 with the digits 1 and 2
+                if (run_unit > (1u << 21)) return kDamaged;
+                run += run_unit << sym;
+                run_unit <<= 1;
+                continue;
+            }
+            if (run != 0) {
+                if (run > block_max - n) return kDamaged;
+                std::fill_n(tt.begin() + static_cast<ptrdiff_t>(n), run, mtf[0]);
+                count[mtf[0]] += run;
+                n += run;
+                run = 0;
+            }
+            run_unit = 1;
+            if (sym == alphabet - 1) {
+                end = 1;
+                break;
+            }
+            const uint8_t c = mtf[sym - 1];
+            std::memmove(mtf + 1, mtf, static_cast<size_t>(sym - 1));
+            mtf[0] = c;
+            if (n >= block_max) return kDamaged;
+            tt[n++] = c;
+            ++count[c];
+        }
+    }
+    if (br.cut) return Bzip2Result::kCut;
+    if (origin >= n) return kDamaged;
+
+    uint32_t start[256], sum = 0;  // the Burrows-Wheeler transform undone: each entry points to the next byte's
+    for (int c = 0; c < 256; ++c) {
+        start[c] = sum;
+        sum += count[c];
+    }
+    for (size_t i = 0; i < n; ++i) tt[start[tt[i] & 0xff]++] |= static_cast<uint32_t>(i) << 8;
+    const uint32_t* crc_of = crc_table();
+    uint32_t crc = 0xffffffffu, pos = tt[origin] >> 8;
+    int same = 0, last = -1;
+    for (size_t i = 0; i < n; ++i) {
+        pos = tt[pos];
+        const auto c = static_cast<uint8_t>(pos & 0xff);
+        pos >>= 8;
+        size_t times = 1;
+        uint8_t byte = c;
+        if (same == 4) {  // after four equal bytes comes how many more there are
+            times = c;
+            byte = static_cast<uint8_t>(last);
+            same = 0;
+            last = -1;
+        } else {
+            same = c == last ? same + 1 : 1;
+            last = c;
+        }
+        if (times > max_out - out.size()) return Bzip2Result::kTooLarge;
+        out.insert(out.end(), times, byte);
+        for (size_t t = 0; t < times; ++t) crc = (crc << 8) ^ crc_of[(crc >> 24) ^ byte];
+    }
+    return ~crc == block_crc ? Bzip2Result::kOk : kDamaged;
+}
+
+}  // namespace
+
+Bzip2Result bzip2_decompress(const uint8_t* data, size_t size, size_t max_out, std::vector<uint8_t>& out) {
+    if (size < 4) return Bzip2Result::kCut;
+    if (std::memcmp(data, "BZh", 3) != 0 || data[3] < '1' || data[3] > '9') return Bzip2Result::kNotBzip2;
+    const size_t block_max = static_cast<size_t>(data[3] - '0') * 100000;
+    BitReader br{data + 4, data + size};
+    std::vector<uint32_t> tt(block_max);
+    std::vector<uint8_t> got;
+    uint32_t combined = 0;
+    for (;;) {
+        const uint32_t hi = br.get(24), lo = br.get(24);
+        if (br.cut) return Bzip2Result::kCut;
+        if (hi == 0x177245 && lo == 0x385090) break;
+        if (hi != 0x314159 || lo != 0x265359) return Bzip2Result::kDamaged;
+        uint32_t crc = 0;
+        if (const Bzip2Result r = read_block(br, block_max, max_out, tt, got, crc); r != Bzip2Result::kOk) {
+            return br.cut ? Bzip2Result::kCut : r;  // the zeros read past the end look like damage
+        }
+        combined = ((combined << 1) | (combined >> 31)) ^ crc;
+    }
+    const uint32_t want = br.get(32);
+    if (br.cut) return Bzip2Result::kCut;
+    if (want != combined) return Bzip2Result::kDamaged;
+    out.insert(out.end(), got.begin(), got.end());
+    return Bzip2Result::kOk;
+}
+
 }  // namespace machlator::darwin
+
+// --- libbz2 ------------------------------------------------------------------------------------------------------------
+extern "C" {
+
+int mlr_bz2_buff_to_buff_compress(char* dest, unsigned* dest_len, const char* source, unsigned source_len, int block,
+                                  int verbosity, int work_factor) {
+    if (!dest || !dest_len || !source || block < 1 || block > 9 || verbosity < 0 || verbosity > 4 || work_factor < 0 ||
+        work_factor > 250) {
+        return -2;  // BZ_PARAM_ERROR
+    }
+    const std::vector<uint8_t> z =
+        machlator::darwin::bzip2_compress(reinterpret_cast<const uint8_t*>(source), source_len);
+    if (z.size() > *dest_len) return -8;  // BZ_OUTBUFF_FULL
+    std::memcpy(dest, z.data(), z.size());
+    *dest_len = static_cast<unsigned>(z.size());
+    return 0;
+}
+
+int mlr_bz2_buff_to_buff_decompress(char* dest, unsigned* dest_len, const char* source, unsigned source_len, int small,
+                                    int verbosity) {
+    if (!dest || !dest_len || !source || (small != 0 && small != 1) || verbosity < 0 || verbosity > 4) return -2;
+    std::vector<uint8_t> out;
+    switch (machlator::darwin::bzip2_decompress(reinterpret_cast<const uint8_t*>(source), source_len, *dest_len, out)) {
+        case machlator::darwin::Bzip2Result::kOk: break;
+        case machlator::darwin::Bzip2Result::kNotBzip2: return -5;  // BZ_DATA_ERROR_MAGIC
+        case machlator::darwin::Bzip2Result::kDamaged: return -4;   // BZ_DATA_ERROR
+        case machlator::darwin::Bzip2Result::kCut: return -7;       // BZ_UNEXPECTED_EOF
+        case machlator::darwin::Bzip2Result::kTooLarge: return -8;  // BZ_OUTBUFF_FULL
+    }
+    if (!out.empty()) std::memcpy(dest, out.data(), out.size());
+    *dest_len = static_cast<unsigned>(out.size());
+    return 0;
+}
+
+}  // extern "C"
 
 // --- libarchive write API --------------------------------------------------------------------------------------------
 namespace {

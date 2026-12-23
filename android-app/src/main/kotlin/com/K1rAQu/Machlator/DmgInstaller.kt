@@ -3,6 +3,12 @@ package com.K1rAQu.Machlator
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
 
 /**
  * Installs a game from a .dmg disk image: copies the .app out of the image (DmgImage.kt reads it) into a folder.
@@ -32,6 +38,10 @@ import java.io.RandomAccessFile
  * end, a file's last bytes came first, and the file systems of USB drives and memory cards (NTFS, exFAT, FAT) answer a
  * write far behind the end of a file's data by filling everything before it with zeros: gigabytes for one file, inside
  * one write, and then written again with the data.
+ *
+ * Over a version that is installed already ([Plan.replace]) the new one is unpacked beside it and takes its place by two
+ * renames once it is complete: stopped or cancelled before that, the installed version is as it was. Where there is no
+ * room for both, the old one goes first, but only after the image has been checked.
  */
 class DmgInstaller(
     private val journalDir: File,
@@ -41,6 +51,16 @@ class DmgInstaller(
     class InstallException(message: String) : IOException(message)
 
     class PlanFile(val path: String, val size: Long, val packed: Boolean)
+
+    /** What becomes of a version of the game that is at [Plan.dest] already. */
+    enum class Replace(val word: String) {
+        /** There is none; a folder found there is an error. */
+        NONE("none"),
+        /** It stays until the new version is complete beside it, then the new one takes its place. */
+        AFTER("after"),
+        /** It is deleted before anything is unpacked, once the image has been checked: for a phone without room for both. */
+        BEFORE("before"),
+    }
 
     /** [len] bytes of file [file] at [fileOff], found at byte [vol] of the volume. */
     class Piece(val vol: Long, val len: Long, val file: Int, val fileOff: Long)
@@ -70,7 +90,12 @@ class DmgInstaller(
         val linkBytes: Long = 0,
         /** The image is worked through from its start (see the class); false for an installation begun by 0.3.98 or older. */
         val forward: Boolean = keepImage,
+        val replace: Replace = Replace.NONE,
     ) {
+        /** Where the files are unpacked: [dest], or beside the version to replace. Its name does not end in ".app": it is no game yet. */
+        val into: File get() = if (replace == Replace.NONE) dest else File(dest.path + ".new")
+        /** The replaced version from the moment the new one takes its place until it is deleted. */
+        val aside: File get() = File(dest.path + ".old")
         val totalBytes: Long get() = files.sumOf { it.size }
         val pieceBytes: Long get() = pieces.sumOf { it.len }
         val packedBytes: Long get() = files.filter { it.packed }.sumOf { it.size }
@@ -90,7 +115,17 @@ class DmgInstaller(
     private val journalFile = File(journalDir, "install.journal")
     private val stateFile = File(journalDir, "install.state")
 
-    /** What [run] is doing: [PHASE_VERIFY] (the image is checked, nothing is changed) or [PHASE_UNPACK]. */
+    /** Whether the installed version is being played: it is not replaced or deleted before that ends ([PHASE_WAIT]). */
+    var inUse: () -> Boolean = { false }
+
+    /** A replaced version that could not be deleted whole; null = nothing of it is left. */
+    @Volatile var oldLeft: File? = null
+        private set
+
+    /**
+     * What [run] is doing: [PHASE_VERIFY] (the image is checked, nothing is changed), [PHASE_UNPACK], or [PHASE_WAIT]
+     * (for the installed version to be closed).
+     */
     @Volatile var phase = PHASE_VERIFY
         private set
 
@@ -145,6 +180,8 @@ class DmgInstaller(
     var afterCopy: ((watermark: Long) -> Unit)? = null
     /** Test hook: called after the state is written, before the image is cut. May throw. */
     var afterState: ((watermark: Long) -> Unit)? = null
+    /** Test hook: called with the installed version put aside and the new one not in its place yet. May throw. */
+    var betweenRenames: (() -> Unit)? = null
 
     // ---------------------------------------------------------------- planning (nothing is changed on disk)
 
@@ -173,13 +210,23 @@ class DmgInstaller(
          * run here. Null when one is, or when that could not be found out.
          */
         val foreignCpu: String? = null,
+        /** The bundle's version and identifier, by the rules of [MacBundles.inspect]; "" for a version it does not state. */
+        val version: String = "",
+        val bundleId: String = "",
     )
 
     fun bundlesIn(image: File): List<Found> = DmgImage(image, open(image)).use { dmg ->
         val part = dmg.mainPartition()
         val fs = ImageFs.open { pos, buf, off, len -> dmg.read(part, pos, buf, off, len) }
+        val read = { pos: Long, buf: ByteArray, off: Int, len: Int -> dmg.read(part, pos, buf, off, len) }
         fs.bundles().map { path ->
             val items = fs.itemsUnder(path)
+            val name = path.substringAfterLast('/')
+            val info = runCatching {
+                items.first { it.path.equals("Contents/Info.plist", ignoreCase = true) && !it.isDir && !it.isSymlink }
+                    .let { Plist.parseDict(wholeFile(fs, it, read)) }
+            }.getOrNull()
+            fun said(key: String): String? = (info?.get(key) as? String)?.trim()?.takeIf { it.isNotEmpty() }
             val files = items.filter { !it.isDir && !it.isSymlink && it.aliasOf == null }
             val links = BundleLinks.resolve(items)
             // Laid out as an installation would be, for the room it needs; what stands in the way of that (a packing
@@ -188,10 +235,21 @@ class DmgInstaller(
                 val lay = layOut(fs, path)
                 consumingRoom(part.chunks, lay.pieces, lay.files.filter { it.packed }.sumOf { it.size }, lay.linked.bytes)
             }.getOrDefault(-1L)
-            Found(path, path.substringAfterLast('/'), files.sumOf { it.size } + links.bytes, files.size, fs.kind,
+            Found(path, name, files.sumOf { it.size } + links.bytes, files.size, fs.kind,
                 links.links.size, links.skipped, items.any { it.path == SEAL_PATH && !it.isDir }, room, image.length(),
-                runCatching { foreignCpu(fs, files) { pos, buf, off, len -> dmg.read(part, pos, buf, off, len) } }.getOrNull())
+                runCatching { foreignCpu(fs, files, read) }.getOrNull(),
+                said("CFBundleShortVersionString") ?: said("CFBundleVersion") ?: "",
+                said("CFBundleIdentifier") ?: ("noid." + name.dropLast(4)))
         }
+    }
+
+    /** A small file of the image (a list, a property list), whole. */
+    private fun wholeFile(fs: ImageFs, f: ImageFs.Item, read: (Long, ByteArray, Int, Int) -> Unit): ByteArray {
+        if (f.size > 64L * 1024 * 1024) throw InstallException("${f.path} is ${f.size} bytes: too large")
+        if (f.packed) return fs.unpack(f)
+        val out = ByteArray(f.size.toInt())
+        for ((vol, len, off) in fs.pieces(f)) read(vol, out, off.toInt(), len.toInt())
+        return out
     }
 
     /**
@@ -277,7 +335,7 @@ class DmgInstaller(
      * Reads the image and lays the installation of the bundle at [volumePath] out. Throws [DmgFormatException] for an
      * image this reader cannot unpack correctly (encrypted, an unsupported packing): nothing is started then.
      */
-    fun plan(image: File, volumePath: String, destParent: File, keepImage: Boolean): Plan = DmgImage(image, open(image)).use { dmg ->
+    fun plan(image: File, volumePath: String, destParent: File, keepImage: Boolean, replace: Replace = Replace.NONE): Plan = DmgImage(image, open(image)).use { dmg ->
         val part = dmg.mainPartition()
         val fs = ImageFs.open { pos, buf, off, len -> dmg.read(part, pos, buf, off, len) }
         // Every packing in the image must be one this reader unpacks: found out now, not halfway through.
@@ -297,7 +355,8 @@ class DmgInstaller(
             }
         }
         Plan(image, image.length(), File(destParent, volumePath.substringAfterLast('/')), keepImage, part.chunks, lay.files, lay.pieces,
-            lay.folders, lay.linked.skipped.size, part.crc32, lay.linked.links, lay.sealed, lay.linked.skipped, lay.linked.bytes)
+            lay.folders, lay.linked.skipped.size, part.crc32, lay.linked.links, lay.sealed, lay.linked.skipped, lay.linked.bytes,
+            replace = replace)
     }
 
     /** A path from the image must stay inside the game's folder. */
@@ -325,7 +384,11 @@ class DmgInstaller(
     private fun writeJournal(p: Plan) {
         journalDir.mkdirs()
         val sb = StringBuilder(64 * 1024)
-        sb.append(if (p.forward) MAGIC_FORWARD else MAGIC).append('\n')
+        sb.append(if (p.replace != Replace.NONE) MAGIC_REPLACE else if (p.forward) MAGIC_FORWARD else MAGIC).append('\n')
+        if (p.replace != Replace.NONE) {
+            sb.append("replace ").append(p.replace.word).append('\n')
+            sb.append("forward ").append(if (p.forward) 1 else 0).append('\n')
+        }
         sb.append("image ").append(p.image.absolutePath).append('\n')
         sb.append("imageSize ").append(p.imageSize).append('\n')
         sb.append("dest ").append(p.dest.absolutePath).append('\n')
@@ -359,7 +422,9 @@ class DmgInstaller(
             fun field(name: String): String = next().also { if (!it.startsWith("$name ")) throw InstallException("journal: '$name' expected") }
                 .substring(name.length + 1)
             val magic = next()
-            if (magic != MAGIC && magic != MAGIC_V3 && magic != MAGIC_FORWARD) return null
+            if (magic != MAGIC && magic != MAGIC_V3 && magic != MAGIC_FORWARD && magic != MAGIC_REPLACE) return null
+            val replace = if (magic == MAGIC_REPLACE) field("replace").let { w -> Replace.entries.first { it.word == w } } else Replace.NONE
+            val forward = if (magic == MAGIC_REPLACE) field("forward") == "1" else magic == MAGIC_FORWARD
             val un: (String) -> String = if (magic != MAGIC_V3) ::unescapePath else { s -> s }
             val image = File(field("image"))
             val imageSize = field("imageSize").toLong()
@@ -388,7 +453,7 @@ class DmgInstaller(
                 BundleLinks.Link(path, un(next()))
             }
             if (next() != "end") return null  // cut short: it was never completed, so nothing was cut either
-            Plan(image, imageSize, dest, keep, chunks, files, pieces, folders, links, crc, copies, sealed, forward = magic == MAGIC_FORWARD)
+            Plan(image, imageSize, dest, keep, chunks, files, pieces, folders, links, crc, copies, sealed, forward = forward, replace = replace)
         } catch (e: Exception) {
             null
         }
@@ -426,16 +491,22 @@ class DmgInstaller(
     /**
      * Forgets a started installation: the journal and what was unpacked so far are deleted. Before the first cut the
      * image is untouched; after it the image is incomplete and is deleted as well (the game cannot be finished from it).
+     * An installed version that was to be replaced stays, unless it had to go before the unpacking ([Replace.BEFORE]).
      */
     fun abandon() {
         val p = readJournal()
         val s = readState()
-        if (p != null && s.finished) {
+        val update = p != null && p.replace != Replace.NONE
+        if (p != null && s.finished && !(update && p.into.isDirectory && p.dest.exists())) {
             // The game is complete; only the last step (the image and the journal) was cut off by a kill. A cancel
             // then ends that step: the finished game is never deleted as "what was unpacked so far".
+            if (update) {
+                if (p.into.isDirectory) runCatching { takePlace(p) }
+                if (p.dest.isDirectory) removeTree(p.aside)
+            }
             if (!p.keepImage && p.dest.isDirectory) p.image.delete()
         } else if (p != null) {
-            p.dest.deleteRecursively()
+            removeTree(p.into)
             if (s.cutStarted && !p.keepImage) p.image.delete()
         }
         journalFile.delete()
@@ -470,10 +541,7 @@ class DmgInstaller(
         // The publisher's hashes, by bundle-relative path.
         val want = HashMap<String, ByteArray>()
         items[SEAL_PATH]?.takeIf { !it.isDir && !it.isSymlink }?.let { seal ->
-            if (seal.size > 64L * 1024 * 1024) throw InstallException("the bundle's signature list is ${seal.size} bytes: too large")
-            val bytes = if (seal.packed) fs.unpack(seal) else ByteArray(seal.size.toInt()).also { b ->
-                for ((vol, len, off) in fs.pieces(seal)) read(vol, b, off.toInt(), len.toInt())
-            }
+            val bytes = wholeFile(fs, seal, read)
             val files2 = runCatching { Plist.parseDict(bytes)["files2"] as? Map<*, *> }.getOrNull()
             for ((rel, v) in files2 ?: emptyMap<Any?, Any?>()) {
                 val hash = (v as? Map<*, *>)?.get("hash2") as? ByteArray ?: continue
@@ -711,15 +779,17 @@ class DmgInstaller(
         val forward = (kept ?: plan).forward
         if (kept == null) {
             stateFile.delete()
-            if (plan.dest.exists()) throw InstallException("${plan.dest} already exists")
+            if (plan.replace == Replace.NONE) {
+                if (plan.dest.exists()) throw InstallException("${plan.dest} already exists")
+            } else if (!removeTree(plan.into)) throw InstallException("cannot delete ${plan.into}")  // of an update whose journal was lost
             writeJournal(plan)
         }
         var state = readState()
         if (state.finished) {
-            if (plan.dest.isDirectory) {
+            if (plan.dest.isDirectory || plan.into.isDirectory) {
                 // Killed after the game was complete and before the journal went: only that is left to do (the image
                 // may be gone already, so nothing below could run).
-                return finish(plan, progress)
+                return finish(plan, progress, stop)
             }
             state = State()  // the finished game was deleted since: from the beginning, if the image is still there
         }
@@ -736,7 +806,7 @@ class DmgInstaller(
         // carries. A damaged download, or a chunk this reader unpacks wrongly, is found here, while nothing is changed.
         if (!state.verified) {
             phase = PHASE_VERIFY
-            if (!plan.keepImage) {
+            if (!plan.keepImage || plan.replace == Replace.BEFORE) {
                 val v = verifyImage(plan, progress, stop) ?: return Outcome.PAUSED
                 lastVerified = v
                 if (v.crc == false) {
@@ -762,8 +832,12 @@ class DmgInstaller(
             writeState(state)
         }
         phase = PHASE_UNPACK
-        if (!plan.dest.isDirectory && !plan.dest.mkdirs()) throw InstallException("cannot create ${plan.dest}")
-        for (f in plan.folders) File(plan.dest, f).mkdirs()
+        if (plan.replace == Replace.BEFORE && plan.dest.exists()) {
+            if (!waitUnused(stop) { progress(0L, layout.storedBytes) }) return Outcome.PAUSED
+            if (!removeTree(plan.dest)) throw InstallException("cannot delete ${plan.dest}")
+        }
+        if (!plan.into.isDirectory && !plan.into.mkdirs()) throw InstallException("cannot create ${plan.into}")
+        for (f in plan.folders) File(plan.into, f).mkdirs()
 
         // 1) While the image is whole: the files stored with HFS+ compression (their data is in resource forks and
         // attributes, read through the volume's own tables), and every other file created: at its full size (the parts
@@ -778,7 +852,7 @@ class DmgInstaller(
                 val byPath = fs.itemsUnder(appPath).filter { !it.isDir }.associateBy { it.path }
                 for (f in plan.files) {
                     if (!f.packed) continue
-                    val out = File(plan.dest, f.path)
+                    val out = File(plan.into, f.path)
                     out.parentFile?.mkdirs()
                     val e = byPath[f.path] ?: throw InstallException("the image no longer holds ${f.path}")
                     RandomAccessFile(out, "rw").use { r ->
@@ -791,7 +865,7 @@ class DmgInstaller(
             }
             for (f in plan.files) {
                 if (f.packed) continue
-                val out = File(plan.dest, f.path)
+                val out = File(plan.into, f.path)
                 out.parentFile?.mkdirs()
                 RandomAccessFile(out, "rw").use { r ->
                     r.setLength(if (forward) 0L else f.size)
@@ -834,7 +908,7 @@ class DmgInstaller(
                     val a = maxOf(vlo, x.vol)
                     val b = minOf(vhi, x.vol + x.len)
                     if (b <= a) continue
-                    val out = outputs.getOrPut(x.file) { RandomAccessFile(File(plan.dest, plan.files[x.file].path), "rw") }
+                    val out = outputs.getOrPut(x.file) { RandomAccessFile(File(plan.into, plan.files[x.file].path), "rw") }
                     touched += x.file
                     var pos = a
                     while (pos < b) {
@@ -896,7 +970,7 @@ class DmgInstaller(
                     // A file that ends in zeros the image does not store grew no further than its data.
                     for (i in plan.files.indices) {
                         val p = plan.files[i]
-                        val out = File(plan.dest, p.path)
+                        val out = File(plan.into, p.path)
                         val have = out.length()
                         if (p.packed || have >= p.size || storedFrom(i, have)) continue
                         RandomAccessFile(out, "rw").use { r ->
@@ -945,16 +1019,16 @@ class DmgInstaller(
 
         // 3) Done: every file has its size; the rest of the image and the journal go.
         for (f in plan.files) {
-            val out = File(plan.dest, f.path)
+            val out = File(plan.into, f.path)
             if (out.length() != f.size) throw InstallException("${f.path} is ${out.length()} bytes instead of ${f.size}")
         }
         if (acceptSealMismatch) leftOutEmpty = removeEmptyButSigned(plan)
         // Links of the bundle, as copies of what they point at. Made anew on every pass through here, so a run that was
         // stopped in the middle leaves nothing half-copied.
-        linksNotMade = BundleLinks.materialize(plan.dest, plan.links)
+        linksNotMade = BundleLinks.materialize(plan.into, plan.links)
         state.finished = true
         writeState(state)
-        return finish(plan, progress)
+        return finish(plan, progress, stop)
     }
 
     /**
@@ -966,7 +1040,7 @@ class DmgInstaller(
      * own signature list, so a run continued after a pause does it too.
      */
     private fun removeEmptyButSigned(plan: Plan): List<String> {
-        val seal = File(plan.dest, SEAL_PATH)
+        val seal = File(plan.into, SEAL_PATH)
         if (!seal.isFile || seal.length() > 64L * 1024 * 1024) return emptyList()
         val files2 = runCatching { Plist.parseDict(seal.readBytes())["files2"] as? Map<*, *> }.getOrNull() ?: return emptyList()
         val emptyHash = java.security.MessageDigest.getInstance("SHA-256").digest()
@@ -974,7 +1048,7 @@ class DmgInstaller(
         for ((rel, v) in files2) {
             val hash = (v as? Map<*, *>)?.get("hash2") as? ByteArray ?: continue
             if (rel !is String || hash.size != 32 || hash.contentEquals(emptyHash)) continue
-            val f = File(plan.dest, "Contents/$rel")
+            val f = File(plan.into, "Contents/$rel")
             if (f.isFile && f.length() == 0L && f.delete()) removed += "Contents/$rel"
         }
         return removed
@@ -984,14 +1058,77 @@ class DmgInstaller(
     @Volatile var leftOutEmpty: List<String> = emptyList()
         private set
 
-    /** The last step, after the state says "finished": the rest of the image and the journal go. */
-    private fun finish(plan: Plan, progress: (Long, Long) -> Unit): Outcome {
+    /**
+     * The last step, after the state says "finished": the new version takes the installed one's place, the rest of the
+     * image and the journal go. Repeated from its start when it was cut off.
+     */
+    private fun finish(plan: Plan, progress: (Long, Long) -> Unit, stop: () -> Boolean): Outcome {
+        val bytes = Layout(plan.chunks).storedBytes
+        if (plan.replace != Replace.NONE) {
+            phase = PHASE_UNPACK
+            if (plan.into.isDirectory) {
+                if (plan.dest.exists() && !waitUnused(stop) { progress(bytes, bytes) }) return Outcome.PAUSED
+                takePlace(plan)
+            }
+            oldLeft = plan.aside.takeUnless { removeTree(it) }
+        }
         if (!plan.keepImage) plan.image.delete()
         journalFile.delete()
         stateFile.delete()
-        val bytes = Layout(plan.chunks).storedBytes
         progress(bytes, bytes)
         return Outcome.DONE
+    }
+
+    /** Waits until the installed version is not in use ([inUse]); [tell] is called meanwhile. False: [stop] asked to end. */
+    private fun waitUnused(stop: () -> Boolean, tell: () -> Unit): Boolean {
+        if (!inUse()) return true
+        phase = PHASE_WAIT
+        try {
+            while (inUse()) {
+                if (stop()) return false
+                tell()
+                Thread.sleep(500)
+            }
+        } finally {
+            phase = PHASE_UNPACK
+        }
+        return true
+    }
+
+    /**
+     * The complete new version ([Plan.into]) becomes [Plan.dest], what was there is put aside. Between the two renames
+     * nothing is at [Plan.dest]: stopped there, the next call does the second one. When that fails the old version goes back.
+     */
+    private fun takePlace(plan: Plan) {
+        if (plan.dest.exists()) {
+            if (!removeTree(plan.aside)) throw InstallException("cannot delete ${plan.aside}")
+            if (!plan.dest.renameTo(plan.aside)) throw InstallException("cannot rename ${plan.dest}: the installed version stays")
+            betweenRenames?.invoke()
+        }
+        if (!plan.into.renameTo(plan.dest)) {
+            val back = plan.aside.renameTo(plan.dest)
+            throw InstallException("cannot rename ${plan.into}" + if (back) ": the installed version stays" else "")
+        }
+    }
+
+    /** Deletes [dir] and what it holds, links as links (never what they point at). False when something of it is left. */
+    private fun removeTree(dir: File): Boolean {
+        val top = dir.toPath()
+        if (!Files.exists(top, LinkOption.NOFOLLOW_LINKS)) return true
+        runCatching {
+            Files.walkFileTree(top, object : SimpleFileVisitor<Path>() {
+                override fun visitFile(f: Path, a: BasicFileAttributes): FileVisitResult {
+                    runCatching { Files.delete(f) }
+                    return FileVisitResult.CONTINUE
+                }
+                override fun visitFileFailed(f: Path, e: IOException) = FileVisitResult.CONTINUE
+                override fun postVisitDirectory(d: Path, e: IOException?): FileVisitResult {
+                    runCatching { Files.delete(d) }
+                    return FileVisitResult.CONTINUE
+                }
+            })
+        }
+        return !Files.exists(top, LinkOption.NOFOLLOW_LINKS)
     }
 
     companion object {
@@ -1003,6 +1140,9 @@ class DmgInstaller(
         // 0.3.99: worked through from the image's start ([Plan.forward]). Another name on purpose: an older version of
         // the app would take the state's position for the other order, and does not know this journal instead.
         private const val MAGIC_FORWARD = "machlator-dmg-install 5 forward"
+        // 0.5.75: over an installed version ([Plan.replace]). An older version of the app must not take it for an
+        // installation of its own: it would unpack into the installed game, and delete that when cancelled.
+        private const val MAGIC_REPLACE = "machlator-dmg-install 6 replace"
 
         /** '%', CR and LF as %25 / %0D / %0A: one path, one journal line. */
         fun escapePath(s: String): String {
@@ -1039,6 +1179,7 @@ class DmgInstaller(
         const val SEAL_PATH = "Contents/_CodeSignature/CodeResources"
         const val PHASE_VERIFY = 0
         const val PHASE_UNPACK = 1
+        const val PHASE_WAIT = 2
         /** Set once an APFS image has been unpacked by this code and compared with the game it holds. */
         const val APFS_CONSUMING_VERIFIED = true
         /** Bytes of the volume copied between two cuts of the image: the extra room a consuming installation needs. */

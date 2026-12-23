@@ -17,10 +17,18 @@ namespace machlator::darwin {
 
 // bzip2 stream of `data` (block size 900k, "BZh9").
 std::vector<uint8_t> bzip2_compress(const uint8_t* data, size_t size);
+// The first stream in `data`, appended to `out`; no more than max_out bytes. Checked against the stream's own CRCs.
+enum class Bzip2Result { kOk, kNotBzip2, kDamaged, kCut, kTooLarge };
+Bzip2Result bzip2_decompress(const uint8_t* data, size_t size, size_t max_out, std::vector<uint8_t>& out);
 
 }  // namespace machlator::darwin
 
 extern "C" {
+// libbz2's one-call functions (Path of Exile 2's patcher), with libbz2's result codes.
+int mlr_bz2_buff_to_buff_compress(char* dest, unsigned* dest_len, const char* source, unsigned source_len, int block,
+                                  int verbosity, int work_factor);
+int mlr_bz2_buff_to_buff_decompress(char* dest, unsigned* dest_len, const char* source, unsigned source_len, int small,
+                                    int verbosity);
 // libarchive's ABI (struct archive* / struct archive_entry* are opaque). Return codes: ARCHIVE_OK 0, ARCHIVE_WARN -20,
 // ARCHIVE_FAILED -25, ARCHIVE_FATAL -30.
 void* mlr_archive_write_new();

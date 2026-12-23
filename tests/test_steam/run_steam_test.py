@@ -4,6 +4,8 @@
 Usage: python tests/test_steam/run_steam_test.py [app id ...]     anonymous: what Steam says about those apps
        python tests/test_steam/run_steam_test.py qr               sign in with a QR code, list the account's mac games
        python tests/test_steam/run_steam_test.py gog [id ...]     GOG without an account: Mac builds read and laid out
+       python tests/test_steam/run_steam_test.py branches [id ...]  the branches of a game ("betas"), without a network;
+                                                                  with ids also what Steam says of those
        python tests/test_steam/run_steam_test.py kill             a download whose process is killed, continued by another
        python tests/test_steam/run_steam_test.py download         the downloader on a free depot (about 120 MB), with a
                                                                   stop and damage in the middle
@@ -41,7 +43,7 @@ def main() -> int:
     cmd = [str(tc.kotlinc), "-jvm-target", "17", "-nowarn", f"@{argfile}", "-d", str(jar),
            str(KT / "SteamSession.kt"), str(KT / "QrCode.kt"), str(KT / "SteamDownload.kt"), str(KT / "StoreDownload.kt"), str(KT / "StoreListing.kt"), str(KT / "StoragePaths.kt"), str(KT / "GogSession.kt"), str(HERE / "GogTest.kt"),
            *[str(KT / n) for n in ("Plist.kt", "MacBundle.kt", "LaunchScript.kt", "Lzfse.kt", "ImageSource.kt", "DmgImage.kt", "ApfsVolume.kt", "ImageFs.kt")],
-           str(HERE / "SteamProbe.kt"), str(HERE / "QrTest.kt"), str(HERE / "SteamDownloadTest.kt")]
+           str(HERE / "SteamProbe.kt"), str(HERE / "QrTest.kt"), str(HERE / "SteamDownloadTest.kt"), str(HERE / "BranchTest.kt")]
     print(">> compiling SteamSession.kt and the probe", flush=True)
     subprocess.run(cmd, check=True, env=tc.env())
     java = Path(tc.env()["JAVA_HOME"]) / "bin" / ("java.exe" if sys.platform == "win32" else "java")
@@ -52,6 +54,8 @@ def main() -> int:
             shutil.rmtree(folder)
         folder.mkdir()
         return subprocess.run([str(java), "-cp", f"{jar}{sep}{libs}", "SteamDownloadTestKt", str(folder)]).returncode
+    if args[0] == "branches":
+        return subprocess.run([str(java), "-cp", f"{jar}{sep}{libs}", "BranchTestKt", *args[1:]]).returncode
     if args[0] == "kill":
         return kill_test(java, f"{jar}{sep}{libs}", work / "kill")
     if args[0] == "gog":

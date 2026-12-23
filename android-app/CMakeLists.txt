@@ -32,6 +32,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/loader/macho_unwind.cpp"
     "${RUNTIME_DIR}/loader/dyld_compat.cpp"
     "${RUNTIME_DIR}/darwin/darwin_errno_fs.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_fts.cpp"
     "${RUNTIME_DIR}/darwin/sd_reads.cpp"
     "${RUNTIME_DIR}/darwin/darwin_memory.cpp"
     "${RUNTIME_DIR}/darwin/darwin_threads.cpp"
@@ -42,6 +43,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/darwin/playfab_party_stub.cpp"
     "${RUNTIME_DIR}/darwin/darwin_signals.cpp"
     "${RUNTIME_DIR}/darwin/darwin_crt.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_sqlite.cpp"
     "${RUNTIME_DIR}/darwin/darwin_tsd.cpp"
     "${RUNTIME_DIR}/darwin/freed_memory.cpp"
     "${RUNTIME_DIR}/darwin/darwin_mach_host.cpp"
@@ -65,6 +67,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/frameworks/steam_input.cpp"
     "${RUNTIME_DIR}/frameworks/av_media.cpp"
     "${RUNTIME_DIR}/frameworks/av_objects.cpp"
+    "${RUNTIME_DIR}/frameworks/video_toolbox.cpp"
     "${RUNTIME_DIR}/darwin/darwin_libarchive.cpp"
     "${RUNTIME_DIR}/frameworks/discord_stub.cpp"
     "${RUNTIME_DIR}/audio/audio_shim.cpp"
@@ -113,6 +116,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/game/program_image.cpp"
     "${RUNTIME_DIR}/game/game_profile.cpp"
     "${RUNTIME_DIR}/game/runner_markers.cpp"
+    "${RUNTIME_DIR}/game/call_redirect.cpp"
     "${RUNTIME_DIR}/game/verified_patch.cpp"
     "${RUNTIME_DIR}/game/cpu_compat.cpp"
     "${RUNTIME_DIR}/game/stub_pool.cpp"
@@ -131,6 +135,8 @@ target_sources(machlator PRIVATE
     "${RUNTIME_DIR}/engines/ubisoft/onlinecore_storekit.cpp"
     "${RUNTIME_DIR}/engines/java/java_vm.cpp"
     "${RUNTIME_DIR}/engines/eon/eon_port.cpp"
+    "${RUNTIME_DIR}/engines/nxnative/nxnative_launch.cpp"
+    "${RUNTIME_DIR}/engines/nxnative/nxnative_module.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_profile.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/gog_services.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_build.cpp"
@@ -138,6 +144,7 @@ target_sources(machlator PRIVATE
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_engine.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_memory_budget.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/bink_trace.cpp"
+    "${RUNTIME_DIR}/profiles/control/control_profile.cpp"
     "${RUNTIME_DIR}/profiles/palworld/palworld_profile.cpp"
     "${RUNTIME_DIR}/profiles/pathofexile/poe_profile.cpp"
     "${RUNTIME_DIR}/profiles/civilization/civ_profile.cpp"
@@ -231,6 +238,16 @@ set_target_properties(mlr_fsr4lite PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
 target_include_directories(mlr_fsr4lite PRIVATE "${RUNTIME_DIR}/third_party/fsr4lite")
 target_compile_options(mlr_fsr4lite PRIVATE -fvisibility=hidden -w -DNDEBUG)
 target_link_libraries(mlr_fsr4lite PRIVATE android dl log m)
+
+# SQLite (runtime/third_party/sqlite3/README.md): macOS's /usr/lib/libsqlite3.dylib for the games that use it. The
+# runtime opens it with dlopen and registers its functions (runtime/darwin/darwin_sqlite.cpp).
+add_library(mlr_sqlite3 SHARED
+    "${RUNTIME_DIR}/third_party/sqlite3/sqlite3.c"
+    "${RUNTIME_DIR}/third_party/sqlite3/mlr_sqlite_glue.c"
+)
+set_target_properties(mlr_sqlite3 PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
+target_compile_options(mlr_sqlite3 PRIVATE -w -DNDEBUG -include "${RUNTIME_DIR}/third_party/sqlite3/mlr_sqlite_config.h")
+target_link_libraries(mlr_sqlite3 PRIVATE dl log m)
 
 # The Steam host (SteamHostService.kt, process ":steam"): signs Valve's Android Steam client - downloaded by the player
 # from Valve's server, never in the APK - in with the launcher's session. Android side only: no runtime code, no game.

@@ -94,6 +94,7 @@ void* queue_command_buffer(MlrMTLCommandQueue* queue, objc::SEL) {
         cb->xfer_n = 0;
         cb->upload_image = VK_NULL_HANDLE;
         cb->upload_n = 0;
+        if (cb->readback) cb->readback->clear();
         // Metal tracks hazards across command buffers of a queue (and encodeWaitForEvent orders them);
         // Vulkan submissions on one queue may overlap. Order everything earlier before this buffer.
         {
@@ -146,12 +147,11 @@ void render_pso_dtor(objc::ObjcObject* o) {
 
 // "Do not wait for shader compiles": why a draw with `pso` cannot be left out while its pipeline is being built, or kNo
 // when it can. Left out only where the missing draw mends itself: a pass that draws the same scene again in the next
-// frame (PassHistory), and no occlusion query, whose answer "nothing visible" the game would act on.
+// frame (PassHistory).
 DrawWait draw_waits_because(const MlrMTLRenderCommandEncoder* enc, const MlrMTLRenderPipelineState* pso) {
     if (!gfx_no_wait()) return DrawWait::kSwitch;
     if (pso->fetch) return DrawWait::kFetch;
     if (!pso->rasterization_enabled) return DrawWait::kBuffersOnly;
-    if (enc->vis_active != 0) return DrawWait::kQuery;
     if (enc->is_swapchain_pass) return DrawWait::kScreen;
     if (enc->active_sig.ds == VK_FORMAT_UNDEFINED) return DrawWait::kNoDepth;
     if (!enc->pass_redrawn) return DrawWait::kKept;
@@ -301,6 +301,13 @@ VkPipeline resolve_pso_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPip
 }
 
 void enc_bind_pso_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso);
+void vis_draw_left_out(MlrMTLRenderCommandEncoder* enc);  // metal_runtime_rec_draw_dispatch.inl
+
+// A draw is left out because its pipeline is still being built.
+void leave_out_draw(MlrMTLRenderCommandEncoder* enc, const MlrMTLRenderPipelineState* pso) {
+    note_skipped_draw(pso);
+    vis_draw_left_out(enc);
+}
 
 // The pipeline a draw uses when the encoder has none bound: the PSO's main pipeline, except for a framebuffer fetch
 // PSO (resolve_pso_pipeline refused it for this pass: no input attachments or no set), whose draws are dropped.
@@ -312,7 +319,7 @@ VkPipeline draw_fallback_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderP
         enc_bind_pso_pipeline(enc, pso);
         if (enc->bound_pipeline != VK_NULL_HANDLE) return enc->bound_pipeline;
         if (enc->pso_pending) {
-            if (!enc->pso_slot) note_skipped_draw(pso);
+            if (!enc->pso_slot) leave_out_draw(enc, pso);
             return VK_NULL_HANDLE;
         }
     }
@@ -338,7 +345,7 @@ struct PrimitiveClassScope {
         const VkPipeline p = pso->tess ? VK_NULL_HANDLE : resolve_pso_variant(enc, pso, false, clamp, primitive_topology(prim));
         enc->draws_wait = waits;
         if (p == VK_NULL_HANDLE && t_gfx_pending.missing) {
-            note_skipped_draw(pso);
+            leave_out_draw(enc, pso);
             ok = false;
             return;
         }

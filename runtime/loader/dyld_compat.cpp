@@ -7,6 +7,7 @@
 #include <strings.h>
 
 #include "../core/logger.hpp"
+#include "../core/boot_phase.hpp"
 
 namespace machlator::loader {
 namespace {
@@ -226,6 +227,7 @@ LoadedImage* DyldRuntime::load_image_locked(const std::string& path, std::string
     std::string base = dylib_basename(path);
     if (LoadedImage* known = known_locked(path)) return known;
 
+    boot::phase(boot::Phase::kLoadingImage, base.c_str());
     ParsedImage parsed;
     if (!parse_macho_file(path, parsed, out_error)) {
         last_error_ = out_error;

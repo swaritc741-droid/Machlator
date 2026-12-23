@@ -1172,6 +1172,18 @@ bool device_supports() {
     return true;
 }
 
+// Vela's Vulkan layer (VK_LAYER_VELA_mtlfx, on with VELA_MTLFX=1) records FSR 4 in place of these passes. It knows them by
+// one vkCreateComputePipelines call with exactly nine pipelines: the eight steps, then prepare inputs for standard depth.
+// With it, that call is made as it expects, the other variants get a call of their own, and no frame uses a variant the
+// layer has not seen (the cubic history filter, the game's reactive mask).
+bool vela_layer() {
+    static const bool on = [] {
+        const char* e = std::getenv("VELA_MTLFX");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    return on;
+}
+
 // Pipelines, set layouts (from fsr3_bindings.inc), the descriptor ring and its uniform buffer.
 bool ensure() {
     std::lock_guard lock(g_pmtx);
@@ -1216,7 +1228,7 @@ bool ensure() {
     sci.maxLod = VK_LOD_CLAMP_NONE;
     bool ok = vkCreateSampler(dev, &sci, nullptr, &g_sampler) == VK_SUCCESS;
     // The device's cubic filter for the history (RGBA16F). Without it kAccumulateCubic is not made at all.
-    if (g_vk->has_filter_cubic() &&
+    if (!vela_layer() && g_vk->has_filter_cubic() &&
         (vk_format_features(VK_FORMAT_R16G16B16A16_SFLOAT) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_CUBIC_BIT_EXT)) {
         VkSamplerCreateInfo cci = sci;
         cci.magFilter = cci.minFilter = VK_FILTER_CUBIC_EXT;
@@ -1282,9 +1294,12 @@ bool ensure() {
             if (!unused(p)) want(p, 0, g_pipe[p]);
         }
         want(kPrepareInputs, 1, g_pipe_std_depth);
+        const uint32_t first = vela_layer() ? np : 0;  // pipelines of the call Vela's layer looks for (0 = one call)
         want(kPrepareReactivity, 2, g_pipe_reactive);
         VkPipeline pipes[kPasses + 2]{};
-        ok = vkCreateComputePipelines(dev, g_vk->pipeline_cache(), np, cpci, nullptr, pipes) == VK_SUCCESS;
+        if (first) ok = vkCreateComputePipelines(dev, g_vk->pipeline_cache(), first, cpci, nullptr, pipes) == VK_SUCCESS;
+        ok = ok && vkCreateComputePipelines(dev, g_vk->pipeline_cache(), np - first, cpci + first, nullptr,
+                                            pipes + first) == VK_SUCCESS;
         for (uint32_t i = 0; i < np; ++i) *into[i] = pipes[i];
     }
     for (VkShaderModule m : sm) {
@@ -1351,7 +1366,8 @@ bool ensure() {
     MLR_LOGI(kTag, "MTLFX FSR 3: %u-pass compute pipeline ready (%zu bytes of SPIR-V, %zu bindings); history filter: %s",
              static_cast<unsigned>(kSteps), spv, std::size(kBindings),
              g_cubic ? "the device's cubic one (VK_EXT_filter_cubic), AMD's Lanczos by the player's choice"
-                     : "AMD's Lanczos (no VK_EXT_filter_cubic for RGBA16F)");
+             : vela_layer() ? "AMD's Lanczos (pipelines as Vela's MetalFX layer expects them, VELA_MTLFX=1)"
+                            : "AMD's Lanczos (no VK_EXT_filter_cubic for RGBA16F)");
     return true;
 }
 
@@ -1542,7 +1558,7 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
         return t && t->array_view != VK_NULL_HANDLE && t->tbuf_vk == VK_NULL_HANDLE && t->width > 0 && t->height > 0;
     };
     MlrMTLTexture* const exposure = !auto_exposure && readable(s->exposure) ? s->exposure : nullptr;
-    MlrMTLTexture* const reactive = s->desc.reactive_enabled && readable(s->reactive) ? s->reactive : nullptr;
+    MlrMTLTexture* const reactive = s->desc.reactive_enabled && readable(s->reactive) && !vela_layer() ? s->reactive : nullptr;
     const bool cubic = g_cubic && g_device_filter.load(std::memory_order_relaxed);
 
     // --- constants (fsr3upscalerDispatch) ---
@@ -4312,6 +4328,16 @@ void spare_left_out_bakes() {
                                   : "every level painted and compressed (no texture size limit)");
 }
 
+void set_probe_skip(bool on) {
+    probe_skip::set_on(on);
+    if (on) MLR_LOGI(kTag, "MACHLATOR_PROBE_SKIP: the 256 / 512 probe views and the second 960x540 view are not drawn");
+}
+
+void set_ao_tile(bool on) {
+    ao_tile::set_on(on);
+    if (on) MLR_LOGI(kTag, "MACHLATOR_AO_TILE: cs:600416aa9a98 runs in 8x8 groups instead of 16x16");
+}
+
 void set_split_pass(const SplitPass& pass) {
     const char* v = std::getenv("MACHLATOR_SPLIT_PASS");
     const bool off = v && *v == '0';
@@ -4320,6 +4346,26 @@ void set_split_pass(const SplitPass& pass) {
              static_cast<unsigned long long>(pass.color_format), pass.mips,
              off ? "drawn whole in every frame (MACHLATOR_SPLIT_PASS=0)"
                  : "one half per frame, the other keeps the last one (asked for by the game's profile)");
+}
+
+static void scene_detail_changed() {
+    const int shadows = g_shadow_detail.load(std::memory_order_relaxed);
+    const uint32_t plants = g_plant_quarters.load(std::memory_order_relaxed);
+    g_scene_less.store(shadows != static_cast<int>(ShadowDetail::kAll) || plants != kWholePlants, std::memory_order_relaxed);
+    static const char* const kShadows[] = {"nothing", "only what has bones", "everything but plants", "plants with half their mesh",
+                                           "as the game draws them"};
+    MLR_LOGI(kTag, "Scene detail (asked for by the game's profile): into shadow maps %s; %u %% of each plant's mesh", kShadows[shadows],
+             plants * 25);
+}
+
+void set_shadow_detail(ShadowDetail detail) {
+    const int now = std::clamp(static_cast<int>(detail), 0, static_cast<int>(ShadowDetail::kAll));
+    if (g_shadow_detail.exchange(now, std::memory_order_relaxed) != now) scene_detail_changed();
+}
+
+void set_plant_detail(uint32_t quarters) {
+    const uint32_t now = std::clamp(quarters, 1u, kWholePlants);
+    if (g_plant_quarters.exchange(now, std::memory_order_relaxed) != now) scene_detail_changed();
 }
 
 void set_velocity_pass_capture(bool on) {

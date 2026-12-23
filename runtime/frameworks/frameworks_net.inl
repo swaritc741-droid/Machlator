@@ -69,7 +69,7 @@ HostHttpRequest snapshot_request(void* req) {
     r.timeout_ms = (t > 0.0 && t < 3600.0) ? static_cast<int>(t * 1000.0) : 60000;
     if (void* h = fw_msg(req, "allHTTPHeaderFields"); h && cf_kind_of(h) == CfKind::kDictionary) {
         for (const auto& [k, v] : static_cast<CFDictObj*>(h)->kv) {
-            if (!k.empty() && (k[0] == '\x01' || k[0] == '\x02')) continue;
+            if (!cf_key_is_string(k)) continue;
             r.headers.emplace_back(k, cf_string_utf8(v));
         }
     }

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 
 #include "../../core/logger.hpp"
@@ -185,6 +186,22 @@ void AirLowering::struct_exec(const cfg::PlanItem& it) {
                         const int32_t di = iv < lp_inst_of_val.size() ? lp_inst_of_val[iv] : -1;
                         edge_local = di < 0 || mod.insts[static_cast<size_t>(di)].bb_idx == it.a;
                     }
+                    // A relocated plan only invalidates SSA values, never constants: when every access-chain
+                    // index of the incoming pointer is a constant (Cronos UE5: lookup-table rows picked by
+                    // if-else-if chains — constant row indices in a dominating block), the edge store is valid
+                    // in the emitted order no matter where the relocation moved the block.
+                    if (struct_spill && !edge_local && ii < phi.phi_incoming.size() && phi.phi_incoming[ii].first >= 0) {
+                        const uint32_t pv = static_cast<uint32_t>(phi.phi_incoming[ii].first);
+                        if (auto pp = local_paths.find(pv); pp != local_paths.end()) {
+                            // Proven by the declaration: a value no type was recorded for (a placeholder patched
+                            // later) is not a constant.
+                            edge_local = std::all_of(pp->second.idxs.begin(), pp->second.idxs.end(), [&](uint32_t id) {
+                                uint32_t cop = 0;
+                                std::vector<uint32_t> cv;
+                                return spv.find_decl(id, cop, cv) && cop == 43 /* OpConstant */;
+                            });
+                        }
+                    }
                     if (sp.roots.empty() || (struct_spill && !edge_local) || ii == phi.phi_incoming.size()) {
                         fail_reason = sp.roots.empty() ? "Phi of local pointers: unsupported incoming (structured CFG)"
                                       : struct_spill   ? "Phi of local pointers: relocated (spilled) structured CFG"
@@ -192,13 +209,25 @@ void AirLowering::struct_exec(const cfg::PlanItem& it) {
                         break;
                     }
                     const uint32_t v = static_cast<uint32_t>(phi.phi_incoming[ii].first);
+                    const bool dyn_roots = ii < sp.cand_of.size() && sp.cand_of[ii] == UINT32_MAX;
                     auto pit = local_paths.find(v);
-                    if (pit == local_paths.end() || !local_ptrs.count(v)) {
+                    const MultiLocalPtr* dm = nullptr;
+                    if (dyn_roots) {
+                        auto mit = multi_ptrs.find(v);
+                        if (mit == multi_ptrs.end() || !mit->second.cands.empty() || mit->second.roots.empty()) {
+                            fail_reason = "Phi of local pointers: unsupported incoming (structured CFG)";
+                            break;
+                        }
+                        dm = &mit->second;
+                    } else if (pit == local_paths.end() || !local_ptrs.count(v)) {
                         fail_reason = "Phi of local pointers: incoming not lowered before its edge";
                         break;
                     }
-                    const LocalPtrRef& lp = local_ptrs[v];
                     if (sp.per_cand) {
+                        if (dyn_roots) {
+                            fail_reason = "Phi of local pointers: unsupported incoming (structured CFG)";
+                            break;
+                        }
                         const auto& cs = sp.cand_specs[ii];
                         if (pit->second.idxs.size() != cs.idx_vars.size()) {
                             fail_reason = "Phi of local pointers: incoming path shape mismatch";
@@ -231,13 +260,35 @@ void AirLowering::struct_exec(const cfg::PlanItem& it) {
                         if (!fail_reason.empty()) break;
                         continue;
                     }
+                    uint32_t in_storage = 0;
+                    uint32_t in_elem_spv_type = 0;
+                    uint32_t in_elem_air_type = UINT32_MAX;
+                    uint32_t in_root_type = 0;
+                    const std::vector<uint32_t>* in_idxs = nullptr;
+                    const std::vector<uint32_t>* in_idx_types = nullptr;
+                    if (dyn_roots) {
+                        in_storage = dm->storage;
+                        in_elem_spv_type = dm->elem_spv_type;
+                        in_elem_air_type = dm->elem_air_type;
+                        in_root_type = dm->root_type;
+                        in_idxs = &dm->idxs;
+                        in_idx_types = &dm->idx_types;
+                    } else {
+                        const LocalPtrRef& lp = local_ptrs[v];
+                        in_storage = lp.storage;
+                        in_elem_spv_type = lp.elem_spv_type;
+                        in_elem_air_type = lp.elem_air_type;
+                        in_root_type = pit->second.root_type;
+                        in_idxs = &pit->second.idxs;
+                        in_idx_types = &pit->second.idx_types;
+                    }
                     if (!sp.shaped) {
                         sp.shaped = true;
-                        sp.shape.storage = lp.storage;
-                        sp.shape.elem_spv_type = lp.elem_spv_type;
-                        sp.shape.elem_air_type = lp.elem_air_type;
-                        sp.shape.root_type = pit->second.root_type;
-                        sp.shape.idx_types = pit->second.idx_types;
+                        sp.shape.storage = in_storage;
+                        sp.shape.elem_spv_type = in_elem_spv_type;
+                        sp.shape.elem_air_type = in_elem_air_type;
+                        sp.shape.root_type = in_root_type;
+                        sp.shape.idx_types = *in_idx_types;
                         if (sp.roots.size() > 1) sp.sel_var = new_entry_var(t_u32);
                         // Walk the root type along the indices: a struct member index stays this edge's constant
                         // (OpAccessChain into a struct takes only constants; SPIRV-Cross's spvUnsafeArray wraps
@@ -255,7 +306,7 @@ void AirLowering::struct_exec(const cfg::PlanItem& it) {
                             if (known && op == 30 /* OpTypeStruct */) {
                                 uint32_t cop = 0;
                                 std::vector<uint32_t> cv;
-                                const uint32_t ci = pit->second.idxs[j];
+                                const uint32_t ci = (*in_idxs)[j];
                                 if (!spv.find_decl(ci, cop, cv) || cop != 43 /* OpConstant */ || cv.empty() ||
                                     cv[0] >= ops.size()) {
                                     fail_reason = "Phi of local pointers: struct member index is not a constant";
@@ -273,22 +324,50 @@ void AirLowering::struct_exec(const cfg::PlanItem& it) {
                                                                                                       : 0;
                         }
                         if (!fail_reason.empty()) break;
-                    } else if (lp.storage != sp.shape.storage || lp.elem_spv_type != sp.shape.elem_spv_type ||
-                               pit->second.root_type != sp.shape.root_type ||
-                               pit->second.idx_types != sp.shape.idx_types) {
+                    } else if (in_storage != sp.shape.storage || in_elem_spv_type != sp.shape.elem_spv_type ||
+                               in_root_type != sp.shape.root_type || *in_idx_types != sp.shape.idx_types) {
                         fail_reason = "Phi of local pointers: operands point into differently typed locals";
                         break;
                     }
-                    if (sp.sel_var) stores.emplace_back(sp.sel_var, spv.const_u32(sp.cand_of[ii]));
+                    if (sp.sel_var) {
+                        uint32_t sv = spv.const_u32(dyn_roots ? 0 : sp.cand_of[ii]);
+                        if (dyn_roots) {
+                            auto outer_of = [&](uint32_t root) {
+                                auto ri = std::find(sp.roots.begin(), sp.roots.end(), root);
+                                return ri == sp.roots.end() ? UINT32_MAX
+                                                            : static_cast<uint32_t>(ri - sp.roots.begin());
+                            };
+                            const uint32_t first = outer_of(dm->roots[0]);
+                            if (first == UINT32_MAX) {
+                                fail_reason = "Phi of local pointers: unsupported incoming (structured CFG)";
+                                break;
+                            }
+                            sv = spv.const_u32(first);
+                            for (size_t c = 1; c < dm->roots.size(); ++c) {
+                                const uint32_t outer = outer_of(dm->roots[c]);
+                                if (outer == UINT32_MAX || dm->sel == 0) {
+                                    fail_reason = "Phi of local pointers: unsupported incoming (structured CFG)";
+                                    break;
+                                }
+                                const uint32_t eq = spv.alloc_id();
+                                spv.emit_op(170 /* OpIEqual */, {t_bool, eq, dm->sel, spv.const_u32(static_cast<uint32_t>(c))});
+                                const uint32_t ns = spv.alloc_id();
+                                spv.emit_op(169 /* OpSelect */, {t_u32, ns, eq, spv.const_u32(outer), sv});
+                                sv = ns;
+                            }
+                            if (!fail_reason.empty()) break;
+                        }
+                        stores.emplace_back(sp.sel_var, sv);
+                    }
                     for (size_t j = 0; j < sp.idx_vars.size(); ++j) {
                         if (sp.idx_vars[j] == 0) {
-                            if (pit->second.idxs[j] != sp.const_idx[j]) {
+                            if ((*in_idxs)[j] != sp.const_idx[j]) {
                                 fail_reason = "Phi of local pointers: operands select different struct members";
                                 break;
                             }
                             continue;
                         }
-                        stores.emplace_back(sp.idx_vars[j], pit->second.idxs[j]);
+                        stores.emplace_back(sp.idx_vars[j], (*in_idxs)[j]);
                     }
                     if (!fail_reason.empty()) break;
                     continue;
@@ -342,9 +421,17 @@ void AirLowering::struct_exec(const cfg::PlanItem& it) {
                 break;
             }
             const AirInst& sw = mod.insts[ti];
-            const uint32_t sel = get_val(sw.args[0]);
+            uint32_t sel = get_val(sw.args[0]);
             const uint32_t sel_air_t = mod.values[sw.args[0]].type_id;
             const uint32_t sel_bits = (sel_air_t < mod.types.size()) ? mod.types[sel_air_t].bits : 32;
+            if (sel_bits == 1 || air_is_bool(sel_air_t)) {
+                // `switch i1`: a value of i1 is an OpTypeBool here, and OpSwitch takes an integer only. Mesa refuses the
+                // whole module, and Turnip crashed on the missing shader (Path of Exile 2, 2026-12-22). Until cache v73
+                // the bool went into OpSwitch as it was.
+                const uint32_t as_int = spv.alloc_id();
+                spv.emit_op(169 /* OpSelect */, {t_u32, as_int, sel, spv.const_u32(1), spv.const_u32(0)});
+                sel = as_int;
+            }
             SCtx c;
             c.kind = Op::SwitchBegin;
             c.node = it.a;
@@ -992,33 +1079,13 @@ void AirLowering::plan_local_phis() {
             if (phi.rec_code != 16 /* PHI */ || phi.val_idx == ~0u) continue;
             if (same_ptr_phis.count(phi.val_idx)) continue;
             StructLocalPhi sp;
-            bool any_local = false, bad = false;
+            bool any_local = false;
             for (const auto& in : phi.phi_incoming) {
                 const uint32_t r = (in.first >= 0) ? static_local_root(static_cast<uint32_t>(in.first), 0)
                                                    : ~0u;
-                if (r == ~0u) {
-                    bad = true;
-                    continue;
-                }
-                any_local = true;
-                if (r == ~1u) {
-                    bad = true;
-                    continue;
-                }
-                const uint32_t var = root_var_of(r);
-                auto it = std::find(sp.roots.begin(), sp.roots.end(), var);
-                if (it == sp.roots.end()) {
-                    sp.roots.push_back(var);
-                    it = sp.roots.end() - 1;
-                }
-                sp.cand_of.push_back(static_cast<uint32_t>(it - sp.roots.begin()));
+                any_local = any_local || r != ~0u;
             }
             if (!any_local) continue;
-            if (bad) {
-                sp.roots.clear();  // reported when the phi is lowered
-                struct_local_phis[phi.val_idx] = std::move(sp);
-                continue;
-            }
             struct StaticStep {
                 bool is_const = false;
                 uint32_t const_u32 = 0;
@@ -1026,6 +1093,7 @@ void AirLowering::plan_local_phis() {
             };
             struct StaticTrace {
                 uint32_t root_var = 0;
+                std::vector<uint32_t> root_vars;
                 uint32_t root_air_t = 0;
                 uint32_t storage = kSpvStorageFunction;
                 uint32_t elem_air_t = UINT32_MAX;
@@ -1035,7 +1103,36 @@ void AirLowering::plan_local_phis() {
                 uint32_t last_field = 0;
                 std::vector<StaticStep> steps;
             };
-            auto trace_cand = [&](uint32_t vid, StaticTrace& tr) -> bool {
+            std::function<bool(uint32_t, StaticTrace&, int)> trace_cand = [&](uint32_t vid, StaticTrace& tr,
+                                                                               int depth) -> bool {
+                if (depth > 64) return false;
+                if (const AirInst* sd = def_of(vid);
+                    sd != nullptr && (sd->rec_code == 29 || sd->rec_code == 5 /* SELECT */) && sd->args.size() >= 2) {
+                    StaticTrace ta, tb;
+                    if (!trace_cand(sd->args[0], ta, depth + 1) || !trace_cand(sd->args[1], tb, depth + 1)) {
+                        return false;
+                    }
+                    bool same = ta.storage == tb.storage && ta.elem_spv_t == tb.elem_spv_t &&
+                                map_type(ta.root_air_t) == map_type(tb.root_air_t) && ta.steps.size() == tb.steps.size();
+                    if (same) {
+                        for (size_t j = 0; j < ta.steps.size(); ++j) {
+                            if (ta.steps[j].is_const != tb.steps[j].is_const ||
+                                ta.steps[j].const_u32 != tb.steps[j].const_u32 ||
+                                ta.steps[j].type_spv != tb.steps[j].type_spv) {
+                                same = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!same) return false;
+                    tr = ta;
+                    for (uint32_t rv : tb.root_vars) {
+                        if (std::find(tr.root_vars.begin(), tr.root_vars.end(), rv) == tr.root_vars.end()) {
+                            tr.root_vars.push_back(rv);
+                        }
+                    }
+                    return true;
+                }
                 std::vector<AirInst> chain;
                 uint32_t cur = vid;
                 for (int depth = 0; depth < 64; ++depth) {
@@ -1074,6 +1171,7 @@ void AirLowering::plan_local_phis() {
                 }
                 if (!alloca_vars.count(cur) && !global_priv_vars.count(cur)) return false;
                 tr.root_var = root_var_of(cur);
+                tr.root_vars.push_back(tr.root_var);
                 tr.storage = alloca_vars.count(cur)
                                  ? kSpvStorageFunction
                                  : (global_wg_vars.count(cur) ? kSpvStorageWorkgroup : kSpvStoragePrivate);
@@ -1174,10 +1272,29 @@ void AirLowering::plan_local_phis() {
             bool all_ok = !phi.phi_incoming.empty();
             for (size_t ii = 0; ii < phi.phi_incoming.size() && all_ok; ++ii) {
                 if (phi.phi_incoming[ii].first < 0 ||
-                    !trace_cand(static_cast<uint32_t>(phi.phi_incoming[ii].first), traces[ii])) {
+                    !trace_cand(static_cast<uint32_t>(phi.phi_incoming[ii].first), traces[ii], 0)) {
                     all_ok = false;
                 }
             }
+            if (all_ok) {
+                for (size_t ii = 0; ii < traces.size(); ++ii) {
+                    if (traces[ii].root_vars.empty()) {
+                        all_ok = false;
+                        break;
+                    }
+                    uint32_t first = UINT32_MAX;
+                    for (uint32_t rv : traces[ii].root_vars) {
+                        auto it = std::find(sp.roots.begin(), sp.roots.end(), rv);
+                        if (it == sp.roots.end()) {
+                            sp.roots.push_back(rv);
+                            it = sp.roots.end() - 1;
+                        }
+                        if (first == UINT32_MAX) first = static_cast<uint32_t>(it - sp.roots.begin());
+                    }
+                    sp.cand_of.push_back(traces[ii].root_vars.size() == 1 ? first : UINT32_MAX);
+                }
+            }
+            if (!all_ok) sp.roots.clear();  // reported when the phi is lowered
             if (all_ok) {
                 bool need_per_cand = false;
                 bool compat = true;

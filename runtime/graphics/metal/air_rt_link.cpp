@@ -389,7 +389,7 @@ struct RtCtx {
                 v = it->second;
             }
             const uint32_t local = m.values[v].local_alloca_elem_air_type;
-            if (local == 0 || local >= m.types.size()) continue;  // not a local of the kernel: nothing to compare
+            if (local >= m.types.size()) continue;  // not a local of the kernel: nothing to compare
             const AirType& have = m.types[local];
             if (have.kind != AirType::Struct || have.elems.size() != 2) continue;
             for (uint32_t view : c.param_views[p]) {
@@ -427,7 +427,7 @@ bool rt_inline(RtCtx& x, uint32_t key, size_t pos, const RtCallable& c, std::str
     for (uint32_t id = local0; id < s.values.size(); ++id) {  // the callee's own constants and instruction values
         AirValue v = s.values[id];
         v.type_id = xt(v.type_id);
-        if (v.local_alloca_elem_air_type != 0) v.local_alloca_elem_air_type = xt(v.local_alloca_elem_air_type);
+        if (v.local_alloca_elem_air_type != UINT32_MAX) v.local_alloca_elem_air_type = xt(v.local_alloca_elem_air_type);
         for (uint32_t& e : v.elems) e = xv(e);
         if (v.ce_src_elem_ty != UINT32_MAX) v.ce_src_elem_ty = xt(v.ce_src_elem_ty);
         x.m.values.push_back(std::move(v));
@@ -445,7 +445,7 @@ bool rt_inline(RtCtx& x, uint32_t key, size_t pos, const RtCallable& c, std::str
         AirInst in = si;
         const uint32_t b = bk[si.bb_idx];
         in.explicit_type = xt(si.explicit_type);
-        if (si.rec_code == 19 /* ALLOCA */ && si.op_kind != 0) in.op_kind = xt(si.op_kind);
+        if (si.rec_code == 19 /* ALLOCA */) in.op_kind = xt(si.op_kind);
         if (si.val_idx != ~0u) in.val_idx = xv(si.val_idx);
         if (si.callee_val_idx != ~0u) in.callee_val_idx = xv(si.callee_val_idx);
         switch (si.rec_code) {
@@ -1215,14 +1215,111 @@ void split_resource_array_params(AirModule& m) {
     m.insts.insert(m.insts.begin(), std::make_move_iterator(head.begin()), std::make_move_iterator(head.end()));
 }
 
+namespace {
+
+// A constant 0, or a vector of them (zeroinitializer, undef: any value will do).
+bool zero_constant(const AirModule& m, uint32_t v) {
+    if (v >= m.values.size()) return false;
+    const AirValue& c = m.values[v];
+    if (c.kind != AirValue::Const || c.ce_rec_code != 0) return false;
+    if (c.is_null || c.is_undef) return true;
+    for (const uint32_t e : c.elems) {
+        if (e == v || !zero_constant(m, e)) return false;
+    }
+    for (const uint64_t w : c.data_words) {
+        if (w != 0) return false;
+    }
+    return !c.elems.empty() || !c.data_words.empty() || c.u_val == 0;
+}
+
+// Metal 4's compiler (AIR 2.8, target air64_v28; the programs packed by nxnative) reads texels with two arguments more:
+//   air.read_texture_2d(texture, air.get_read_sampler(), [i32 1 of a depth texture,] coordinate, [layer,] offset, level, access)
+//   air.read_texture_2d_ms(texture, air.get_read_sampler(), coordinate, sample, access)
+// Both go, an offset other than 0 into the coordinate, and what is left is the call as it was before. A call of a form not
+// known here keeps its sampler, and with it the function fails to translate ("Unsupported call air.get_read_sampler").
+void canonical_reads(AirModule& m) {
+    uint32_t get_sampler = ~0u;
+    for (uint32_t v = 0; v < m.values.size() && get_sampler == ~0u; ++v) {
+        if (m.values[v].name == "air.get_read_sampler" && rt_is_function(m, m.values[v])) get_sampler = v;
+    }
+    if (get_sampler == ~0u) return;
+    std::unordered_set<uint32_t> samplers;
+    for (const AirInst& in : m.insts) {
+        if (in.rec_code == 34 /* CALL */ && in.callee_val_idx == get_sampler) samplers.insert(in.val_idx);
+    }
+    std::vector<AirInst> out;
+    out.reserve(m.insts.size() + 8);
+    bool all = true;
+    for (AirInst& in : m.insts) {
+        const bool call = in.rec_code == 34 && in.callee_val_idx < m.values.size();
+        if (!call || in.args.size() < 5 || !samplers.contains(in.args[1])) {
+            for (const uint32_t a : in.args) all = all && !samplers.contains(a);
+            if (in.explicit_type < m.types.size() && m.types[in.explicit_type].kind == AirType::Pointer) {
+                for (const auto& [from, bb] : in.phi_incoming) all = all && !samplers.contains(static_cast<uint32_t>(from));
+            }
+            out.push_back(std::move(in));
+            continue;
+        }
+        const std::string& name = m.values[in.callee_val_idx].name;
+        const bool depth = name.rfind("air.read_depth_2d", 0) == 0;
+        const bool ms = name.find("_2d_ms") != std::string::npos;
+        const size_t coord = depth ? 3 : 2, layer = name.find("_array.") != std::string::npos ? 1 : 0;
+        const size_t plain = coord + layer + 3;  // the arguments without an offset
+        const auto type_of = [&](size_t i) { return m.values[in.args[i]].type_id; };
+        size_t offset = 0;
+        bool known = depth || name.rfind("air.read_texture_1d", 0) == 0 || name.rfind("air.read_texture_2d", 0) == 0 ||
+                     name.rfind("air.read_texture_3d", 0) == 0;
+        if (known && !ms && in.args.size() == plain + 1) {
+            offset = coord + 1 + layer;
+            if (layer && type_of(offset) != type_of(coord) && type_of(coord + 1) == type_of(coord)) offset = coord + 1;
+            known = zero_constant(m, in.args[offset]) || type_of(offset) == type_of(coord);
+        } else {
+            known = known && in.args.size() == plain;
+        }
+        if (!known) {
+            all = false;
+            out.push_back(std::move(in));
+            continue;
+        }
+        if (offset != 0) {
+            if (!zero_constant(m, in.args[offset])) {
+                AirInst add;
+                add.bb_idx = in.bb_idx;
+                add.rec_code = 2 /* BINOP */;
+                add.op_kind = 0 /* add */;
+                add.explicit_type = type_of(coord);
+                add.args = {in.args[coord], in.args[offset]};
+                AirValue sum;
+                sum.kind = AirValue::Inst;
+                sum.type_id = add.explicit_type;
+                add.val_idx = static_cast<uint32_t>(m.values.size());
+                m.values.push_back(std::move(sum));
+                in.args[coord] = add.val_idx;
+                out.push_back(std::move(add));
+            }
+            in.args.erase(in.args.begin() + static_cast<std::ptrdiff_t>(offset));
+        }
+        in.args.erase(in.args.begin() + 1);
+        out.push_back(std::move(in));
+    }
+    if (all) {
+        std::erase_if(out, [&](const AirInst& in) { return in.rec_code == 34 && in.callee_val_idx == get_sampler; });
+    }
+    m.insts = std::move(out);
+}
+
+}  // namespace
+
 void canonical_calls(AirModule& m) {
+    canonical_reads(m);
     static const std::pair<const char*, const char*> kNames[] = {
         {"air.sample_depth_2d.f32", "air.sample_texture_2d.v4f32"},
         {"air.sample_depth_2d_array.f32", "air.sample_texture_2d_array.v4f32"},
         {"air.gather_depth_2d.v4f32", "air.gather_texture_2d.v4f32"},
         {"air.gather_depth_2d_array.v4f32", "air.gather_texture_2d_array.v4f32"},
         {"air.read_depth_2d.f32", "air.read_texture_2d.v4f32"},
-        {"air.read_depth_2d_array.f32", "air.read_texture_2d_array.v4f32"}};
+        {"air.read_depth_2d_array.f32", "air.read_texture_2d_array.v4f32"},
+        {"air.read_depth_2d_ms.f32", "air.read_texture_2d_ms.v4f32"}};
     std::unordered_map<uint32_t, uint32_t> colour;  // declaration -> the colour function's
     const size_t n_values = m.values.size();
     for (uint32_t v = 0; v < n_values; ++v) {

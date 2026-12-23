@@ -306,11 +306,41 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
     MLR_REQUIRES(g_submit_mtx);
 void cb_record_present_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& fg_frame) MLR_REQUIRES(g_vk_cmd_mtx);
 
+// The commit of a command buffer that recorded with images of a swapchain destroyed since (cb_swapchain_gone, see
+// g_swap_direct_open): nothing of it reaches the GPU, where those images, their views and framebuffers no longer exist.
+// It completes like any other (status Completed, its handlers run), as Metal does for a frame nobody got to see; its
+// drawable is not presented (its swapchain image, if it is one of a newer swapchain, goes back: drawable_dtor). What
+// frame generation acquired for it is retired like after a failed submit.
+void cb_complete_unsubmitted_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& fg_frame) MLR_REQUIRES(g_submit_mtx) {
+    static std::atomic<uint64_t> s_n{0};
+    const uint64_t n = s_n.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 5 || (n & (n - 1)) == 0) {
+        MLR_LOGW(kTag, "Commit: command buffer #%llu recorded into the images of a swapchain that is gone (generation "
+                 "%llu, now %llu): not submitted, completed as it is (x%llu)",
+                 static_cast<unsigned long long>(cb->submit_seq), static_cast<unsigned long long>(cb->swap_direct_gen),
+                 static_cast<unsigned long long>(g_swapchain_gen.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(n));
+    }
+    for (uint32_t g = 0; g < fg_frame.count; ++g) {
+        RetiredCmdBatch sems;
+        sems.acquire_sem = fg_frame.acquire_sem[g];
+        sems.acquire_reusable = false;  // nothing waited on it
+        sems.seq = cb->submit_seq;
+        retire_cmd_batch(std::move(sems));
+    }
+    fg_frame.count = 0;
+    cb_drop_unsubmitted(cb);
+    enqueue_completion(cb, VK_NULL_HANDLE, /*failed=*/false);
+}
+
 void cb_commit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::Frame& fg_frame,
                       const RecOrExclusive& lock) MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
+    // Under this lock (either mode) no swapchain changes: the answer holds until the submission below.
+    cb_swapchain_use_ends(cb);
+    const bool gone = cb_swapchain_gone(cb);
     if (!lock.exclusive()) {
         // Recording mode: only this command buffer (commit_needs_exclusive said it has no swapchain work).
-        if (cb->cmd != VK_NULL_HANDLE) {
+        if (cb->cmd != VK_NULL_HANDLE && !gone) {
             flush_compute_writes_locked(cb);  // later command buffers see the last dispatches
             cb_host_barrier_locked(cb);       // and the host everything this command buffer wrote
             vkEndCommandBuffer(cb->cmd);
@@ -322,12 +352,20 @@ void cb_commit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
             enqueue_completion(cb, VK_NULL_HANDLE, /*failed=*/true);
             return;
         }
+        if (gone) {
+            cb_complete_unsubmitted_locked(cb, fg_frame);
+            return;
+        }
         cb_submit_locked(cb, pp, fg_frame);
         return;
     }
     HeldExclusively ex(lock);
     SubmitLock order;
     cb_number_locked(cb);
+    if (gone && cb->cmd != VK_NULL_HANDLE) {
+        cb_complete_unsubmitted_locked(cb, fg_frame);
+        return;
+    }
     if (cb->cmd == VK_NULL_HANDLE) {
         // plan() acquired nothing for a command buffer without cmd; its own acquire semaphore, pool and fence go here.
         cb_drop_unsubmitted(cb);
@@ -352,7 +390,7 @@ void cb_record_present_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& fg_fra
         present_sync = fg_frame.count ? "composite copy + generated frames" : "composite copy";
     } else if (cb->pending_present && cb->pending_present->texture &&
         !cb->swapchain_transitioned &&
-        cb->pending_present->texture->vk_img.image != VK_NULL_HANDLE) {
+        !swap_image_gone(cb->pending_present->texture)) {  // a drawable of a swapchain that is gone: no barrier, no present
         MlrMTLTexture* ptex = cb->pending_present->texture;
         VkImageMemoryBarrier bar{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -502,6 +540,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
             dump_recent_submits();
             dump_breadcrumbs();
             trail::dump();
+            name_barrier_kernels(g_finished_ok_seq.load(std::memory_order_acquire) + 1);
             if (sub_res == VK_ERROR_DEVICE_LOST && g_vk) {
                 g_gpu_device_lost.store(true, std::memory_order_relaxed);
                 if (g_perf_diag && g_vk->supports_executable_stats()) note_lost_pipelines(lost_pipelines());
@@ -525,6 +564,10 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
                 } else {
                     MLR_LOGE(kTag, "GPU device lost: ending the run now (exit code 75). No shader was blamed, so the "
                              "next launch runs the same way and the same crash may come again.");
+                }
+                if (group_parts::on_mali()) {
+                    MLR_LOGW(kTag, "ARM Mali: another Vulkan driver may get past this. In the only logs so far (Mali-G68) a PanVK "
+                             "driver went on after the same fault that ended the game on the phone's own one");
                 }
                 // Without breadcrumbs nothing above names the faulting unit. Up to 0.2.22 the runtime left a marker
                 // file that made the next run forensic; since the 2026-12-08 clean-up that is the Debug switch only.

@@ -18,7 +18,6 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <iterator>
 #include <mutex>
 #include <string>
@@ -238,116 +237,47 @@ const char* unpack(const std::vector<uint8_t>& in, const std::vector<Entry>& ent
     return nullptr;
 }
 
-// A key of Steam's binary KeyValues: a section (its children, in file order), or a value as text.
-struct Kv {
-    std::string name, text;
-    std::vector<Kv> kids;
-    const Kv* get(const std::string& k) const {
-        for (const Kv& c : kids) {
-            if (c.name == k) return &c;
-        }
-        return nullptr;
+// A connection to the game's Steam client. ISteamClient017: 0 CreateSteamPipe, 1 BReleaseSteamPipe,
+// 2 ConnectToGlobalUser, 4 ReleaseUser, 12 GetISteamGenericInterface.
+class Session {
+public:
+    Session() = default;
+    Session(const Session&) = delete;
+    Session& operator=(const Session&) = delete;
+    ~Session() {
+        if (user_) call<void, int32_t, int32_t>(client_, 4, pipe_, user_);
+        if (pipe_) call<bool, int32_t>(client_, 1, pipe_);
     }
-    std::string str(const std::string& k) const {
-        const Kv* v = get(k);
-        return v ? v->text : std::string();
-    }
-};
-
-// The game's section of <client>/appcache/appinfo.vdf (versions 27 to 29: 29 names keys through a string table at the
-// end of the file), or false.
-bool read_appinfo(const fs::path& file, uint32_t appid, Kv& out) {
-    std::ifstream f(file, std::ios::binary);
-    std::vector<uint8_t> d((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    auto u32 = [&](size_t at) {
-        uint32_t v = 0;
-        if (at + 4 <= d.size()) std::memcpy(&v, d.data() + at, 4);
-        return v;
-    };
-    const uint32_t magic = u32(0);
-    if (magic != 0x07564427 && magic != 0x07564428 && magic != 0x07564429) return false;
-    std::vector<std::string> names;
-    size_t at = 8;
-    if (magic == 0x07564429) {
-        int64_t table = 0;
-        if (d.size() < 16) return false;
-        std::memcpy(&table, d.data() + 8, 8);
-        if (table < 16 || static_cast<size_t>(table) + 4 > d.size()) return false;
-        size_t p = static_cast<size_t>(table) + 4;
-        for (uint32_t n = u32(static_cast<size_t>(table)); n > 0 && p < d.size(); --n) {
-            const auto* e = static_cast<const uint8_t*>(std::memchr(d.data() + p, 0, d.size() - p));
-            if (!e) return false;
-            names.emplace_back(reinterpret_cast<const char*>(d.data() + p), e - (d.data() + p));
-            p = e - d.data() + 1;
-        }
-        at = 16;
-    }
-    const size_t head = magic == 0x07564427 ? 40 : 60;  // infostate .. change number, then (28+) the binary sha1
-    while (at + 8 <= d.size()) {
-        const uint32_t id = u32(at), size = u32(at + 4);
-        if (id == 0) return false;
-        const size_t next = at + 8 + size;
-        if (next > d.size()) return false;
-        if (id != appid) {
-            at = next;
-            continue;
-        }
-        size_t p = at + 8 + head;
-        auto cstr = [&](std::string& s) {
-            const auto* e = p < next ? static_cast<const uint8_t*>(std::memchr(d.data() + p, 0, next - p)) : nullptr;
-            if (!e) return false;
-            s.assign(reinterpret_cast<const char*>(d.data() + p), e - (d.data() + p));
-            p = e - d.data() + 1;
-            return true;
-        };
-        auto key = [&](std::string& k) {
-            if (names.empty()) return cstr(k);
-            if (p + 4 > next || u32(p) >= names.size()) return false;
-            k = names[u32(p)];
-            p += 4;
-            return true;
-        };
-        std::function<bool(Kv&, int)> section = [&](Kv& kv, int depth) {
-            while (p < next) {
-                const uint8_t type = d[p++];
-                if (type == 8) return true;
-                kv.kids.emplace_back();
-                Kv& v = kv.kids.back();
-                if (depth > 32 || !key(v.name)) return false;
-                if (type == 0) {
-                    if (!section(v, depth + 1)) return false;
-                } else if (type == 1) {
-                    if (!cstr(v.text)) return false;
-                } else if (type == 2 || type == 3) {
-                    if (p + 4 > next) return false;
-                    int32_t i = 0;
-                    std::memcpy(&i, d.data() + p, 4);
-                    v.text = std::to_string(i);
-                    p += 4;
-                } else if (type == 7 || type == 10) {
-                    if (p + 8 > next) return false;
-                    int64_t i = 0;
-                    std::memcpy(&i, d.data() + p, 8);
-                    v.text = std::to_string(i);
-                    p += 8;
-                } else {
-                    return false;
-                }
-            }
-            return false;
-        };
-        Kv root;
-        if (!section(root, 0)) return false;
-        const Kv* app = root.get("appinfo");
-        out = app ? *app : root;
+    // False without a client.
+    bool open() {
+        const char* lib = std::getenv("MACHLATOR_STEAM_LIBDIR");
+        if (!lib || !*lib) return false;
+        void* h = dlopen((std::string(lib) + "/steamclient.so").c_str(), RTLD_NOW | RTLD_GLOBAL);
+        auto create = h ? reinterpret_cast<void* (*)(const char*, int*)>(dlsym(h, "CreateInterface")) : nullptr;
+        int rc = 0;
+        client_ = create ? create("SteamClient017", &rc) : nullptr;
+        if (!client_) return false;
+        pipe_ = call<int32_t>(client_, 0);
+        user_ = pipe_ ? call<int32_t, int32_t>(client_, 2, pipe_) : 0;
         return true;
     }
-    return false;
-}
+    // Null without a signed-in user (signed in stays so offline).
+    void* get(const char* version) const {
+        return user_ ? call<void*, int32_t, int32_t, const char*>(client_, 12, user_, pipe_, version) : nullptr;
+    }
+    template <typename R, typename... A>
+    static R call(void* obj, int slot, A... a) {
+        return reinterpret_cast<R (*)(void*, A...)>((*static_cast<void***>(obj))[slot])(obj, a...);
+    }
+
+private:
+    void* client_ = nullptr;
+    int32_t pipe_ = 0, user_ = 0;
+};
 
 bool same(const std::string& a, const char* b) { return strcasecmp(a.c_str(), b) == 0; }
 
-// Where a Mac root of a rootoverride is in the Mac home; nullptr for roots not in the home (gameinstall).
+// Where a Mac root of the rules is in the Mac home; nullptr for roots not in the home (gameinstall).
 const char* mac_root(const std::string& root) {
     if (same(root, "MacHome")) return "";
     if (same(root, "MacAppSupport")) return "Library/Application Support";
@@ -502,73 +432,102 @@ std::string account_of(const fs::path& client, const fs::path& user) {
     return account;
 }
 
-// The game's Steam Cloud rules (appinfo "ufs": savefiles, and the rootoverrides for MacOS with their addpath and
-// pathtransforms) as Steam's Mac client reads them, with the account's tokens filled: for each rule, where its files are
-// on Windows (root and path) and where in the Mac home. Only what the game declares for macOS: a root without an
-// override for it has no place there (the developer did not say its files are the Mac build's too), and a rule its
-// platforms keep to other systems is left out, as Steam does. False when the game has no rules for macOS.
-bool cloud_rules(const fs::path& client, uint32_t appid, const std::string& account, std::vector<CloudRule>& out) {
+// The game's Steam Cloud rules ("ufs" of its app info: savefiles, and the rootoverrides for MacOS with their addpath
+// and pathtransforms) as Steam's Mac client reads them, with the account's tokens filled: for each rule, where its
+// files are in the cloud (root and path) and where in the Mac home. Only what the game declares for macOS: a root that
+// is not a Mac one and has no override for it has no place there (the developer did not say its files are the Mac
+// build's too), and a rule its platforms keep to other systems is left out, as Steam does. Steam's client is asked for
+// each value (ISteamApps001: 0 GetAppData), since the format of the files it keeps them in changes between its
+// versions. False (logged) when it could not be asked.
+bool cloud_rules(uint32_t appid, const std::string& account, std::vector<CloudRule>& out) {
     out.clear();
-    Kv info;
-    if (!read_appinfo(client / "appcache" / "appinfo.vdf", appid, info)) return false;
-    const Kv* ufs = info.get("ufs");
-    const Kv* files = ufs ? ufs->get("savefiles") : nullptr;
-    const Kv* overs = ufs ? ufs->get("rootoverrides") : nullptr;
-    if (!files || !overs) return false;
+    Session steam;
+    void* apps = steam.open() ? steam.get("STEAMAPPS_INTERFACE_VERSION001") : nullptr;
+    if (!apps) {
+        say("Steam could not be asked for the game's Steam Cloud rules");
+        return false;
+    }
+    // A value by its path below "ufs", empty when the game has none. The numbers of a list's entries can have gaps.
+    auto value = [&](const std::string& path) {
+        char buf[4096] = {};
+        Session::call<int32_t, uint32_t, const char*, char*, int32_t>(apps, 0, appid, ("ufs/" + path).c_str(), buf,
+                                                                      sizeof(buf));
+        buf[sizeof(buf) - 1] = '\0';
+        return std::string(buf);
+    };
+    // More than any game has: the highest numbers seen are 52 for a rule, 5 for the entries of the other lists.
+    constexpr int kRules = 128, kEntries = 16;
+    // Where files of a root are on a Mac: an override for macOS, or a Mac root itself (no other field set).
+    struct Place {
+        std::string from, root, add;
+        std::vector<std::pair<std::string, std::string>> transforms;  // find, replace
+    };
+    std::vector<Place> places;
+    for (int i = 0; i < kEntries; ++i) {
+        const std::string at = "rootoverrides/" + std::to_string(i) + "/", from = value(at + "root");
+        if (from.empty() || !same(value(at + "os"), "MacOS") || value(at + "oscompare") == "!=") continue;
+        Place p{from, value(at + "useinstead"), value(at + "addpath"), {}};
+        for (int k = 0; k < kEntries; ++k) {
+            const std::string t = at + "pathtransforms/" + std::to_string(k) + "/";
+            p.transforms.emplace_back(slashes(value(t + "find")), slashes(value(t + "replace")));
+        }
+        places.push_back(std::move(p));
+    }
     const std::string steam64 = std::to_string(76561197960265728ull + std::strtoull(account.c_str(), nullptr, 10));
     auto tokens = [&](std::string s) {
         return replace_all(replace_all(std::move(s), "{64BitSteamID}", steam64), "{Steam3AccountID}", account);
     };
-    for (const Kv& rule : files->kids) {
-        const std::string root = rule.str("root");
+    for (int i = 0; i < kRules; ++i) {
+        const std::string rule = "savefiles/" + std::to_string(i) + "/", root = value(rule + "root");
         if (root.empty() || root.find_first_of("/\\.%") != std::string::npos) continue;
-        uint32_t platforms = 0;  // every system
-        if (const Kv* only = rule.get("platforms"); only && !only->kids.empty()) {
-            for (const Kv& k : only->kids) {
-                if (same(k.text, "all")) platforms = kAllPlatforms;
-                if (same(k.text, "Windows")) platforms |= 1;
-                if (same(k.text, "MacOS")) platforms |= 2;
-                if (same(k.text, "Linux")) platforms |= 4;
-            }
-            if (!(platforms & 2)) continue;  // Disco Elysium keeps its Windows settings to Windows
+        uint32_t platforms = 0;
+        bool limited = false;
+        for (int k = 0; k < kEntries; ++k) {
+            const std::string system = value(rule + "platforms/" + std::to_string(k));
+            limited |= !system.empty();
+            if (same(system, "all")) platforms = kAllPlatforms;
+            if (same(system, "Windows")) platforms |= 1;
+            if (same(system, "MacOS")) platforms |= 2;
+            if (same(system, "Linux")) platforms |= 4;
         }
-        const Kv* over = nullptr;
-        for (const Kv& o : overs->kids) {
-            const bool mac = same(o.str("os"), "MacOS") && o.str("oscompare") != "!=";
-            if (mac && same(o.str("root"), root.c_str())) over = &o;
+        if (!limited) platforms = kAllPlatforms;
+        if (!(platforms & 2)) continue;  // Disco Elysium keeps its Windows settings to Windows
+        Place place{root, root, "", {}};
+        for (const Place& p : places) {
+            if (same(p.from, root.c_str())) place = p;
         }
-        const char* to_root = over ? mac_root(over->str("useinstead")) : nullptr;
+        const char* to_root = mac_root(place.root);
         if (!to_root) continue;
         // The transforms see the path as written, tokens included (their `find` may hold one). An empty `find` names
         // the root itself (The Drifter: its saves at the root of the install folder go into a folder of Application
         // Support); with a path below the root its meaning is unknown, and the rule is left out.
-        std::string mac_path = slashes(rule.str("path"));
+        const std::string path = value(rule + "path");
+        std::string mac_path = slashes(path);
         bool unknown = false;
-        if (const Kv* tr = over->get("pathtransforms")) {
-            for (const Kv& t : tr->kids) {
-                const std::string find = slashes(t.str("find")), replace = slashes(t.str("replace"));
-                std::string below;
-                if (!find.empty()) {
-                    mac_path = replace_all(mac_path, find, replace);
-                } else if (below_root(mac_path, below) && below.empty()) {
-                    mac_path = replace;
-                } else if (!replace.empty()) {
-                    unknown = true;  // an empty find and replace changes nothing
-                }
+        for (const auto& [find, replace] : place.transforms) {
+            std::string below;
+            if (!find.empty()) {
+                mac_path = replace_all(mac_path, find, replace);
+            } else if (replace.empty()) {
+                continue;
+            } else if (below_root(mac_path, below) && below.empty()) {
+                mac_path = replace;
+            } else {
+                unknown = true;
             }
         }
         std::string from, to, add;
         if (unknown) continue;
-        if (!below_root(tokens(rule.str("path")), from) || !below_root(tokens(mac_path), to) ||
-            !below_root(tokens(over->str("addpath")), add)) {
+        if (!below_root(tokens(path), from) || !below_root(tokens(mac_path), to) ||
+            !below_root(tokens(place.add), add)) {
             continue;
         }
         // Windows wildcards: "*.*" takes every file, a dot or not.
-        std::string pattern = rule.str("pattern");
+        std::string pattern = value(rule + "pattern");
         if (pattern.empty() || pattern == "*.*") pattern = "*";
         const std::string mac = (fs::path(to_root) / add / to).lexically_normal().generic_string();
-        out.push_back({root, from, mac == "." ? std::string() : mac, pattern, rule.str("recursive") == "1",
-                       platforms ? platforms : kAllPlatforms});
+        out.push_back({root, from, mac == "." ? std::string() : mac, pattern, value(rule + "recursive") == "1",
+                       platforms});
     }
     return true;
 }
@@ -577,13 +536,8 @@ bool cloud_rules(const fs::path& client, uint32_t appid, const std::string& acco
 // them from the prefix to <client>/userdata/<user, or 0>/<app>/ac/<root>/<path>, and back if the game returns to
 // Proton; it does not download the cloud's files there) to where its Mac build keeps them, by the game's Steam Cloud
 // rules (cloud_rules). True when a rule found a Windows file.
-bool import_by_cloud_rules(const fs::path& home, const fs::path& client, const std::string& app, const fs::path& user,
-                           Take take, bool& failed) {
-    std::vector<CloudRule> rules;
-    if (!cloud_rules(client, static_cast<uint32_t>(std::strtoul(app.c_str(), nullptr, 10)), account_of(client, user),
-                     rules)) {
-        return false;
-    }
+bool import_by_cloud_rules(const fs::path& home, const fs::path& user, const std::string& app,
+                           const std::vector<CloudRule>& rules, Take take, bool& failed) {
     bool found = false;
     for (const CloudRule& rule : rules) {
         std::error_code ec;
@@ -686,11 +640,17 @@ void import_windows_saves(const fs::path& home) {
     if (progress == "forced" || (!forced && progress == "done")) return;
     std::error_code ec;
     const fs::path user_dir = windows_saves_folder(client, app);
+    std::vector<CloudRule> rules;
+    // Without Steam's answer nothing is decided: a home still unused is asked about again at the next start.
+    if (!user_dir.empty() && !cloud_rules(static_cast<uint32_t>(std::strtoul(app, nullptr, 10)),
+                                          account_of(client, user_dir), rules)) {
+        return;
+    }
     bool failed = false;
     // Whether there are saves to take; a folder it could not read is reported, and left to the import itself.
     const auto any = [&] {
         bool unread_here = false;
-        return !user_dir.empty() && import_by_cloud_rules(home, client, app, user_dir, Take::kLook, unread_here);
+        return !user_dir.empty() && import_by_cloud_rules(home, user_dir, app, rules, Take::kLook, unread_here);
     };
     // A home the game has used holds its own saves, wherever it chose to keep them, and a folder made for the Windows
     // saves can be taken for them: Cult of the Lamb, whose saves were under its bundle id, started a new game in the
@@ -726,7 +686,7 @@ void import_windows_saves(const fs::path& home) {
     // import is marked so before it copies: it is not taken up again over saves the game made after it.
     fs::create_directories(g_data_dir, ec);
     std::ofstream(import_path(), std::ios::trunc) << (forced ? "forced\n" : "retry\n");
-    const bool found = import_by_cloud_rules(home, client, app, user_dir, forced ? Take::kOver : Take::kNew, failed);
+    const bool found = import_by_cloud_rules(home, user_dir, app, rules, forced ? Take::kOver : Take::kNew, failed);
     if (failed) {
         if (forced) {
             say("the Windows build's saves were not all taken: delete %s to take them again", import_path().c_str());
@@ -743,36 +703,19 @@ void import_windows_saves(const fs::path& home) {
     }
 }
 
-// The game's Steam client, asked through public, stable interfaces. ISteamClient: 0 CreateSteamPipe,
-// 1 BReleaseSteamPipe, 2 ConnectToGlobalUser, 4 ReleaseUser, 17 GetISteamRemoteStorage. ISteamRemoteStorage016:
-// 0 FileWrite, 1 FileRead, 13 FileExists, 15 GetFileSize, 20 GetQuota, 21 IsCloudEnabledForAccount,
-// 22 IsCloudEnabledForApp.
+// The game's Steam Cloud. ISteamRemoteStorage016: 0 FileWrite, 1 FileRead, 13 FileExists, 15 GetFileSize, 20 GetQuota,
+// 21 IsCloudEnabledForAccount, 22 IsCloudEnabledForApp.
 class Steam {
 public:
-    ~Steam() {
-        if (!client_) return;
-        void** vt = *static_cast<void***>(client_);
-        if (user_) reinterpret_cast<void (*)(void*, int32_t, int32_t)>(vt[4])(client_, pipe_, user_);
-        if (pipe_) reinterpret_cast<bool (*)(void*, int32_t)>(vt[1])(client_, pipe_);
-    }
     bool connect() {
         const char* lib = std::getenv("MACHLATOR_STEAM_LIBDIR");
         const char* app = std::getenv("SteamAppId");
         if (!lib || !*lib || !app || !*app) return false;
-        void* h = dlopen((std::string(lib) + "/steamclient.so").c_str(), RTLD_NOW | RTLD_GLOBAL);
-        auto create = h ? reinterpret_cast<void* (*)(const char*, int*)>(dlsym(h, "CreateInterface")) : nullptr;
-        int rc = 0;
-        client_ = create ? create("SteamClient017", &rc) : nullptr;
-        if (!client_) {
+        if (!session_.open()) {
             say("no Steam client: nothing synced");
             return false;
         }
-        void** vt = *static_cast<void***>(client_);
-        pipe_ = reinterpret_cast<int32_t (*)(void*)>(vt[0])(client_);
-        user_ = pipe_ ? reinterpret_cast<int32_t (*)(void*, int32_t)>(vt[2])(client_, pipe_) : 0;
-        rs_ = user_ ? reinterpret_cast<void* (*)(void*, int32_t, int32_t, const char*)>(vt[17])(
-                          client_, user_, pipe_, "STEAMREMOTESTORAGE_INTERFACE_VERSION016")
-                    : nullptr;
+        rs_ = session_.get("STEAMREMOTESTORAGE_INTERFACE_VERSION016");
         if (!rs_) {
             say("the Steam client has no signed-in user: nothing synced");
             return false;
@@ -809,12 +752,10 @@ public:
 private:
     template <typename R, typename... A>
     R call(int slot, A... a) {
-        void** vt = *static_cast<void***>(rs_);
-        return reinterpret_cast<R (*)(void*, A...)>(vt[slot])(rs_, a...);
+        return Session::call<R, A...>(rs_, slot, a...);
     }
-    void* client_ = nullptr;
+    Session session_;
     void* rs_ = nullptr;
-    int32_t pipe_ = 0, user_ = 0;
     uint64_t avail_ = 0;
 };
 

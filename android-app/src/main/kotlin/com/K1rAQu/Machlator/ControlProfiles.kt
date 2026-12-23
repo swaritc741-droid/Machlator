@@ -15,6 +15,12 @@ import java.io.File
 object ControlStore {
     private fun file(ctx: Context): File = File(GameLibrary.currentDir(ctx), "controls.json")
 
+    /** The file as this process last read or wrote it. */
+    private var seen = 0L
+
+    /** The other side (launcher / game) has written the file since this process read it. */
+    fun changedElsewhere(ctx: Context): Boolean = file(ctx).lastModified() != seen
+
     /**
      * The game's layouts; the first time, the two built-in ones: "Gamepad", and "Keyboard and mouse" from the template
      * of the game's profile when there is one (Cyberpunk 2077's touch scheme) or the general one.
@@ -24,7 +30,9 @@ object ControlStore {
      * file that cannot be read at all is kept as controls.broken.json before the built-in layouts take its place.
      */
     fun load(ctx: Context): ControlProfiles {
+        PadButtons.nintendo = GameLibrary.current?.let { GameProfiles.isNintendo(File(it.appDir)) } ?: false
         val f = file(ctx)
+        seen = f.lastModified()
         if (f.isFile) {
             val text = try { f.readText() } catch (_: Exception) { null }
             val read = text?.let { ControlProfiles.parse(it) }
@@ -51,6 +59,7 @@ object ControlStore {
                 tmp.renameTo(target)
             }
             profiles.loadedVersion = ControlProfiles.VERSION
+            seen = target.lastModified()
         } catch (_: Exception) {
             tmp.delete()
         }

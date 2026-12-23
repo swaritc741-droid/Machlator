@@ -4,6 +4,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 
@@ -113,6 +114,68 @@ object ControlSnap {
     }
 }
 
+/** Where the editor puts what it adds, and how far several controls go together. */
+object ControlPlace {
+    /**
+     * The middle of a free place for a box of half sizes [hw] x [hh], the nearest one to ([x], [y]): clear of [taken] and
+     * inside the screen. A screen with no such place gives the one that covers the least. [step]: how finely it looks.
+     */
+    fun free(x: Float, y: Float, hw: Float, hh: Float, taken: List<ControlSnap.Box>, w: Float, h: Float, step: Float): Pair<Float, Float> {
+        val x0 = min(hw, w / 2f)
+        val y0 = min(hh, h / 2f)
+        val x1 = w - x0
+        val y1 = h - y0
+        var best = x.coerceIn(x0, x1) to y.coerceIn(y0, y1)
+        var bestCover = Float.MAX_VALUE
+        var bestFar = Float.MAX_VALUE
+        fun look(cx: Float, cy: Float) {
+            var cover = 0f
+            for (b in taken) {
+                val ox = min(cx + hw, b.cx + b.hw) - max(cx - hw, b.cx - b.hw)
+                val oy = min(cy + hh, b.cy + b.hh) - max(cy - hh, b.cy - b.hh)
+                if (ox > 0f && oy > 0f) cover += ox * oy
+                if (cover > bestCover) return
+            }
+            val far = hypot(cx - x, cy - y)
+            if (cover < bestCover || far < bestFar) {
+                best = cx to cy
+                bestCover = cover
+                bestFar = far
+            }
+        }
+        look(best.first, best.second)
+        val s = step.coerceAtLeast(1f)
+        for (i in 0..((x1 - x0) / s).toInt()) for (j in 0..((y1 - y0) / s).toInt()) look(x0 + i * s, y0 + j * s)
+        return best
+    }
+
+    /** How much of the way ([dx], [dy]) all of [boxes] can go without one of them leaving the screen. */
+    fun together(boxes: List<ControlSnap.Box>, dx: Float, dy: Float, w: Float, h: Float): Pair<Float, Float> {
+        var x = dx
+        var y = dy
+        for (b in boxes) {
+            val hw = min(b.hw, w / 2f)
+            val hh = min(b.hh, h / 2f)
+            x = x.coerceIn(min(0f, hw - b.cx), max(0f, w - hw - b.cx))
+            y = y.coerceIn(min(0f, hh - b.cy), max(0f, h - hh - b.cy))
+        }
+        return x to y
+    }
+}
+
+/** A sink that sends nothing: a layout that is only drawn or edited, with no game behind it. */
+object NoSink : ControlSink {
+    override fun key(code: Int, down: Boolean) {}
+    override fun mouseButton(button: Int, down: Boolean) {}
+    override fun mouseMove(dx: Float, dy: Float) {}
+    override fun mouseMoveTo(nx: Float, ny: Float) {}
+    override fun mousePointer(nx: Float, ny: Float, dnx: Float, dny: Float) {}
+    override fun mouseScroll(dx: Float, dy: Float) {}
+    override fun pad(buttons: Int, lx: Float, ly: Float, rx: Float, ry: Float, lt: Float, rt: Float) {}
+    override fun haptic() {}
+    override fun service(bind: ControlElement.Bind) {}
+}
+
 class ControlsEngine(private val sink: ControlSink) {
     companion object {
         const val CLICK_DELAY_MS = 80L
@@ -159,6 +222,8 @@ class ControlsEngine(private val sink: ControlSink) {
         var hh = 0f
         var pressed = false
         var latched = false
+        /** It was tapped on while the game's cursor was free. */
+        var latchedInMenu = false
         var pointer = -1
         /** A stick: the finger's offset from its centre, -1..1 (+y up); the centre itself (a floating stick's moves). */
         var nx = 0f
@@ -366,6 +431,9 @@ class ControlsEngine(private val sink: ControlSink) {
             ControlElement.Mode.MENU -> menuMode
         }
     }
+
+    /** A control stands at that point now. The areas of a floating stick and of the camera are as good as empty. */
+    fun standsAt(x: Float, y: Float): Boolean = items.any { !it.isFloating && !it.isTouchpad && shown(it) && it.hit(x, y, 0f) }
 
     private fun isRightButton(it: Item): Boolean = it.el.bind == ControlElement.Bind.MOUSE_BUTTON && it.el.codes.firstOrNull() == 1
 
@@ -659,14 +727,14 @@ class ControlsEngine(private val sink: ControlSink) {
     }
 
     private fun pressHeld(b: Item) {
-        // A button that aims in gameplay (tap on / tap off) is an ordinary mouse button under the pointer, unless the
-        // player put it in menus as well and so means it.
+        // A button that aims in gameplay (tap on / tap off) is an ordinary mouse button under the pointer.
         b.pressAs = if (steering && b.el.press == ControlElement.Press.TOGGLE && b.el.bind == ControlElement.Bind.MOUSE_BUTTON &&
-            b.el.mode == ControlElement.Mode.GAME && !b.latched) ControlElement.Press.HOLD else b.el.press
+            !b.latched) ControlElement.Press.HOLD else b.el.press
         when (b.pressAs) {
             ControlElement.Press.HOLD, ControlElement.Press.TURBO -> engage(b)
             ControlElement.Press.TOGGLE -> {
                 b.latched = !b.latched
+                b.latchedInMenu = b.latched && menuMode
                 if (b.latched) engage(b) else disengage(b)
             }
         }
@@ -733,7 +801,8 @@ class ControlsEngine(private val sink: ControlSink) {
             return
         }
         menuMode = menu
-        for (it in items) if (!it.isService && !shown(it)) letGo(it)
+        // A key tapped on in the game (run) is not held in its menus.
+        for (it in items) if (!it.isService && (!shown(it) || (menu && it.latched && !it.latchedInMenu && it.el.bind == ControlElement.Bind.KEY))) letGo(it)
         rmbArmed = false
         if (menu) {
             if (lookPointer >= 0) {

@@ -1,5 +1,6 @@
-// A stand-in steamclient.so: ISteamClient017, ISteamUser021, ISteamRemoteStorage016, ISteamUnifiedMessages001 and
-// ISteamHTTP003 at the vtable slots host_cloud.cpp and host_autocloud.cpp call, and the pipe's call results.
+// A stand-in steamclient.so: ISteamClient017, ISteamUser021, ISteamRemoteStorage016, ISteamUnifiedMessages001,
+// ISteamHTTP003 and ISteamApps001 (the values of $FAKE_RULES, cloud_rules.txt) at the vtable slots host_cloud.cpp and
+// host_autocloud.cpp call, and the pipe's call results.
 // The home's archive is one file in $FAKE_CLOUD_DIR; the game's Auto-Cloud files are $FAKE_CLOUD_DIR/auto/<cloud name>
 // (names compared without case, the first spelling kept), each listed with its file's time. $FAKE_CLOUD_DIR/calls
 // logs the Cloud service's upload calls.
@@ -7,7 +8,7 @@
 // dotdot (a name leaving its folder), busy, get_fail, corrupt, corrupt_second (the second download), refuse_first (the
 // first file upload), kill_after_commit, stop_in_put (Steam's Stop as a file's upload is answered), stop_in_wait (an
 // upload never answered, Steam's Stop while it is awaited), complete_lost (no answer to a batch's completion),
-// refuse_delete (every deletion in the cloud).
+// refuse_delete (every deletion in the cloud), windows_only (its files are listed as Windows's).
 // FAKE_ACCOUNT: the signed-in account (1). FAKE_FREE: the cloud's free bytes.
 #include <fcntl.h>
 #include <signal.h>
@@ -168,7 +169,8 @@ std::string handle(const std::string& method, const Msg& in, int32_t& result) {
             struct stat st {};
             ::stat(p.c_str(), &st);
             out += str(1, str(3, name) + num(4, static_cast<uint64_t>(st.st_mtime)) + num(5, d.size()) +
-                              str(6, "http://fake/get/" + name) + str(9, "All") + str(10, sha1_hex(d)));
+                              str(6, "http://fake/get/" + name) + str(9, mode() == "windows_only" ? "Windows" : "All") +
+                              str(10, sha1_hex(d)));
         }
         if (mode() == "dotdot") {
             out += str(1, str(3, "%WinMyDocuments%My Games/Game/Saves/../../x.sav") + num(4, 1) + num(5, 0) +
@@ -322,6 +324,29 @@ uint64_t user_id(void*) {
     return 76561197960265728ull + (a ? std::strtoull(a, nullptr, 10) : 1);
 }
 
+// GetAppData: the value and its length with the terminator; 0, and nothing written, for a key the app does not have.
+int32_t apps_data(void*, uint32_t app, const char* key, char* out, int32_t size) {
+    static const std::map<std::string, std::string> values = [] {
+        std::map<std::string, std::string> all;
+        std::ifstream f(std::getenv("FAKE_RULES"));
+        for (std::string line; std::getline(f, line);) {
+            if (line.empty() || line[0] == '#') continue;
+            size_t at = line.find('|');
+            const std::string entry = line.substr(0, at);
+            while (at != std::string::npos) {
+                const size_t next = line.find('|', at + 1), eq = line.find('=', at);
+                all[entry + "/" + line.substr(at + 1, eq - at - 1)] = line.substr(eq + 1, next - eq - 1);
+                at = next;
+            }
+        }
+        return all;
+    }();
+    const auto it = values.find(std::to_string(app) + "/" + key);
+    if (it == values.end() || static_cast<int32_t>(it->second.size()) >= size) return 0;
+    std::memcpy(out, it->second.c_str(), it->second.size() + 1);
+    return static_cast<int32_t>(it->second.size()) + 1;
+}
+
 void* rs_vt[32] = {};
 struct { void** vt; } rs{rs_vt};
 void* um_vt[8] = {};
@@ -330,6 +355,8 @@ void* http_vt[32] = {};
 struct { void** vt; } http{http_vt};
 void* user_vt[8] = {};
 struct { void** vt; } user{user_vt};
+void* apps_vt[1] = {};
+struct { void** vt; } apps{apps_vt};
 
 int32_t c_pipe(void*) { return 1; }
 bool c_release_pipe(void*, int32_t) { return true; }
@@ -340,6 +367,8 @@ void* c_steam_user(void*, int32_t, int32_t, const char*) { return &user; }
 void* c_generic(void*, int32_t, int32_t, const char* version) {
     if (std::strcmp(version, "STEAMUNIFIEDMESSAGES_INTERFACE_VERSION001") == 0) return &um;
     if (std::strcmp(version, "STEAMHTTP_INTERFACE_VERSION003") == 0) return &http;
+    if (std::strcmp(version, "STEAMAPPS_INTERFACE_VERSION001") == 0) return &apps;
+    if (std::strcmp(version, "STEAMREMOTESTORAGE_INTERFACE_VERSION016") == 0) return &rs;
     return nullptr;
 }
 void* c_vt[32] = {};
@@ -355,6 +384,7 @@ extern "C" void* CreateInterface(const char*, int* rc) {
     http_vt[14] = (void*)http_release; http_vt[16] = (void*)http_raw;
     user_vt[1] = (void*)user_logged_on;
     user_vt[2] = (void*)user_id;
+    apps_vt[0] = (void*)apps_data;
     c_vt[0] = (void*)c_pipe; c_vt[1] = (void*)c_release_pipe; c_vt[2] = (void*)c_user; c_vt[4] = (void*)c_release_user;
     c_vt[5] = (void*)c_steam_user; c_vt[12] = (void*)c_generic; c_vt[17] = (void*)c_rs;
     if (rc) *rc = 0;

@@ -15,6 +15,11 @@
 #include "../../runtime/loader/symbol_resolver.hpp"
 #include "../../runtime/loader/tls_manager.hpp"
 
+// macho_parser.cpp asks for a file that may still be on its way from the network (runtime/vfs/net_vfs.cpp): here all are.
+namespace machlator::vfs {
+bool ensure_file(const std::string&) { return true; }
+}  // namespace machlator::vfs
+
 namespace {
 
 int g_host_calls = 0;

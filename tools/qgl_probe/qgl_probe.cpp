@@ -15,12 +15,15 @@
 //   qgl_probe [driver=...] [ir=...] gfx  <vs.spv> <fs.spv> [colors=37,37] [depth=130]
 //   qgl_probe [driver=...] [ir=...] comp <cs.spv> [<cs.spv> ...]
 //   qgl_probe [driver=...] [ir=...] fs   <fs.spv> [<fs.spv> ...] [depth=130]
+//   qgl_probe [driver=...]          fslib <fs.spv> [<fs.spv> ...] [depth=130]
 // driver=  a driver package's .so (Turnip) opened without the loader, as the runtime's custom driver hook does;
 //          default: the system driver through libvulkan.so.
 // ir=      also write the driver's internal representations (Turnip: NIR and ir3 disassembly) to <dir>.
 // fs       a fragment shader alone: the vertex shader is generated (vec4 attribute -> output per FS input, so the
 //          driver cannot fold the varyings into constants), color attachments follow the FS outputs (float ->
 //          R16G16B16A16_SFLOAT, uint -> R32G32B32A32_UINT, Index 1 -> dual-source blending on attachment 0).
+// fslib    the same shader as the fragment part of a pipeline library (VK_EXT_graphics_pipeline_library), with the dynamic
+//          states of the runtime's gpl_lib: the driver compiles it without a vertex shader, as in most games' runs.
 // With several files every one is compiled in turn: "BEGIN <file>" before it (a driver crash names the culprit),
 // then "OK <file>" or "FAILED <file> VkResult n" and its STATS lines.
 // Exit code: 0 = pipeline(s) created, 2 = Vulkan returned an error, 139 (SIGSEGV) etc. = the driver crashed.
@@ -409,7 +412,7 @@ int main(int raw_argc, char** raw_argv) {
     char** argv = args.data();
     if (argc < 2) {
         say("usage: qgl_probe [driver=<so>] [ir=<dir>] info | gfx <vs.spv> <fs.spv> [colors=37,37] [depth=130] | "
-            "comp <cs.spv>... | fs <fs.spv>... [depth=130]");
+            "comp <cs.spv>... | fs <fs.spv>... [depth=130] | fslib <fs.spv>... [depth=130]");
         return 3;
     }
     const std::string mode = argv[1];
@@ -478,7 +481,7 @@ int main(int raw_argc, char** raw_argv) {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
     pef.pipelineExecutableInfo = VK_TRUE;
     std::vector<const char*> dev_exts;
-    bool has_mr = false, has_pe = false;
+    bool has_mr = false, has_pe = false, has_gpl = false;
     {
         uint32_t ne = 0;
         vkEnumerateDeviceExtensionProperties(pd, nullptr, &ne, nullptr);
@@ -487,6 +490,7 @@ int main(int raw_argc, char** raw_argv) {
         for (const auto& e : ep) {
             has_mr |= std::strcmp(e.extensionName, "VK_KHR_shader_maximal_reconvergence") == 0;
             has_pe |= std::strcmp(e.extensionName, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME) == 0;
+            has_gpl |= std::strcmp(e.extensionName, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) == 0;
         }
     }
     void** tail = &f13.pNext;
@@ -498,6 +502,19 @@ int main(int raw_argc, char** raw_argv) {
     if (has_pe) {
         dev_exts.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
         *tail = &pef;
+        tail = &pef.pNext;
+    }
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gplf{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+    gplf.graphicsPipelineLibrary = VK_TRUE;
+    if (mode == "fslib") {
+        if (!has_gpl) {
+            say("the driver has no VK_EXT_graphics_pipeline_library");
+            return 3;
+        }
+        dev_exts.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+        dev_exts.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+        *tail = &gplf;
     }
     say("maximal reconvergence extension: %s; pipeline statistics: %s", has_mr ? "enabled" : "not available",
         has_pe ? "enabled" : "not available");
@@ -607,8 +624,10 @@ int main(int raw_argc, char** raw_argv) {
         }
         return failed ? 2 : 0;
     }
-    if (mode == "fs" && argc >= 3) {
-        // Fragment shaders alone, each with a generated pass-through vertex shader (make_passthrough_vs).
+    if ((mode == "fs" || mode == "fslib") && argc >= 3) {
+        // Fragment shaders alone, each with a generated pass-through vertex shader (make_passthrough_vs), or as the
+        // fragment part of a pipeline library, which has no vertex shader.
+        const bool library = mode == "fslib";
         uint32_t depth = VK_FORMAT_D32_SFLOAT_S8_UINT;
         std::vector<const char*> files;
         for (int i = 2; i < argc; ++i) {
@@ -749,6 +768,32 @@ int main(int raw_argc, char** raw_argv) {
             gp.pDynamicState = &dy;
             gp.layout = layout;
             gp.renderPass = rp;
+            // As gpl_lib and GfxFixedState of the runtime make it (metal_runtime_pso_gpl.inl, _pso_library.inl).
+            VkGraphicsPipelineLibraryCreateInfoEXT li{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
+            li.flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
+            const VkDynamicState lib_dyn[] = {
+                VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,
+                VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
+                VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+                VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
+                VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+                VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+            if (library) {
+                gp.pNext = &li;
+                gp.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+                gp.stageCount = 1;
+                gp.pStages = &stages[1];
+                gp.pVertexInputState = nullptr;
+                gp.pInputAssemblyState = nullptr;
+                gp.pViewportState = nullptr;
+                gp.pRasterizationState = nullptr;
+                gp.pColorBlendState = nullptr;
+                ds.depthTestEnable = ds.depthWriteEnable = VK_FALSE;
+                ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+                ds.maxDepthBounds = 1.0f;
+                dy.dynamicStateCount = static_cast<uint32_t>(std::size(lib_dyn));
+                dy.pDynamicStates = lib_dyn;
+            }
             VkPipeline p = VK_NULL_HANDLE;
             const VkResult r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gp, nullptr, &p);
             if (r != VK_SUCCESS) {
@@ -756,7 +801,7 @@ int main(int raw_argc, char** raw_argv) {
                 ++failed;
             } else {
                 say("OK %s (%zu inputs, %d colors%s)", file, ins.size(), max_loc + 1, dual ? ", dual source" : "");
-                print_stats(dev, p, base_name(file), ir_dir);
+                if (!library) print_stats(dev, p, base_name(file), ir_dir);
                 vkDestroyPipeline(dev, p, nullptr);
             }
             vkDestroyShaderModule(dev, stages[0].module, nullptr);

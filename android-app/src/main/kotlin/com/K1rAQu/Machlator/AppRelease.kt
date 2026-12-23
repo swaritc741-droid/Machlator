@@ -7,11 +7,11 @@ package com.K1rAQu.Machlator
  *
  * [prerelease]: a test build (GitHub's "Pre-release"), offered only to those who turned test builds on. [published]:
  * GitHub's "published_at" (ISO 8601, UTC), empty when unknown. [notes]: the first paragraph of the release's text, as
- * plain text ([summary]).
+ * plain text ([summary]). [news]: what is new for the player, a short line each ([news]).
  */
 class AppRelease(
     val version: String, val page: String, val url: String, val size: Long, val sha256: String,
-    val prerelease: Boolean = false, val published: String = "", val notes: String = "",
+    val prerelease: Boolean = false, val published: String = "", val notes: String = "", val news: List<String> = emptyList(),
 ) {
     class Asset(val name: String, val url: String, val size: Long, val digest: String)
 
@@ -24,6 +24,9 @@ class AppRelease(
         private const val DOWNLOADS = "https://github.com/$REPO/releases/download/"
         private const val MAX_SIZE = 512L shl 20
         private const val NOTES_MAX = 280
+        private const val NEWS_MAX = 110
+        /** Parts of a release's text that are not about the launcher on a phone, or not news. */
+        private val NOT_NEWS = setOf("linux", "linux tool", "debug", "thanks", "known problems", "known issues", "three apks", "licence", "license", "install", "installing", "files")
 
         /**
          * The packages a release has an APK for, with what its file name carries after the version: the app itself and
@@ -61,7 +64,7 @@ class AppRelease(
             val a = assets.firstOrNull { it.name == "Machlator-$version$variant.apk" } ?: return null
             val sha = a.digest.lowercase().removePrefix("sha256:")
             if (!Regex("[0-9a-f]{64}").matches(sha) || a.size !in 1..MAX_SIZE || !a.url.startsWith(DOWNLOADS)) return null
-            return AppRelease(version, "https://github.com/$REPO/releases/tag/$tag", a.url, a.size, sha, prerelease, published, summary(body))
+            return AppRelease(version, "https://github.com/$REPO/releases/tag/$tag", a.url, a.size, sha, prerelease, published, summary(body), news(body))
         }
 
         /**
@@ -95,14 +98,48 @@ class AppRelease(
                 }
                 para += line.removePrefix("> ").removePrefix("- ").removePrefix("* ")
             }
-            var t = para.joinToString(" ")
-            t = t.replace(Regex("!?\\[([^\\]]*)]\\([^)]*\\)"), "$1")
-            t = t.replace("**", "").replace("__", "").replace("`", "")
-            t = t.replace(Regex("\\s+"), " ").trim()
-            if (t.length <= NOTES_MAX) return t
-            val cut = t.substring(0, NOTES_MAX)
+            return short(plain(para.joinToString(" ")), NOTES_MAX)
+        }
+
+        private fun plain(markdown: String): String = markdown.replace(Regex("!?\\[([^\\]]*)]\\([^)]*\\)"), "$1")
+            .replace("**", "").replace("__", "").replace("`", "").replace(Regex("\\s+"), " ").trim()
+
+        private fun short(t: String, most: Int): String {
+            if (t.length <= most) return t
+            val cut = t.substring(0, most)
             val sp = cut.lastIndexOf(' ')
-            return (if (sp > NOTES_MAX / 2) cut.substring(0, sp) else cut).trimEnd(',', ';', ':', ' ', '.') + "…"
+            return (if (sp > most / 2) cut.substring(0, sp) else cut).trimEnd(',', ';', ':', ' ', '.', '(') + "…"
+        }
+
+        /**
+         * The points of a release's text (its lists' upper level) as short plain lines, in their order, without the parts
+         * that are not for a player on a phone ([NOT_NEWS]). A point is its first sentence, cut at a word when long.
+         */
+        fun news(body: String): List<String> {
+            val out = ArrayList<String>()
+            var skip = false
+            var point: StringBuilder? = null
+            fun end() {
+                val t = plain(point?.toString() ?: return)
+                point = null
+                if (t.isEmpty()) return
+                val stop = Regex("[.!?](?= \\p{Lu})").find(t)?.range?.first
+                out += short(if (stop != null) t.substring(0, stop) else t.trimEnd('.'), NEWS_MAX)
+            }
+            for (raw in body.replace("\r", "").split('\n')) {
+                val line = raw.trim()
+                when {
+                    line.startsWith("#") -> { end(); skip = line.trimStart('#').trim().trimEnd(':').lowercase() in NOT_NEWS }
+                    skip -> {}
+                    raw.startsWith("- ") || raw.startsWith("* ") -> { end(); point = StringBuilder(line.drop(2)) }
+                    line.isEmpty() || raw.trimStart().let { it.startsWith("- ") || it.startsWith("* ") } -> end()
+                    // A point broken over several lines goes on, indented.
+                    raw.startsWith(" ") -> point?.append(' ')?.append(line)
+                    else -> end()
+                }
+            }
+            end()
+            return out
         }
     }
 }

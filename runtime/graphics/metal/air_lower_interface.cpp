@@ -308,6 +308,23 @@ void AirLowering::lower_ret(const AirInst& inst) {
                 return;
         }
     };
+    // The value the shader put into member `fi` of the struct it returns (`return { depth };`); 0 = not known (the struct
+    // comes from a phi, a call...): the member is read out of the struct. What was put in dominates the insertion and so
+    // the return; where values cross blocks through variables (struct_spill) only the returning block is looked at, for
+    // nobody has announced this use to them.
+    auto member_put_in = [&](uint32_t fi) -> uint32_t {
+        uint32_t agg = inst.args[0];
+        for (size_t k = static_cast<size_t>(&inst - mod.insts.data()); k-- > 0;) {
+            const AirInst& put = mod.insts[k];
+            if (struct_spill && put.bb_idx != inst.bb_idx) return 0;
+            if (put.val_idx != agg) continue;
+            if (put.rec_code != 27 /* INSERTVAL */ || put.args.size() < 2 || put.indices.size() != 1) return 0;
+            if (mod.values[put.args[0]].type_id != mod.values[agg].type_id) return 0;
+            if (put.indices[0] == fi) return get_val(put.args[1]);
+            agg = put.args[0];
+        }
+        return 0;
+    };
     if (fn.stage == ShaderStage::Vertex && clip_emul && out_clip != 0) {
         // Emulated clip distances: 1.0 (keep) first, the shader's own [[clip_distance]] values overwrite below.
         const uint32_t one = spv.const_f32(1.0f);
@@ -381,6 +398,16 @@ void AirLowering::lower_ret(const AirInst& inst) {
             if (rt_air < mod.types.size() && mod.types[rt_air].kind == AirType::Struct) {
                 for (uint32_t fi = 0; fi < mod.types[rt_air].elems.size() && fi < out_targets.size(); ++fi) {
                     uint32_t fair_t = mod.types[rt_air].elems[fi];
+                    // The depth is stored as it was computed, not by way of the struct: Qualcomm's compiler cannot take
+                    // a depth that was inserted into a struct in a shader that also discards. On an Adreno 825 it
+                    // refuses the pipeline (VK_ERROR_UNKNOWN), on an 850 it crashed (Baldur's Gate 3's hair,
+                    // fs:349c84357740, 2026-12-22). Colours that go the same way are fine there and stay as they are.
+                    if (fi < frag_out_kind.size() && frag_out_kind[fi] == FragOut::Depth) {
+                        if (const uint32_t depth = member_put_in(fi); depth != 0) {
+                            store_frag_output(fi, depth, fair_t);
+                            continue;
+                        }
+                    }
                     uint32_t ft = map_type(fair_t);
                     uint32_t fv = spv.alloc_id();
                     spv.emit_op(81, {ft, fv, rv, fi});
@@ -500,8 +527,7 @@ void AirLowering::declare_stage_interface() {
         for (const auto& om : mod.output_meta) {
             if (om.semantic == "air.vertex_output") out_names.push_back(om.user_name);
         }
-        std::vector<bool> out_clashed;
-        const std::vector<uint32_t> out_locs = assign_varying_locations(out_names, &out_clashed);
+        const std::vector<uint32_t> out_locs = assign_varying_locations(out_names);
         size_t out_name_idx = 0;
         clip_emul = clip_distance_emulated();
         if (clip_emul) {
@@ -563,27 +589,24 @@ void AirLowering::declare_stage_interface() {
                 vs_out_kind[om.field_idx] = VsOut::PointSize;
                 continue;
             }
+            if (om.semantic == "air.no_output") continue;  // switched off by a function constant
             if (om.semantic != "air.vertex_output") {
                 MLR_LOGW("AIR2SPV", "%s: vertex output field %u semantic '%s' not supported: dropped", fn.name.c_str(),
                          om.field_idx, om.semantic.empty() ? "?" : om.semantic.c_str());
                 continue;
             }
             const uint32_t loc = out_locs[out_name_idx];
-            const bool out_clash = out_clashed[out_name_idx];
             ++out_name_idx;
             if (loc == UINT32_MAX) {
                 MLR_LOGW("AIR2SPV", "%s: vertex output user(%s): no Location left, dropped", fn.name.c_str(),
                          om.user_name.c_str());
                 continue;
             }
-            if (out_clash) {
-                MLR_LOGW("AIR2SPV", "%s: vertex output user(%s): its Location is taken, using %u (fragment side may differ)",
-                         fn.name.c_str(), om.user_name.c_str(), loc);
-            }
             const bool is_int = varying_is_int(om.type_name);
             uint32_t loc_var = spv.add_variable(spv.type_pointer(kSpvStorageOutput, is_int ? t_v4u32 : t_v4f32),
                                                 kSpvStorageOutput);
             spv.add_decorate(loc_var, kSpvDecLocation, {loc});
+            name_varying(loc_var, om.user_name, loc);
             iface_vars.push_back(loc_var);
             out_targets[om.field_idx] = loc_var;
             vs_out_kind[om.field_idx] = is_int ? VsOut::UInt : VsOut::Float;
@@ -682,6 +705,7 @@ void AirLowering::declare_stage_interface() {
                 frag_out_kind[om.field_idx] = FragOut::SampleMask;
                 continue;
             }
+            if (om.semantic == "air.no_output") continue;  // switched off by a function constant
             if (om.semantic != "air.render_target") {
                 // [[stencil]] needs SPV_EXT_shader_stencil_export (not wired up): the value is dropped, loudly.
                 MLR_LOGW("AIR2SPV", "Fragment output field %u semantic '%s' not supported: dropped",
@@ -701,10 +725,12 @@ void AirLowering::declare_stage_interface() {
             bool dual_src = false;
             if (loc >= 8 || rt_index > 1 || (rt_index == 1 && loc != 0) || (used_rt_locs & used_bit)) {
                 MLR_LOGW("AIR2SPV",
-                         "Fragment output field %u: render_target %u index %u invalid or duplicate, using field index",
+                         "Fragment output field %u: render_target %u index %u invalid or duplicate, using a free one",
                          om.field_idx, loc, rt_index);
                 loc = om.field_idx;
-                used_rt_locs |= 1u << (loc & 7);
+                for (uint32_t free = 0; free < 8 && (loc >= 8 || (used_rt_locs & (1u << loc))); ++free) loc = free;
+                if (loc >= 8 || (used_rt_locs & (1u << loc))) continue;  // eight targets already have their output
+                used_rt_locs |= 1u << loc;
             } else {
                 used_rt_locs |= used_bit;
                 dual_src = rt_index == 1;
@@ -725,23 +751,17 @@ void AirLowering::declare_stage_interface() {
         for (const auto& pm : mod.param_meta) {
             if (pm.semantic == "air.fragment_input") in_names.push_back(pm.user_name);
         }
-        std::vector<bool> in_clashed;
-        const std::vector<uint32_t> in_locs = assign_varying_locations(in_names, &in_clashed);
+        const std::vector<uint32_t> in_locs = assign_varying_locations(in_names);
         size_t in_name_idx = 0;
         collect_pull_interpolants();
         for (const auto& pm : mod.param_meta) {
             if (pm.semantic == "air.fragment_input") {
                 const uint32_t loc = in_locs[in_name_idx];
-                const bool in_clash = in_clashed[in_name_idx];
                 ++in_name_idx;
                 if (loc == UINT32_MAX) {
                     MLR_LOGW("AIR2SPV", "%s: fragment input user(%s): no Location left, reads 0", fn.name.c_str(),
                              pm.user_name.c_str());
                     continue;  // param falls back to 0 below
-                }
-                if (in_clash) {
-                    MLR_LOGW("AIR2SPV", "%s: fragment input user(%s): its Location is taken, using %u (vertex side may differ)",
-                             fn.name.c_str(), pm.user_name.c_str(), loc);
                 }
                 // An interpolant<T, P> parameter is read only through air.interpolate_* calls (call_interpolate):
                 // a float input, no-perspective when every call reading it is.
@@ -751,6 +771,7 @@ void AirLowering::declare_stage_interface() {
                 uint32_t iv = spv.add_variable(spv.type_pointer(kSpvStorageInput, is_int ? t_v4u32 : t_v4f32),
                                                kSpvStorageInput);
                 spv.add_decorate(iv, kSpvDecLocation, {loc});
+                name_varying(iv, pm.user_name, loc);
                 if (is_pull) {
                     if (pull->second == 2) spv.add_decorate(iv, 13 /* NoPerspective */);
                 } else if (is_int || pm.interp_flat) {
@@ -902,6 +923,114 @@ void AirLowering::declare_ubo_blocks() {
             return;  // ray queries: the ray tracing pipeline layout
         }
     }
+    // Selective UBO mode (Turnip): only declare uniform blocks for `constant` [[buffer(0..7)]] slots that are
+    // dynamically indexed inside a loop, so simple draws pay zero push-descriptor overhead while looped uniform arrays
+    // (e.g. Unity grass _BendData[200]) read from the constant cache (ldc.u32) instead of global ldg.u32.
+    uint32_t ubo_dyn_slot_mask = 0xFFu;
+    if (ubo_cbuffers_dyn_only()) {
+        ubo_dyn_slot_mask = 0;
+        // Detect back-edges (blocks inside any loop: bb in [v..u] for a branch u -> v with v <= u).
+        const uint32_t nb = std::max<uint32_t>(1, mod.num_bbs);
+        std::vector<uint8_t> in_loop(nb, 0);
+        for (const AirInst& in : mod.insts) {
+            if (in.rec_code != 11 /* BR */ && in.rec_code != 12 /* SWITCH */) continue;
+            const uint32_t u = in.bb_idx;
+            auto mark_target = [&](uint32_t v) {
+                if (v <= u && u < nb) {
+                    for (uint32_t b = v; b <= u; ++b) in_loop[b] = 1;
+                }
+            };
+            if (in.rec_code == 11) {
+                if (in.args.size() >= 1) mark_target(in.args[0]);
+                if (in.args.size() >= 2) mark_target(in.args[1]);
+            } else {
+                if (!in.args.empty()) mark_target(in.args[0]);
+                for (const auto& sc : in.switch_cases) mark_target(sc.second);
+            }
+        }
+        bool any_loop = false;
+        for (uint8_t f : in_loop) any_loop |= (f != 0);
+        if (!any_loop) return;
+        // Map each constant [[buffer(0..7)]] param val_idx -> slot bit; propagate through GEPs/casts to find
+        // 16-byte-strided dynamically indexed vec4 loads inside a loop (matching emit_root_load's uvec4 UBO path).
+        const size_t nv = mod.values.size();
+        std::vector<uint8_t> ptr_slot(nv, 0xFF);
+        std::vector<uint8_t> ptr_dyn16_loop(nv, 0);
+        for (size_t vi = 0; vi < nv; ++vi) {
+            const AirValue& av = mod.values[vi];
+            if (av.kind != AirValue::Param) continue;
+            for (const auto& m : mod.param_meta) {
+                if (m.arg_idx != av.param_idx) continue;
+                if (!m.unused && m.semantic == "air.buffer" && m.location_idx < kPcInlineBufs &&
+                    av.type_id < mod.types.size() && mod.types[av.type_id].kind == AirType::Pointer &&
+                    mod.types[av.type_id].addrspace == 2 /* constant */) {
+                    ptr_slot[vi] = static_cast<uint8_t>(m.location_idx);
+                }
+                break;
+            }
+        }
+        for (const AirInst& in : mod.insts) {
+            if (in.args.empty()) continue;
+            if (in.rec_code == 43 /* GEP */ && in.val_idx < nv) {
+                const uint8_t s = in.args[0] < nv ? ptr_slot[in.args[0]] : 0xFF;
+                if (s < kPcInlineBufs) {
+                    ptr_slot[in.val_idx] = s;
+                    uint8_t d16 = ptr_dyn16_loop[in.args[0]];
+                    if (in.bb_idx < nb && in_loop[in.bb_idx]) {
+                        uint32_t cur_t = in.explicit_type;
+                        bool any_dyn = false;
+                        bool all_align16 = true;
+                        for (size_t k = 1; k < in.args.size(); ++k) {
+                            const uint32_t idx = in.args[k];
+                            const bool is_c = idx < nv && mod.values[idx].kind == AirValue::Const &&
+                                              mod.values[idx].ce_rec_code == 0 && !mod.values[idx].is_undef;
+                            if (k == 1) {
+                                // ptr[i]: no bound, so emit_root_load keeps it on PSB (guarded_dyn_vec4_reach).
+                                if (!is_c) {
+                                    any_dyn = true;
+                                    all_align16 = false;
+                                }
+                            } else if (cur_t < mod.types.size()) {
+                                const AirType& ct = mod.types[cur_t];
+                                if (ct.kind == AirType::Struct) {
+                                    const uint32_t fi = is_c ? static_cast<uint32_t>(mod.values[idx].u_val) : 0;
+                                    cur_t = fi < ct.elems.size() ? ct.elems[fi] : 0;
+                                } else if (ct.kind == AirType::Array || ct.kind == AirType::Vector) {
+                                    const uint32_t et = ct.elems.empty() ? 0 : ct.elems[0];
+                                    const uint64_t st = air_type_byte_size(mod, et);
+                                    if (!is_c) {
+                                        any_dyn = true;
+                                        if (st == 0 || (st % 16) != 0 || ct.count == 0) all_align16 = false;
+                                    }
+                                    cur_t = et;
+                                }
+                            }
+                        }
+                        if (any_dyn && all_align16) d16 = 1;
+                    }
+                    ptr_dyn16_loop[in.val_idx] = d16;
+                }
+            } else if (in.rec_code == 3 /* CAST */ && in.val_idx < nv && in.args[0] < nv &&
+                       ptr_slot[in.args[0]] < kPcInlineBufs) {
+                const uint32_t t = mod.values[in.val_idx].type_id;
+                if (t < mod.types.size() && mod.types[t].kind == AirType::Pointer) {
+                    ptr_slot[in.val_idx] = ptr_slot[in.args[0]];
+                    ptr_dyn16_loop[in.val_idx] = ptr_dyn16_loop[in.args[0]];
+                }
+            } else if (in.rec_code == 20 /* LOAD */ && in.args[0] < nv && ptr_slot[in.args[0]] < kPcInlineBufs &&
+                       ptr_dyn16_loop[in.args[0]] && in.explicit_type < mod.types.size() &&
+                       (in.align == 0 || in.align >= 16) /* emit_root_load's vec4 path needs it */) {
+                const AirType& lt = mod.types[in.explicit_type];
+                if (lt.kind == AirType::Vector && lt.count == 4 && !lt.elems.empty() &&
+                    lt.elems[0] < mod.types.size() &&
+                    (mod.types[lt.elems[0]].kind == AirType::Float ||
+                     (mod.types[lt.elems[0]].kind == AirType::Int && mod.types[lt.elems[0]].bits == 32))) {
+                    ubo_dyn_slot_mask |= (1u << ptr_slot[in.args[0]]);
+                }
+            }
+        }
+        if (ubo_dyn_slot_mask == 0) return;
+    }
     for (const auto& v : mod.values) {
         if (v.kind != AirValue::Param) continue;
         const AirParamMeta* pm = nullptr;
@@ -917,16 +1046,34 @@ void AirLowering::declare_ubo_blocks() {
             continue;
         }
         const uint32_t slot = static_cast<uint32_t>(pm->location_idx);
+        if ((ubo_dyn_slot_mask & (1u << slot)) == 0) continue;
+        if (ubo_cbuffers_exact() && pm->arg_align < kUboExactAlign) continue;  // its address may be any multiple of 4
         if (ubo_slot_var[slot] != 0) continue;
         if (ubo_block_ptr_t == 0) {
-            const uint32_t arr = spv.type_array(t_u32, spv.const_u32(kUboWords));
-            spv.add_decorate(arr, 6 /* ArrayStride */, {4});
-            const uint32_t blk = spv.type_struct_unique({arr});
-            spv.add_decorate(blk, kSpvDecBlock);
-            spv.add_member_decorate(blk, 0, kSpvDecOffset, {0});
-            spv.add_member_decorate(blk, 0, 24 /* NonWritable */);
-            ubo_block_ptr_t = spv.type_pointer(2 /* Uniform */, blk);
-            t_ptr_ubo_u32 = spv.type_pointer(2 /* Uniform */, t_u32);
+            ubo_exact = ubo_cbuffers_exact();
+            if (ubo_cbuffers_dyn_only() || ubo_exact) {
+                // uvec4[kUboWords / 4] with ArrayStride 16: a single OpLoad<uvec4> lowers to one 128-bit ldc.u.4 on
+                // Adreno/Turnip (whereas scalar uint[] + 4 scalar loads generated 4 ldc.u.4 + 12 sel.b32 per vec4!).
+                const uint32_t arr = spv.type_array(t_v4u32, spv.const_u32(kUboWords / 4));
+                spv.add_decorate(arr, 6 /* ArrayStride */, {16});
+                const uint32_t blk = spv.type_struct_unique({arr});
+                spv.add_decorate(blk, kSpvDecBlock);
+                spv.add_member_decorate(blk, 0, kSpvDecOffset, {0});
+                spv.add_member_decorate(blk, 0, 24 /* NonWritable */);
+                ubo_block_ptr_t = spv.type_pointer(2 /* Uniform */, blk);
+                t_ptr_ubo_v4u32 = spv.type_pointer(2 /* Uniform */, t_v4u32);
+                t_ptr_ubo_u32 = spv.type_pointer(2 /* Uniform */, t_u32);
+                ubo_vec4_layout = !ubo_exact;
+            } else {
+                const uint32_t arr = spv.type_array(t_u32, spv.const_u32(kUboWords));
+                spv.add_decorate(arr, 6 /* ArrayStride */, {4});
+                const uint32_t blk = spv.type_struct_unique({arr});
+                spv.add_decorate(blk, kSpvDecBlock);
+                spv.add_member_decorate(blk, 0, kSpvDecOffset, {0});
+                spv.add_member_decorate(blk, 0, 24 /* NonWritable */);
+                ubo_block_ptr_t = spv.type_pointer(2 /* Uniform */, blk);
+                t_ptr_ubo_u32 = spv.type_pointer(2 /* Uniform */, t_u32);
+            }
         }
         const uint32_t var = spv.add_variable(ubo_block_ptr_t, 2 /* Uniform */);
         spv.add_decorate(var, kSpvDecDescriptorSet, {kUboSet});
@@ -939,6 +1086,7 @@ void AirLowering::declare_ubo_blocks() {
 
 AirLowering::UboRoot AirLowering::make_ubo_root(uint32_t slot, uint32_t bda_u64) {
     if (slot >= kPcInlineBufs || ubo_slot_var[slot] == 0) return {};
+    if (ubo_exact) return {ubo_slot_var[slot], 0};
     // delta = (u32(address) & (kUboAlign - 1)) >> 2: the runtime binds the block at the address rounded down.
     const uint32_t lo = spv.alloc_id();
     spv.emit_op(113 /* OpUConvert */, {t_u32, lo, bda_u64});

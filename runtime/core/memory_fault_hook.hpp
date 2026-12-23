@@ -17,6 +17,28 @@ inline std::atomic<MemoryFaultHook> g_memory_fault_hook{nullptr};
 using MemoryPrepareHook = void (*)(const void* addr, size_t len);
 inline std::atomic<MemoryPrepareHook> g_memory_prepare_hook{nullptr};
 
+// GPU memory that lies at addresses of the program's own (graphics/metal sharedmem). While a range's contents move, an
+// access to it waits in the first hook (from the crash handler, true = run it again); the second is called before the
+// program unmaps memory or maps something else over it; the third makes the program's mprotect calls.
+inline std::atomic<MemoryFaultHook> g_memory_moving_hook{nullptr};
+using MemoryUnmapHook = void (*)(void* addr, size_t len);
+inline std::atomic<MemoryUnmapHook> g_memory_unmap_hook{nullptr};
+
+inline void before_unmap(void* addr, size_t len) {
+    if (auto h = g_memory_unmap_hook.load(std::memory_order_acquire); h && addr && len) h(addr, len);
+}
+
+using MemoryProtectHook = int (*)(void* addr, size_t len, int prot);
+inline std::atomic<MemoryProtectHook> g_memory_protect_hook{nullptr};
+
+// Whether some of the range is such GPU memory: the program's madvise must not drop its pages.
+using MemoryKeepHook = bool (*)(const void* addr, size_t len);
+inline std::atomic<MemoryKeepHook> g_memory_keep_hook{nullptr};
+inline bool pages_must_stay(const void* addr, size_t len) {
+    const auto h = g_memory_keep_hook.load(std::memory_order_acquire);
+    return h && addr && len && h(addr, len);
+}
+
 inline void prepare_memory(const void* addr, size_t len) {
     if (auto h = g_memory_prepare_hook.load(std::memory_order_acquire); h && addr && len) h(addr, len);
 }

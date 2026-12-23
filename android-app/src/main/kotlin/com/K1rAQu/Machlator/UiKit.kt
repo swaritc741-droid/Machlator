@@ -7,7 +7,6 @@ import android.graphics.ColorFilter
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.RectF
-import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.StateListDrawable
 import android.text.InputType
@@ -21,57 +20,12 @@ import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 
-/**
- * The launcher's look: one dark theme, built in code (the APK has no compiled layouts or styles).
- *
- * Surfaces step up in lightness (background -> card -> control), with a hairline outline instead of shadows. One
- * accent colour marks what can be acted on or is selected; green / amber / red are kept for state (fine, attention,
- * cannot work) and are never used as decoration. Text is the system sans in three weights, sentence case; the
- * monospaced face is for logs, paths and values that are compared digit by digit.
- */
-object Ui {
-    const val BG = 0xFF0C0E13.toInt()          // the window
-    const val BG_DEEP = 0xFF08090D.toInt()     // bars at the screen edges, wells (log view, text fields)
-    const val SURFACE = 0xFF151820.toInt()     // cards
-    const val SURFACE_HI = 0xFF1D212C.toInt()  // controls on a card: tonal buttons, unselected segments
-    const val LINE = 0xFF272C39.toInt()        // hairlines and outlines
-    const val TEXT = 0xFFF1F3F7.toInt()
-    const val MUTED = 0xFF9BA3B4.toInt()       // secondary text
-    const val DIM = 0xFF5D6677.toInt()         // hints, disabled
-
-    const val ACCENT = 0xFF7B6CFF.toInt()      // actions, selection
-    const val ACCENT_SOFT = 0x337B6CFF         // selected rows, pressed tonal buttons
-    const val ACCENT2 = 0xFF4CC9F0.toInt()     // a second category beside the accent (links, the second chip group)
-    const val ON_ACCENT = 0xFFFFFFFF.toInt()
-    const val OK = 0xFF3DD68C.toInt()
-    const val WARN = 0xFFFFB84D.toInt()
-    const val DANGER = 0xFFFF5D6C.toInt()
-    const val DANGER_SOFT = 0x26FF5D6C
-
-    val REGULAR: Typeface = Typeface.create("sans-serif", Typeface.NORMAL)
-    val MEDIUM: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-    val BOLD: Typeface = Typeface.create("sans-serif", Typeface.BOLD)
-    val MONO: Typeface = Typeface.create("monospace", Typeface.NORMAL)
-
-    /** Text colour that reads on a fill of [color]: white on the accent and other deep fills, near-black on light ones. */
-    fun onColor(color: Int): Int {
-        val r = (color shr 16) and 0xFF
-        val g = (color shr 8) and 0xFF
-        val b = color and 0xFF
-        val luma = (r * 299 + g * 587 + b * 114) / 1000
-        return if (luma > 150) 0xFF0C0E13.toInt() else ON_ACCENT
-    }
-
-    /** [color] with another opacity (0..255). */
-    fun alpha(color: Int, a: Int): Int = (color and 0x00FFFFFF) or (a shl 24)
-}
-
 /** A rounded rectangle: fill, optional outline. The shape of every card and control. */
 class RoundDrawable(
     private val fill: Int,
     private val stroke: Int = 0,
     private val strokeWidth: Float = 0f,
-    private val radius: Float,
+    val radius: Float,
 ) : Drawable() {
     private val rect = RectF()
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = fill }
@@ -137,7 +91,9 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
         /** How long a launcher button ignores further taps after it acted (see [once]). */
         const val ONCE_MS = 500L
         /** How long a page of a screen takes to come in when its tab is chosen (see [showPage]). */
-        const val PAGE_MS = 170L
+        const val PAGE_MS = Motion.PAGE_MS
+        /** Room around the rail of destinations, dp. */
+        const val NAV_EDGE = 10
     }
 
     private fun dp(v: Int) = (v * ctx.resources.displayMetrics.density).toInt()
@@ -150,9 +106,160 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
     @Suppress("UNUSED_PARAMETER")
     fun panel(accent: Int = Ui.ACCENT): LinearLayout = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
-        background = RoundDrawable(Ui.SURFACE, Ui.LINE, dpf(1f), dpf(22f))
+        background = RoundDrawable(Ui.SURFACE, 0, 0f, dpf(22f))
         setPadding(dp(18), dp(16), dp(18), dp(18))
     }
+
+    fun px(v: Int): Int = dp(v)
+
+    /** A quiet explanation under a card. */
+    fun note(text: String): View {
+        val (short, rest) = GameOption.split(text)
+        if (rest.isEmpty() || short.isEmpty()) return body(text, Ui.MUTED, 13f).apply { setPadding(dp(4), 0, dp(4), dp(12)) }
+        return LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), 0, dp(4), dp(12))
+            val quiet = body(short, Ui.MUTED, 13f).apply { setPadding(0, 0, 0, 0) }
+            addView(quiet)
+            addView(more(quiet, text), LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+    }
+
+    /** The quiet title over a card. [first]: at the top of a page, without the room above. */
+    fun section(text: String, first: Boolean = false): TextView = TextView(ctx).apply {
+        this.text = text
+        setTextColor(Ui.MUTED)
+        textSize = 14f
+        typeface = Ui.MEDIUM
+        setPadding(dp(4), dp(if (first) 4 else 8), dp(4), dp(8))
+    }
+
+    /** A card of rows ([toggle], [choice]...) with a hairline between them. */
+    fun rows(vararg views: View): LinearLayout = LinearLayout(ctx).apply {
+        orientation = LinearLayout.VERTICAL
+        background = RoundDrawable(Ui.SURFACE, 0, 0f, dpf(22f))
+        setPadding(dp(18), dp(4), dp(18), dp(4))
+        views.forEachIndexed { i, v ->
+            if (i > 0) addView(View(ctx).apply { setBackgroundColor(Ui.LINE) },
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1)))
+            addView(v, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+    }
+
+    /** The line between two rows of a card. */
+    fun hairline(): View = View(ctx).apply {
+        setBackgroundColor(Ui.LINE)
+        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1))
+    }
+
+    /** The title of a row with its quiet line under it. */
+    private fun rowTexts(title: String, desc: String, color: Int = Ui.TEXT): LinearLayout = LinearLayout(ctx).apply {
+        orientation = LinearLayout.VERTICAL
+        addView(TextView(ctx).apply {
+            text = title
+            setTextColor(color)
+            textSize = 15.5f
+            typeface = Ui.MEDIUM
+        })
+        if (desc.isEmpty()) return@apply
+        // A long explanation: its first sentence, the rest on request, as on the page of a game.
+        val (short, rest) = GameOption.split(desc)
+        val quiet = TextView(ctx).apply {
+            text = short
+            visibility = if (short.isEmpty()) View.GONE else View.VISIBLE
+            setTextColor(Ui.MUTED)
+            textSize = 13f
+            setLineSpacing(0f, 1.12f)
+            setPadding(0, dp(2), dp(10), 0)
+        }
+        addView(quiet)
+        if (rest.isNotEmpty()) addView(more(quiet, desc), LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+    }
+
+    /** "More" under [quiet]: puts [all] of the text into it and goes. */
+    private fun more(quiet: TextView, all: String) = TextView(ctx).apply {
+        text = str(R.string.more)
+        setTextColor(Ui.ACCENT)
+        textSize = 13f
+        typeface = Ui.MEDIUM
+        setPadding(0, dp(3), dp(16), dp(3))
+        setOnClickListener {
+            quiet.text = all
+            quiet.visibility = View.VISIBLE
+            visibility = View.GONE
+        }
+    }
+
+    /**
+     * One-of-N choice as a row: the title at the left, the chosen option at the right; a tap anywhere on the row opens
+     * the list over the page ([DropDown]). [usual]: the option marked as the usual one (-1 = none). Returns the row and
+     * a function that moves the selection without calling [onSelect].
+     */
+    fun choice(title: String, desc: String, options: List<String>, selected: Int, usual: Int = -1, note: String = "",
+               onSelect: (Int) -> Unit): Pair<LinearLayout, (Int) -> Unit> {
+        var current = selected
+        val value = TextView(ctx).apply {
+            text = options.getOrNull(current) ?: ""
+            setTextColor(Ui.MUTED)
+            textSize = 14f
+            maxLines = 4
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            gravity = Gravity.END
+            maxWidth = dp(170)
+        }
+        val field = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(value)
+            addView(android.widget.ImageView(ctx).apply { setImageDrawable(IconDrawable(Icon.DOWN, Ui.MUTED)) },
+                LinearLayout.LayoutParams(dp(18), dp(18)).apply { leftMargin = dp(6) })
+        }
+        val row = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12), 0, dp(12))
+            minimumHeight = dp(56)
+            addView(rowTexts(title, desc), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(field)
+            tappable(this, 12f)
+            setOnClickListener {
+                DropDown.show(field, options, current, usual, note) { i ->
+                    if (i == current) return@show
+                    current = i
+                    value.text = options[i]
+                    onSelect(i)
+                }
+            }
+        }
+        return row to { i: Int -> current = i; value.text = options.getOrNull(i) ?: "" }
+    }
+
+    /**
+     * A row that does something or only says something ([onClick] null): the title, a quiet line and at the right what it
+     * stands at ([value]) and an arrow. [color]: that of the title.
+     */
+    fun action(title: String, desc: String, value: String = "", color: Int = Ui.TEXT, valueColor: Int = Ui.MUTED, onClick: (() -> Unit)?): LinearLayout =
+        LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12), 0, dp(12))
+            minimumHeight = dp(56)
+            addView(rowTexts(title, desc, color), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            if (value.isNotEmpty()) addView(TextView(ctx).apply {
+                text = value
+                setTextColor(valueColor)
+                textSize = 14f
+                gravity = Gravity.END
+                maxWidth = dp(170)
+                setPadding(dp(10), 0, 0, 0)
+            })
+            if (onClick != null) {
+                addView(android.widget.ImageView(ctx).apply { setImageDrawable(IconDrawable(Icon.NEXT, Ui.MUTED)) },
+                    LinearLayout.LayoutParams(dp(18), dp(18)).apply { leftMargin = dp(8) })
+                tappable(this, 12f)
+                once(this, onClick)
+            }
+        }
 
     fun panelLp(): LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
@@ -204,32 +311,35 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
      */
     fun tappable(v: View, radiusDp: Float, color: Int = Ui.TEXT) {
         v.foreground = android.graphics.drawable.RippleDrawable(
-            ColorStateList.valueOf(Ui.alpha(color, 0x24)), null, RoundDrawable(Ui.ON_ACCENT, 0, 0f, dpf(radiusDp)))
+            ColorStateList.valueOf(Ui.alpha(color, 0x24)), null, RoundDrawable(0xFFFFFFFF.toInt(), 0, 0f, dpf(radiusDp)))
     }
 
     /**
-     * Shows [shown] among the pages of a screen and hides the others. [animate]: the page comes in with a short fade
-     * and a rise of a few dp, so that a change of tab reads as one (up to 0.3.49 the pages swapped in a single frame,
-     * which on a page built at that moment looked like a hitch). Not animated: the first page of a screen that opens.
+     * Shows [shown] among the pages of a screen and hides the others. [animate]: the page that was there fades out and
+     * the new one comes in from the side it lies on ([dir]: 1 = further along the bar of destinations, -1 = before),
+     * from below or above where the destinations stand in a rail. Not animated: the first page of a screen that opens.
      */
-    fun showPage(pages: List<View?>, shown: View, animate: Boolean) {
+    fun showPage(pages: List<View?>, shown: View, animate: Boolean, dir: Int = 1) {
         for (p in pages) {
-            if (p == null || p === shown) continue
+            if (p == null || p === shown || p.visibility != View.VISIBLE) continue
+            val fading = p.alpha < 1f
             p.animate().cancel()
-            p.visibility = View.GONE
+            if (animate && !fading) p.animate().alpha(0f).setDuration(Motion.OUT_MS).withEndAction { p.visibility = View.GONE }.start()
+            else p.visibility = View.GONE
         }
-        val was = shown.visibility == View.VISIBLE
+        val was = shown.visibility == View.VISIBLE && shown.alpha == 1f
         shown.animate().cancel()
         shown.visibility = View.VISIBLE
         if (!animate || was) {
             shown.alpha = 1f
+            shown.translationX = 0f
             shown.translationY = 0f
             return
         }
         shown.alpha = 0f
-        shown.translationY = dpf(10f)
-        shown.animate().alpha(1f).translationY(0f).setDuration(PAGE_MS)
-            .setInterpolator(android.view.animation.DecelerateInterpolator(1.6f)).start()
+        shown.translationX = if (landscape) 0f else dpf(30f) * dir
+        shown.translationY = if (landscape) dpf(20f) * dir else 0f
+        shown.animate().alpha(1f).translationX(0f).translationY(0f).setDuration(PAGE_MS).setInterpolator(Motion.EASE).withEndAction(null).start()
     }
 
     /**
@@ -247,11 +357,13 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
             })
             window?.apply {
                 setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
-                setLayout(minOf(activity.resources.displayMetrics.widthPixels, dp(460)), android.view.ViewGroup.LayoutParams.WRAP_CONTENT)
                 setGravity(Gravity.CENTER)
             }
+            WindowWidths.fit(activity, this, 460)
             setCancelable(cancelable)
             setCanceledOnTouchOutside(cancelable)
+            // Over a running game the gamepad is the game's: only the launcher's windows are walked with it.
+            if (oncePerPress) window?.let { PadNav.watch(it, activity) }
         }
 
     /**
@@ -265,7 +377,7 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
         box.addView(BusyBar(ctx), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6)).apply { topMargin = dp(16) })
         val d = dialog(activity, box, cancelable = onCancel != null)
         if (onCancel != null) {
-            box.addView(ghost(tr("Cancel", "Отмена", "Скасувати"), Ui.MUTED) { d.cancel() }, full(View(ctx), 16))
+            box.addView(ghost(str(R.string.cancel), Ui.MUTED) { d.cancel() }, full(View(ctx), 16))
             d.setOnCancelListener { onCancel() }
         }
         return d
@@ -307,6 +419,7 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
             dpf(18f),
         )
         setPadding(dp(18), dp(16), dp(18), dp(16))
+        if (color == Ui.ACCENT) tag = PadNav.FIRST
         once(this, onClick)
     }
 
@@ -325,7 +438,8 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
             RoundDrawable(Ui.alpha(color, 0x33), 0, 0f, dpf(14f)),
             dpf(14f),
         )
-        setPadding(dp(12), pad(12, 15), dp(12), pad(12, 15))
+        val side = dp(if (ctx.resources.configuration.screenWidthDp < 360) 6 else 12)
+        setPadding(side, pad(12, 15), side, pad(12, 15))
         once(this, onClick)
     }
 
@@ -356,7 +470,7 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
      */
     fun card(title: String, tag: String = ""): LinearLayout = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
-        background = RoundDrawable(Ui.SURFACE, Ui.LINE, dpf(1f), dpf(18f))
+        background = RoundDrawable(Ui.SURFACE, 0, 0f, dpf(18f))
         setPadding(dp(14), dp(12), dp(14), dp(14))
         if (title.isNotEmpty() || tag.isNotEmpty()) addView(LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -422,7 +536,7 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
 
     /** A long explanation of a setting, folded under "More" so the page stays short. */
     fun help(text: String, open: Boolean = false, onToggle: (Boolean) -> Unit = {}): LinearLayout =
-        fold(tr("More", "Подробнее", "Докладніше"), body(text, Ui.MUTED, 12.5f).apply { setPadding(0, 0, 0, dp(2)) }, open, quiet = true, onToggle = onToggle)
+        fold(str(R.string.more), body(text, Ui.MUTED, 12.5f).apply { setPadding(0, 0, 0, dp(2)) }, open, quiet = true, onToggle = onToggle)
 
     fun row(vararg views: View, gap: Int = 8): LinearLayout = LinearLayout(ctx).apply {
         orientation = LinearLayout.HORIZONTAL
@@ -450,14 +564,6 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
         setPadding(dp(14), dp(12), dp(14), dp(12))
     }
 
-    private val thumbTint = ColorStateList(
-        arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-        intArrayOf(Ui.ON_ACCENT, Ui.MUTED),
-    )
-    private val trackTint = ColorStateList(
-        arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-        intArrayOf(Ui.ACCENT, Ui.LINE),
-    )
     private val checkTint = ColorStateList(
         arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
         intArrayOf(Ui.ACCENT, Ui.DIM),
@@ -465,29 +571,11 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
 
     /** Title + description + switch on the right. */
     fun toggle(title: String, desc: String, checked: Boolean, onChange: (Boolean) -> Unit): Pair<LinearLayout, Switch> {
-        val sw = Switch(ctx).apply {
+        val sw = launcherSwitch(ctx).apply {
             isChecked = checked
-            thumbTintList = thumbTint
-            trackTintList = trackTint
-            trackTintMode = android.graphics.PorterDuff.Mode.SRC_IN
             setOnCheckedChangeListener { _, v -> onChange(v) }
         }
-        val texts = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(TextView(ctx).apply {
-                text = title
-                setTextColor(Ui.TEXT)
-                textSize = 15f
-                typeface = Ui.MEDIUM
-            })
-            if (desc.isNotEmpty()) addView(TextView(ctx).apply {
-                text = desc
-                setTextColor(Ui.MUTED)
-                textSize = 12.5f
-                setLineSpacing(0f, 1.12f)
-                setPadding(0, dp(3), dp(10), 0)
-            })
-        }
+        val texts = rowTexts(title, desc)
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -537,48 +625,6 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
     }
 
     /**
-     * One-of-N choice as a row of equal cells; the selected one is filled with the accent ([accent] is kept for
-     * callers and ignored: a choice is not a state, so it carries no state colour). Returns the row and a function
-     * that moves the selection without calling [onSelect] (for values changed elsewhere).
-     */
-    @Suppress("UNUSED_PARAMETER")
-    fun segmented(
-        options: List<String>,
-        selected: Int,
-        accent: Int = Ui.ACCENT,
-        onSelect: (Int) -> Unit,
-    ): Pair<LinearLayout, (Int) -> Unit> {
-        val cells = ArrayList<TextView>()
-        fun paint(sel: Int) = cells.forEachIndexed { i, c -> paintCell(c, i == sel, Ui.ACCENT, dpf(12f)) }
-        val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-        options.forEachIndexed { i, label ->
-            val cell = TextView(ctx).apply {
-                text = label
-                textSize = if (touch) 13f else 12.5f
-                typeface = Ui.MEDIUM
-                gravity = Gravity.CENTER
-                // Over the game the cells are a fixed 48 dp high and a longer name ("Max clock") may take two lines
-                // rather than lose its end; the launcher's rows are wider and stay on one line.
-                maxLines = if (touch) 2 else 1
-                if (touch) {
-                    ellipsize = android.text.TextUtils.TruncateAt.END
-                    setLineSpacing(0f, 0.95f)
-                    setPadding(dp(4), 0, dp(4), 0)
-                } else {
-                    setPadding(dp(4), dp(11), dp(4), dp(11))
-                }
-                setOnClickListener { paint(i); onSelect(i) }
-            }
-            cells += cell
-            row.addView(cell, LinearLayout.LayoutParams(0, if (touch) dp(48) else LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                if (i > 0) leftMargin = dp(6)
-            })
-        }
-        paint(selected)
-        return row to { sel: Int -> paint(sel) }
-    }
-
-    /**
      * Grid of independent on/off cells (several may be on). [isOn] reads the state, [onToggle] is called for a tapped
      * cell (it may refuse the change); the grid repaints from [isOn] afterwards. Returns the grid and a repaint
      * function for state changed elsewhere.
@@ -625,74 +671,6 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
         return grid to { paint() }
     }
 
-    /**
-     * One-of-N choice as a drop-down: a field with the chosen option; a tap unfolds the list under it (inside the
-     * layout, not a window of its own: the game screen keeps its focus and full-screen mode). Returns the view and a
-     * function that replaces the options and the selection without calling [onSelect].
-     */
-    fun select(options: List<String>, selected: Int, onSelect: (Int) -> Unit): Pair<LinearLayout, (List<String>, Int) -> Unit> {
-        val value = TextView(ctx).apply {
-            setTextColor(Ui.TEXT)
-            textSize = 14f
-            typeface = Ui.MEDIUM
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        }
-        val chevron = TextView(ctx).apply {
-            text = "▾"
-            setTextColor(Ui.MUTED)
-            textSize = 15f
-        }
-        val list = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            background = RoundDrawable(Ui.SURFACE_HI, Ui.LINE, dpf(1f), dpf(12f))
-            setPadding(dp(4), dp(4), dp(4), dp(4))
-            visibility = View.GONE
-        }
-        fun fold(open: Boolean) {
-            list.visibility = if (open) View.VISIBLE else View.GONE
-            chevron.text = if (open) "▴" else "▾"
-        }
-        val field = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = RoundDrawable(Ui.BG_DEEP, Ui.LINE, dpf(1f), dpf(12f))
-            setPadding(dp(14), pad(12, 14), dp(14), pad(12, 14))
-            addView(value, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            addView(chevron)
-            tappable(this, 12f)
-            setOnClickListener { fold(list.visibility != View.VISIBLE) }
-        }
-        fun fill(opts: List<String>, sel: Int) {
-            value.text = opts.getOrNull(sel) ?: ""
-            list.removeAllViews()
-            opts.forEachIndexed { i, label ->
-                list.addView(TextView(ctx).apply {
-                    text = label
-                    textSize = 14f
-                    typeface = if (i == sel) Ui.MEDIUM else Ui.REGULAR
-                    setTextColor(if (i == sel) Ui.ACCENT else Ui.TEXT)
-                    if (i == sel) background = RoundDrawable(Ui.ACCENT_SOFT, 0, 0f, dpf(9f))
-                    setPadding(dp(12), pad(11, 14), dp(12), pad(11, 14))
-                    tappable(this, 9f)
-                    setOnClickListener {
-                        fill(opts, i)
-                        fold(false)
-                        onSelect(i)
-                    }
-                })
-            }
-        }
-        fill(options, selected)
-        val box = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(field)
-            addView(list, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
-        }
-        return box to { opts: List<String>, sel: Int -> fill(opts, sel); fold(false) }
-    }
-
     /** A row of colour dots, one of them ringed as chosen. Returns the row and a function that moves the ring. */
     fun swatches(colors: List<Int>, selected: Int, onSelect: (Int) -> Unit): Pair<LinearLayout, (Int) -> Unit> {
         val cells = ArrayList<View>()
@@ -726,7 +704,6 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
         step: Int = 1,
     ): Pair<LinearLayout, SeekBar> {
         val st = step.coerceAtLeast(1)
-        val steps = (max - min) / st
         val shown = min + sliderProgress(value, min, max, st) * st
         val valueText = TextView(ctx).apply {
             text = format(shown)
@@ -734,22 +711,9 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
             textSize = 13.5f
             typeface = Ui.MEDIUM
         }
-        val bar = SeekBar(ctx).apply {
-            this.max = steps
-            progress = sliderProgress(value, min, max, st)
-            progressTintList = ColorStateList.valueOf(Ui.ACCENT)
-            thumbTintList = ColorStateList.valueOf(Ui.ACCENT)
-            progressBackgroundTintList = ColorStateList.valueOf(Ui.DIM)
-            // The bar itself is thin: the padding makes the strip that takes the thumb tall enough to hit.
-            if (touch) setPadding(paddingLeft, dp(12), paddingRight, dp(12))
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) {
-                    valueText.text = format(min + progress * st)
-                    if (fromUser) onChange(min + progress * st)
-                }
-                override fun onStartTrackingTouch(sb: SeekBar) {}
-                override fun onStopTrackingTouch(sb: SeekBar) { onDone(min + sb.progress * st) }
-            })
+        val bar = seekBar(min, max, value, st, onDone) { v, fromUser ->
+            valueText.text = format(v)
+            if (fromUser) onChange(v)
         }
         val box = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
@@ -758,8 +722,8 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
                 setPadding(0, dp(12), 0, dp(2))
                 addView(TextView(ctx).apply {
                     text = title
-                    setTextColor(Ui.MUTED)
-                    textSize = 12.5f
+                    setTextColor(Ui.TEXT)
+                    textSize = 14.5f
                     typeface = Ui.MEDIUM
                 }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                 addView(valueText)
@@ -768,6 +732,25 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
                 LinearLayout.LayoutParams.WRAP_CONTENT))
         }
         return box to bar
+    }
+
+    /** The bar of a [slider] alone. [onMove]: every value and whether the finger set it; [onDone]: the finger left. */
+    fun seekBar(min: Int, max: Int, value: Int, step: Int, onDone: (Int) -> Unit, onMove: (Int, Boolean) -> Unit): SeekBar = StepBar(ctx).apply {
+        done = { onDone(min + progress * step) }
+        this.max = (max - min) / step
+        progress = sliderProgress(value, min, max, step)
+        progressTintList = ColorStateList.valueOf(Ui.ACCENT)
+        thumbTintList = ColorStateList.valueOf(Ui.ACCENT)
+        progressBackgroundTintList = ColorStateList.valueOf(Ui.MUTED)
+        // The bar itself is thin: the padding makes the strip that takes the thumb tall enough to hit. At the sides it is as
+        // much as the thumb reaches over the ends, so the bar begins under the first letter of its title.
+        val end = dp(7)
+        if (touch) setPadding(end, dp(12), end, dp(12)) else setPadding(end, paddingTop, end, paddingBottom)
+        setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) = onMove(min + progress * step, fromUser)
+            override fun onStartTrackingTouch(sb: SeekBar) {}
+            override fun onStopTrackingTouch(sb: SeekBar) { onDone(min + sb.progress * step) }
+        })
     }
 
     /** SeekBar position of [value] for a [slider] of the same min / max / step. */
@@ -808,7 +791,7 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
     }
 
     /** Landscape: height is scarce and width is not. Screens then put their destinations on a rail at the left
-     *  ([bottomNav] with vertical = true), shrink their titles and lay cards out in columns ([twoColumns]). */
+     *  ([nav]), shrink their titles and lay cards out in columns ([twoColumns]). */
     val landscape: Boolean
         get() = ctx.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
 
@@ -861,8 +844,40 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
         }
     }
 
-    /** Width of the rail of destinations in landscape. */
+    /** Width of the in-game panel's rail of sections. */
     val railWidth: Int get() = dp(82)
+
+    private val tablet: Boolean get() = ctx.resources.configuration.smallestScreenWidthDp >= 600
+
+    private val navFixed: Boolean by lazy { LauncherTheme.navFixed(ctx) }
+    private val navRail: Int get() = dp(if (tablet) 104 else 92)
+
+    /** Width the rail of destinations takes in landscape, with the room around it. */
+    val navRailWidth: Int get() = navRail + dp(NAV_EDGE) * if (navFixed) 1 else 2
+
+    /** Where the launcher's bar of destinations lies: a rail down the left edge, or a bar over the foot of the pages. */
+    fun navLp(): android.widget.FrameLayout.LayoutParams {
+        val match = android.widget.FrameLayout.LayoutParams.MATCH_PARENT
+        val lp = if (landscape) android.widget.FrameLayout.LayoutParams(navRail, match, Gravity.START)
+            else android.widget.FrameLayout.LayoutParams(match, android.widget.FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
+        if (navFixed) return lp
+        return lp.apply { if (landscape) setMargins(dp(NAV_EDGE), dp(NAV_EDGE), dp(NAV_EDGE), dp(NAV_EDGE)) else setMargins(dp(14), 0, dp(14), dp(14)) }
+    }
+
+    /** The system's navigation bar takes [bottom] pixels: the destinations stand clear of it. Returns the room to keep free under a page's last card. */
+    fun fitNav(nav: NavBar, bottom: Int): Int {
+        if (nav.fixed) {
+            nav.clear(bottom)
+            return if (landscape) bottom else nav.high + bottom
+        }
+        val lp = nav.layoutParams as android.view.ViewGroup.MarginLayoutParams
+        val margin = bottom + dp(if (landscape) NAV_EDGE else if (bottom > 0) 6 else 14)
+        if (lp.bottomMargin != margin) {
+            lp.bottomMargin = margin
+            nav.layoutParams = lp
+        }
+        return if (landscape) bottom else margin + nav.high + dp(4)
+    }
 
     /**
      * Rearranges the children of the vertical [col] from index [keepTop] on into two columns of about equal height
@@ -920,57 +935,107 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
             once(this, onClick)
         }
 
-    /**
-     * The bar of destinations at the bottom of a screen: an icon over a label, the current one on an accent pill.
-     * [vertical]: the same destinations as a rail for the left edge (landscape), with [top] (a back button) above
-     * them. Returns the bar and a function that marks destination i as current.
-     */
-    fun bottomNav(items: List<Pair<Icon, String>>, vertical: Boolean = false, top: View? = null,
-                  onSelect: (Int) -> Unit): Pair<LinearLayout, (Int) -> Unit> {
-        val cells = ArrayList<LinearLayout>()
-        val icons = ArrayList<IconDrawable>()
-        fun paint(sel: Int) = cells.forEachIndexed { i, cell ->
-            val on = i == sel
-            icons[i].setColor(if (on) Ui.TEXT else Ui.DIM)
-            cell.getChildAt(0).background = RoundDrawable(if (on) Ui.ACCENT_SOFT else 0, 0, 0f, dpf(16f))
-            (cell.getChildAt(1) as TextView).apply {
-                setTextColor(if (on) Ui.TEXT else Ui.MUTED)
-                typeface = if (on) Ui.MEDIUM else Ui.REGULAR
+    /** A field to search in, as a round bar. [onQuery]: the text after each letter. Returns the bar and the field in it. */
+    fun search(hint: String, text: String, onQuery: (String) -> Unit): Pair<View, EditText> {
+        val input = EditText(ctx).apply {
+            setText(text)
+            setSelection(text.length)
+            this.hint = hint
+            setHintTextColor(Ui.DIM)
+            setTextColor(Ui.TEXT)
+            textSize = 16f
+            background = null
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH or android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN
+            setPadding(dp(10), 0, dp(6), 0)
+            onText(onQuery)
+            setOnEditorActionListener { v, _, _ ->
+                ctx.getSystemService(android.view.inputmethod.InputMethodManager::class.java)?.hideSoftInputFromWindow(v.windowToken, 0)
+                true
             }
         }
-        val bar = LinearLayout(ctx).apply {
-            orientation = if (vertical) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-            setBackgroundColor(Ui.BG_DEEP)
-            if (vertical) gravity = Gravity.CENTER_HORIZONTAL
-        }
-        if (vertical && top != null) {
-            bar.addView(top, LinearLayout.LayoutParams(dp(42), dp(42)).apply { topMargin = dp(2) })
-        }
-        items.forEachIndexed { i, (icon, label) ->
-            val drawable = IconDrawable(icon, Ui.DIM)
-            icons += drawable
-            val cell = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                setPadding(0, if (vertical) dp(3) else dp(8), 0, if (vertical) dp(3) else dp(6))
-                addView(android.widget.ImageView(ctx).apply {
-                    setImageDrawable(drawable)
-                    if (vertical) setPadding(dp(19), dp(4), dp(19), dp(4)) else setPadding(dp(19), dp(5), dp(19), dp(5))
-                }, LinearLayout.LayoutParams(dp(62), if (vertical) dp(28) else dp(32)))
-                addView(TextView(ctx).apply {
-                    text = label
-                    textSize = if (vertical) 11f else 11.5f
-                    gravity = Gravity.CENTER
-                    maxLines = 1
-                    setPadding(0, if (vertical) dp(1) else dp(4), 0, 0)
-                })
-                tappable(this, 16f)
-                setOnClickListener { onSelect(i) }
-            }
-            cells += cell
-            bar.addView(cell, if (vertical) LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT) else LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        }
-        return bar to { sel: Int -> paint(sel) }
+        return LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = RoundDrawable(Ui.SURFACE, Ui.LINE, dpf(1f), dpf(24f))
+            setPadding(dp(14), 0, dp(12), 0)
+            addView(android.widget.ImageView(ctx).apply { setImageDrawable(IconDrawable(Icon.SEARCH, Ui.MUTED)) }, LinearLayout.LayoutParams(dp(20), dp(20)))
+            addView(input, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        } to input
     }
+
+    /** A round button over a picture, which may be of any colour: white on a dark glass. */
+    fun glassButton(icon: Icon, label: String, onClick: () -> Unit): View = iconButton(icon, 0xFFFFFFFF.toInt()) { onClick() }.apply {
+        background = RoundDrawable(0x99000000.toInt(), 0, 0f, dpf(22f))
+        tappable(this, 22f, 0xFFFFFFFF.toInt())
+        contentDescription = label
+    }
+
+    /** The launcher's bar of destinations ([NavBar]), floating or fixed as the player chose; a rail in landscape, with [top] (a back button) above it. */
+    fun nav(items: List<Pair<Icon, String>>, top: View? = null, onSelect: (Int) -> Unit): NavBar =
+        NavBar(ctx, items, landscape, if (navFixed) NavBar.Kind.FIXED else NavBar.Kind.FLOATING, top, { v, r -> tappable(v, r) }, onSelect)
+
+    /** The in-game panel's rail of sections, with [top] (the close button) above. */
+    fun rail(items: List<Pair<Icon, String>>, top: View?, onSelect: (Int) -> Unit): NavBar =
+        NavBar(ctx, items, true, NavBar.Kind.PANEL, top, { v, r -> tappable(v, r) }, onSelect)
+}
+
+/** A platform Switch in the launcher's look: a wide pill with a round thumb, no ripple of its own. */
+fun launcherSwitch(ctx: Context): Switch = Switch(ctx).apply {
+    val d = ctx.resources.displayMetrics.density
+    trackDrawable = SwitchPart(d, thumb = false)
+    thumbDrawable = SwitchPart(d, thumb = true)
+    trackTintList = null
+    thumbTintList = null
+    switchMinWidth = (52 * d).toInt()
+    background = null
+    showText = false
+}
+
+private class SwitchPart(private val d: Float, private val thumb: Boolean) : Drawable() {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rect = RectF()
+    private var on = false
+    private var usable = true
+
+    override fun getIntrinsicWidth(): Int = ((if (thumb) 26 else 52) * d).toInt()
+    override fun getIntrinsicHeight(): Int = (32 * d).toInt()
+    override fun isStateful(): Boolean = true
+    override fun onStateChange(state: IntArray): Boolean {
+        val o = android.R.attr.state_checked in state
+        val e = android.R.attr.state_enabled in state
+        if (o == on && e == usable) return false
+        on = o
+        usable = e
+        invalidateSelf()
+        return true
+    }
+
+    private fun shade(c: Int) = if (usable) c else Ui.alpha(c, 0x66)
+
+    override fun draw(canvas: Canvas) {
+        paint.style = Paint.Style.FILL
+        if (thumb) {
+            paint.color = shade(if (on) Ui.ON_ACCENT else Ui.MUTED)
+            canvas.drawCircle(bounds.exactCenterX(), bounds.exactCenterY(), 10f * d, paint)
+            return
+        }
+        rect.set(bounds)
+        paint.color = shade(if (on) Ui.ACCENT else Ui.SURFACE_HI)
+        canvas.drawRoundRect(rect, rect.height() / 2f, rect.height() / 2f, paint)
+        if (on) return
+        val s = 1.5f * d
+        rect.inset(s / 2f, s / 2f)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = s
+        paint.color = shade(Ui.LINE)
+        canvas.drawRoundRect(rect, rect.height() / 2f, rect.height() / 2f, paint)
+    }
+
+    override fun setAlpha(alpha: Int) {}
+    override fun setColorFilter(colorFilter: ColorFilter?) {}
+
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 }

@@ -410,12 +410,7 @@ std::unordered_map<std::string, void*>& set_items(SetObj* s) {
 }
 bool is_set(const void* o) { return o && g_cls_nsset && class_is_kind(objc::object_class(o), g_cls_nsset); }
 std::string set_key(const void* o) {
-    if (cf_is_string(o)) return cf_string_utf8(o);
-    if (CfNumberValue v; cf_number_value(o, &v)) return cf_dictionary_key(o);
-    if (cf_kind_of(o) == CfKind::kData) {
-        const auto& b = static_cast<const CFDataObj*>(o)->bytes;
-        return "\x03" + std::string(b.begin(), b.end());
-    }
+    if (std::string text; cf_value_key(o, &text)) return text;
     char buf[32];
     std::snprintf(buf, sizeof(buf), "\x01%p", o);
     return buf;
@@ -484,7 +479,7 @@ std::vector<void*> objects_of(const void* c) {
 void* set_with(objc::ObjcClass* cls, const std::vector<void*>& objects) {
     SetObj* s = new_set(cls);
     for (void* o : objects) set_add(s, o);
-    return objc::autorelease_object(s);
+    return objc::autorelease_made(s);
 }
 
 // =====================================================================================================================
@@ -516,23 +511,27 @@ void* new_enumerator(CFArrayObj* arr, objc::ObjcClass* cls = nullptr, std::strin
 
 // for-in over a dictionary walks its keys: the key objects of the last walk of each dictionary, kept until its next one.
 std::mutex g_dict_walk_mtx;
-std::unordered_map<const void*, std::vector<void*>> g_dict_walk_keys;  // made by key_object: +1 each
+struct DictWalk {
+    std::vector<void*> keys;
+    std::vector<void*> made;  // those key_object made: +1 each
+};
+std::unordered_map<const void*, DictWalk> g_dict_walk_keys;
 size_t dict_fast_enum(CFDictObj* d, objc::SEL, FastEnumState* st, void**, size_t) {
     if (!d || !st || st->state != 0 || d->kv.empty()) return 0;
-    std::vector<void*> keys;
-    for (const auto& kv : d->kv) keys.push_back(key_object(kv.first));
-    std::vector<void*> old;
-    std::lock_guard lock(g_dict_walk_mtx);
-    std::vector<void*>& slot = g_dict_walk_keys[d];
-    old.swap(slot);
-    slot = std::move(keys);
-    for (void* k : old) {
-        if (cf_is_string(k) || cf_kind_of(k) == CfKind::kNumber) release_any(k);
+    DictWalk walk;
+    for (const auto& kv : d->kv) {
+        void* key = key_object(d->kv, kv.first);
+        walk.keys.push_back(key);
+        if (key_is_made(key)) walk.made.push_back(key);
     }
+    std::lock_guard lock(g_dict_walk_mtx);
+    DictWalk& slot = g_dict_walk_keys[d];
+    std::swap(slot, walk);
+    for (void* k : walk.made) release_any(k);
     st->state = 1;
-    st->items = slot.data();
+    st->items = slot.keys.data();
     st->mutations = &g_no_mutations;
-    return slot.size();
+    return slot.keys.size();
 }
 
 // =====================================================================================================================
@@ -575,7 +574,7 @@ void perform_on_main(void* target, objc::SEL sel, void* arg, bool wait) {
     retain_any(target);
     retain_any(arg);
     if (!wait) {
-        on_main_queue([target, sel, arg] {
+        on_main_run_loop([target, sel, arg] {
             objc::mlr_objc_msgSend(target, sel, arg);
             release_any(target);
             release_any(arg);
@@ -584,7 +583,7 @@ void perform_on_main(void* target, objc::SEL sel, void* arg, bool wait) {
     }
     auto done = std::make_shared<std::pair<std::mutex, std::condition_variable>>();
     auto finished = std::make_shared<bool>(false);
-    on_main_queue([target, sel, arg, done, finished] {
+    on_main_run_loop([target, sel, arg, done, finished] {
         objc::mlr_objc_msgSend(target, sel, arg);
         release_any(target);
         release_any(arg);
@@ -616,9 +615,20 @@ objc::ObjcClass* g_cls_input_stream = nullptr;
 // =====================================================================================================================
 // NSURLSession: requests on threads of their own (perform_host_request, as NSURLConnection), the handler on that thread
 // =====================================================================================================================
+struct UrlTaskObj;
+// An invalidated session keeps its delegate until its last task has finished and reported to it, then tells the
+// delegate (URLSession:didBecomeInvalidWithError:) and lets it go, as Foundation does. Until 2026-12-21 both
+// -finishTasksAndInvalidate and -invalidateAndCancel let the delegate go at once, so a task still on its way finished
+// without any callback (the usual "start the task, then finishTasksAndInvalidate" of code without a completion
+// handler), and -invalidateAndCancel cancelled nothing.
 struct UrlSessionObj : objc::ObjcObject {
-    void* configuration = nullptr;  // retained
-    void* delegate = nullptr;       // retained until the session is invalidated, as Foundation does
+    void* configuration = nullptr;   // retained
+    void* delegate = nullptr;        // retained until the session has become invalid (see above)
+    std::mutex mtx;                  // tasks, invalidated, and the delegate once invalidated
+    std::vector<UrlTaskObj*> tasks;  // made and not finished yet, retained (the session holds its tasks until then)
+    bool invalidated = false;
+    bool shared = false;             // +sharedSession: cannot be invalidated
+    ~UrlSessionObj();
 };
 struct UrlTaskObj : objc::ObjcObject {
     void* session = nullptr;   // retained
@@ -636,15 +646,52 @@ struct UrlTaskObj : objc::ObjcObject {
         if (handler) darwin_Block_release(handler);
     }
 };
+UrlSessionObj::~UrlSessionObj() {
+    release_any(configuration);
+    release_any(delegate);
+}
 objc::ObjcClass* g_cls_url_session = nullptr;
 objc::ObjcClass* g_cls_url_task = nullptr;
 objc::ObjcClass* g_cls_url_download_task = nullptr;
+
+// The invalidated session has no task left: its delegate hears of it once and is let go.
+void url_session_became_invalid(UrlSessionObj* s) {
+    void* delegate = nullptr;
+    {
+        std::lock_guard lock(s->mtx);
+        delegate = std::exchange(s->delegate, nullptr);
+    }
+    if (!delegate) return;
+    if (fw_responds(delegate, "URLSession:didBecomeInvalidWithError:")) {
+        objc::AutoreleasePoolScope pool;
+        fw_msg<void>(delegate, "URLSession:didBecomeInvalidWithError:", static_cast<void*>(s), static_cast<void*>(nullptr));
+    }
+    release_any(delegate);
+}
+// A task has finished (its callbacks are done): the session lets it go, and an invalidated one that was waiting for
+// its last task becomes invalid now.
+void url_task_finished(UrlTaskObj* t) {
+    auto* s = static_cast<UrlSessionObj*>(t->session);
+    if (!s) return;
+    bool listed = false, last = false;
+    {
+        std::lock_guard lock(s->mtx);
+        const auto it = std::find(s->tasks.begin(), s->tasks.end(), t);
+        if (it != s->tasks.end()) {
+            s->tasks.erase(it);
+            listed = true;
+        }
+        last = s->invalidated && s->tasks.empty();
+    }
+    if (last) url_session_became_invalid(s);
+    if (listed) objc::release_object(t);  // the session's reference; `t` keeps the session, so `s` was alive above
+}
 
 void run_url_task(UrlTaskObj* t) {
     objc::AutoreleasePoolScope outer;
     const HostHttpRequest req = snapshot_request(t->request);
     HostHttpResponse resp;
-    perform_host_request(req, resp);
+    if (t->state.load() != 2) perform_host_request(req, resp);  // cancelled before it started: no request is made
     if (t->state.load() == 2) {
         resp = HostHttpResponse{};
         resp.error = -999;  // NSURLErrorCancelled
@@ -657,7 +704,13 @@ void run_url_task(UrlTaskObj* t) {
     t->received.store(static_cast<int64_t>(resp.body.size()));
     t->expected.store(static_cast<int64_t>(resp.body.size()));
     auto* session = static_cast<UrlSessionObj*>(t->session);
-    void* delegate = t->delegate ? t->delegate : (session ? session->delegate : nullptr);
+    // Held for the callbacks below. The session keeps its delegate while this task is in its list; a task made after
+    // the session was invalidated is not, so the pointer is read and retained under the session's lock.
+    void* delegate = retain_any(t->delegate);
+    if (!delegate && session) {
+        std::lock_guard lock(session->mtx);
+        delegate = retain_any(session->delegate);
+    }
     if (t->handler) {
         objc::AutoreleasePoolScope pool;
         if (t->download) {
@@ -736,8 +789,18 @@ void run_url_task(UrlTaskObj* t) {
             fw_msg<void>(delegate, "URLSession:task:didCompleteWithError:", session, static_cast<void*>(t), error);
         }
     }
+    release_any(delegate);
     t->state.store(3);
+    url_task_finished(t);
     objc::release_object(t);  // the running task's reference
+}
+// The task runs on a thread of its own, which holds a reference to it.
+void start_url_task(UrlTaskObj* t) {
+    objc::retain_object(t);
+    std::thread([t] {
+        pthread_setname_np(pthread_self(), "mlr-urlsession");
+        run_url_task(t);
+    }).detach();
 }
 void* new_url_task(UrlSessionObj* session, void* request, void* handler, bool download) {
     static std::atomic<uint64_t> s_ids{1};
@@ -747,7 +810,45 @@ void* new_url_task(UrlSessionObj* session, void* request, void* handler, bool do
     t->handler = handler ? darwin_Block_copy(handler) : nullptr;
     t->download = download;
     t->id = s_ids.fetch_add(1);
+    if (session) {
+        // A session that is invalid already has no delegate left and waits for nothing: its tasks are on their own.
+        std::lock_guard lock(session->mtx);
+        if (!session->invalidated) {
+            objc::retain_object(t);
+            session->tasks.push_back(t);
+        }
+    }
     return objc::autorelease_object(t);
+}
+// -finishTasksAndInvalidate (cancel = false) and -invalidateAndCancel: no effect on the shared session (Foundation).
+void invalidate_url_session(UrlSessionObj* s, bool cancel) {
+    if (!s || s->shared) return;
+    std::vector<UrlTaskObj*> unstarted;  // never resumed and cancelled now: each reports that on a thread of its own
+    bool idle = false;
+    {
+        std::lock_guard lock(s->mtx);
+        s->invalidated = true;
+        if (cancel) {
+            for (UrlTaskObj* t : s->tasks) {
+                int64_t state = 0;
+                if (t->state.compare_exchange_strong(state, 2)) continue;  // running: its thread reports the cancellation
+                state = 1;
+                if (t->state.compare_exchange_strong(state, 2)) unstarted.push_back(t);
+            }
+        }
+        idle = s->tasks.empty();
+    }
+    // The tasks are in the session's list (retained) until they finish, and they finish only on the threads started
+    // here: every pointer is alive.
+    for (UrlTaskObj* t : unstarted) start_url_task(t);
+    if (!idle) return;  // the last task to finish makes the session invalid (url_task_finished)
+    // Not inside the game's call: Foundation tells the delegate later, on the delegate queue.
+    objc::retain_object(s);
+    std::thread([s] {
+        pthread_setname_np(pthread_self(), "mlr-urlsession");
+        url_session_became_invalid(s);
+        objc::release_object(s);
+    }).detach();
 }
 // An NSURL as a request.
 void* request_for(void* url) {
@@ -766,7 +867,30 @@ extern "C" void* mlr_fw_set_with_objects_impl(void* cls, objc::SEL, void* first,
     return set_with(static_cast<objc::ObjcClass*>(cls), objects);
 }
 
+void* cf_key_object(const DictStore& kv, const std::string& k, bool* made) {
+    void* key = key_object(kv, k);
+    if (made) *made = key_is_made(key);
+    return key;
+}
+bool cf_is_ns_set(const void* obj) { return is_set(obj); }
+std::vector<void*> cf_ns_set_objects(const void* set) { return is_set(set) ? objects_of(set) : std::vector<void*>(); }
+void* cf_ns_set_member(const void* set, const void* value) {
+    return is_set(set) ? set_member(static_cast<SetObj*>(const_cast<void*>(set)), value) : nullptr;
+}
+void cf_ns_set_change(void* set, void* value, CfSetChange what) {
+    if (!is_set(set)) return;
+    auto* s = static_cast<SetObj*>(set);
+    switch (what) {
+        case CfSetChange::kAdd: set_add(s, value); break;
+        case CfSetChange::kRemove: set_remove(s, value); break;
+        case CfSetChange::kClear: set_clear(s); break;
+    }
+}
+
 namespace {
+
+#include "frameworks_pointer_tables.inl"
+#include "frameworks_small_classes.inl"
 
 void register_foundation_more(loader::SymbolResolver& resolver) {
     using objc::IMP;
@@ -809,7 +933,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
     });
     ACM(nsobj, "methodForSelector:", +[](ObjcClass* self, SEL, SEL sel) -> void* { return self ? find_imp(self->isa, sel) : nullptr; });
     ACM(nsobj, "instanceMethodForSelector:", +[](ObjcClass* self, SEL, SEL sel) -> void* { return find_imp(self, sel); });
-    // Delayed performs run from the main run loop (a timer of their own); main-thread performs as main-queue blocks.
+    // Delayed performs run from the main run loop (a timer of their own); main-thread performs are its sources.
     g_cls_call_target = cls_or_new("MLRCallTarget", nsobj, sizeof(CallTargetObj));
     M(g_cls_call_target, "mlrFire:", +[](CallTargetObj* c, SEL, void* timer) {
         if (!c || c->cancelled.load()) return;
@@ -1384,9 +1508,8 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             bool stop = false;
             for (size_t i = 0; i < items.size() && !stop; ++i) {
                 objc::AutoreleasePoolScope pool;
-                void* key = key_object(items[i].first);
-                const bool made = cf_is_string(key) || cf_kind_of(key) == CfKind::kNumber;
-                if (made) objc::autorelease_object(static_cast<ObjcObject*>(key));
+                void* key = key_object(self->kv, items[i].first);
+                if (key_is_made(key)) objc::autorelease_object(static_cast<ObjcObject*>(key));
                 invoke_block(blk, key, items[i].second, &stop);
             }
         });
@@ -1396,9 +1519,9 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         AM(d, "keyEnumerator", +[](CFDictObj* self, SEL) -> void* {
             auto* r = new_owning_array();
             for (const auto& kv : self ? self->kv : DictStore()) {
-                void* key = key_object(kv.first);
+                void* key = key_object(self->kv, kv.first);
                 arr_insert(r, r->items.size(), key);
-                if (cf_is_string(key) || cf_kind_of(key) == CfKind::kNumber) release_any(key);
+                if (key_is_made(key)) release_any(key);
             }
             return new_enumerator(r);
         });
@@ -1412,7 +1535,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             nsdict_init(self, nullptr);
             own_if_mutable(self);
             if (other && cf_kind_of(other) == CfKind::kDictionary) {
-                for (const auto& kv : other->kv) dict_put(self, kv.first, kv.second);
+                for (const auto& kv : other->kv) dict_put(self, kv.first, kv.second, other->kv.held_key(kv.first));
             }
             return self;
         });
@@ -1433,20 +1556,19 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             bool stop = false;
             for (const auto& kv : self ? self->kv : DictStore()) {
                 if (stop) break;
-                void* key = objc::autorelease_object(static_cast<ObjcObject*>(key_object(kv.first)));
+                void* key = key_object(self->kv, kv.first);
+                if (key_is_made(key)) objc::autorelease_object(static_cast<ObjcObject*>(key));
                 if (call_block<bool>(blk, key, kv.second, &stop)) keys.push_back(key);
             }
             return set_with(g_cls_nsset, keys);
         });
         AM(g_cls_nsmutable_dict, "setDictionary:", +[](CFDictObj* self, SEL, CFDictObj* other) {
             if (!self) return;
-            std::vector<std::pair<std::string, void*>> keep;
-            if (other && cf_kind_of(other) == CfKind::kDictionary) {
-                for (const auto& kv : other->kv) keep.emplace_back(kv.first, retain_any(kv.second));
-            }
+            const DictStore keep = other && cf_kind_of(other) == CfKind::kDictionary ? other->kv : DictStore();
+            for (const auto& kv : keep) retain_any(kv.second);
             dict_clear(self);
-            for (auto& [k, v] : keep) {
-                dict_put(self, k, v);
+            for (const auto& [k, v] : keep) {
+                dict_put(self, k, v, keep.held_key(k));
                 release_any(v);
             }
         });
@@ -1501,7 +1623,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         M(s, "allObjects", +[](SetObj* self, SEL) -> void* {
             auto* r = new_owning_array();
             for (void* o : objects_of(self)) arr_insert(r, r->items.size(), o);
-            return objc::autorelease_object(r);
+            return objc::autorelease_made(r);
         });
         M(s, "objectEnumerator", +[](SetObj* self, SEL) -> void* {
             auto* r = new_owning_array();
@@ -1629,6 +1751,9 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             return objc::autorelease_object(r);
         });
     }
+
+    register_pointer_tables();  // needs the sets
+    register_small_classes();
 
     // --- NSPredicate with a block --------------------------------------------------------------------------------
     if (ObjcClass* pred = objc::lookup_class("NSPredicate")) {
@@ -2019,7 +2144,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                 auto* r = static_cast<CFDictObj*>(make_owning_dict(new_dict()));
                 for (void* k : keys ? keys->items : std::vector<void*>()) {
                     void* v = nullptr;
-                    if (fw_msg<bool>(self, "getResourceValue:forKey:error:", &v, k, error) && v) dict_put(r, cf_dictionary_key(k), v);
+                    if (fw_msg<bool>(self, "getResourceValue:forKey:error:", &v, k, error) && v) dict_put(r, cf_dictionary_key(k), v, k);
                 }
                 return objc::autorelease_object(r);
             });
@@ -2399,19 +2524,18 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         ObjcClass* task = cls_or_new("NSURLSessionTask", nsobj, sizeof(UrlTaskObj));
         g_cls_url_task = cls_or_new("NSURLSessionDataTask", task, sizeof(UrlTaskObj));
         g_cls_url_download_task = cls_or_new("NSURLSessionDownloadTask", task, sizeof(UrlTaskObj));
-        static void* (*const new_session)(ObjcClass*, void*, void*) = +[](ObjcClass* c, void* cfg, void* delegate) -> void* {
-            auto* s = objc::make_object<UrlSessionObj>(c);
+        static UrlSessionObj* (*const new_session)(ObjcClass*, void*, void*) = +[](ObjcClass* c, void* cfg, void* delegate) {
+            auto* s = objc::make_object<UrlSessionObj>(c);  // ~UrlSessionObj releases both
             s->configuration = retain_any(cfg);
             s->delegate = retain_any(delegate);
-            objc::set_object_dtor(s, +[](ObjcObject* o) {
-                auto* x = static_cast<UrlSessionObj*>(o);
-                release_any(x->configuration);
-                release_any(x->delegate);
-            });
             return s;
         };
         ACM(session, "sharedSession", +[](ObjcClass* c, SEL) -> void* {
-            static void* const s_shared = new_session(c, nullptr, nullptr);
+            static UrlSessionObj* const s_shared = [](ObjcClass* cls) {
+                UrlSessionObj* s = new_session(cls, nullptr, nullptr);
+                s->shared = true;
+                return s;
+            }(c);
             return s_shared;
         });
         ACM(session, "sessionWithConfiguration:", +[](ObjcClass* c, SEL, void* cfg) -> void* {
@@ -2422,11 +2546,8 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         });
         AM(session, "configuration", +[](UrlSessionObj* s, SEL) -> void* { return s ? s->configuration : nullptr; });
         AM(session, "delegate", +[](UrlSessionObj* s, SEL) -> void* { return s ? s->delegate : nullptr; });
-        for (const char* sel : {"finishTasksAndInvalidate", "invalidateAndCancel"}) {
-            AM(session, sel, +[](UrlSessionObj* s, SEL) {
-                if (s) release_any(std::exchange(s->delegate, nullptr));
-            });
-        }
+        AM(session, "finishTasksAndInvalidate", +[](UrlSessionObj* s, SEL) { invalidate_url_session(s, false); });
+        AM(session, "invalidateAndCancel", +[](UrlSessionObj* s, SEL) { invalidate_url_session(s, true); });
         AM(session, "dataTaskWithRequest:completionHandler:", +[](UrlSessionObj* s, SEL, void* req, void* blk) -> void* { return new_url_task(s, req, blk, false); });
         AM(session, "dataTaskWithRequest:", +[](UrlSessionObj* s, SEL, void* req) -> void* { return new_url_task(s, req, nullptr, false); });
         AM(session, "dataTaskWithURL:completionHandler:", +[](UrlSessionObj* s, SEL, void* url, void* blk) -> void* {
@@ -2449,11 +2570,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             if (!t) return;
             int64_t expected = 1;
             if (!t->state.compare_exchange_strong(expected, 0)) return;
-            objc::retain_object(t);
-            std::thread([t] {
-                pthread_setname_np(pthread_self(), "mlr-urlsession");
-                run_url_task(t);
-            }).detach();
+            start_url_task(t);
         });
         M(task, "cancel", +[](UrlTaskObj* t, SEL) {
             if (!t) return;
@@ -2485,6 +2602,14 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
 #undef CM
 #undef AM
 #undef ACM
+    for (ObjcClass* c : {g_cls_nsstring, g_cls_nsdata, g_cls_nsarray, g_cls_nsdict, g_cls_nsset, g_cls_nsnumber, g_cls_nsurl,
+                         objc::lookup_class("NSDate"), objc::lookup_class("NSValue")}) {
+        objc::add_protocols(c, {"NSCopying", "NSCoding", "NSSecureCoding"});
+    }
+    for (ObjcClass* c : {g_cls_nsstring, g_cls_nsdata, g_cls_nsarray, g_cls_nsdict, g_cls_nsset}) {
+        objc::add_protocols(c, {"NSMutableCopying"});
+    }
+    for (ObjcClass* c : {g_cls_nsarray, g_cls_nsdict, g_cls_nsset}) objc::add_protocols(c, {"NSFastEnumeration"});
     MLR_LOGI(kTag, "Foundation additions registered (NSSet, block enumeration, NSString / NSData / NSFileManager / NSURL files, "
              "block timers and threads, performs, NSInputStream, NSURLSession)");
 }

@@ -44,7 +44,20 @@ class SteamSession(private val log: (String) -> Unit = {}) {
     class Depot(val id: Int, val os: String, val arch: String, val bytes: Long, val language: String,
                 /** The id of the depot's current file list (branch "public"); 0 when Steam names none. */
                 val manifestId: Long = 0, /** Set when the depot belongs to an add-on (DLC) with an app id of its own. */ val dlcAppId: Int = 0,
-                /** Set when the depot is another app's, shared with this one (redistributables). */ val fromAppId: Int = 0)
+                /** Set when the depot is another app's, shared with this one (redistributables). */ val fromAppId: Int = 0,
+                /** What it holds on the game's other branches, by their names (macOS files and those for every platform). */
+                val builds: Map<String, Build> = emptyMap(),
+                /** The branch [manifestId] and [bytes] are of. */ val branch: String = PUBLIC) {
+        /** As branch [name] has it; one the branch has nothing of its own for is the public one's there too, as Steam does it. */
+        fun on(name: String): Depot = builds[name]?.let { Depot(id, os, arch, it.bytes, language, it.manifest, dlcAppId, fromAppId, builds, name) } ?: this
+        val forMac: Boolean get() = os.split(',').filter { it.isNotEmpty() }.let { it.isEmpty() || "macos" in it }
+    }
+
+    /** A depot's file list on one branch, and what its files take. */
+    class Build(val manifest: Long, val bytes: Long)
+
+    /** A version of a game kept beside the usual one (Steam's "betas"), open to everybody who owns the game. */
+    class Branch(val name: String, val description: String, /** Its newest build, seconds since 1970; 0 = not known. */ val updatedAt: Long)
 
     class Game(val appId: Int, val name: String, val type: String, val osList: String, val depots: List<Depot>,
                /** Steam's "osextended": what the publisher declared beyond the platform, e.g. "macos64,macosapplesilicon". */
@@ -54,7 +67,33 @@ class SteamSession(private val log: (String) -> Unit = {}) {
                /** For an add-on (type "DLC"): the app id of the game it belongs to. */
                val parent: Int = 0,
                /** What Steam's own launcher offers to start on a Mac (appinfo config/launch with oslist macos). */
-               val macLaunch: List<Launch> = emptyList()) {
+               val macLaunch: List<Launch> = emptyList(),
+                 /** When the branch got its newest build, seconds since 1970; 0 = not known (also in the kept list). */
+                 val publishedAt: Long = 0L,
+                 /** The other branches; one that takes a password is not among them. */
+                 val branches: List<Branch> = emptyList(),
+                 /** What Steam's launcher offers to start only on one of the branches ([Launch.branch]). */
+                 val branchLaunch: List<Launch> = emptyList()) {
+        /**
+         * Those that have something for a Mac. A version from before the game came to the Mac has an empty list of Mac files
+         * (Valheim's "default_preml"): taken for an update, it would leave nothing of the game.
+         */
+        val macBranches: List<Branch> get() = branches.filter { b -> depots.any { it.forMac && b.name in it.builds } && on(b.name).macBytes >= LEAST_BYTES }
+
+        /**
+         * The game as branch [name] has it. A branch that is gone, or was closed with a password since, is the public one:
+         * Steam moves its players back there too. To be asked of the game as Steam describes it, not of another branch's.
+         */
+        fun on(name: String): Game {
+            val b = branches.firstOrNull { it.name == name } ?: return this
+            val launch = branchLaunch.filter { b.name in it.branch.split(' ', ',', ';') } + macLaunch
+            return Game(appId, this.name, type, osList, depots.map { it.on(b.name) }, osExtended, picture, parent,
+                launch.distinctBy { it.app.lowercase() }, b.updatedAt, branches, branchLaunch)
+        }
+
+        /** Names what every branch holds now: another text = Steam has something newer. */
+        val state: String get() = depots.joinToString(";") { d -> "${d.id}:${d.manifestId}:${packBuilds(d.builds)}" } + "#" + packBranches(branches)
+
         val isGame: Boolean get() = type.equals("game", ignoreCase = true)
         val isAddOn: Boolean get() = type.equals("dlc", ignoreCase = true)
         val pictureUrl: String? get() = if (picture.isEmpty()) null else "$PICTURES/$appId/$picture"
@@ -106,7 +145,7 @@ class SteamSession(private val log: (String) -> Unit = {}) {
      * One entry of Steam's launch options: [app] is the .app bundle it starts, as a path inside the install folder
      * ("tld.app", "Game/Game.app"); [description] what Steam's launcher shows for it ("" for the default entry).
      */
-    class Launch(val app: String, val description: String, val type: String)
+    class Launch(val app: String, val description: String, val type: String, /** The branch it is offered on; "" = on all. */ val branch: String = "")
 
     class SignedIn(val account: String, val refreshToken: String)
 
@@ -322,11 +361,11 @@ class SteamSession(private val log: (String) -> Unit = {}) {
 
     /** A depot's list of files (names decrypted with [key]). Throws when Steam or the server refuses. */
     @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
-    fun manifest(appId: Int, depotId: Int, manifestId: Long, key: ByteArray, server: Server, timeoutSec: Long = 120): DepotManifest {
+    fun manifest(appId: Int, depotId: Int, manifestId: Long, key: ByteArray, server: Server, timeoutSec: Long = 120, branch: String = PUBLIC): DepotManifest {
         val code = runBlocking {
-            withTimeout(timeoutSec * 1000) { content.getManifestRequestCode(depotId, appId, manifestId, "public", null, GlobalScope).await() }
+            withTimeout(timeoutSec * 1000) { content.getManifestRequestCode(depotId, appId, manifestId, branch, null, GlobalScope).await() }
         }
-        if (code == 0L) throw IllegalStateException("Steam gave no request code for manifest $manifestId of depot $depotId (no access)")
+        if (code == 0L) throw IllegalStateException("Steam gave no request code for manifest $manifestId of depot $depotId, branch $branch (no access)")
         return cdn.downloadManifestFuture(depotId, manifestId, code, server, key).get(timeoutSec, TimeUnit.SECONDS)
     }
 
@@ -360,6 +399,8 @@ class SteamSession(private val log: (String) -> Unit = {}) {
         const val MAC_UNKNOWN = 0
         const val MAC_INTEL = 1
         const val MAC_ARM = 2
+        /** The branch every game has: what the store gives when nothing else was chosen. */
+        const val PUBLIC = "public"
         /** Where Steam serves the pictures of its store pages from. */
         const val PICTURES = "https://shared.steamstatic.com/store_item_assets/steam/apps"
 
@@ -371,44 +412,74 @@ class SteamSession(private val log: (String) -> Unit = {}) {
             return at?.value ?: ""
         }
 
+        /** Less than this is no game. */
+        private const val LEAST_BYTES = 1L shl 20
+
+        // The kept list of games holds these as parts of its fields: a name is written so that no separator is in it.
+        private fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8")
+        private fun dec(s: String) = java.net.URLDecoder.decode(s, "UTF-8")
+        fun packBuilds(b: Map<String, Build>): String = b.entries.joinToString(",") { (n, v) -> "${enc(n)}:${v.manifest}:${v.bytes}" }
+        fun unpackBuilds(s: String): Map<String, Build> = s.split(',').filter { it.isNotEmpty() }.associate { e ->
+            e.split(':').let { dec(it[0]) to Build(it[1].toLong(), it[2].toLong()) }
+        }
+        fun packBranches(b: List<Branch>): String = b.joinToString(",") { "${enc(it.name)}:${it.updatedAt}:${enc(it.description)}" }
+        fun unpackBranches(s: String): List<Branch> = s.split(',').filter { it.isNotEmpty() }.map { e ->
+            e.split(':').let { Branch(dec(it[0]), dec(it[2]), it[1].toLong()) }
+        }
+
+        /** The branches open to every owner of the game, the one last updated first; not the public one. */
+        private fun branches(kv: KeyValue): List<Branch> = child(child(kv, "depots"), "branches")?.children.orEmpty().mapNotNull { b ->
+            val name = b.name?.takeIf { it.isNotEmpty() && !it.equals(PUBLIC, ignoreCase = true) } ?: return@mapNotNull null
+            if (text(b, "pwdrequired") == "1") return@mapNotNull null
+            Branch(name, text(b, "description").trim(), text(b, "timeupdated").toLongOrNull() ?: 0L)
+        }.sortedByDescending { it.updatedAt }
+
         /**
          * Reads Steam's description of an app ("appinfo"). Null when it has no name (not readable by this session).
-         * Every game gets the public branch, its newest build (user, 2026-12-11: the launcher is general; 0.3.26 held
-         * Cyberpunk 2077 at the branch "2_5_old").
+         * Every game is described as its public branch has it, its newest build (user, 2026-12-11: the launcher is general;
+         * 0.3.26 held Cyberpunk 2077 at the branch "2_5_old"); another one is the player's choice ([Game.on]).
          */
         fun game(appId: Int, kv: KeyValue): Game? {
             val name = text(kv, "common", "name")
             if (name.isEmpty()) return null
+            val open = branches(kv)
             val depots = ArrayList<Depot>()
             for (d in child(kv, "depots")?.children.orEmpty()) {
                 val id = d.name?.toIntOrNull() ?: continue  // other entries of this list are settings, not depots
                 if (child(d, "depotfromapp") != null && child(d, "manifests") == null) continue  // shared redistributables
-                depots += Depot(id, text(d, "config", "oslist"), text(d, "config", "osarch"),
+                val os = text(d, "config", "oslist")
+                // Another platform's files are never downloaded: what they are on each branch need not be kept.
+                val builds = if (os.isNotEmpty() && "macos" !in os.split(',')) emptyMap() else open.mapNotNull { b ->
+                    val gid = text(d, "manifests", b.name, "gid").toLongOrNull()?.takeIf { it != 0L } ?: return@mapNotNull null
+                    b.name to Build(gid, text(d, "manifests", b.name, "size").toLongOrNull() ?: 0L)
+                }.toMap()
+                depots += Depot(id, os, text(d, "config", "osarch"),
                     text(d, "manifests", "public", "size").toLongOrNull() ?: 0L, text(d, "config", "language"),
                     text(d, "manifests", "public", "gid").toLongOrNull() ?: 0L, text(d, "dlcappid").toIntOrNull() ?: 0,
-                    text(d, "depotfromapp").toIntOrNull() ?: 0)
+                    text(d, "depotfromapp").toIntOrNull() ?: 0, builds)
             }
+            val launch = macLaunch(kv)
             return Game(appId, name, text(kv, "common", "type"), text(kv, "common", "oslist"), depots, text(kv, "common", "osextended"),
                 text(kv, "common", "small_capsule", "english").takeIf { p -> p.isNotEmpty() && !p.contains("..") && p.all { it.isLetterOrDigit() || it in "/._-" } } ?: "",
-                text(kv, "common", "parent").toIntOrNull() ?: 0, macLaunch(kv))
+                text(kv, "common", "parent").toIntOrNull() ?: 0, launch.filter { it.branch.isEmpty() },
+                text(kv, "depots", "branches", "public", "timeupdated").toLongOrNull() ?: 0L, open, launch.filter { it.branch.isNotEmpty() })
         }
 
         /**
          * The macOS entries of appinfo config/launch: { "0" { "executable" "tld.app" "description" "..." "type"
-         * "default" "config" { "oslist" "macos" "betakey" "..." } } ... }. Entries of a beta branch are left out (the
-         * download is the public branch), and so are those whose executable is not inside a .app bundle.
+         * "default" "config" { "oslist" "macos" "betakey" "..." } } ... }. Entries of a beta branch name it; those whose
+         * executable is not inside a .app bundle are left out.
          */
         fun macLaunch(kv: KeyValue): List<Launch> {
             val out = ArrayList<Launch>()
             for (e in child(child(kv, "config"), "launch")?.children.orEmpty()) {
                 val os = text(e, "config", "oslist").split(',').map { it.trim().lowercase() }.filter { it.isNotEmpty() }
                 if (os.isNotEmpty() && "macos" !in os) continue  // no oslist: kept only when it names a .app (below)
-                if (text(e, "config", "betakey").isNotEmpty()) continue
                 val app = appOf(text(e, "executable")) ?: continue
                 val desc = text(e, "description_loc", "english").ifEmpty { text(e, "description") }
-                out += Launch(app, desc.trim(), text(e, "type"))
+                out += Launch(app, desc.trim(), text(e, "type"), text(e, "config", "betakey").trim())
             }
-            return out.distinctBy { it.app.lowercase() }
+            return out.distinctBy { it.app.lowercase() to it.branch }
         }
 
         /** "tld_dlc\\wintermute\\tld.app/Contents/MacOS/tld" -> "tld_dlc/wintermute/tld.app"; null without a .app part. */

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.K1rAQu.Machlator"
-    android:versionCode="445"
-    android:versionName="0.5.44">
+    android:versionCode="478"
+    android:versionName="0.5.77">
 
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
@@ -34,6 +34,7 @@
     <!-- usesCleartextTraffic: a game's own http:// requests (libcurl, NSURLConnection) work as on a Mac. The launcher's are
          all https. -->
     <application
+        android:name=".MachlatorApp"
         android:label="Machlator"
         android:largeHeap="true"
         android:usesCleartextTraffic="true"
@@ -54,10 +55,12 @@
             android:name="android.game_mode_config"
             android:resource="@xml/game_mode_config" />
 
-        <!-- The library of games: the app's first screen. -->
+        <!-- The library of games: the app's first screen. This one and the game's page lay themselves out again when the phone is
+             turned or a gamepad is connected (configChanges, Turning.kt): made anew by Android they lost every open window. -->
         <activity
             android:name=".LibraryActivity"
-            android:exported="true">
+            android:exported="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|touchscreen">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -65,24 +68,40 @@
         </activity>
 
         <!-- The screen of one game of the library (start, settings, logs). singleTop: a second tap on a game's card
-             while the screen is opening does not open it twice. -->
+             while the screen is opening does not open it twice.
+             screenOrientation "behind": it comes up standing as the library stands. The launcher's own rotation setting is
+             known only in onCreate (LauncherTheme.rotate); with nothing named here a phone whose auto-rotate is off turned
+             the screen upright first and back on its side a moment later (0.5.52 to 0.5.56). -->
         <activity
             android:name=".MainActivity"
             android:exported="false"
             android:launchMode="singleTop"
+            android:screenOrientation="behind"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|touchscreen"
             android:windowSoftInputMode="stateHidden" />
+
+        <!-- The editor of a game's on-screen layout, without the game: always on its side, as the layout is used. -->
+        <activity
+            android:name=".LayoutEditActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@style/Theme.Machlator.Game"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|touchscreen|smallestScreenSize|uiMode|density|fontScale|locale|layoutDirection|colorMode" />
 
         <!-- singleTop: a start that arrives while the game screen is already up (a second tap on "Start") goes to that
              screen instead of opening another one. Up to 0.2.92 each tap opened its own, and when the first game ended
              the next screen in line started the game again.
-             No screenOrientation here: the screen sets it itself (GameActivity.onCreate). From a launcher standing
-             upright the loading picture stays upright and the screen turns on its side when the game has a frame; a
-             fixed "sensorLandscape" turned it at the very start, in the middle of the heaviest work. -->
+             screenOrientation "behind": it comes up as the launcher stands, then the screen sets its own
+             (GameActivity.onCreate). From a launcher standing upright the loading picture stays upright and the screen
+             turns on its side when the game has a frame; a fixed "sensorLandscape" turned it at the very start, in the
+             middle of the heaviest work. -->
         <activity
             android:name=".GameActivity"
             android:exported="false"
             android:process=":game"
             android:launchMode="singleTop"
+            android:screenOrientation="behind"
             android:theme="@style/Theme.Machlator.Game"
             android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|touchscreen|smallestScreenSize|uiMode|density|fontScale|locale|layoutDirection|colorMode" />
 

@@ -87,22 +87,17 @@ object StoreNet {
         log("network: \"$title\" asked for on a mobile or metered network; the player is asked")
         AlertDialog.Builder(activity)
             .setTitle(title)
-            .setMessage(tr("The phone is on a mobile or metered network (a hotspot counts too), and downloading over it is off. " +
-                "A game can take many gigabytes of your data plan.",
-                "Телефон в мобильной или лимитной сети (точка доступа тоже считается), а загрузка через неё выключена. " +
-                    "Игра может занять много гигабайт трафика.",
-                "Телефон у мобільній або лімітній мережі (точка доступу теж рахується), а завантаження через неї вимкнено. " +
-                "Гра може забрати багато гігабайтів трафіку."))
+            .setMessage(str(R.string.the_phone_is_on_a_mobile))
             .setCancelable(false)
-            .setPositiveButton(tr("Allow and download", "Разрешить и скачать", "Дозволити й завантажити")) { _, _ ->
+            .setPositiveButton(str(R.string.allow_and_download)) { _, _ ->
                 setAllowMobile(activity, true)
                 go()
             }
-            .setNeutralButton(tr("Wait for Wi‑Fi", "Ждать Wi‑Fi", "Чекати Wi‑Fi")) { _, _ ->
+            .setNeutralButton(str(R.string.wait_for_wi_fi)) { _, _ ->
                 log("network: \"$title\" waits for Wi-Fi")
                 waitForWifi()
             }
-            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
+            .setNegativeButton(str(R.string.cancel), null)
             .show()
     }
 }

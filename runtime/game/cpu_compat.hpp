@@ -4,6 +4,8 @@
 // FRINTTS) and use its instructions unconditionally; phones with older cores get equivalent code instead. The sites
 // are found by instruction encoding, so this works for any game.
 
+#include <cstddef>
+
 namespace machlator::loader {
 struct LoadedImage;
 }
@@ -13,6 +15,11 @@ namespace machlator::game {
 // Applies whatever this CPU needs (nothing on a CPU that has the features). Called once the image is mapped, before
 // any of its code runs.
 void apply_cpu_compat_patches(loader::LoadedImage* img);
+
+// The same for code a program put into memory by itself (a game's modules it maps without dyld), just before that memory
+// becomes executable: its reads of the Mac's thread register. The memory is made readable and writable here; the caller
+// sets the protection the program asked for afterwards. See darwin::set_exec_memory_hook.
+void patch_memory_made_executable(void* addr, size_t len);
 
 // Rewrites every LDAPR in the image's code to LDAR. Call it before any of that code runs, but after the profile's own
 // patches: they find their places by the original instructions (one Cyberpunk 2077 signature is anchored on an LDAPRB).

@@ -1,8 +1,8 @@
-// Unreal Engine's and RE Engine's particle kernels, built before the game dispatches them: which and why,
+// The particle kernels of Unreal Engine, RE Engine and Path of Exile 2, built before the game dispatches them: which and why,
 // metal_runtime_particles.hpp.
 // Included by metal_runtime_pso_library.inl before create_compute_pipeline, which looks into the file of built pipelines.
 //
-// From the .metallib files in the game's bundle (Unreal Engine) and from the PSO library (RE Engine), those that are not
+// From the .metallib files in the game's bundle (Unreal Engine) and from the PSO library (the others), those that are not
 // built yet:
 //   * before the game starts, on all the compile threads and with a count on the start screen, those the game would stand
 //     still for: what many effects share, and what it has made a function of before. After kMaxWaitNs it starts all the same;
@@ -24,7 +24,10 @@ constexpr size_t kMaxInGame = 500;                      // of those, once the ga
 constexpr size_t kMaxInGameBytes = 12u << 20;           // or 50 KiB, of Apple's shader converter
 constexpr uint64_t kMaxPackBytes = 400ull << 20;        // about 100 KiB each
 constexpr uint64_t kMinFreeBytes = 2ull << 30;          // the disk has to have that much left
-constexpr int64_t kEndlessNs = 10'000'000'000;          // of processor time for one kernel: the longest known takes 1 - 2 s
+// Processor time for one kernel after which its build counts as one that does not end. On Adreno the longest known takes
+// 1 - 2 s. Arm's compiler and PanVK need 10 - 32 s for the same ones (Mali-G68, RE Village): with 10 s for all, the first of
+// them ended the building of the other 810.
+int64_t endless_ns() { return device::gpu_vendor_id() == 0x5143 ? 10'000'000'000 : 180'000'000'000; }
 constexpr size_t kMinCacheData = 256;                   // less is a cache without a pipeline in it (its header is 32)
 
 PipelinePack g_pack;
@@ -42,6 +45,7 @@ uint64_t key_of(const MetallibFunction& f) {
 
 // What the game's function `fn` is, told from `f` while its bytes are there.
 void recognise(MlrMTLFunction* fn, const MetallibFunction& f) {
+    if (f.stage == ShaderStage::Vertex) fn->kind = vertex_kind(fn->spirv);
     if (f.stage != ShaderStage::Compute) return;
     fn->kind = kernel_kind(f.name, f.bitcode.data(), f.bitcode.size());
     if (fn->kind != KernelKind::None) fn->pack_key = key_of(f);
@@ -56,6 +60,28 @@ std::string arguments_of(const MlrMTLFunction* fn) {
     }
     const std::string text = argument_text(air.bitcode.data(), air.bitcode.size(), 240);
     return text.empty() ? text : "; arguments: " + text;
+}
+
+// With performance diagnostics on: the AIR of a large kernel a dispatch had to wait for goes to the folder of the shader dumps,
+// 12 a run. Only its code tells whether the game could go on without it.
+void dump_waited(const MlrMTLFunction* fn) {
+    if (!g_perf_diag || fn->spirv_words < 3000 || !fn->lib_key || may_be_left_out(fn->kind)) return;
+    static std::atomic<uint32_t> s_n{0};
+    MetallibFunction air;
+    if (s_n.load(std::memory_order_relaxed) >= 12 || !psolib_load_fn(g_debug_opts.pso_library_dir, fn->lib_key, air)) return;
+    if (s_n.fetch_add(1, std::memory_order_relaxed) >= 12) return;
+    {
+        std::lock_guard lock(g_dump_mtx);
+        if (!ensure_dump_dir_locked()) return;
+    }
+    char key[24];
+    std::snprintf(key, sizeof(key), "%016llx", static_cast<unsigned long long>(fn->lib_key));
+    const std::string path = g_debug_opts.dump_dir + "/waited_cs_" + key + ".air.bc";
+    if (FILE* f = std::fopen(path.c_str(), "wb")) {
+        std::fwrite(air.bitcode.data(), 1, air.bitcode.size(), f);
+        std::fclose(f);
+        MLR_LOGI(kTag, "Shader dump (a dispatch waited for it): %s", path.c_str());
+    }
 }
 
 // For the log, after the kind of a kernel a dispatch had to wait for.
@@ -214,7 +240,7 @@ void watch() {
         l.cv.wait(lock, [&l] { return !l.list.empty(); });
         l.cv.wait_for(lock, std::chrono::seconds(1), [] { return false; });
         for (Watched* w : l.list) {
-            if (w->told || clock_ns(w->clock) - w->cpu0 < kEndlessNs) continue;
+            if (w->told || clock_ns(w->clock) - w->cpu0 < endless_ns()) continue;
             w->told = true;
             tell_endless(*w);
         }
@@ -317,8 +343,8 @@ Known known_kernels() {
     return out;
 }
 
-// RE Engine's kernels among the functions the game has made in earlier runs; the longest to build first, for a frame would
-// stand still for them the longest.
+// RE Engine's and Path of Exile 2's kernels among the functions the game has made in earlier runs; the longest to build first,
+// for a frame would stand still for them the longest.
 void find_in_library(Work& work) {
     const std::string& dir = g_debug_opts.pso_library_dir;
     std::vector<uint64_t> keys;
@@ -329,13 +355,14 @@ void find_in_library(Work& work) {
         for (const auto& [key, sizes] : g_psolib_cs_sizes) dispatched.insert(key);
     }
     // Read once for each number of functions: none ever leaves the library. The first number: which kinds are looked for.
-    const std::string what = "functions 1 " + std::to_string(keys.size());
+    const std::string what = "functions 4 " + std::to_string(keys.size());
     const uint64_t id = PipelinePack::hash(what.data(), what.size());
     uint32_t unknown = 0, states = 0;
     if (keys.empty() || g_pack.file_is_done(id, &unknown, &states)) return;
     const int64_t t0 = steady_now_ns();
     uint32_t found = 0, used = 0, settled = 0;
     std::vector<Kernel> kernels;
+    bool graphs = false;  // else those of kind GraphOther are another engine's, and may be any number of anything
     for (const uint64_t key : keys) {
         PsoLibFnHeader h{};
         std::string name;
@@ -347,7 +374,12 @@ void find_in_library(Work& work) {
             }
             std::fclose(f);
         }
-        const KernelKind kind = effect_kernel_named(name);
+        KernelKind kind = effect_kernel_named(name);
+        if (MetallibFunction fn; kind == KernelKind::None && may_be_graph_step(name, h.bitcode_len) && psolib_load_fn(dir, key, fn)) {
+            kind = kernel_kind(name, fn.bitcode.data(), fn.bitcode.size());
+            graphs = graphs || kind == KernelKind::GraphStep;
+            if (kind != KernelKind::GraphStep && kind != KernelKind::GraphOther) kind = KernelKind::None;
+        }
         if (kind == KernelKind::None) continue;
         ++found;
         if (dispatched.count(key)) {
@@ -359,11 +391,13 @@ void find_in_library(Work& work) {
         }
     }
     work.files.push_back(id);
+    if (!graphs) std::erase_if(kernels, [](const Kernel& k) { return k.kind == KernelKind::GraphOther; });
+    const auto others = std::count_if(kernels.begin(), kernels.end(), [](const Kernel& k) { return k.kind == KernelKind::GraphOther; });
     std::stable_sort(kernels.begin(), kernels.end(), [](const Kernel& a, const Kernel& b) { return a.bytes > b.bytes; });
     if (found) {
-        MLR_LOGI(kTag, "Particle kernels: %u of RE Engine's among %zu functions of earlier runs (%.0f ms): %u used by the game "
-                 "before, %u settled, %zu to build", found, keys.size(), static_cast<double>(steady_now_ns() - t0) * 1e-6, used,
-                 settled, kernels.size());
+        MLR_LOGI(kTag, "Particle kernels: %u among %zu functions of earlier runs (%.0f ms): %u used by the game "
+                 "before, %u settled, %zu to build (%lld of them without group memory)", found, keys.size(),
+                 static_cast<double>(steady_now_ns() - t0) * 1e-6, used, settled, kernels.size(), static_cast<long long>(others));
     }
     std::move(kernels.begin(), kernels.end(), std::back_inserter(work.kernels));
 }
@@ -504,6 +538,13 @@ bool build(Work& w, Kernel&& k) {
     if (!ok) return give_up(err.empty() ? "not translated" : err.c_str());
     realize_constexpr_samplers();
     uint32_t threads = kernel_kind_threads(k.kind);
+    GroupSize group;
+    if (k.kind == KernelKind::GraphStep || k.kind == KernelKind::GraphOther) {
+        air::AirModule mod;  // its AIR says it; its group arrays have several elements per thread
+        if (std::string why; air::decode_air_module(fn->meta, mod, why)) group = usual_group(group_class_of(mod));
+        if (!group) return give_up("its AIR does not tell its group size");
+        threads = group.x * group.y * group.z;
+    }
     if (!threads) threads = threadgroup_array_length(fn->spirv);
     if (!threads) threads = w.assumed;
     if (!threads && fn->meta.name.rfind("Simulate", 0) == 0) threads = kSimulationThreads;
@@ -513,14 +554,11 @@ bool build(Work& w, Kernel&& k) {
     }
     const ComputeLimits& lim = compute_limits();
     if (threads > lim.max_size[0] || threads > lim.max_invocations) return give_up("its group is larger than the device allows");
-    const PipelinePack::Size size{threads, 1, 1};
+    const PipelinePack::Size size = group ? PipelinePack::Size{group.x, group.y, group.z} : PipelinePack::Size{threads, 1, 1};
     fn->pack_key = k.key;
     fn->spirv_words = static_cast<uint32_t>(fn->spirv.size());
     fn->kind = k.kind;
-    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    smci.codeSize = fn->spirv.size() * sizeof(uint32_t);
-    smci.pCode = fn->spirv.data();
-    if (vkCreateShaderModule(g_vk->device(), &smci, nullptr, &fn->module) != VK_SUCCESS) return give_up("no shader module");
+    if (make_translated_module(fn->spirv, &fn->module) != VK_SUCCESS) return give_up("no shader module");
     const VkPipelineCache cache = make_cache({});
     if (cache == VK_NULL_HANDLE) return give_up("no pipeline cache");
     g_pack.begin(k.key);

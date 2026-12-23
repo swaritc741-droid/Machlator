@@ -164,6 +164,91 @@ TEST(Libarchive, Bzip2EdgeCases) {
     write_file("runs.raw", runs);
 }
 
+namespace {
+using machlator::darwin::bzip2_compress;
+using machlator::darwin::bzip2_decompress;
+using machlator::darwin::Bzip2Result;
+
+std::vector<uint8_t> read_file(const std::string& name) {
+    std::vector<uint8_t> out;
+    const char* dir = std::getenv("MLR_BZIP2_IN");
+    if (!dir) return out;
+    if (FILE* f = std::fopen((std::string(dir) + "/" + name).c_str(), "rb")) {
+        uint8_t buf[65536];
+        for (size_t n; (n = std::fread(buf, 1, sizeof(buf), f)) > 0;) out.insert(out.end(), buf, buf + n);
+        std::fclose(f);
+    }
+    return out;
+}
+}  // namespace
+
+TEST(Bzip2, OwnStreamsComeBack) {
+    for (const size_t size : {0u, 1u, 3u, 4u, 5u, 259u, 260u, 70000u, 2000000u}) {
+        std::vector<uint8_t> data(size);
+        uint32_t x = 7;
+        for (size_t i = 0; i < size; ++i) {
+            x = x * 1664525 + 1013904223;
+            data[i] = i % 5000 < 2500 ? 'z' : static_cast<uint8_t>(x >> 27);
+        }
+        std::vector<uint8_t> back;
+        const std::vector<uint8_t> z = bzip2_compress(data.data(), data.size());
+        EXPECT_EQ(bzip2_decompress(z.data(), z.size(), size, back), Bzip2Result::kOk) << size;
+        EXPECT_TRUE(back == data) << size;
+        if (size == 0) continue;
+        back.clear();
+        EXPECT_EQ(bzip2_decompress(z.data(), z.size(), size - 1, back), Bzip2Result::kTooLarge) << size;
+        EXPECT_TRUE(back.empty());
+    }
+}
+
+// Streams of the real libbz2 (Python's bz2, written by run_libsystem_ext_test.py).
+TEST(Bzip2, StreamsOfLibbz2) {
+    if (!std::getenv("MLR_BZIP2_IN")) GTEST_SKIP();
+    for (int i = 0; i < 6; ++i) {
+        const std::vector<uint8_t> z = read_file(std::to_string(i) + ".bz2"), want = read_file(std::to_string(i) + ".raw");
+        ASSERT_FALSE(z.empty()) << i;
+        std::vector<uint8_t> got(want.size() + 1);
+        unsigned n = static_cast<unsigned>(got.size());
+        EXPECT_EQ(mlr_bz2_buff_to_buff_decompress(reinterpret_cast<char*>(got.data()), &n,
+                                                  reinterpret_cast<const char*>(z.data()),
+                                                  static_cast<unsigned>(z.size()), 0, 0), 0) << i;
+        got.resize(n);
+        EXPECT_TRUE(got == want) << i;
+    }
+}
+
+TEST(Bzip2, DamagedAndCutStreams) {
+    std::vector<uint8_t> data(30000);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i * i >> 7);
+    const std::vector<uint8_t> z = bzip2_compress(data.data(), data.size());
+    std::vector<uint8_t> back;
+    for (size_t n = 0; n < z.size(); n += 1 + n / 16) {
+        EXPECT_EQ(bzip2_decompress(z.data(), n, data.size(), back), Bzip2Result::kCut) << n;
+    }
+    EXPECT_TRUE(back.empty());
+    // A flipped bit is found, or it is one that changes nothing (the choice between two equal code tables).
+    int found = 0, harmless = 0;
+    for (size_t at = 0; at < z.size(); at += 1 + at / 64) {
+        std::vector<uint8_t> bad = z;
+        bad[at] ^= 0x10;
+        back.clear();
+        if (bzip2_decompress(bad.data(), bad.size(), data.size(), back) != Bzip2Result::kOk) {
+            ++found;
+            EXPECT_TRUE(back.empty()) << at;
+        } else {
+            ++harmless;
+            EXPECT_TRUE(back == data) << at;
+        }
+    }
+    EXPECT_GT(found, harmless * 3);
+    char small[16];
+    unsigned n = sizeof(small);
+    EXPECT_EQ(mlr_bz2_buff_to_buff_decompress(small, &n, "PK\3\4....", 8, 0, 0), -5);
+    EXPECT_EQ(mlr_bz2_buff_to_buff_decompress(small, &n, reinterpret_cast<const char*>(z.data()),
+                                              static_cast<unsigned>(z.size()), 0, 0), -8);
+    EXPECT_EQ(mlr_bz2_buff_to_buff_decompress(nullptr, &n, "", 0, 0, 0), -2);
+}
+
 TEST(Libarchive, BufferTooSmall) {
     uint8_t small[64];
     size_t used = 0;

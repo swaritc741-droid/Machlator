@@ -29,6 +29,14 @@ object DownloadControl {
         else -> Cross.DISCARD_NOW
     }
 
+    /** The queue with [item] one place sooner: it changes places with the [waiting] one before it. */
+    fun <T> sooner(queue: List<T>, item: T, waiting: (T) -> Boolean): List<T> {
+        val at = queue.indexOf(item)
+        val before = (at - 1 downTo 0).firstOrNull { waiting(queue[it]) }
+        if (at < 0 || before == null || !waiting(item)) return queue
+        return queue.toMutableList().also { it[at] = queue[before]; it[before] = item }
+    }
+
     /** The worker ended; [installed]: the game was installed (then a cancel that came too late does not delete it). */
     fun afterWorker(installed: Boolean, discarding: Boolean): After = when {
         installed -> After.INSTALLED

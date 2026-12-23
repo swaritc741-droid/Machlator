@@ -64,6 +64,74 @@ void AirLowering::lower_binop(const AirInst& inst) {
                    !mod.types[inst.explicit_type].elems.empty() &&
                    (mod.types[mod.types[inst.explicit_type].elems[0]].kind == AirType::Float ||
                     mod.types[mod.types[inst.explicit_type].elems[0]].kind == AirType::Half)));
+    if (is_fp == false && (inst.op_kind == 3 || inst.op_kind == 4) && inst.args.size() >= 2 &&
+        inst.args[1] < mod.values.size() && mod.values[inst.args[1]].kind == AirValue::Const &&
+        mod.values[inst.args[1]].ce_rec_code == 0 && mod.values[inst.args[1]].elems.empty() &&
+        !mod.values[inst.args[1]].is_undef) {
+        // Algebraic fold: `(x * C) / C -> x` for a non-zero integer constant C (Unity HLSLcc instanced shaders emit
+        // `u_xlati0 = u_xlati0 * 6; ... arr[u_xlati0 / 6]`, which otherwise compiles to a ~20-instruction software
+        // integer divide per pixel on Adreno). Trace through direct single-block scalar alloca store->load pairs.
+        const int64_t c_div = mod.values[inst.args[1]].i_val;
+        if (c_div != 0 && c_div != -1) {
+            auto trace_mul_c = [&](uint32_t vid) -> uint32_t {
+                const AirInst* d = def_of(vid);
+                if (d && d->rec_code == 20 /* LOAD */ && !d->args.empty()) {
+                    const uint32_t ptr = d->args[0];
+                    const uint32_t et = ptr < mod.values.size() ? mod.values[ptr].local_alloca_elem_air_type : UINT32_MAX;
+                    if (alloca_vars.count(ptr) && et < mod.types.size() && mod.types[et].kind == AirType::Int) {
+                        // The value of the last store to the scalar `ptr` in the load's own block before it. Any other
+                        // use of `ptr` there (a call given it, a GEP or cast of it, the pointer stored somewhere) may
+                        // write it unseen: then nothing is known.
+                        uint32_t found = ~0u;
+                        for (const AirInst& prev : mod.insts) {
+                            if (&prev == d) break;
+                            if (prev.bb_idx != d->bb_idx) {
+                                found = ~0u;
+                                continue;
+                            }
+                            const bool store = (prev.rec_code == 44 || prev.rec_code == 24) && prev.args.size() >= 2;
+                            if (store && prev.args[0] == ptr && prev.args[1] != ptr) {
+                                found = prev.args[1];
+                            } else if (prev.rec_code != 20 /* LOAD */) {
+                                for (uint32_t a : prev.args) {
+                                    if (a == ptr) found = ~0u;
+                                }
+                            }
+                        }
+                        if (found != ~0u) d = def_of(found);
+                    }
+                }
+                if (!d || d->rec_code != 2 /* BINOP */ || d->op_kind != 2 /* MUL */ || d->args.size() < 2) return ~0u;
+                // Exact only when the product cannot wrap: nsw for sdiv, nuw for udiv (LLVM's own rule). Wrapped,
+                // (x * 6) / 6 is not x (udiv of a negative x, or any x past 2^32 / 6).
+                if ((d->binop_flags & (inst.op_kind == 4 /* SDIV */ ? 2u : 1u)) == 0) return ~0u;
+                for (int side = 0; side < 2; ++side) {
+                    const uint32_t cv = d->args[side];
+                    const uint32_t xv = d->args[1 - side];
+                    if (cv < mod.values.size() && mod.values[cv].kind == AirValue::Const &&
+                        mod.values[cv].ce_rec_code == 0 && mod.values[cv].elems.empty() &&
+                        !mod.values[cv].is_undef && mod.values[cv].i_val == c_div &&
+                        xv < mod.values.size() && mod.values[xv].type_id == inst.explicit_type) {
+                        return xv;
+                    }
+                }
+                return ~0u;
+            };
+            const uint32_t x_vid = trace_mul_c(inst.args[0]);
+            if (x_vid != ~0u && mod.values[x_vid].spv_id != 0 &&
+                !(struct_spill && x_vid < spill_escapes.size() && spill_escapes[x_vid] &&
+                  spill_def_bb[x_vid] != spill_cur_bb)) {
+                uint32_t x = mod.values[x_vid].spv_id;
+                const uint32_t x_spv = mod.values[x_vid].spv_type ? mod.values[x_vid].spv_type
+                                                                  : map_type(mod.values[x_vid].type_id);
+                if (x_spv == rt) {
+                    mod.values[inst.val_idx].spv_id = x;
+                    mod.values[inst.val_idx].spv_type = rt;
+                    return;
+                }
+            }
+        }
+    }
     if (!is_fp) {
         // Same width, other signedness: a bitcast (OpUConvert between two equal widths is invalid SPIR-V). A narrower
         // operand of a signed operation (SDIV, SREM, ASHR) widens by its sign. Until 2026-12-09 every case was
@@ -566,6 +634,29 @@ void AirLowering::lower_select(const AirInst& inst) {
                 const uint32_t s = spv.alloc_id();
                 spv.emit_op(169 /* OpSelect */, {m.idx_types[j], s, cond, pa[j], pb[j]});
                 m.idxs.push_back(s);
+            }
+            if (m.roots.size() == 1) {
+                // One root shared by both arms: the merged value is also just a plain local pointer with dynamic
+                // indices. Register it as one alongside the multi — the structured-CFG phi machinery reads only
+                // local_ptrs/local_paths for its incomings (Cronos UE5 compute: if-else-if chains picking rows
+                // of one local lookup table, the SM5 corpus's 256 "Phi of local pointers" failures).
+                LocalPtrRef lp;
+                lp.storage = m.storage;
+                lp.elem_spv_type = m.elem_spv_type;
+                lp.elem_air_type = m.elem_air_type;
+                const uint32_t ac = spv.alloc_id();
+                Words ops{spv.type_pointer(lp.storage, lp.elem_spv_type), ac, m.roots[0]};
+                ops.insert(ops.end(), m.idxs.begin(), m.idxs.end());
+                spv.emit_op(65 /* OpAccessChain */, ops);
+                lp.spv_ptr = ac;
+                LocalPtrPath p;
+                p.root = m.roots[0];
+                p.root_type = m.root_type;
+                p.idxs = m.idxs;
+                p.idx_types = m.idx_types;
+                p.last_count = m.last_count;
+                local_ptrs[inst.val_idx] = lp;
+                local_paths[inst.val_idx] = std::move(p);
             }
         } else {
             m.sel = spv.alloc_id();

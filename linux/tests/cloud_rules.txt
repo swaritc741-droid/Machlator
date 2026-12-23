@@ -1,0 +1,49 @@
+# The Steam Cloud rules cloud_test.sh imports and syncs by, as fake_steamclient.cpp answers them: <app>/<list>/<entry>,
+# then its values as key=value, separated by "|".
+# App 1. A Unity game: per-account folder, top level only, its Mac home elsewhere (a transform with a token).
+1/ufs/savefiles/0|root=WinAppDataLocalLow|path=Team Cherry/Game/{Steam3AccountID}|pattern=*.dat
+1/ufs/rootoverrides/0|root=WinAppDataLocalLow|os=MacOS|oscompare==|useinstead=MacHome
+1/ufs/rootoverrides/0/pathtransforms/0|find=Team Cherry/Game/{Steam3AccountID}|replace=/Library/Application Support/unity.Team-Cherry.Game/{Steam3AccountID}
+# A Feral port: Windows separators, its saves in Application Support.
+1/ufs/savefiles/1|root=WinMyDocuments|path=My Games\Game\Saves|pattern=*.*|recursive=1
+1/ufs/rootoverrides/1|root=WinMyDocuments|os=macos|oscompare==|useinstead=MacAppSupport|addpath=Feral/Game
+1/ufs/rootoverrides/1/pathtransforms/0|find=My Games\Game\|replace=
+# A rule whose Mac path would leave the home.
+1/ufs/savefiles/2|root=WinAppDataRoaming|path=Escape|pattern=*
+1/ufs/rootoverrides/2|root=WinAppDataRoaming|os=MacOS|oscompare==|useinstead=MacHome|addpath=../../outside
+# CrossCode's shape: the root itself as ".", the Mac folder by addpath with the account's 64-bit ID.
+1/ufs/savefiles/3|root=WinAppDataLocal|path=.|pattern=cc.sav*
+1/ufs/savefiles/3/platforms|1=all
+1/ufs/rootoverrides/3|root=WinAppDataLocal|os=MacOS|oscompare==|useinstead=MacAppSupport|addpath=CrossCode/{64BitSteamID}
+# Settings Steam keeps to Windows.
+1/ufs/savefiles/4|root=WinAppDataLocal|path=Settings|pattern=*
+1/ufs/savefiles/4/platforms|1=Windows
+# A root that would leave Steam's Auto-Cloud folder.
+1/ufs/savefiles/5|root=WinAppDataLocal/../..|path=esc|pattern=*
+1/ufs/rootoverrides/4|root=WinAppDataLocal/../..|os=MacOS|oscompare==|useinstead=MacHome|addpath=rootesc
+# Cult of the Lamb's shape: the install folder, placed elsewhere on each system by an override.
+1/ufs/savefiles/6|root=gameinstall|path=saves|pattern=*.json
+1/ufs/savefiles/6/platforms|1=Windows|2=MacOS
+1/ufs/rootoverrides/5|root=gameinstall|os=Windows|oscompare==|useinstead=WinAppDataLocalLow
+1/ufs/rootoverrides/6|root=gameinstall|os=MacOS|oscompare==|useinstead=MacAppSupport
+1/ufs/rootoverrides/6/pathtransforms/0|find=saves|replace=Massive Monster/Cult/saves
+# A root the game gives no Mac place.
+1/ufs/savefiles/7|root=WinSavedGames|path=NoMac|pattern=*
+1/ufs/rootoverrides/7|root=WinSavedGames|os=Linux|oscompare==|useinstead=LinuxHome
+# The Drifter's shape: files at the root, put in a folder by a transform with an empty `find`.
+1/ufs/savefiles/8|root=WinMyPictures|path=|pattern=*.sav
+1/ufs/rootoverrides/8|root=WinMyPictures|os=MacOS|oscompare==|useinstead=MacAppSupport
+1/ufs/rootoverrides/8/pathtransforms/0|find=|replace=com.example.Drifter
+# An empty `find` with a path below the root: unknown, left out.
+1/ufs/savefiles/9|root=WinMyVideos|path=sub|pattern=*
+1/ufs/rootoverrides/9|root=WinMyVideos|os=MacOS|oscompare==|useinstead=MacAppSupport
+1/ufs/rootoverrides/9/pathtransforms/0|find=|replace=Unknown
+# Two rules that can name the same file, after a gap in the numbers: the second is left out of the two-way sync.
+1/ufs/savefiles/12|root=WinMyMusic|path=Over|pattern=*.sav
+1/ufs/savefiles/13|root=WinMyMusic|path=Over|pattern=slot*
+1/ufs/rootoverrides/10|root=WinMyMusic|os=MacOS|oscompare==|useinstead=MacAppSupport
+# App 2, Lies of P's shape: a rule for each system, the Mac one by a Mac root, no overrides.
+2/ufs/savefiles/0|root=gameinstall|path=Game/{Steam3AccountID}|pattern=*.sav
+2/ufs/savefiles/0/platforms|1=Windows
+2/ufs/savefiles/1|root=MacAppSupport|path=Studio/Game/{Steam3AccountID}|pattern=*.sav
+2/ufs/savefiles/1/platforms|1=MacOS

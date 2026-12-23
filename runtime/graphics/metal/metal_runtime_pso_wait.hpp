@@ -446,6 +446,33 @@ struct AsideRule {
     }
 };
 
+// Compute pipelines built ahead of their first dispatch (BgRank::kAhead): which one next, and how much of it on a hot phone. Up
+// to 0.5.72 a hot phone built none until a dispatch stood waiting, and then the oldest first. Path of Exile 2 stood still for
+// 22, 22 and 13 s in three runs (logs 185125, 190210, 205523), all of it on a hot phone, and three quarters of it for
+// kernels made more than a second before; those it dispatches together it has made within a second of each other.
+struct AheadRule {
+    static constexpr int64_t kAfterWaitNs = 1'000'000'000;  // the next dispatch of the frame waits as well, most likely
+    static constexpr int64_t kLongWaitNs = 30'000'000;      // shorter ones were in the driver's cache
+
+    // Does the game stand still for such pipelines? `waits`: threads of it that wait now; `ended`: when the last long wait did.
+    static bool stands(int waits, int64_t ended, int64_t now) { return waits > 0 || (ended != 0 && now - ended < kAfterWaitNs); }
+
+    // Of `n` kernels, made at made(i): the one made nearest to `wanted`, what the game waits for; without one (0) the newest,
+    // of the place the player is in.
+    template <class Made>
+    static size_t pick(size_t n, int64_t wanted, const Made& made) {
+        size_t best = 0;
+        for (size_t i = 1; i < n; ++i) {
+            const auto off = [&](size_t k) { return made(k) > wanted ? made(k) - wanted : wanted - made(k); };
+            if (wanted ? off(i) < off(best) : made(i) > made(best)) best = i;
+        }
+        return best;
+    }
+
+    // On a hot phone they are built one at a time, with a rest after each: half of one core, a third at the hottest level.
+    static int64_t rest_ns(int level, int64_t work) { return level >= 4 ? 2 * work : level == 3 ? work : 0; }
+};
+
 // How much a pipeline is drawn with now, of those that wait for their full compile. Told by a counter that only grows:
 // what was added since the last look counts whole, what came before half as much with every look. So the pipelines of the
 // place the player is in go ahead of those of the place before, however long they were drawn with there.

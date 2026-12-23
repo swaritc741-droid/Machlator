@@ -265,16 +265,9 @@ void drop_fn_sources(MlrMTLFunction* fn) {
     }
 }
 
-// The module to compile one pipeline stage from. A function that kept its module gives that one. A function whose
-// module lives on disk (module_on_disk) gets a module made from its SPIR-V cache entry; it is added to `temp`, and the
-// caller destroys those after the pipeline is created. If the entry cannot be read back (deleted or damaged while the
-// game runs), the AIR the PSO library keeps is translated again, which also rewrites the entry. VK_NULL_HANDLE = no
-// module (the caller's existing "no shader" path). Any thread; touches nothing shared but the statistics.
-VkShaderModule fn_module_for_compile(MlrMTLFunction* fn, std::vector<VkShaderModule>& temp) {
-    if (!fn) return VK_NULL_HANDLE;
-    if (fn->module != VK_NULL_HANDLE || !fn->module_on_disk) return fn->module;
-    if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return VK_NULL_HANDLE;
-    std::vector<uint32_t> words;
+// The words of a function whose sources were dropped: from its SPIR-V cache entry. If that cannot be read back (deleted or
+// damaged while the game runs), the AIR the PSO library keeps is translated again, which also rewrites the entry.
+bool fn_words_for_compile(const MlrMTLFunction* fn, std::vector<uint32_t>& words) {
     bool ok = read_cached_spirv(fn->spv_cache_path, words);
     if (!ok && fn->lib_key && !g_debug_opts.pso_library_dir.empty()) {
         MetallibFunction meta;
@@ -285,12 +278,22 @@ VkShaderModule fn_module_for_compile(MlrMTLFunction* fn, std::vector<VkShaderMod
              info.fallback == fn->is_fallback;
         if (ok) g_stat_fn_module_retranslated.fetch_add(1, std::memory_order_relaxed);
     }
+    return ok;
+}
+
+// The module to compile one pipeline stage from. A function that kept its module gives that one. A function whose
+// module lives on disk (module_on_disk) gets a module made from its words; it is added to `temp`, and the caller destroys
+// those after the pipeline is created. VK_NULL_HANDLE = no module (the caller's existing "no shader" path). Any thread;
+// touches nothing shared but the statistics.
+VkShaderModule fn_module_for_compile(MlrMTLFunction* fn, std::vector<VkShaderModule>& temp) {
+    if (!fn) return VK_NULL_HANDLE;
+    if (fn->module != VK_NULL_HANDLE || !fn->module_on_disk) return fn->module;
+    if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    std::vector<uint32_t> words;
+    const bool ok = fn_words_for_compile(fn, words);
     VkShaderModule m = VK_NULL_HANDLE;
     if (ok && !words.empty()) {
-        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        smci.codeSize = words.size() * sizeof(uint32_t);
-        smci.pCode = words.data();
-        if (vkCreateShaderModule(g_vk->device(), &smci, nullptr, &m) != VK_SUCCESS) m = VK_NULL_HANDLE;
+        if (make_translated_module(words, &m) != VK_SUCCESS) m = VK_NULL_HANDLE;
     }
     if (m == VK_NULL_HANDLE) {
         if (g_stat_fn_module_failed.fetch_add(1, std::memory_order_relaxed) < 32) {
@@ -306,6 +309,37 @@ VkShaderModule fn_module_for_compile(MlrMTLFunction* fn, std::vector<VkShaderMod
     return m;
 }
 
+// Where the vertex (or post-tessellation vertex) function's outputs have to go for this fragment function
+// (varying_link.hpp). Not moved when one of the two is a stub or missing.
+VaryingLink fn_varying_link(const MlrMTLFunction* vs, const MlrMTLFunction* fs) {
+    if (!vs || !fs || vs->is_fallback || fs->is_fallback || (!vs->varyings_scanned && vs->tess_domain == 0) ||
+        !fs->varyings_scanned || vs->meta.stage != ShaderStage::Vertex || fs->meta.stage != ShaderStage::Fragment) {
+        return {};
+    }
+    return link_varyings(vs->vert_output_mask, vs->varying_tags, fs->frag_input_mask, fs->varying_tags);
+}
+
+// fn_module_for_compile for a vertex function with its outputs moved: always a module of its own, in `temp`.
+std::atomic<uint64_t> g_stat_fn_moved{0};
+VkShaderModule fn_module_linked(MlrMTLFunction* fn, const VaryingLink& link, std::vector<VkShaderModule>& temp) {
+    if (!fn || !link.moved || !fn_has_module(fn) || !g_vk || g_vk->device() == VK_NULL_HANDLE) return fn_module_for_compile(fn, temp);
+    std::vector<uint32_t> words = fn->spirv;
+    if (words.empty() && !fn_words_for_compile(fn, words)) return fn_module_for_compile(fn, temp);
+    const uint32_t moved = move_varying_outputs(words, link);
+    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smci.codeSize = words.size() * sizeof(uint32_t);
+    smci.pCode = words.data();
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(g_vk->device(), &smci, nullptr, &m) != VK_SUCCESS) return fn_module_for_compile(fn, temp);
+    temp.push_back(m);
+    const uint64_t n = g_stat_fn_moved.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((n & (n - 1)) == 0) {
+        MLR_LOGI(kTag, "Varyings: %u outputs of vertex function %s (%s) moved to where the fragment function reads them: %s (#%llu)",
+                 moved, fn_name_or(fn, "?"), trace_fn_tag(fn).c_str(), link.key().c_str(), static_cast<unsigned long long>(n));
+    }
+    return m;
+}
+
 // Varying Locations the fragment function reads and the vertex function does not write (0 = none, or not known). Vulkan
 // wants an output for every fragment input (VUID-RuntimeSpirv-OpEntryPoint-08743). Turnip reads such an input as some
 // value; Qualcomm's compiler may fail on the pair: RoboCop on driver 891.17 (0.4.2, and 0.4.4 log 090310) died in
@@ -317,7 +351,7 @@ uint32_t varying_gap(const MlrMTLFunction* vs, const MlrMTLFunction* fs) {
         vs->meta.stage != ShaderStage::Vertex || fs->meta.stage != ShaderStage::Fragment) {
         return 0;
     }
-    return fs->frag_input_mask & ~vs->vert_output_mask;
+    return fs->frag_input_mask & ~fn_varying_link(vs, fs).written;
 }
 // The same, logged for pairs 1, 2, 4, 8... that have a gap.
 uint32_t note_varying_gap(MlrMTLFunction* vs, MlrMTLFunction* fs) {
@@ -564,11 +598,12 @@ VkRenderPass compat_render_pass(const RtSignature& sig) {
     rpci.subpassCount = 1;
     rpci.pSubpasses = &sub;
     // The same self-dependencies as the game's render passes: indexed draw chunks separated by barriers
-    // (g_split_wait), framebuffer fetch.
-    VkSubpassDependency self_deps[2];
+    // (g_split_wait), framebuffer fetch, a Metal 4 program's own barriers.
+    VkSubpassDependency self_deps[3];
     uint32_t n_deps = 0;
     if (g_split_wait) self_deps[n_deps++] = kSplitSelfDep;
     if (sig.fetch && n) self_deps[n_deps++] = kFetchSelfDep;
+    if (g_metal4_family.load(std::memory_order_relaxed)) self_deps[n_deps++] = kOrderSelfDep;
     rpci.dependencyCount = n_deps;
     rpci.pDependencies = n_deps ? self_deps : nullptr;
     VkRenderPass rp = VK_NULL_HANDLE;
@@ -632,6 +667,8 @@ struct GfxFixedState {
             if (g_dyn_ds.depth_clamp_enable) {
                 dyn_states[n_dyn++] = VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT;
             }
+            // Variable rate shading test (g_vrs_size): the rate of the pass, set by apply_raster_state_locked.
+            if (g_vrs_size) dyn_states[n_dyn++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
         }
         dyn.dynamicStateCount = n_dyn;
         dyn.pDynamicStates = dyn_states;
@@ -722,7 +759,7 @@ VkPipeline compile_tess_pipeline(MlrMTLFunction* tes_fn, MlrMTLFunction* fs_fn, 
     };
     const VkShaderModule vs = make(build_tess_vertex_spirv(cfg));
     const VkShaderModule tcs = make(build_tess_control_spirv(cfg));
-    const VkShaderModule tes = fn_module_for_compile(tes_fn, temp_modules);
+    const VkShaderModule tes = fn_module_linked(tes_fn, fn_varying_link(tes_fn, fs_fn), temp_modules);
     const VkShaderModule fs = (fs_fn && !fs_fn->is_fallback) ? fn_module_for_compile(fs_fn, temp_modules) : VK_NULL_HANDLE;
     VkPipeline out = VK_NULL_HANDLE;
     if (vs != VK_NULL_HANDLE && tcs != VK_NULL_HANDLE && tes != VK_NULL_HANDLE) {
@@ -911,11 +948,13 @@ VkPipeline compile_graphics_pipeline_for_rp(
         if (!cache_only && !force_stub && !stub_vs_alone && !null_fs && !null_vs_used && !debug_fullscreen_vs) {
             note_varying_gap(vs_fn, fs_fn);
         }
-        // The game's own stages: their modules may have to be made from the SPIR-V cache (fn_module_for_compile).
-        const bool vs_by_id = by_id && !force_stub && !has_vs && fn_has_identifier(vs_fn);
+        // The game's own stages: their modules may have to be made from the SPIR-V cache (fn_module_for_compile). A vertex
+        // function whose outputs are moved has another shader than its identifier names.
+        const VaryingLink link = stub_vs_alone ? VaryingLink{} : fn_varying_link(vs_fn, fs_fn);
+        const bool vs_by_id = by_id && !force_stub && !has_vs && !link.moved && fn_has_identifier(vs_fn);
         const bool fs_by_id = by_id && !force_stub && !null_fs && !stub_vs_alone && fn_has_identifier(fs_fn);
         const VkShaderModule vs_game =
-            (!force_stub && !has_vs && !vs_by_id) ? fn_module_for_compile(vs_fn, temp_modules) : VK_NULL_HANDLE;
+            (!force_stub && !has_vs && !vs_by_id) ? fn_module_linked(vs_fn, link, temp_modules) : VK_NULL_HANDLE;
         const VkShaderModule fs_game = (!force_stub && !fs_by_id && !stub_vs_alone)
                                            ? fn_module_for_compile(fs_fn, temp_modules)
                                            : VK_NULL_HANDLE;
@@ -1228,6 +1267,7 @@ MlrMTLFunction* stage_in_variant(MlrMTLFunction* vs, objc::ObjcObject* linked) {
         if (!info.post_processed) v->spv_hash = info.spirv_hash;
         set_fn_trace_tag(v);
         static_cast<ShaderFacts&>(*v) = read_shader_facts(v->spirv, v->meta.stage, /*of_the_game=*/true);
+        v->kind = vertex_kind(v->spirv);
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         smci.codeSize = v->spirv.size() * sizeof(uint32_t);
         smci.pCode = v->spirv.data();
@@ -1454,6 +1494,8 @@ const ComputeLimits& compute_limits() {
 
 // Unreal Engine's and RE Engine's particle kernels, built before the game dispatches them: metal_runtime_particles.inl
 #include "metal_runtime_particles.inl"
+// Thread groups on Arm's Mali, and groups larger than the device allows
+#include "metal_runtime_group_parts.inl"
 
 // `into`: a pipeline built ahead for metal_runtime_particles.inl, into that cache and not the run's own. `not_cached`: the
 // pipeline is wanted only if the driver has it already; set, with a null answer, when it would have to be compiled (asked
@@ -1485,8 +1527,9 @@ VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, u
     } temp_modules;
     // First by module identifier (a pipeline-cache hit reads no SPIR-V), then from the module.
     VkPipelineShaderStageModuleIdentifierCreateInfoEXT idci{};
-    const bool by_id = fn_has_identifier(fn);
-    cpci.stage.module = by_id ? VK_NULL_HANDLE : fn_module_for_compile(fn, temp_modules.v);
+    const VkShaderModule changed = group_parts::changed_module(fn, temp_modules.v);
+    const bool by_id = changed == VK_NULL_HANDLE && fn_has_identifier(fn);
+    cpci.stage.module = by_id ? VK_NULL_HANDLE : changed != VK_NULL_HANDLE ? changed : fn_module_for_compile(fn, temp_modules.v);
     if (!by_id && cpci.stage.module == VK_NULL_HANDLE) return VK_NULL_HANDLE;  // logged by fn_module_for_compile
     cpci.stage.pName = "main";
     cpci.stage.pSpecializationInfo = &spec;
@@ -1615,6 +1658,10 @@ constexpr std::chrono::milliseconds kCsCachedWait{8};  // a background thread re
 uint32_t g_cs_tg_hist_total = 0;
 std::atomic<uint64_t> g_cs_dispatch_compiles{0}, g_cs_dispatch_compile_ns{0};
 std::atomic<uint64_t> g_cs_precompiled{0}, g_cs_precompiled_used{0};
+// Pipelines built for the group size the shader tells (precompute_told_variant): how many, and how many kernels were then
+// dispatched with another size.
+GroupSizes g_group_sizes;
+std::atomic<uint64_t> g_cs_told_wrong{0};
 
 // Compute PSO released by the game: drop its function and its cached variants (a later PSO at the same address
 // must not inherit them). Their VkPipelines go once command buffers in flight are done with them (retire_pipelines).
@@ -1624,6 +1671,7 @@ void compute_pso_dtor(objc::ObjcObject* o) {
     bg_cancel_owner(pso);  // queued background compiles of its variants are dropped, a running one finishes
     std::vector<VkPipeline> pipes{pso->pipeline};
     pso->pipeline = VK_NULL_HANDLE;
+    group_parts::forget(pso, pipes);
     {
         std::unique_lock lock(g_cs_variant_mtx);
         g_cs_compiled_cv.wait(lock, [pso] { return g_cs_compiling.count(pso) == 0; });
@@ -1642,14 +1690,17 @@ void compute_pso_dtor(objc::ObjcObject* o) {
 }
 
 // Whether dispatches of `pso` may be left out while its pipeline is compiled ("do not wait for shader compiles"): only the
-// simulation of an Unreal Engine particle effect. It writes nothing but the particles of that effect, and counts those that
-// are alive: where it has not run the count stays 0, so nothing is drawn, and the next one that runs goes on from there.
+// simulation of a particle effect of Unreal Engine or Path of Exile 2 (may_be_left_out). It writes nothing but the particles
+// of that effect, and counts those that are alive: where it has not run the count stays 0, so nothing is drawn, and the next
+// one that runs goes on from there.
 // Each of them takes 0.3 - 1 s in the driver, the game makes it in the frame it dispatches it, and a new effect brings
 // several at once: RoboCop stood still for 2.7 s (0.5.0, log 102342). What it costs: the particles an effect throws out in
 // that second, once; the PSO library has the pipeline for later runs.
+bool may_go_without(const MlrMTLFunction* fn) {
+    return may_be_left_out(fn->kind) && gfx_no_wait() && g_vk->supports_cache_control();
+}
 bool simulation_may_wait(const MlrMTLComputePipelineState* pso) {
-    return pso->fn->kind == KernelKind::Particles && !t_bg_worker && !t_psolib_warmup && !pso->has_stage_in && gfx_no_wait() &&
-           g_vk->supports_cache_control();
+    return may_go_without(pso->fn) && !t_bg_worker && !t_psolib_warmup && !pso->has_stage_in;
 }
 
 // Pipeline specialised for Metal's threadsPerThreadgroup (translated shaders take WorkgroupSize from
@@ -1666,13 +1717,7 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* le
     const ComputeLimits& lim = compute_limits();
     if (x > lim.max_size[0] || y > lim.max_size[1] || z > lim.max_size[2] ||
         static_cast<uint64_t>(x) * y * z > lim.max_invocations) {
-        static std::atomic<uint32_t> warn{0};
-        if (warn.fetch_add(1, std::memory_order_relaxed) < 20) {
-            MLR_LOGE(kTag, "threadsPerThreadgroup %ux%ux%u exceeds device limits (%ux%ux%u, %u); dispatch dropped (fn=%s)",
-                     x, y, z, lim.max_size[0], lim.max_size[1], lim.max_size[2], lim.max_invocations,
-                     pso->fn->meta.name.c_str());
-        }
-        return VK_NULL_HANDLE;
+        return group_parts::first(pso, x, y, z, lim.max_size, lim.max_invocations);
     }
     const CsVariantKey key{pso, x, y, z};
     // R10: the PSO's own slots first (no lock); see MlrMTLComputePipelineState::variant_slots.
@@ -1713,12 +1758,26 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* le
     auto record_used = [pso, x, y, z](VkPipeline p) {
         if (p != VK_NULL_HANDLE && !t_bg_worker && !t_psolib_warmup && !pso->fn->rt_linked) {
             psolib_record_compute(pso->fn, x, y, z);
+            if (const GroupClass c = pso->group_class.load(std::memory_order_relaxed)) {
+                if (!g_group_sizes.dispatched(c, {x, y, z})) g_cs_told_wrong.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     };
     struct GameWait {  // the HUD's "the game waits for", and the sign for the background builds to hold back
         const bool counts = !t_bg_worker;
+        int64_t since = 0;
         GameWait() { g_cs_game_waits.fetch_add(counts, std::memory_order_relaxed); }
-        ~GameWait() { g_cs_game_waits.fetch_sub(counts, std::memory_order_relaxed); }
+        ~GameWait() {
+            g_cs_game_waits.fetch_sub(counts, std::memory_order_relaxed);
+            if (const int64_t now = since ? steady_now_ns() : 0; now - since >= AheadRule::kLongWaitNs) {
+                g_cs_wait_end_ns.store(now, std::memory_order_relaxed);
+            }
+        }
+        void begins(const MlrMTLComputePipelineState* p) {
+            if (!counts || since) return;
+            since = steady_now_ns();
+            bg_game_stands(p->created_ns);
+        }
     } game_wait;
     // Every other dispatch waits for its pipeline, also with "do not wait for shader compiles" on (that is for render
     // pipelines, metal_runtime_pso_compile_pool.inl, and for simulation_may_wait). A compute pass is often the only writer of data later passes
@@ -1735,7 +1794,7 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* le
         return static_cast<VkPipeline>(VK_NULL_HANDLE);
     };
     // The simulation of an effect whose pipeline the driver does not finish building (particles::Watch).
-    if (pso->fn->kind == KernelKind::Particles && pso->fn->pack_key && particles::g_pack.endless(pso->fn->pack_key)) {
+    if (may_be_left_out(pso->fn->kind) && pso->fn->pack_key && particles::g_pack.endless(pso->fn->pack_key)) {
         if (!left_out) return VK_NULL_HANDLE;
         bool first = false;
         {
@@ -1753,7 +1812,9 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* le
         const auto built = [&key]() MLR_NO_THREAD_SAFETY_ANALYSIS { return g_cs_inflight.count(key) == 0; };
         // A background thread compiling this very variant: wait for it rather than compile it twice (0.1.270).
         if (g_cs_inflight.count(key)) {
+            if (t_bg_worker) return VK_NULL_HANDLE;  // the game got to it first: on to the next one
             if (!may_wait) {
+                game_wait.begins(pso);  // those made with it are most likely next
                 g_cs_compiled_cv.wait(lock.std_lock(), built);
             } else if (g_cs_left_out.count(key) || !g_cs_compiled_cv.wait_for(lock.std_lock(), kCsCachedWait, built)) {
                 g_cs_left_out.emplace(key, steady_now_ns());
@@ -1777,6 +1838,7 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* le
             const VkPipeline found = it->second;
             if (!t_bg_worker && g_cs_pre_unused.erase(key)) {
                 g_cs_precompiled_used.fetch_add(1, std::memory_order_relaxed);
+                if (pso->group_class.load(std::memory_order_relaxed)) g_group_sizes.note_used();
             }
             const bool first_use = !t_bg_worker && g_cs_recorded.insert(key).second;
             lock.unlock();
@@ -1794,6 +1856,7 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* le
     // Compiled outside the lock (until 0.1.187 a compile, tens of ms on a pipeline cache miss, held every other
     // thread's variant lookup; docs/optimization-audit-5.md, Ch4). Two dispatch threads building the same new variant
     // at once both compile; the second result is dropped (it was never recorded into a command buffer).
+    if (!may_wait) game_wait.begins(pso);
     const int64_t t0 = steady_now_ns();
     bool not_cached = false;
     VkPipeline pipe = create_compute_pipeline(pso->fn, x, y, z, pso->has_stage_in ? pso->stage_in : nullptr, VK_NULL_HANDLE,
@@ -1824,6 +1887,7 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* le
                      "%.0f ms before%s", static_cast<double>(ns) * 1e-6, fn_name_or(pso->fn, "cs"), fn_words(pso->fn), x, y, z,
                      kernel_kind_name(pso->fn->kind), particles::where_it_was(pso->fn), pso->created_ns ? static_cast<double>(t0 - pso->created_ns) * 1e-6 : 0.0,
                      particles::arguments_of(pso->fn).c_str());
+            particles::dump_waited(pso->fn);
         }
     }
     std::unique_lock lock(g_cs_variant_mtx);
@@ -1849,6 +1913,49 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* le
     return pipe;
 }
 
+// On a background thread: builds the pipeline of a kernel no earlier run has dispatched, when its shader tells the size of its
+// thread group. The first dispatch then finds it, or waits for what is left of the compile.
+void precompute_told_variant(MlrMTLComputePipelineState* pso) {
+    if (!g_group_sizes.may_build() || !g_group_sizes.worth_asking()) return;
+    MetallibFunction copy;
+    const MetallibFunction* code = &pso->fn->meta;
+    if (code->bitcode.empty()) {
+        if (!pso->fn->lib_key || !psolib_load_fn(g_debug_opts.pso_library_dir, pso->fn->lib_key, copy)) return;
+        code = &copy;
+    }
+    // Most kernels of most games say nothing: no need to take them apart for that.
+    GroupClass c = 0;
+    if (bytes_contain(code->bitcode.data(), code->bitcode.size(), "air.max_work_group_size")) {
+        air::AirModule mod;
+        std::string err;
+        if (air::decode_air_module(*code, mod, err)) c = group_class_of(mod);
+    }
+    g_group_sizes.note_answer(c != 0);
+    const bool said = c != 0;
+    if (!said && g_group_sizes.has_unsaid()) c = kSaysNothing;
+    if (c == 0) return;
+    pso->group_class.store(c, std::memory_order_relaxed);
+    const GroupSize s = g_group_sizes.likely(c);
+    const ComputeLimits& lim = compute_limits();
+    if (!s || s.x > lim.max_size[0] || s.y > lim.max_size[1] || s.z > lim.max_size[2] || s.x * s.y * s.z > lim.max_invocations) return;
+    static std::atomic<uint32_t> s_log{0};
+    if (s_log.fetch_add(1, std::memory_order_relaxed) < 8) {
+        if (said) {
+            MLR_LOGI(kTag, "Compute PSO %s: its shader says %u threads a group and writes %s; built ahead of its first dispatch "
+                     "for %ux%ux%u", fn_tag(pso->fn), c >> 2, (c & 3) == 0 ? "buffers" : (c & 3) == 1 ? "a picture" : "a volume",
+                     s.x, s.y, s.z);
+        } else {
+            MLR_LOGI(kTag, "Compute PSO %s (%zu words): built ahead of its first dispatch for %ux%ux%u, the size of this program's "
+                     "groups", fn_tag(pso->fn), fn_words(pso->fn), s.x, s.y, s.z);
+        }
+    }
+    const VkPipeline p = compute_variant(pso, MTLSize{s.x, s.y, s.z});
+    if (p == VK_NULL_HANDLE) return;
+    g_group_sizes.note_built();
+    // The next start need not build it either.
+    if (pso->fn->pack_key && g_vk->driver_keeps_pipelines()) particles::g_pack.keep(pso->fn->pack_key, {s.x, s.y, s.z});
+}
+
 void* dev_new_compute_pso_ex(MlrMTLDevice* dev, MlrMTLFunction* fn, void** error, const uint32_t* stage_in);
 void* dev_new_compute_pso(MlrMTLDevice* dev, objc::SEL, MlrMTLFunction* fn, void** error) {
     return dev_new_compute_pso_ex(dev, fn, error, nullptr);
@@ -1865,6 +1972,13 @@ void* dev_new_compute_pso_ex(MlrMTLDevice* dev, MlrMTLFunction* fn, void** error
                      static_cast<void*>(fn), fn ? trace_fn_tag(fn).c_str() : "-",
                      !fn ? "no function" : !fn_has_module(fn) ? "no VkShaderModule" : "Vulkan not ready");
         }
+        return nullptr;
+    }
+    // A program that asks for Metal 4 picks another way when a kernel cannot be made (nxnative's texture kernels, 2026-12-22);
+    // with the stub's pipeline, which writes nothing, it would take the kernel for a working one.
+    if (fn->is_fallback && g_metal4_family.load(std::memory_order_relaxed)) {
+        MLR_LOGW(kTag, "newComputePipelineState -> nil: the kernel %s could not be translated", trace_fn_tag(fn).c_str());
+        if (error) *error = make_ns_error("MTLLibraryErrorDomain", 3 /* compile failure */, "the kernel could not be translated");
         return nullptr;
     }
     auto* pso = static_cast<MlrMTLComputePipelineState*>(objc::alloc_object(g_cls_compute_pso, sizeof(MlrMTLComputePipelineState)));
@@ -1890,12 +2004,18 @@ void* dev_new_compute_pso_ex(MlrMTLDevice* dev, MlrMTLFunction* fn, void** error
     // put them in the pipeline cache, so each is a cache hit of a few ms. 0.1.57: no more guessing a size from this
     // run's dispatches for functions the library does not know. Lies of P, 0.1.55: UE4 creates compute PSOs by the
     // thousand, the guesses queued 5600 compiles in a few minutes, 25 of the first 483 were ever dispatched and none of
-    // the later ones, and the compiles the game was dispatching waited behind them.
+    // the later ones, and the compiles the game was dispatching waited behind them. Since 0.5.69 a shader that tells the
+    // size itself is built for it, behind those compiles and within a bound (precompute_told_variant).
     if (g_debug_opts.compute_precompile && !fn->rt_linked && fn->lib_key) {
         std::vector<std::array<uint32_t, 3>> sizes;
         {
             std::lock_guard lock(g_psolib_mtx);
             if (auto it = g_psolib_cs_sizes.find(fn->lib_key); it != g_psolib_cs_sizes.end()) sizes = it->second;
+        }
+        // Not for an effect the game goes on without: Path of Exile 2 makes 1200 - 1600 kernels in a run and dispatches 150. Its
+        // others are built before the next start (particles::find_in_library).
+        if (sizes.empty() && !stage_in && !may_go_without(fn) && g_group_sizes.worth_asking()) {
+            bg_submit(pso, BgRank::kAhead, [pso] { precompute_told_variant(pso); });
         }
         if (sizes.size() > 4) sizes.resize(4);
         for (const auto& tg : sizes) {
@@ -2097,10 +2217,7 @@ std::unique_ptr<MlrMTLFunction> load_warm_function(uint64_t key) {
     particles::recognise(fn.get(), fn->meta);
     static_cast<ShaderFacts&>(*fn) =
         read_shader_facts(fn->spirv, fn->meta.stage, /*of_the_game=*/!fn->is_fallback && !fn->is_passthrough);
-    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    smci.codeSize = fn->spirv.size() * sizeof(uint32_t);
-    smci.pCode = fn->spirv.data();
-    if (vkCreateShaderModule(g_vk->device(), &smci, nullptr, &fn->module) != VK_SUCCESS) return nullptr;
+    if (make_translated_module(fn->spirv, &fn->module) != VK_SUCCESS) return nullptr;
     std::vector<uint8_t>().swap(fn->meta.bitcode);  // only the module is needed from here on
     return fn;
 }

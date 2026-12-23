@@ -651,6 +651,13 @@ void log_sched(double secs) {
         std::snprintf(b, sizeof(b), " %s %.2f GHz", cluster_label(i).substr(0, cluster_label(i).find(' ')).c_str(),
                       static_cast<double>(cl_khz[i]) * 1e-6 / cl_n);
         clk += b;
+        // What the system allows now: lower than the cores can do while it cools the phone.
+        char path[96];
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", g_clusters[i].cpus.front());
+        if (const uint64_t most = read_u64_file(path)) {
+            std::snprintf(b, sizeof(b), " (allowed %.2f)", static_cast<double>(most) * 1e-6);
+            clk += b;
+        }
     }
     char wl[48];
     std::snprintf(wl, sizeof(wl), "%.24s x%zu (each)", pool.empty() ? "job workers" : pool.c_str(), workers.size());

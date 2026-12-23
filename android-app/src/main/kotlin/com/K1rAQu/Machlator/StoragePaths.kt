@@ -46,6 +46,14 @@ object StoragePaths {
         return roots.map { "${it.trimEnd('/')}/${rest.trim('/')}".trimEnd('/') }.distinct()
     }
 
+    /** The document id of a path, the other way round ("primary:Games/X"): where the system's picker is to open. */
+    fun documentId(path: String): String? {
+        val root = volumeRoot(path) ?: return null
+        val rest = path.removePrefix(root).trim('/')
+        if (rest.split('/').any { it == ".." }) return null
+        return (if (root.startsWith("/storage/emulated/")) "primary" else root.substringAfterLast('/')) + ":" + rest
+    }
+
     /** The volume a path lies on: /storage/emulated/<user>, /storage/<id> or /mnt/media_rw/<id>; null elsewhere. */
     fun volumeRoot(path: String): String? {
         Regex("^/storage/emulated/\\d+(?=/|$)").find(path)?.let { return it.value }

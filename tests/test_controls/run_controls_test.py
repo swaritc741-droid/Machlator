@@ -22,6 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import host_load  # noqa: E402
+import launcher_strings  # noqa: E402
 import toolchain  # noqa: E402
 
 WORK = ROOT / "work" / "test_controls"
@@ -33,6 +34,11 @@ SOURCES = [KT / "ControlModel.kt", KT / "ControlsEngine.kt", KT / "KeyMouseLogic
 def compile_app(tc: toolchain.Toolchain) -> None:
     import steam_libs  # the Steam client's jars are on the app's class path (tools/build_apk.py)
     sources = sorted((ROOT / "android-app" / "src" / "main" / "kotlin").rglob("*.kt"))
+    # R (R.string / R.plurals of res/values*/strings.xml): the APK build has aapt2 write it; for compiling alone the
+    # names are enough.
+    r_kt = WORK / "app_R.kt"
+    launcher_strings.test_kotlin(r_kt, functions=False)
+    sources.append(r_kt)
     jars = steam_libs.for_apk(download=False)
     # The class path goes through an argument file: the compiler's .bat wrapper splits a command line at ";". The sources
     # too: from a checkout with a long path (a git worktree) their names alone were over cmd's 8191 characters.
@@ -43,7 +49,9 @@ def compile_app(tc: toolchain.Toolchain) -> None:
                                *(quoted(str(s)) for s in sources)]) + "\n", encoding="utf-8")
     cmd = [str(tc.kotlinc), "-jvm-target", "17", f"@{args}", "-d", str(WORK / "app_classes.jar")]
     print(f">> kotlinc: {len(sources)} sources of the app (compile only)", flush=True)
-    subprocess.run(cmd, check=True, env=tc.env())
+    env = tc.env()
+    env.setdefault("JAVA_OPTS", host_load.JAVA_OPTS)  # kotlinc's own 256 MB are too few for the app (as in build_apk.py)
+    subprocess.run(cmd, check=True, env=env)
     print("App Kotlin sources compile.")
 
 
@@ -58,7 +66,9 @@ def main() -> int:
     WORK.mkdir(parents=True)
 
     jar = WORK / "controls_test.jar"
-    cmd = [str(tc.kotlinc), "-jvm-target", "17", "-nowarn", "-d", str(jar), *[str(s) for s in SOURCES]]
+    strings_kt = WORK / "R.kt"  # R.string, str() and the launcher's texts (res/values*/strings.xml)
+    launcher_strings.test_kotlin(strings_kt)
+    cmd = [str(tc.kotlinc), "-jvm-target", "17", "-nowarn", "-d", str(jar), *[str(s) for s in SOURCES + [strings_kt]]]
     print(">>", " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True, env=tc.env())
     java = Path(tc.env()["JAVA_HOME"]) / "bin" / ("java.exe" if sys.platform == "win32" else "java")

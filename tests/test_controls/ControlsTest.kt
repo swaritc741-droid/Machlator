@@ -6,10 +6,12 @@
 package com.K1rAQu.Machlator
 
 import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.system.exitProcess
 
-/** The launcher's tr() lives in L10n.kt (Android); the test reads the English texts. */
-fun tr(en: String, @Suppress("UNUSED_PARAMETER") ru: String, @Suppress("UNUSED_PARAMETER") uk: String? = null): String = en
+// The launcher's texts come from strings.xml (R.kt and str() of tools/launcher_strings.py); the test reads English.
 
 private var failed = 0
 private var passed = 0
@@ -199,6 +201,29 @@ private fun testV1() {
     check(MiniJson.parseObject(text).objects("profiles")[1].objects("elements")[0].bool("toggle"), "\"toggle\" is still written for older builds")
 }
 
+/** Up to 0.5.57 the keyboard-and-mouse templates kept their buttons to gameplay. */
+private fun testV2() {
+    fun file(template: String) = """{"version": 2, "selected": "kbm", "profiles": [{"id": "kbm", "name": "K", "type": "KBM", "template": "$template", "elements": [
+        {"id": "e", "kind": "BUTTON", "bind": "KEY", "codes": [14], "mode": "GAME", "dx": 5},
+        {"id": "rmb", "kind": "BUTTON", "bind": "RIGHT_CLICK_NEXT", "mode": "MENU"},
+        {"id": "look", "kind": "TOUCHPAD", "bind": "MOUSE_STICK", "mode": "GAME"},
+        {"id": "c2", "kind": "BUTTON", "bind": "KEY", "codes": [15], "mode": "GAME"}]}]}"""
+    val all = ControlProfiles.parse(file("shooter_kbm"))
+    check(all != null, "version 2 file is read")
+    all ?: return
+    fun mode(p: ControlProfiles, id: String) = p.profiles[0].elements.first { it.id == id }.mode
+    eq(all.loadedVersion, 2, "version 2 is recognised")
+    eq(mode(all, "e"), ControlElement.Mode.BOTH, "a template's button is shown in menus from now on")
+    eq(all.profiles[0].elements.first { it.id == "e" }.dx, 5f, "and stays where the player put it")
+    eq(mode(all, "rmb"), ControlElement.Mode.MENU, "a menu's button stays one")
+    eq(mode(all, "look"), ControlElement.Mode.GAME, "the camera area keeps to the game")
+    eq(mode(all, "c2"), ControlElement.Mode.GAME, "a control the player added stays as they set it")
+    eq(mode(ControlProfiles.parse(file("empty"))!!, "e"), ControlElement.Mode.GAME, "a layout made from nothing is the player's own")
+    val now = ControlProfiles.parse(all.serialize())!!
+    now.profiles[0].elements.first { it.id == "e" }.mode = ControlElement.Mode.GAME
+    eq(mode(ControlProfiles.parse(now.serialize())!!, "e"), ControlElement.Mode.GAME, "\"in the game\" chosen after that is kept")
+}
+
 private fun testBroken() {
     check(ControlProfiles.parse("") == null, "an empty file is not a list")
     check(ControlProfiles.parse("{}") == null, "a file without layouts is not a list")
@@ -218,10 +243,32 @@ private fun testBroken() {
     check(dup.profiles[1].elements.any { it.bind == ControlElement.Bind.SETTINGS }, "an empty layout gets its gear")
 }
 
+/** The clear space between two controls in pixels, by their outlines (round, pill, rounded box); below zero they lie on each other. */
+private fun gap(a: ControlsEngine.Item, b: ControlsEngine.Item): Float {
+    fun corner(i: ControlsEngine.Item): Float {
+        val m = min(i.hw, i.hh)
+        return when {
+            i.isStick || i.el.shape == ControlElement.Shape.CIRCLE || i.el.shape == ControlElement.Shape.PILL -> m
+            i.el.shape == ControlElement.Shape.ROUNDED -> m * 0.42f
+            else -> m * 0.14f
+        }
+    }
+    fun half(i: ControlsEngine.Item, wide: Boolean): Float {
+        val round = i.isStick || i.el.shape == ControlElement.Shape.CIRCLE
+        return (if (round) min(i.hw, i.hh) else if (wide) i.hw else i.hh) - corner(i)
+    }
+    val dx = abs(a.cx - b.cx) - half(a, true) - half(b, true)
+    val dy = abs(a.cy - b.cy) - half(a, false) - half(b, false)
+    val apart = if (dx < 0f && dy < 0f) max(dx, dy) else hypot(max(dx, 0f), max(dy, 0f))
+    return apart - corner(a) - corner(b)
+}
+
 private fun testTemplates() {
     for (type in ControlProfile.Type.values()) {
-        val ids = ControlTemplates.choices(type, GameProfiles.CP2077).map { it.first } + ControlTemplates.EMPTY
-        for (t in ids) {
+        val offered = ControlTemplates.choices(type, "").map { it.first }
+        val own = ControlTemplates.choices(type, GameProfiles.CP2077).map { it.first }
+        eq(offered.size, own.size, "a game's own keys stand in place of the general ones")
+        for (t in (offered + own).toSet() + ControlTemplates.EMPTY) {
             val p = ControlProfile("p", t, type, t, ControlTemplates.build(t, type).toMutableList())
             val names = p.elements.map { it.id }
             eq(names.size, names.toSet().size, "template $t: unique ids")
@@ -230,39 +277,43 @@ private fun testTemplates() {
             val text = MiniJson.write(p.toJson(), 1)
             val back = ControlProfile.fromJson(MiniJson.parseObject(text))
             eq(MiniJson.write(back.toJson(), 1), text, "template $t: write / read round trip")
-            // On a phone's screen nothing hangs off the edge and no two buttons lie on each other.
-            val rec = Recorder()
-            val e = engineFor(p, rec)
-            for (it in e.items) {
-                check(it.cx - it.hw >= -0.5f && it.cx + it.hw <= W + 0.5f && it.cy - it.hh >= -0.5f && it.cy + it.hh <= H + 0.5f,
-                    "template $t: ${it.el.id} is on screen")
-            }
-            val solid = e.items.filter { !it.el.isZone }
-            for (i in solid.indices) for (j in i + 1 until solid.size) {
-                val a = solid[i]
-                val b = solid[j]
-                if (a.el.mode != b.el.mode && a.el.mode != ControlElement.Mode.BOTH && b.el.mode != ControlElement.Mode.BOTH) continue
-                // Two round controls are apart by their radii; anything else by its box.
-                fun round(i: ControlsEngine.Item) = i.isStick || i.el.shape == ControlElement.Shape.CIRCLE
-                val apart = if (round(a) && round(b)) kotlin.math.hypot(a.cx - b.cx, a.cy - b.cy) >= a.hw + b.hw
-                else abs(a.cx - b.cx) >= a.hw + b.hw || abs(a.cy - b.cy) >= a.hh + b.hh
-                check(apart, "template $t: ${a.el.id} and ${b.el.id} do not overlap")
-            }
-            if (type == ControlProfile.Type.KBM) {
-                e.menuMode = true
-                e.pointerMouse = true
-                val seen = solid.filter { e.shown(it) }
-                for (i in seen.indices) for (j in i + 1 until seen.size) {
-                    val a = seen[i]
-                    val b = seen[j]
-                    val round = a.el.shape == ControlElement.Shape.CIRCLE && b.el.shape == ControlElement.Shape.CIRCLE
-                    val apart = if (round) kotlin.math.hypot(a.cx - b.cx, a.cy - b.cy) >= a.hw + b.hw
-                    else abs(a.cx - b.cx) >= a.hw + b.hw || abs(a.cy - b.cy) >= a.hh + b.hh
-                    check(apart, "template $t, mouse mode: ${a.el.id} and ${b.el.id} do not overlap")
+            // On a phone's screen and on a tablet's nothing hangs off the edge and no two buttons lie on each other.
+            for ((w, h) in listOf(W to H, 1600f to 900f, 1395f to 900f)) {
+                val e = engineFor(p, Recorder())
+                e.layout(w, h, 1f)
+                for (it in e.items) {
+                    val x = it.el.ax * w + it.el.dx * e.unit
+                    val y = it.el.ay * h + it.el.dy * e.unit
+                    check(it.el.isZone || (x - it.hw >= -0.5f && x + it.hw <= w + 0.5f && y - it.hh >= -0.5f && y + it.hh <= h + 0.5f),
+                        "template $t on ${w.toInt()} x ${h.toInt()}: ${it.el.id} is on screen")
+                }
+                for (state in listOf("game", "menus", "menus, mouse")) {
+                    e.menuMode = state != "game"
+                    e.pointerMouse = state == "menus, mouse"
+                    val seen = e.items.filter { !it.el.isZone && e.shown(it) }
+                    for (i in seen.indices) for (j in i + 1 until seen.size) check(gap(seen[i], seen[j]) >= 0f,
+                        "template $t on ${w.toInt()} x ${h.toInt()}, $state: ${seen[i].el.id} and ${seen[j].el.id} do not overlap")
                 }
             }
+            // What is there in the game is there before it begins: only an area, where the finger is the cursor, is not.
+            val e = engineFor(p, Recorder())
+            val game = e.items.filter { !it.el.isZone && e.shown(it) }
+            e.menuMode = true
+            for (it in game) check(e.shown(it), "template $t: ${it.el.id} is on screen in menus too")
+        }
+        // Two templates in the list are told apart at a glance: less than half of what they show stands in the same place.
+        for (list in listOf(offered, own)) for (i in list.indices) for (j in i + 1 until list.size) {
+            fun items(t: String) = engineFor(ControlProfile("p", t, type, t, ControlTemplates.build(t, type).toMutableList()), Recorder())
+                .items.filter { !it.isService && it.el.bind != ControlElement.Bind.RIGHT_CLICK_NEXT }
+            val a = items(list[i])
+            val b = items(list[j])
+            val same = a.count { x -> b.any { y -> x.el.isZone == y.el.isZone && x.el.kind == y.el.kind && hypot(x.cx - y.cx, x.cy - y.cy) < 4f * 9f && abs(x.hw - y.hw) < 1.5f * 9f } }
+            check(same * 2 < max(a.size, b.size), "templates ${list[i]} and ${list[j]} differ ($same of ${max(a.size, b.size)} alike)")
         }
     }
+    eq(MiniJson.write(ControlProfile("p", "", ControlProfile.Type.KBM, "", ControlTemplates.build(ControlTemplates.FPS, ControlProfile.Type.KBM).toMutableList()).toJson(), 0),
+        MiniJson.write(ControlProfile("p", "", ControlProfile.Type.KBM, "", ControlTemplates.build(ControlTemplates.SHOOTER_KBM, ControlProfile.Type.KBM).toMutableList()).toJson(), 0),
+        "a layout made from the former FPS template goes back to the shooter")
     eq(ControlTemplates.kbmTemplateFor("cp2077"), ControlTemplates.KBM_CP2077, "the Cyberpunk profile brings its keys")
     eq(ControlTemplates.kbmTemplateFor(""), ControlTemplates.KBM, "other games get the general keys")
     val shooter = ControlTemplates.build(ControlTemplates.SHOOTER, ControlProfile.Type.GAMEPAD)
@@ -361,6 +412,51 @@ private fun testMath() {
     check(grid.guideX.isNaN(), "the grid shows no guide")
     val free = ControlSnap.snap(1203f, 207f, 40f, 40f, emptyList(), W, H, u, 0f)
     eq(free.cx, 1203f, "no grid: stays where the finger put it")
+}
+
+/** The editor's helpers: a free place for a new control, several controls moved together, the pictures buttons are picked on. */
+private fun testEditorHelpers() {
+    fun box(cx: Float, cy: Float, hw: Float, hh: Float) = ControlSnap.Box(cx, cy, hw, hh)
+    fun lies(p: Pair<Float, Float>, hw: Float, hh: Float, b: ControlSnap.Box) = abs(p.first - b.cx) < hw + b.hw - 0.01f && abs(p.second - b.cy) < hh + b.hh - 0.01f
+    eq(ControlPlace.free(500f, 300f, 40f, 40f, emptyList(), 1000f, 600f, 8f), 500f to 300f, "an empty screen: right where it was asked for")
+    eq(ControlPlace.free(5f, 590f, 40f, 40f, emptyList(), 1000f, 600f, 8f), 40f to 560f, "never over the edge")
+    val mid = box(500f, 300f, 60f, 60f)
+    val near = ControlPlace.free(500f, 300f, 40f, 40f, listOf(mid), 1000f, 600f, 8f)
+    check(!lies(near, 40f, 40f, mid), "beside what is there: $near")
+    check(abs(near.first - 500f) + abs(near.second - 300f) < 130f, "and close to where it was asked for: $near")
+    val most = listOf(box(350f, 300f, 350f, 300f), box(850f, 150f, 150f, 150f))
+    val left = ControlPlace.free(100f, 100f, 60f, 60f, most, 1000f, 600f, 8f)
+    check(most.none { lies(left, 60f, 60f, it) }, "the only free corner is found: $left")
+    val full = listOf(box(500f, 300f, 500f, 300f), box(250f, 300f, 250f, 300f))
+    check(ControlPlace.free(100f, 300f, 60f, 60f, full, 1000f, 600f, 8f).first >= 560f, "a full screen: where it covers the least")
+    val wide = ControlPlace.free(500f, 300f, 800f, 40f, emptyList(), 1000f, 600f, 8f)
+    eq(wide.first, 500f, "wider than the screen: in its middle")
+
+    val two = listOf(box(100f, 100f, 50f, 50f), box(900f, 300f, 50f, 50f))
+    eq(ControlPlace.together(two, 20f, -20f, 1000f, 600f), 20f to -20f, "together, with room")
+    eq(ControlPlace.together(two, 200f, -200f, 1000f, 600f), 50f to -50f, "together, as far as the first one at the edge")
+    eq(ControlPlace.together(two, -200f, 400f, 1000f, 600f), -50f to 250f, "together, the other way")
+    eq(ControlPlace.together(listOf(box(20f, 100f, 50f, 50f)), -10f, 0f, 1000f, 600f).first, 0f, "one over the edge already goes no further")
+
+    val all = ControlProfiles.defaults("", true)
+    val name = all.selected.name
+    eq(all.freeName("Mine"), "Mine", "a free name stays")
+    eq(all.freeName(name), "$name 2", "a taken name gets a number")
+    all.duplicate(all.selected, "$name 2")
+    eq(all.freeName(name), "$name 3", "the next number")
+
+    for ((what, pic) in listOf("keyboard" to PressMaps.keyboard, "gamepad" to PressMaps.gamepad, "mouse" to PressMaps.mouse)) {
+        for (s in pic.spots) check(s.x >= -0.01f && s.y >= -0.01f && s.x + s.w <= pic.w + 0.01f && s.y + s.h <= pic.h + 0.01f, "$what: ${s.text} is inside the picture")
+        pic.spots.forEachIndexed { i, a ->
+            for (b in pic.spots.drop(i + 1)) if (a.round && b.round) check(
+                kotlin.math.hypot(a.x + a.w / 2 - b.x - b.w / 2, a.y + a.h / 2 - b.y - b.h / 2) >= (a.w + b.w) / 2, "$what: the round ${a.text} and ${b.text} do not touch")
+            else check(minOf(a.x + a.w, b.x + b.w) - maxOf(a.x, b.x) < 0.01f || minOf(a.y + a.h, b.y + b.h) - maxOf(a.y, b.y) < 0.01f,
+                "$what: ${a.text} and ${b.text} do not lie on one another")
+        }
+        eq(pic.spots.map { it.action }.toSet().size, pic.spots.size, "$what: nothing twice")
+    }
+    eq(PressMaps.keyboard.spots.map { it.action.code }.sorted(), MacKeys.ALL.map { it.first }.sorted(), "every key there is, once")
+    eq(PressMaps.gamepad.spots.map { it.action.code }.sorted(), PadButtons.ALL.map { it.first }.sorted(), "every button of the gamepad, once")
 }
 
 private fun testLayout() {
@@ -476,6 +572,7 @@ private fun testShooterKbm() {
     val rec = Recorder()
     val p = ControlProfile("s", "Shooter", ControlProfile.Type.KBM, ControlTemplates.SHOOTER_KBM,
         ControlTemplates.build(ControlTemplates.SHOOTER_KBM, ControlProfile.Type.KBM).toMutableList())
+    p.elements += ControlTemplates.radial("weapons", "W", listOf(MacKeys.K1, MacKeys.K2, MacKeys.K3, MacKeys.K4)).apply { ax = 1f; ay = 1f; dx = -9f; dy = -80f }
     val e = engineFor(p, rec)
     val fire = e.item("fire")
     val move = e.item("move")
@@ -591,9 +688,9 @@ private fun testShooterKbm() {
     e.pointerUp(1, gear.cx + 300f, gear.cy + 300f, t + 20)
     eq(rec.services.size, 1, "sliding off the gear cancels the tap")
 
-    // Menus: the finger is the cursor; game-only controls are off.
+    // Menus: the finger is the cursor; the buttons stay, the areas of the stick and the camera go.
     e.menuMode = true
-    check(!e.shown(fire), "menus: gameplay controls are not shown")
+    check(e.shown(fire) && !e.shown(move) && !e.shown(look), "menus: the buttons are shown, the areas are not")
     e.pointerDown(1, 500f, 450f, t)
     eq(rec.cursor, 0.25f to 0.5f, "menus: the cursor goes under the finger")
     check(rec.mouse.isEmpty(), "menus: the click waits a moment (a second finger would scroll)")
@@ -964,16 +1061,30 @@ private fun testPointer() {
     g.menuMode = true
     val left = g.item("lmb")
     val next = g.item("rmb")
-    check(!g.shown(left) && g.shown(next), "touch: menus show the right-click button, not the game's mouse buttons")
+    check(g.shown(left) && g.shown(next), "touch: menus show the right-click button beside the mouse buttons")
     g.pointerMouse = true
     check(g.shown(left) && g.shown(g.item("rmbtn")) && !g.shown(next), "mouse: menus show the mouse buttons instead")
-    check(!g.shown(g.item("space")), "mouse: the game's keys stay out of menus")
+    check(g.shown(g.item("space")) && g.shown(g.item("move")), "mouse: the keys and the stick are there in menus too")
     // The aim button is tap-on / tap-off in the game; under the pointer it is a plain right button.
     val aim = g.item("rmbtn")
     g.pointerDown(1, aim.cx, aim.cy, t)
     g.pointerUp(1, aim.cx, aim.cy, t + 30)
     t = g.run(t + 30, 80)
     check(recK.idle, "mouse: a tap on the aim button is a right click, it does not latch")
+    // Run, tapped on in the game, is not held in its menus; tapped on in a menu it outlives a moment of a locked cursor.
+    val run = g.item("shift")
+    fun tap() { g.pointerDown(1, run.cx, run.cy, t); g.pointerUp(1, run.cx, run.cy, t + 30); t = g.run(t + 30, 80) }
+    g.changeMode(false)
+    tap()
+    check(MacKeys.SHIFT in recK.keys, "mouse: run is on in the game")
+    g.changeMode(true)
+    check(recK.idle && !run.latched, "mouse: and off in its menus")
+    tap()
+    g.changeMode(false)
+    g.changeMode(true)
+    check(MacKeys.SHIFT in recK.keys, "mouse: a key tapped on in a menu stays")
+    tap()
+    check(recK.idle, "mouse: until it is tapped off")
 
     // Bars beside the picture: the pointer's place on the screen follows the picture's.
     g.toGame = { x, y -> ((x - 200f) / 1600f) to (y / H) }
@@ -1442,6 +1553,28 @@ private fun testPadWithMouse() {
     m.releaseAll()
 }
 
+/** A console game's letters: what is written changes with the game, what is stored and sent does not. */
+private fun testNintendoSigns() {
+    val layout = ControlTemplates.build(ControlTemplates.GAMEPAD, ControlProfile.Type.GAMEPAD)
+    fun button(code: Int) = layout.first { it.bind == ControlElement.Bind.PAD_BUTTON && it.codes[0] == code }
+    val codes = listOf(PadButtons.A, PadButtons.B, PadButtons.X, PadButtons.Y, PadButtons.LB, PadButtons.RB, PadButtons.LT, PadButtons.RT, PadButtons.MENU, PadButtons.L3)
+    check(codes.map { button(it).shownLabel } == listOf("A", "B", "X", "Y", "LB", "RB", "LT", "RT", "≡", "L3"), "signs of a usual pad")
+    val stored = layout.map { it.label to it.codes.toList() }
+    PadButtons.nintendo = true
+    try {
+        check(codes.map { button(it).shownLabel } == listOf("B", "A", "Y", "X", "L", "R", "ZL", "ZR", "+", "L3"), "signs of a Nintendo pad on the same places")
+        check(button(PadButtons.A).ay == button(PadButtons.B).ay && button(PadButtons.A).dy > button(PadButtons.B).dy, "its B is the lower one")
+        check(layout.map { it.label to it.codes.toList() } == stored, "the layout is as it was")
+        check(ControlAction.pad(PadButtons.RT).name == "ZR" && PressMaps.gamepad.spots.first { it.action.code == PadButtons.B }.text == "A", "in the editor too")
+        val fire = ControlTemplates.pad("f", PadButtons.RT, 0f, 0f, 0f, 0f, 5f, label = "Fire")
+        check(fire.shownLabel == "Fire" && fire.shownSub == "ZR", "a name of the player's stays, its button is the pad's")
+        val a = button(PadButtons.A).copy()
+        a.rename("Jump"); check(a.label == "Jump" && a.shownLabel == "Jump", "renamed")
+        a.rename("B"); check(a.label == "A" && a.shownLabel == "B", "and back to the button's own")
+    } finally { PadButtons.nintendo = false }
+    check(button(PadButtons.A).shownLabel == "A", "another game has the usual ones again")
+}
+
 fun main() {
     testPadRouter()
     testPadMap()
@@ -1451,11 +1584,13 @@ fun main() {
     testPadWithMouse()
     testJson()
     testV1()
+    testV2()
     testBroken()
     testTemplates()
     testImportExport()
     testHistory()
     testMath()
+    testEditorHelpers()
     testLayout()
     testButtons()
     testShooterKbm()
@@ -1467,6 +1602,7 @@ fun main() {
     testMouse()
     testPointerSources()
     testTouchpad()
+    testNintendoSigns()
     println("controls test: $passed checks passed, $failed failed")
     if (failed > 0) exitProcess(1)
 }

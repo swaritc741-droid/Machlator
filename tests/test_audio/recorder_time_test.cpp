@@ -1,9 +1,12 @@
-// recorder_time.hpp: the shown times of recorded frames and the mixed sound track.
+// recorder_time.hpp: the shown times of recorded frames and the mixed sound track. recorder_picture.hpp: a picture laid out
+// as an encoder wants it.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <random>
 #include <vector>
 
+#include "media/recorder_picture.hpp"
 #include "media/recorder_time.hpp"
 
 using namespace machlator::media;
@@ -17,6 +20,51 @@ static int g_failed = 0, g_checks = 0;
             std::printf("FAIL line %d: %s\n", __LINE__, #c);      \
         }                                                         \
     } while (0)
+
+// Every pixel where the encoder looks for it, nothing past what it said its buffer has.
+static void pictures() {
+    struct { uint32_t w, h, row, rows; } const kinds[] = {{720, 1280, 768, 1280}, {720, 1280, 720, 1280}, {1078, 486, 1152, 512}, {2, 2, 2, 2}};
+    for (const auto& k : kinds) {
+        for (const bool planar : {false, true}) {
+            const uint32_t from_row = (k.w + 15) & ~15u;
+            std::vector<uint8_t> from(static_cast<size_t>(from_row) * k.h * 3 / 2, 0xEE);
+            auto y_at = [](uint32_t x, uint32_t y) { return static_cast<uint8_t>(x * 7 + y * 13); };
+            auto c_at = [](uint32_t x, uint32_t y, int which) { return static_cast<uint8_t>(x * 5 + y * 3 + which * 101); };
+            for (uint32_t y = 0; y < k.h; ++y) {
+                for (uint32_t x = 0; x < k.w; ++x) from[static_cast<size_t>(y) * from_row + x] = y_at(x, y);
+            }
+            for (uint32_t y = 0; y < k.h / 2; ++y) {
+                for (uint32_t x = 0; x < k.w; ++x) from[static_cast<size_t>(k.h + y) * from_row + x] = c_at(x / 2, y, x & 1);
+            }
+            const PictureLayout l{k.w, k.h, k.row, k.rows, planar};
+            CHECK(l.valid());
+            CHECK(l.least_bytes() <= l.bytes());
+            std::vector<uint8_t> out(l.least_bytes() + 16, 0x5A);
+            put_picture(from.data(), from_row, l, out.data());
+            bool same = true;
+            for (uint32_t y = 0; y < k.h; ++y) {
+                for (uint32_t x = 0; x < k.w; ++x) same &= out[static_cast<size_t>(y) * k.row + x] == y_at(x, y);
+            }
+            CHECK(same);
+            const size_t luma = static_cast<size_t>(k.row) * k.rows;
+            for (uint32_t y = 0; y < k.h / 2; ++y) {
+                for (uint32_t x = 0; x < k.w / 2; ++x) {
+                    for (int which = 0; which < 2; ++which) {
+                        const size_t at = planar ? luma + which * (luma / 4) + static_cast<size_t>(y) * (k.row / 2) + x
+                                                 : luma + static_cast<size_t>(y) * k.row + x * 2 + which;
+                        same &= out[at] == c_at(x, y, which);
+                    }
+                }
+            }
+            CHECK(same);
+            for (size_t i = l.least_bytes(); i < out.size(); ++i) same &= out[i] == 0x5A;
+            CHECK(same);
+        }
+    }
+    CHECK(!(PictureLayout{720, 1280, 700, 1280, false}.valid()));
+    CHECK(!(PictureLayout{720, 1280, 768, 1200, false}.valid()));
+    CHECK(!(PictureLayout{0, 0, 0, 0, false}.valid()));
+}
 
 static void times() {
     // 120 frames a second, handed over 2 to 14 ms late, stamped somewhere inside the hand-over, every seventh one lost.
@@ -144,7 +192,40 @@ static void sound() {
     }
 }
 
+// Two encoders at the beginning of a recording: pictures at `shown` a second, finished at `block` and `cpu` a second after
+// `late` seconds. Returns the choice and when it was made.
+static int contest(double shown, double block, double cpu, double late, double* at = nullptr, double ends_at = 1e9) {
+    EncoderContest c;
+    for (int ms = 0; ms < 20000; ms += 8) {
+        const double t = ms * 1e-3;
+        const auto n = [&](double rate, double from) { return static_cast<uint64_t>(std::max(0.0, (t - from) * rate)); };
+        const uint64_t given = n(shown, 0.0);
+        const int k = c.look(static_cast<int64_t>(ms) * 1'000'000, given, std::min(given, n(block, late)), std::min(given, n(cpu, 0.05)), t >= ends_at);
+        if (k >= 0) {
+            if (at) *at = t;
+            return k;
+        }
+    }
+    return -1;
+}
+
+static void contests() {
+    double at = 0.0;
+    CHECK(contest(37, 19.3, 100, 0.22, &at) == 1 && at > 2.1 && at < 2.3);  // log 212135: 19 of 37 pictures a second, the processor goes on
+    CHECK(contest(37, 9.4, 100, 0.3) == 1);  // an encoder at 9 of 37
+    CHECK(contest(37, 220, 100, 0.22) == 0 && contest(60, 59, 100, 0.22) == 0);  // an encoder that keeps up stays
+    CHECK(contest(60, 40, 42, 0.2) == 0);  // both too slow and much the same: the phone's
+    CHECK(contest(60, 30, 50, 0.2) == 1);  // both too slow: the better one
+    CHECK(contest(37, 19.3, 0, 0.2) == 0);  // nothing from the processor's
+    CHECK(contest(8, 4, 100, 0.2, &at) == 1 && at > 2.8 && at < 3.2);  // few pictures: it looks for longer
+    CHECK(contest(1, 0.5, 100, 0.2, &at) == 0 && at < 6.1);  // hardly any (a loading screen): the phone's, and not later than that
+    CHECK(contest(37, 19.3, 100, 0.22, &at, 0.5) == 0 && at < 0.6);  // the recording ends at once
+    CHECK(contest(37, 19.3, 100, 0.22, &at, 1.8) == 1 && at < 1.9);  // it ends while they are counted
+}
+
 int main() {
+    contests();
+    pictures();
     times();
     sound();
     std::printf("recorder_time: %d checks, %d failed\n", g_checks, g_failed);

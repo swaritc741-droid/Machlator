@@ -44,6 +44,7 @@ and changes between versions.
 | Disco Elysium | Unity | **Supported** |
 | Death Must Die | Unity | **Supported** |
 | Path of Exile | Grinding Gear Games' own (Vulkan) | **Supported, CPU + GPU native** |
+| Path of Exile 2 | Grinding Gear Games' own (Metal) | **Supported** |
 | Fallout: New Vegas (fan-made native Mac port) | Gamebryo | **Supported** |
 | Resident Evil Village | RE Engine | **Supported** |
 | Death Stranding Director's Cut (Mac App Store) | Decima | **Supported** |
@@ -106,7 +107,8 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
 
 - Android 12 or newer (API 31+), 64-bit ARM (arm64-v8a). No root needed.
 - A Snapdragon SoC with an **Adreno 7xx or 8xx** GPU and Vulkan 1.3. Adreno 825 (Snapdragon 8s Gen 4) is the only
-  tested GPU. Mali, Xclipse and PowerVR have not been tried and are not expected to work.
+  tested GPU. **Mali** has basic, experimental support: Resident Evil Village reaches its scenes on a Mali-G68 with a
+  PanVK driver, slowly, and stops there on the phone's own driver. Xclipse and PowerVR have not been tried.
 - RAM: 12 GB is the only tested size. 8 GB phones may run lighter games; big games can be closed by the system for
   lack of memory. What to turn on for that: [Phones with 8 or 12 GB of RAM](#phones-with-8-or-12-gb-of-ram).
 - Free storage for the games, plus room for the shader cache (several GB for large games). The games can be on a USB
@@ -225,7 +227,8 @@ it as `machlator-linux-arm64.tar.gz`; extract it into Steam's `compatibilitytool
   deleted files in `windows-cloud-deleted` there (from the last 5 syncs that deleted any). After Steam's Exit Game the
   saves go up at the next start, unless the system provides a helper (below). The mode stays on, also without the launch
   option, until `cloud.autocloud` is deleted from the game's `machlator` folder. Whether the Mac and Windows builds read
-  each other's saves depends on the game: try it first with a save you can lose.
+  each other's saves depends on the game: try it first with a save you can lose. Some games (Lies of P) keep their
+  Mac and Windows saves apart in Steam Cloud, so progress from a PC does not carry over.
 - `MACHLATOR_CLOUD_HELPER=<program>`, set by the system rather than in launch options, lets a two-way sync finish after
   Exit Game: the game hands it a command line to start outside its processes (for example with
   `systemd-run --user --collect --expand-environment=no -- "$@"`), which waits for the game to end, then syncs and logs

@@ -88,6 +88,27 @@ struct LaunchArgsHookRegistration {
     explicit LaunchArgsHookRegistration(LaunchArgsHook hook) { register_launch_args_hook(hook); }
 };
 
+// An app whose main program is only a shell in front of the game's (a settings window, then a second process, which
+// Android has no place for): called with the main program's path once the game's folders and variables are set, before
+// the graphics start. A hook that recognises its app does the shell's preparation (variables, folders, the working
+// folder), names the program to start in its place and returns true. Registered like a module.
+struct StartProgram {
+    std::string path;               // the program (absolute)
+    std::vector<std::string> argv;  // its arguments, argv[0] included
+    // The program gives its own memory to the GPU and goes on writing to it there (newBufferWithBytesNoCopy): the
+    // Vulkan device is made with placed memory maps, and such a buffer is no copy.
+    bool gpu_in_game_memory = false;
+    bool metal4 = false;  // it draws with Metal 4 only (gfx::metal::offer_metal4)
+    uint32_t thread_group[3] = {};  // every kernel it dispatches has groups of this size (gfx::metal::set_usual_thread_group)
+};
+using StartProgramHook = bool (*)(const std::string& exe_path, StartProgram& out);
+void register_start_program_hook(StartProgramHook hook);
+bool run_start_program_hooks(const std::string& exe_path, StartProgram& out);
+
+struct StartProgramHookRegistration {
+    explicit StartProgramHookRegistration(StartProgramHook hook) { register_start_program_hook(hook); }
+};
+
 // A log the game writes by itself, copied into the runtime's log while it grows: every different line once (an error
 // repeated every frame comes once), up to a limit, and what is left at the process's end. `tag` is the lines' log tag.
 // One file per run; a second call is ignored.

@@ -55,6 +55,8 @@ struct CFMutableData : objc::ObjcObject {
 };
 struct CFDictShim : objc::ObjcObject {  // layout of frameworks_core.cpp's CFDictObj
     DictStore kv;
+    bool owns_values = false;
+    CfKeys keys = CfKeys::kObjects;
 };
 
 struct CFCallBacks {
@@ -212,13 +214,14 @@ uint64_t cf_get_type_id(const void* obj) {
 // Keys go through cf_dictionary_key like every other dictionary shim; this read any key as a constant string's
 // +16 char pointer before the runtime audit of 2026-11-30.
 const void* cf_dict_get_value(void* d, const void* key) {
-    if (!d || !key) return nullptr;
+    if (!d) return nullptr;
     if (cf_kind_of(d) != CfKind::kDictionary) {
         cf_log_once_per_class("CFDictionaryGetValue on a non-dictionary (returns NULL)", d, __builtin_return_address(0));
         return nullptr;
     }
     const auto* dict = static_cast<const CFDictShim*>(d);
-    auto it = dict->kv.find(cf_dictionary_key(key));
+    if (!key && dict->keys == CfKeys::kObjects) return nullptr;
+    auto it = dict->kv.find(cf_key_in(dict, key));
     return (it != dict->kv.end()) ? it->second : nullptr;
 }
 
@@ -712,20 +715,28 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
         return static_cast<long>(static_cast<const CFDictShim*>(d)->kv.size());
     });
     // CFDictionaryGetKeysAndValues(dict, keys, values): either array may be NULL; both are in one order. The
-    // dictionaries here keep their keys as text (cf_dictionary_key), so the key objects handed out are strings made of
-    // that text, one per text, kept for the process (the caller does not own them: "Get" rule). Missing until 0.3.60;
+    // dictionaries here keep strings, numbers and data as text (cf_dictionary_key), so those are handed out as objects made
+    // of that text, one per text, kept for the process (the caller does not own them: "Get" rule). Missing until 0.3.60;
     // code that copies a HID device's properties out walks dictionaries this way (the usage pairs).
     reg_cf("_CFDictionaryGetKeysAndValues", +[](void* d, const void** keys, const void** values) {
         if (!d || cf_kind_of(d) != CfKind::kDictionary) return;
         static std::mutex s_mtx;
         static std::unordered_map<std::string, void*> s_keys;
         size_t i = 0;
-        for (const auto& [k, v] : static_cast<const CFDictShim*>(d)->kv) {
-            if (keys) {
+        const DictStore& store = static_cast<const CFDictShim*>(d)->kv;
+        for (const auto& [k, v] : store) {
+            if (void* plain = nullptr; keys && cf_plain_key_value(k, &plain)) {
+                keys[i] = plain;
+            } else if (keys) {
                 std::lock_guard lock(s_mtx);
-                auto it = s_keys.find(k);
-                if (it == s_keys.end()) it = s_keys.emplace(k, cf_make_string(k)).first;
-                keys[i] = it->second;
+                if (const auto it = s_keys.find(k); it != s_keys.end()) {
+                    keys[i] = it->second;
+                } else {
+                    bool made = false;
+                    void* key = cf_key_object(store, k, &made);
+                    if (made) s_keys.emplace(k, key);
+                    keys[i] = key;
+                }
             }
             if (values) values[i] = v;
             ++i;
@@ -788,6 +799,8 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf("_CFStreamCreateBoundPair", +[](void*, void** r, void** w, long) { if (r) *r = nullptr; if (w) *w = nullptr; });
     reg_cf("_kCFTypeArrayCallBacks", &g_dummy_callbacks);
     reg_cf("_kCFTypeDictionaryKeyCallBacks", &g_dummy_callbacks);
+    reg_cf("_kCFTypeSetCallBacks", &g_dummy_callbacks);
+    reg_cf("_kCFCopyStringSetCallBacks", &g_dummy_callbacks);
     reg_cf("_kCFTypeDictionaryValueCallBacks", &g_dummy_callbacks);
     reg_cf("_kCFCopyStringDictionaryKeyCallBacks", &g_dummy_callbacks);
     g_ns_exception_ehtype.vtable = *reinterpret_cast<const void* const*>(&typeid(NSExceptionEhTypeTag));

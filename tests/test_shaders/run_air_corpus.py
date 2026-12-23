@@ -47,12 +47,17 @@ def find_spirv_val():
 
 def build():
     WORK.mkdir(parents=True, exist_ok=True)
-    exe = WORK / "air_corpus.exe"
+    exe = WORK / ("air_corpus_host" if sys.platform == "darwin" else "air_corpus.exe")
     newest = max(p.stat().st_mtime for p in SOURCES + HEADERS)
     if exe.exists() and exe.stat().st_mtime >= newest:
         return exe
-    cmd = ["zig", "c++", "-target", "x86_64-windows-gnu", "-std=c++20", "-O1", "-g0",
-           "-w", "-I", str(ROOT / "runtime")] + [str(s) for s in SOURCES] + ["-o", str(exe)]
+    if sys.platform == "darwin":
+        # Native arm64 host build: the translator is self-contained C++20, Apple clang compiles it in ~20 s.
+        cmd = ["xcrun", "clang++", "-std=c++20", "-O1", "-g0",
+               "-w", "-I", str(ROOT / "runtime")] + [str(s) for s in SOURCES] + ["-o", str(exe)]
+    else:
+        cmd = ["zig", "c++", "-target", "x86_64-windows-gnu", "-std=c++20", "-O1", "-g0",
+               "-w", "-I", str(ROOT / "runtime")] + [str(s) for s in SOURCES] + ["-o", str(exe)]
     print(">>", " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True)
     return exe

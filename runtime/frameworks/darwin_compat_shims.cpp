@@ -24,6 +24,7 @@
 #include <termios.h>
 #include <unistd.h>
 #ifdef __ANDROID__
+#include <sys/system_properties.h>
 #include <android/choreographer.h>
 #include <android/looper.h>
 #endif
@@ -38,11 +39,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <random>
-#include <regex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -52,6 +54,7 @@
 
 #include "../core/controller_use.hpp"
 #include "../core/logger.hpp"
+#include "../core/memory_fault_hook.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/guest_pthread.hpp"
 #include "../darwin/darwin_commoncrypto.hpp"
@@ -76,11 +79,13 @@ extern "C" void darwin_Block_release(void* blk);
 extern "C" void darwin_dispatch_async_f(void* queue, void* context, void (*fn)(void*));
 extern "C" void* darwin_dispatch_get_global_queue(long identifier, unsigned long flags);
 extern "C" void darwin_note_vm_allocate(void* p, size_t len, const void* caller);  // darwin_memory.cpp
+extern "C" void darwin_set_en0_address(const uint8_t* address);                      // darwin_sysctl_env.cpp
 extern "C" void darwin_note_vm_deallocate(void* p, size_t len);
 extern "C" int darwin_mprotect(void* addr, size_t len, int prot);
 extern "C" void darwin_os_unfair_lock_lock_with_flags(uint32_t* lock, uint32_t options);
 extern "C" uint64_t darwin_mach_absolute_time();
 extern "C" uint64_t darwin_dispatch_main_queue_blocks_run();
+extern "C" bool darwin_dispatch_main_queue_held();
 extern "C" void* darwin_dlopen(const char* path, int mode);
 extern "C" void* darwin_dlsym(void* handle, const char* symbol);
 
@@ -1179,6 +1184,7 @@ int vm_alloc(uint64_t* addr, uint64_t size, int flags, uint64_t mask, const void
         }
         int mf = MAP_PRIVATE | MAP_ANONYMOUS | ((flags & kVmFlagsOverwrite) ? MAP_FIXED : 0x100000 /* NOREPLACE */);
         void* want = reinterpret_cast<void*>(*addr);
+        if (flags & kVmFlagsOverwrite) core::before_unmap(want, len);
         void* p = ::mmap(want, len, PROT_READ | PROT_WRITE, mf, -1, 0);
         if (p == MAP_FAILED) return kKernNoSpace;
         if (p != want) {
@@ -1189,12 +1195,18 @@ int vm_alloc(uint64_t* addr, uint64_t size, int flags, uint64_t mask, const void
         return kKernSuccess;
     }
     const uint64_t pg = static_cast<uint64_t>(getpagesize());
-    const uint64_t align = std::max<uint64_t>(mask + 1, pg);
-    const size_t span = len + (align > pg ? align : 0);
+    // 16 KiB at least: the page size of macOS arm64, where every VM_FLAGS_ANYWHERE block starts on one (see darwin_mmap).
+    const uint64_t align = std::max<uint64_t>({mask + 1, pg, 16384});
+    size_t span = len;
     void* p = ::mmap(nullptr, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED && (reinterpret_cast<uintptr_t>(p) & (align - 1)) != 0) {  // again, with room to trim
+        ::munmap(p, span);
+        span = len + align;
+        p = ::mmap(nullptr, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    }
     if (p == MAP_FAILED) return kKernNoSpace;
     uintptr_t start = reinterpret_cast<uintptr_t>(p);
-    if (align > pg) {
+    if (span > len) {
         const uintptr_t aligned = (start + align - 1) & ~(align - 1);
         if (aligned > start) ::munmap(p, aligned - start);
         const uintptr_t end = start + span, aend = aligned + len;
@@ -1214,6 +1226,7 @@ int compat_mach_vm_deallocate(uint32_t, uint64_t addr, uint64_t size) {
         UE4_ONCE("mach_vm_deallocate below 4 GiB", "refused (KERN_INVALID_ADDRESS): ART's heap lives there");
         return kKernInvalidArgument;
     }
+    core::before_unmap(reinterpret_cast<void*>(addr), round_page(size));
     if (::munmap(reinterpret_cast<void*>(addr), round_page(size)) != 0) return kKernInvalidArgument;
     darwin_note_vm_deallocate(reinterpret_cast<void*>(addr), round_page(size));
     return kKernSuccess;
@@ -1292,6 +1305,46 @@ int compat_mach_vm_region(uint32_t, uint64_t* addr, uint64_t* size, int flavor, 
     }
     std::fclose(f);
     return found ? kKernSuccess : kKernInvalidAddress;
+}
+// vm_region_recurse_64 (task, *addr, *size, *depth, info, *count): the same walk with the longer record
+// (vm_region_submap_info_data_64_t, packed to 4). Which pages are resident or dirty is not said: 0.
+int compat_vm_region_recurse_64(uint32_t t, uint64_t* addr, uint64_t* size, uint32_t* depth, void* info, uint32_t* count) {
+    struct __attribute__((packed)) SubmapInfo64 {
+        int32_t protection, max_protection;
+        uint32_t inheritance;
+        uint64_t offset;
+        uint32_t user_tag, pages_resident, pages_shared_now_private, pages_swapped_out, pages_dirtied, ref_count;
+        uint16_t shadow_depth;
+        uint8_t external_pager, share_mode;
+        int32_t is_submap, behavior;
+        uint32_t object_id;
+        uint16_t user_wired_count, pad;
+        uint32_t pages_reusable;
+        uint64_t object_id_full;
+    };
+    static_assert(sizeof(SubmapInfo64) == 76);
+    constexpr uint32_t kShortCount = 12;  // the oldest record's words, up to share_mode
+    if (!addr || !size || !info || !count || *count < kShortCount) return kKernInvalidArgument;
+    struct {
+        int32_t protection, max_protection;
+        uint32_t inheritance, shared, reserved, offset[2];
+        int32_t behavior;
+        uint32_t rest;
+    } basic{};
+    uint32_t words = 9;
+    if (const int rc = compat_mach_vm_region(t, addr, size, 9, &basic, &words, nullptr); rc != kKernSuccess) return rc;
+    SubmapInfo64 out{};
+    out.protection = basic.protection;
+    out.max_protection = basic.max_protection;
+    out.inheritance = basic.inheritance;
+    out.offset = basic.offset[0] | (static_cast<uint64_t>(basic.offset[1]) << 32);
+    out.ref_count = 1;
+    out.share_mode = basic.shared ? 4 : 2;  // SM_TRUESHARED : SM_PRIVATE
+    if (depth) *depth = 0;
+    const uint32_t n = std::min<uint32_t>(*count, sizeof(out) / 4);
+    std::memcpy(info, &out, n * 4);
+    *count = n;
+    return kKernSuccess;
 }
 int compat_vm_allocate(uint32_t t, uint64_t* addr, uint64_t size, int flags) { return compat_mach_vm_allocate(t, addr, size, flags); }
 
@@ -1718,7 +1771,7 @@ int32_t run_in_mode(const std::string& mode, double seconds, bool return_after_s
         rl->mode_stack.push_back(mode);
     }
     int32_t result = kRunTimedOut;
-    for (;;) {
+    for (bool waited = false;; waited = true) {
         int handled = 0;
         if (rl->is_main) {
             // Main-queue blocks count as a handled source, as in CoreFoundation (its dispatch port). Until 0.3.24 they
@@ -1730,6 +1783,9 @@ int32_t run_in_mode(const std::string& mode, double seconds, bool return_after_s
             main_run_loop_tick();  // its extra tick performs this mode's sources
             handled = static_cast<int>(g_main_handled.load(std::memory_order_relaxed) - before) +
                       static_cast<int>(darwin_dispatch_main_queue_blocks_run() - blocks_before);
+            // Inside a block of the main queue the others wait for it to end. A caller that comes back until something
+            // has changed gets the chance to look: some of what macOS delivers by other ways comes through that queue here.
+            if (handled == 0 && waited && return_after_source && darwin_dispatch_main_queue_held()) handled = 1;
         } else {
             handled = perform_signaled(rl, mode, return_after_source);
         }
@@ -2077,108 +2133,32 @@ std::string bundle_dir() {
     void* p = b ? msg(b, "bundlePath") : nullptr;
     return p ? cf_string_utf8(p) : std::string();
 }
-// Top-level <key>/<string> pairs of Contents/Info.plist (XML, as the game ships it).
+// Contents/Info.plist, XML or binary, every value with its own type (up to 0.5.77 strings and arrays of strings alone,
+// and nothing of a binary one); an empty dictionary when the file is not there.
 // Read once per bundle: another one becomes the main bundle when a launcher starts the game through exec.
-const std::unordered_map<std::string, std::string>& info_plist() {
+void* info_dictionary() {
     static std::mutex s_mtx;
-    static std::map<std::string, const std::unordered_map<std::string, std::string>> s_maps;  // its entries never move
+    static std::map<std::string, void*> s_dicts;
     const std::string bundle = bundle_dir();
     std::lock_guard lock(s_mtx);
-    if (auto it = s_maps.find(bundle); it != s_maps.end()) return it->second;
-    return s_maps.emplace(bundle, [&bundle] {
-        std::unordered_map<std::string, std::string> m;
-        const std::string path = bundle + "/Contents/Info.plist";
-        vfs::ensure_file(path);  // a network game (runtime/vfs)
-        std::ifstream f(path);
-        if (!f) {
-            MLR_LOGW(kTag, "Info.plist not readable at %s: CFBundle / NSBundle info keys answer nil", path.c_str());
-            return m;
-        }
-        std::stringstream ss;
-        ss << f.rdbuf();
-        const std::string text = ss.str();
-        static const std::regex re(R"(<key>([^<]*)</key>\s*<string>([^<]*)</string>)");
-        for (auto it = std::sregex_iterator(text.begin(), text.end(), re); it != std::sregex_iterator(); ++it) {
-            m.emplace((*it)[1].str(), (*it)[2].str());
-        }
-        MLR_LOGI(kTag, "Info.plist: %zu string keys (CFBundleIdentifier '%s', CFBundleShortVersionString '%s')",
-                 m.size(), m.count("CFBundleIdentifier") ? m.at("CFBundleIdentifier").c_str() : "",
-                 m.count("CFBundleShortVersionString") ? m.at("CFBundleShortVersionString").c_str() : "");
-        return m;
-    }()).first->second;
-}
-// Top-level <key>/<array> string-array values of Contents/Info.plist (e.g. CFBundleLocalizations,
-// CFBundleSupportedPlatforms, UIRequiredDeviceCapabilities, launcher option arrays).
-const std::unordered_map<std::string, std::vector<std::string>>& info_plist_arrays() {
-    static std::mutex s_mtx;
-    static std::map<std::string, const std::unordered_map<std::string, std::vector<std::string>>> s_maps;
-    const std::string bundle = bundle_dir();
-    std::lock_guard lock(s_mtx);
-    if (auto it = s_maps.find(bundle); it != s_maps.end()) return it->second;
-    return s_maps.emplace(bundle, [&bundle] {
-        std::unordered_map<std::string, std::vector<std::string>> m;
-        const std::string path = bundle + "/Contents/Info.plist";
-        vfs::ensure_file(path);
-        std::ifstream f(path);
-        if (!f) return m;
-        std::stringstream ss;
-        ss << f.rdbuf();
-        const std::string text = ss.str();
-        static const std::regex re_arr(R"(<key>([^<]*)</key>\s*<array>([\s\S]*?)</array>)");
-        static const std::regex re_str(R"(<string>([^<]*)</string>)");
-        for (auto a = std::sregex_iterator(text.begin(), text.end(), re_arr); a != std::sregex_iterator(); ++a) {
-            std::vector<std::string> v;
-            const std::string body = (*a)[2].str();
-            // Arrays of strings only: one of dictionaries (CFBundleURLTypes, CFBundleDocumentTypes) would come out as the
-            // strings found anywhere inside them, and the game sends -objectForKey: to its items.
-            if (body.find("<dict") != std::string::npos || body.find("<array") != std::string::npos) continue;
-            for (auto s = std::sregex_iterator(body.begin(), body.end(), re_str); s != std::sregex_iterator(); ++s) {
-                v.push_back((*s)[1].str());
-            }
-            if (!v.empty()) m.emplace((*a)[1].str(), std::move(v));
-        }
-        return m;
-    }()).first->second;
-}
-void* info_value(void* key) {
-    if (!key) return nullptr;
-    const std::string k = cf_string_utf8(key);
-    const auto& m = info_plist();
-    if (auto it = m.find(k); it != m.end()) return cf_make_string(it->second);
-    const auto& a = info_plist_arrays();
-    if (auto it = a.find(k); it != a.end()) {
-        std::vector<void*> vals;
-        vals.reserve(it->second.size());
-        for (const auto& s : it->second) vals.push_back(cf_make_string(s));
-        return make_array(vals);
+    if (auto it = s_dicts.find(bundle); it != s_dicts.end()) return it->second;
+    const std::string path = bundle + "/Contents/Info.plist";
+    vfs::ensure_file(path);  // a network game (runtime/vfs)
+    std::ifstream f(path, std::ios::binary);
+    if (!f) MLR_LOGW(kTag, "Info.plist not readable at %s: CFBundle / NSBundle info keys answer nil", path.c_str());
+    std::stringstream ss;
+    if (f) ss << f.rdbuf();
+    void* const d = cf_info_dictionary(ss.str());
+    if (f) {
+        MLR_LOGI(kTag, "Info.plist: %llu keys (CFBundleIdentifier '%s', CFBundleShortVersionString '%s')",
+                 static_cast<unsigned long long>(msg<uint64_t>(d, "count")), cf_info_string(d, "CFBundleIdentifier").c_str(),
+                 cf_info_string(d, "CFBundleShortVersionString").c_str());
     }
-    return nullptr;
+    return s_dicts[bundle] = d;
 }
+void* info_value(void* key) { return key ? msg(info_dictionary(), "objectForKey:", key) : nullptr; }
 void* nsbundle_object_for_info_key(objc::ObjcObject*, objc::SEL, void* key) { return info_value(key); }
-void* nsbundle_info_dictionary(objc::ObjcObject*, objc::SEL) {
-    static std::mutex s_mtx;
-    static std::map<const void*, void*> s_dicts;  // by info_plist()'s map: one per bundle
-    const auto& info = info_plist();
-    std::lock_guard lock(s_mtx);
-    if (auto it = s_dicts.find(&info); it != s_dicts.end()) return it->second;
-    return s_dicts[&info] = [&info] {
-        std::vector<const void*> keys, vals;
-        for (const auto& [k, v] : info) {
-            keys.push_back(cf_make_string(k));
-            vals.push_back(cf_make_string(v));
-        }
-        for (const auto& [k, v] : info_plist_arrays()) {
-            std::vector<void*> items;
-            items.reserve(v.size());
-            for (const auto& s : v) items.push_back(cf_make_string(s));
-            keys.push_back(cf_make_string(k));
-            vals.push_back(make_array(items));
-        }
-        return g_cf_dict_create ? g_cf_dict_create(nullptr, keys.data(), vals.data(), static_cast<long>(keys.size()),
-                                                   nullptr, nullptr)
-                                : nullptr;
-    }();
-}
+void* nsbundle_info_dictionary(objc::ObjcObject*, objc::SEL) { return info_dictionary(); }
 void* resource_path_for(void* name, void* type, void* subdir) {
     std::string file = name ? cf_string_utf8(name) : "";
     std::string ext = type ? cf_string_utf8(type) : "";
@@ -2265,16 +2245,13 @@ objc::ObjcClass* plugin_bundle_class() {
     return s_cls;
 }
 std::string plugin_executable_name(const std::string& bundle) {
-    std::ifstream f(bundle + "/Contents/Info.plist");
+    std::ifstream f(bundle + "/Contents/Info.plist", std::ios::binary);
     if (f) {
         std::stringstream ss;
         ss << f.rdbuf();
-        const std::string text = ss.str();
-        static const std::regex re(R"(<key>CFBundleExecutable</key>\s*<string>([^<]*)</string>)");
-        std::smatch m;
-        if (std::regex_search(text, m, re)) return m[1].str();
+        if (std::string exe = info_plist_string(ss.str(), "CFBundleExecutable"); !exe.empty()) return exe;
     }
-    // No (XML) Info.plist: the executable is named after the bundle, as Xcode makes it.
+    // No Info.plist: the executable is named after the bundle, as Xcode makes it.
     std::string name = bundle.substr(bundle.find_last_of('/') + 1);
     const size_t dot = name.rfind('.');
     if (dot != std::string::npos && dot > 0) name.resize(dot);
@@ -2375,10 +2352,7 @@ void* cf_bundle_lookup(void* bundle, void* name, const char* what) {
 void* compat_cf_bundle_get_with_identifier(void* ident) {
     const std::string id = ident ? cf_string_utf8(ident) : std::string();
     if (id.empty()) return nullptr;
-    const auto& info = info_plist();
-    if (auto it = info.find("CFBundleIdentifier"); it != info.end() && it->second == id) {
-        return main_bundle();
-    }
+    if (cf_info_string(info_dictionary(), "CFBundleIdentifier") == id) return main_bundle();
     if (id.rfind("com.apple.", 0) == 0) {
         const std::string key = "id:" + id;
         std::lock_guard lock(g_plugin_mtx);
@@ -2526,24 +2500,36 @@ objc::SEL compat_ns_selector_from_string(void* str) {
 }
 void (*g_uncaught_handler)(void*) = nullptr;
 void compat_ns_set_uncaught_exception_handler(void (*fn)(void*)) { g_uncaught_handler = fn; }
-// NSSearchPathForDirectoriesInDomains(directory, domainMask, expandTilde): the user domain under HOME.
-void* compat_ns_search_path(uint64_t dir, uint64_t, bool) {
+// The user-domain folder of an NSSearchPathDirectory, under HOME.
+std::string user_search_dir(uint64_t dir) {
     const std::string home = home_dir();
-    std::string path;
     switch (dir) {
-        case 5: path = home + "/Library"; break;                          // NSLibraryDirectory
-        case 9: path = home + "/Documents"; break;                        // NSDocumentDirectory
-        case 12: path = home + "/Desktop"; break;                         // NSDesktopDirectory
-        case 13: path = home + "/Library/Caches"; break;                  // NSCachesDirectory
-        case 14: path = home + "/Library/Application Support"; break;     // NSApplicationSupportDirectory
-        case 15: path = home + "/Downloads"; break;                       // NSDownloadsDirectory
-        case 99: path = home + "/Library/Caches/TemporaryItems"; break;  // NSItemReplacementDirectory
+        case 5: return home + "/Library";                          // NSLibraryDirectory
+        case 9: return home + "/Documents";                        // NSDocumentDirectory
+        case 12: return home + "/Desktop";                         // NSDesktopDirectory
+        case 13: return home + "/Library/Caches";                  // NSCachesDirectory
+        case 14: return home + "/Library/Application Support";     // NSApplicationSupportDirectory
+        case 15: return home + "/Downloads";                       // NSDownloadsDirectory
+        case 99: return home + "/Library/Caches/TemporaryItems";  // NSItemReplacementDirectory
         default:
             MLR_LOGW(kTag, "NSSearchPathForDirectoriesInDomains(%llu): not mapped, answers HOME",
                      static_cast<unsigned long long>(dir));
-            path = home;
+            return home;
     }
-    return make_array({cf_make_string(path)});
+}
+// NSSearchPathForDirectoriesInDomains(directory, domainMask, expandTilde): the user domain under HOME.
+void* compat_ns_search_path(uint64_t dir, uint64_t, bool) { return make_array({cf_make_string(user_search_dir(dir))}); }
+// The user-domain folder of a Folder Manager type (FSFindFolder), empty for a type not known here.
+std::string folder_type_path(uint32_t type) {
+    switch (type) {
+        case 0x61737570: return user_search_dir(14);                 // 'asup'
+        case 0x63616368: return user_search_dir(13);                 // 'cach'
+        case 0x646c6962: return user_search_dir(5);                  // 'dlib'
+        case 0x646f6373: return user_search_dir(9);                  // 'docs'
+        case 0x6465736b: return user_search_dir(12);                 // 'desk'
+        case 0x70726566: return home_dir() + "/Library/Preferences";  // 'pref'
+        default: return {};
+    }
 }
 void compat_ns_accessibility_noop(void*, void*) {}
 void compat_ns_accessibility_noop3(void*, void*, void*) {}
@@ -3249,7 +3235,7 @@ std::string sec_bundle_program(const std::string& contents) {
     const std::string macos = contents + "/MacOS/";
     const std::string named = macos + plugin_executable_name(contents.substr(0, contents.size() - std::strlen("/Contents")));
     if (::stat(named.c_str(), &st) == 0 && S_ISREG(st.st_mode)) return named;
-    std::string only;  // a binary Info.plist: the only program in Contents/MacOS
+    std::string only;  // no usable Info.plist: the only program in Contents/MacOS
     if (DIR* d = ::opendir(macos.c_str())) {
         int count = 0;
         while (dirent* e = ::readdir(d)) {
@@ -3467,7 +3453,6 @@ bool compat_steam_no_call_result(int32_t, uint64_t, void*, int32_t, int32_t, boo
 void compat_steam_void_ptr_u64(void*, uint64_t) {}
 uint64_t compat_steam_zero64() { return 0; }
 void compat_steam_void() {}
-void compat_steam_void2(void*, int) {}
 void compat_steam_void1(void*) {}
 int32_t compat_steam_zero() { return 0; }
 bool compat_steam_false4(uint32_t, uint16_t, uint16_t, int) { return false; }
@@ -3727,6 +3712,35 @@ void* rl_source_create_host(void* info, void (*perform)(void*)) {
     ctx[9] = reinterpret_cast<uintptr_t>(perform);
     return compat_cf_runloop_source_create(nullptr, 0, ctx);
 }
+// CFRunLoopPerformBlock: the block runs once, on that run loop's thread, at its next turn: a source of its own that
+// leaves the loop when it fires. The caller wakes the loop itself (CFRunLoopWakeUp), as on macOS.
+struct PerformOnce {
+    void* loop;
+    void* mode;  // retained
+    void* block;
+    void* source;
+};
+void compat_cf_runloop_perform_block(void* rl, void* mode, void* block) {
+    if (!rl || !block) return;
+    auto* once = new PerformOnce{rl, mode, darwin_Block_copy(block), nullptr};
+    if (mode) objc::retain_object(static_cast<objc::ObjcObject*>(mode));
+    once->source = rl_source_create_host(once, +[](void* p) {
+        const std::unique_ptr<PerformOnce> o(static_cast<PerformOnce*>(p));
+        compat_cf_runloop_remove_source(o->loop, o->source, o->mode);
+        struct Literal {
+            void* isa;
+            int flags, reserved;
+            void (*invoke)(void*);
+        };
+        static_cast<Literal*>(o->block)->invoke(o->block);
+        darwin_Block_release(o->block);
+        if (o->mode) objc::release_object(static_cast<objc::ObjcObject*>(o->mode));
+        objc::release_object(static_cast<objc::ObjcObject*>(o->source));
+    });
+    compat_cf_runloop_add_source(rl, once->source, mode);
+    static_cast<RlSource*>(once->source)->signaled.store(true, std::memory_order_release);
+}
+
 void rl_source_schedule_host(void* run_loop, void* source, void* mode, bool add) {
     if (add) {
         compat_cf_runloop_add_source(run_loop, source, mode);
@@ -3772,6 +3786,10 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         reg(sys, "_vm_page_size", &s_vm_page_size);
         reg(sys, "_vm_page_mask", &s_vm_page_mask);
         reg(sys, "_vm_page_shift", &s_vm_page_shift);
+        // The kernel's page, which the counts of host_statistics64 are in: the same here. Read as 0, all free memory was 0.
+        reg(sys, "_vm_kernel_page_size", &s_vm_page_size);
+        reg(sys, "_vm_kernel_page_mask", &s_vm_page_mask);
+        reg(sys, "_vm_kernel_page_shift", &s_vm_page_shift);
         reg(sys, "_environ", &environ);
         // NDR_record_t: mig_vers, if_vers, reserved1, mig_encoding, int_rep (1 = little endian), char_rep, float_rep,
         // reserved2.
@@ -3807,6 +3825,10 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         static void* s_system_allocator = nullptr;  // CFAllocatorRef NULL = the default allocator
         reg("CoreFoundation", "_kCFAllocatorSystemDefault", &s_system_allocator);
     }
+    static float s_task_priority[3] = {0.25f, 0.5f, 0.75f};
+    reg("Foundation", "_NSURLSessionTaskPriorityLow", &s_task_priority[0]);
+    reg("Foundation", "_NSURLSessionTaskPriorityDefault", &s_task_priority[1]);
+    reg("Foundation", "_NSURLSessionTaskPriorityHigh", &s_task_priority[2]);
     reg_str("Foundation", "_NSFilePosixPermissions", "NSFilePosixPermissions");
     reg_str("Foundation", "_NSFileModificationDate", "NSFileModificationDate");
     reg_str("Foundation", "_NSFileCreationDate", "NSFileCreationDate");
@@ -3883,6 +3905,27 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg_str("CoreVideo", "_kCVImageBufferColorPrimaries_ITU_R_709_2", "ITU_R_709_2");
     reg_str("CoreVideo", "_kCVImageBufferColorPrimaries_SMPTE_C", "SMPTE_C");
     reg_str("CoreMedia", "_kCMFormatDescriptionColorPrimaries_ITU_R_2020", "ITU_R_2020");
+    reg_str("CoreVideo", "_kCVImageBufferColorPrimaries_ITU_R_2020", "ITU_R_2020");
+    reg_str("CoreVideo", "_kCVImageBufferYCbCrMatrixKey", "CVImageBufferYCbCrMatrix");
+    reg_str("CoreVideo", "_kCVImageBufferYCbCrMatrix_ITU_R_709_2", "ITU_R_709_2");
+    reg_str("CoreVideo", "_kCVImageBufferYCbCrMatrix_ITU_R_601_4", "ITU_R_601_4");
+    reg_str("CoreVideo", "_kCVImageBufferYCbCrMatrix_ITU_R_2020", "ITU_R_2020");
+    reg_str("CoreMedia", "_kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms", "SampleDescriptionExtensionAtoms");
+    reg_str("AppKit", "_NSAccessibilityGroupRole", "AXGroup");
+    reg_str("AppKit", "_NSPasteboardURLReadingFileURLsOnlyKey", "NSPasteboardURLReadingFileURLsOnlyKey");
+    reg_str("Foundation", "_NSMultipleUnderlyingErrorsKey", "NSMultipleUnderlyingErrorsKey");
+    reg_str("Foundation", "_NSURLVolumeIsLocalKey", "NSURLVolumeIsLocalKey");
+    reg_str("Foundation", "_NSURLFileResourceIdentifierKey", "NSURLFileResourceIdentifierKey");
+    reg_str("CoreFoundation", "_kCFURLVolumeAvailableCapacityForImportantUsageKey", "NSURLVolumeAvailableCapacityForImportantUsageKey");
+    reg_str("Security", "_kSecImportToMemoryOnly", "memory");
+    reg_str("QuartzCore", "_kCALineCapRound", "round");
+    reg_str("QuartzCore", "_kCALineCapButt", "butt");
+    reg_str("QuartzCore", "_kCALineCapSquare", "square");
+    {
+        // A C string, not an NSString: a name for notify_register_check, which registers nothing here.
+        static const char* s_thermal = "com.apple.system.thermalpressurelevel";
+        reg(sys, "_kOSThermalNotificationPressureLevelName", &s_thermal);
+    }
     reg_str("CoreVideo", "_kCVMetalTextureCacheMaximumTextureAgeKey", "MaximumTextureAge");
     reg_str("CoreMedia", "_kCMFormatDescriptionExtension_FullRangeVideo", "FullRangeVideo");
     reg_str("CoreGraphics", "_kCGColorSpaceITUR_709", "kCGColorSpaceITUR_709");
@@ -3911,7 +3954,13 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         return obj ? std::hash<std::string>{}(cf_dictionary_key(obj)) : 0;
     });
     reg("CoreFoundation", "_CFCopyDescription", +[](const void* obj) -> void* {
-        return cf_make_string(obj ? cf_dictionary_key(obj) : std::string("(null)"));
+        std::string text = obj ? cf_dictionary_key(obj) : std::string("(null)");
+        if (!cf_key_is_string(text)) {  // a number's digits, an object's address; contents are not for reading
+            char at[32];
+            std::snprintf(at, sizeof(at), "%p", obj);
+            text = text[0] == '\x04' || text[0] == '\x05' ? std::string(at) : text.substr(1);
+        }
+        return cf_make_string(text);
     });
 
     // --- What a UE 5 game imports beyond the above (Palworld 1.0.3, log 20261206_122839) --------------------------------
@@ -3924,9 +3973,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         reg("CoreFoundation", "_kCFAllocatorNull", &s_null_allocator);
     }
     reg("CoreFoundation", "_CFBundleGetIdentifier", +[](void*) -> void* {
-        const auto& m = info_plist();
-        auto it = m.find("CFBundleIdentifier");
-        return it == m.end() ? nullptr : cf_make_string(it->second);
+        const std::string id = cf_info_string(info_dictionary(), "CFBundleIdentifier");
+        return id.empty() ? nullptr : cf_make_string(id);
     });
     reg("CoreFoundation", "_CFBundleGetInfoDictionary", +[](void*) -> void* { return nsbundle_info_dictionary(nullptr, nullptr); });
     reg("CoreFoundation", "_CFBundleCopyExecutableURL", +[](void* bundle) -> void* {
@@ -3948,10 +3996,9 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
                 return url;
             }
         }
-        const auto& m = info_plist();
-        auto it = m.find("CFBundleExecutable");
-        if (it == m.end()) return nullptr;
-        void* url = path_to_url(cf_make_string(bundle_dir() + "/Contents/MacOS/" + it->second));
+        const std::string exe = cf_info_string(info_dictionary(), "CFBundleExecutable");
+        if (exe.empty()) return nullptr;
+        void* url = path_to_url(cf_make_string(bundle_dir() + "/Contents/MacOS/" + exe));
         if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // a "Copy" function: the caller releases
         return url;
     });
@@ -4159,6 +4206,22 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         std::memcpy(buf, s.c_str(), s.size() + 1);
         return 1;
     });
+    // CFURLCopyLastPathComponent / CFURLCopyResourcePropertyForKey: NSURL's own answers, retained for "Copy" (Astral
+    // Ascent's Chowdren runtime lists its folders with them; it crashed on the unresolved stubs' NULL).
+    reg("CoreFoundation", "_CFURLCopyLastPathComponent", +[](void* url) -> void* {
+        void* out = url ? msg(url, "lastPathComponent") : nullptr;
+        if (out) objc::retain_object(static_cast<objc::ObjcObject*>(out));  // "Copy": the caller releases
+        return out;
+    });
+    reg("CoreFoundation", "_CFURLCopyResourcePropertyForKey",
+        +[](void* url, void* key, void** value, void** error) -> uint8_t {
+            if (value) *value = nullptr;
+            if (!url || !key || !value) return 0;
+            // NO only for a missing file; an unavailable property is true with a NULL value, as on macOS.
+            if (!msg<bool>(url, "getResourceValue:forKey:error:", value, key, error)) return 0;
+            if (*value) objc::retain_object(static_cast<objc::ObjcObject*>(*value));  // "Copy": the caller releases
+            return 1;
+        });
     reg("CoreFoundation", "_CFBundleCopyPrivateFrameworksURL", +[](void*) -> void* {
         void* url = path_to_url(cf_make_string(bundle_dir() + "/Contents/Frameworks"));
         if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));
@@ -4199,6 +4262,42 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
             }
         }
         if (response) *response = v;
+        return 0;
+    });
+    // FSFindFolder / FSRefMakePath (CoreServices): the user's folders under HOME for every domain, made if missing
+    // (Astral Ascent's Chowdren runtime finds its save folder with them; unresolved, its saves went under /). The
+    // 80-byte FSRef holds a tag and the folder type, not the path.
+    static constexpr uint32_t kFolderRefTag = 0x4d4c5266;  // 'MLRf'
+    reg("CoreServices", "_FSFindFolder", +[](int16_t, uint32_t type, uint8_t, uint8_t* ref) -> int32_t {
+        if (!ref) return -50;  // paramErr
+        const std::string path = folder_type_path(type);
+        if (path.empty()) {
+            const char t[5] = {static_cast<char>(type >> 24), static_cast<char>(type >> 16),
+                               static_cast<char>(type >> 8), static_cast<char>(type), 0};
+            log_once((std::string("FSFindFolder '") + t + "'").c_str(), __builtin_return_address(0),
+                     "folder type not known here: fnfErr");
+            return -43;  // fnfErr
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(path, ec);
+        std::memset(ref, 0, 80);
+        std::memcpy(ref, &kFolderRefTag, 4);
+        std::memcpy(ref + 4, &type, 4);
+        return 0;
+    });
+    reg("CoreServices", "_FSRefMakePath", +[](const uint8_t* ref, char* path, uint32_t max) -> int32_t {
+        uint32_t tag = 0, type = 0;
+        if (ref) {
+            std::memcpy(&tag, ref, 4);
+            std::memcpy(&type, ref + 4, 4);
+        }
+        if (!path || tag != kFolderRefTag) {
+            log_once("FSRefMakePath", __builtin_return_address(0), "not an FSRef made by FSFindFolder: paramErr");
+            return -50;  // paramErr
+        }
+        const std::string p = folder_type_path(type);
+        if (p.size() >= max) return -2110;  // pathTooLongErr
+        std::memcpy(path, p.c_str(), p.size() + 1);
         return 0;
     });
     reg("CoreGraphics", "_CGRectGetHeight", +[](double, double, double, double h) -> double { return h < 0 ? -h : h; });
@@ -4513,6 +4612,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         for (const char* s : {"_CMSampleBufferGetPresentationTimeStamp", "_CMSampleBufferGetOutputPresentationTimeStamp",
                               "_CMSampleBufferGetDecodeTimeStamp"}) {
             reg("CoreMedia", s, +[](void* sb) -> CMTime {
+                av::CodedSample c;  // one the program made: its own time, as it is
+                if (av::coded_sample(sb, &c)) return CMTime{c.pts.value, c.pts.timescale, c.pts.flags, c.pts.epoch};
                 av::SampleView v;
                 return sample(sb, &v) ? cm_us(v.pts_us) : CMTime{0, 0, 0, 0};  // invalid
             });
@@ -4647,7 +4748,6 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         set_errno_darwin(10);  // ECHILD: there are no children
         return -1;
     });
-    reg(sys, "_if_nametoindex", +[](const char* name) -> unsigned { return ::if_nametoindex(name); });
     reg(sys, "_inet_aton", +[](const char* text, in_addr* out) -> int { return ::inet_aton(text, out); });
     // Android has no /etc/protocols: Bionic's getprotobyname returns NULL for every name, and libwebsockets (EOS SDK)
     // reads ->p_proto of getprotobyname("tcp") unchecked (0.2.20 Palworld: SIGSEGV at 0x10 on 'LibwebsocketsTh').
@@ -4769,6 +4869,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "_posix_spawnattr_init", &compat_spawn_obj_init);
     reg(sys, "_posix_spawnattr_destroy", &compat_spawn_ok);
     reg(sys, "_posix_spawnattr_setflags", &compat_spawn_ok);
+    reg(sys, "_posix_spawnattr_setsigdefault", &compat_spawn_ok);
+    reg(sys, "_posix_spawnattr_setsigmask", &compat_spawn_ok);
     reg(sys, "_setsockopt", &compat_setsockopt);
     reg(sys, "_getsockopt", &compat_getsockopt);
     reg(sys, "_getsockname", &compat_getsockname);
@@ -4952,6 +5054,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "_mach_vm_map", &compat_mach_vm_map);
     reg(sys, "_mach_vm_region", &compat_mach_vm_region);
     reg(sys, "_vm_region_64", &compat_mach_vm_region);
+    reg(sys, "_vm_region_recurse_64", &compat_vm_region_recurse_64);
     reg(sys, "_mach_make_memory_entry_64", &compat_mach_make_memory_entry_64);
     reg(sys, "_mach_vm_read_overwrite", &compat_mach_vm_read_overwrite);
     // malloc zones
@@ -5032,6 +5135,133 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cf, "_CFUUIDCreateString", &compat_cf_uuid_create_string);
     // Garbage collection's leftover: returns its argument (unresolved, it returned NULL in place of the object).
     reg(cf, "_CFMakeCollectable", +[](void* obj) -> void* { return obj; });
+    reg(cf, "_CFRunLoopPerformBlock", &compat_cf_runloop_perform_block);
+    reg(cf, "_CFAutorelease", +[](void* obj) -> void* {
+        return obj ? objc::autorelease_object(static_cast<objc::ObjcObject*>(obj)) : nullptr;
+    });
+    // CFTimeZone: a name; the phone's own zone does the arithmetic (localtime).
+    struct TimeZoneObj : objc::ObjcObject {
+        void* name = nullptr;
+        ~TimeZoneObj() { objc::release_object(static_cast<objc::ObjcObject*>(name)); }
+    };
+    static objc::ObjcClass* const s_cls_tz = objc::register_class("__NSCFTimeZone", nsobj, sizeof(TimeZoneObj));
+    static const auto make_zone = +[](const std::string& name) -> void* {
+        auto* z = objc::make_object<TimeZoneObj>(s_cls_tz);
+        z->name = cf_make_string(name);
+        return z;
+    };
+    for (const char* n : {"_CFTimeZoneCopySystem", "_CFTimeZoneCopyDefault"}) {
+        reg(cf, n, +[]() -> void* {
+#ifdef __ANDROID__
+            char id[PROP_VALUE_MAX] = {};
+            __system_property_get("persist.sys.timezone", id);
+            return make_zone(id[0] ? id : "UTC");
+#else  // a link into the zone database: /usr/share/zoneinfo/Europe/Kyiv
+            char to[256] = {};
+            const ssize_t n = ::readlink("/etc/localtime", to, sizeof(to) - 1);
+            const char* const id = n > 0 ? std::strstr(to, "zoneinfo/") : nullptr;
+            return make_zone(id ? id + 9 : "UTC");
+#endif
+        });
+    }
+    reg(cf, "_CFTimeZoneCreateWithName", +[](void*, void* name, uint8_t) -> void* {
+        const std::string id = name ? cf_string_utf8(name) : std::string();
+        // Names of the zone database: "Europe/Kyiv", "UTC", "Etc/GMT+3".
+        const bool ok = !id.empty() && id.size() < 64 && std::all_of(id.begin(), id.end(), [](unsigned char c) {
+            return std::isalnum(c) || c == '/' || c == '_' || c == '+' || c == '-';
+        });
+        return ok ? make_zone(id) : nullptr;
+    });
+    reg(cf, "_CFTimeZoneGetName", +[](void* z) -> void* {
+        return z && objc::object_class(z) == s_cls_tz ? static_cast<TimeZoneObj*>(z)->name : nullptr;
+    });
+
+    // --- Geometry -----------------------------------------------------------------------------------------------------
+    struct Affine { double a, b, c, d, tx, ty; };
+    struct Transform3D { double m[16]; };  // CATransform3D: rows of 4, vectors are rows (v' = v * M)
+    struct RectD { double x, y, w, h; };
+    const char* geo = "CoreGraphics";
+    reg(geo, "_CGAffineTransformMakeScale", +[](double sx, double sy) -> Affine { return {sx, 0, 0, sy, 0, 0}; });
+    reg(geo, "_CGAffineTransformMakeTranslation", +[](double tx, double ty) -> Affine { return {1, 0, 0, 1, tx, ty}; });
+    reg(geo, "_CGAffineTransformMakeRotation", +[](double t) -> Affine {
+        return {std::cos(t), std::sin(t), -std::sin(t), std::cos(t), 0, 0};
+    });
+    // The rectangle made smaller by dx, dy on each side; one with no size left is CGRectNull.
+    reg(geo, "_CGRectInset", +[](double x, double y, double w, double h, double dx, double dy) -> RectD {
+        if (w < 0) { x += w; w = -w; }
+        if (h < 0) { y += h; h = -h; }
+        const RectD r{x + dx, y + dy, w - 2 * dx, h - 2 * dy};
+        return r.w < 0 || r.h < 0 ? RectD{HUGE_VAL, HUGE_VAL, 0, 0} : r;
+    });
+    reg(geo, "_CGSizeEqualToSize", +[](double aw, double ah, double bw, double bh) -> bool { return aw == bw && ah == bh; });
+    reg(geo, "_CGRectGetMinX", +[](double x, double, double w, double) -> double { return w < 0 ? x + w : x; });
+    reg(geo, "_CGRectGetMinY", +[](double, double y, double, double h) -> double { return h < 0 ? y + h : y; });
+    reg(geo, "_CGRectGetWidth", +[](double, double, double w, double) -> double { return w < 0 ? -w : w; });
+    reg(geo, "_CGRectContainsPoint", +[](double x, double y, double w, double h, double px, double py) -> bool {
+        if (w < 0) { x += w; w = -w; }
+        if (h < 0) { y += h; h = -h; }
+        return px >= x && px < x + w && py >= y && py < y + h;
+    });
+    reg("QuartzCore", "_CATransform3DMakeScale", +[](double sx, double sy, double sz) -> Transform3D {
+        return {{sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, sz, 0, 0, 0, 0, 1}};
+    });
+    reg("QuartzCore", "_CATransform3DMakeRotation", +[](double t, double x, double y, double z) -> Transform3D {
+        const double len = std::sqrt(x * x + y * y + z * z);
+        if (len == 0) return {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
+        x /= len; y /= len; z /= len;
+        const double c = std::cos(t), s = std::sin(t), k = 1 - c;
+        return {{x * x * k + c, x * y * k + z * s, x * z * k - y * s, 0,
+                 x * y * k - z * s, y * y * k + c, y * z * k + x * s, 0,
+                 x * z * k + y * s, y * z * k - x * s, z * z * k + c, 0,
+                 0, 0, 0, 1}};
+    });
+    reg("QuartzCore", "_CATransform3DConcat", +[](Transform3D a, Transform3D b) -> Transform3D {
+        Transform3D r{};
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                for (int k = 0; k < 4; ++k) r.m[i * 4 + j] += a.m[i * 4 + k] * b.m[k * 4 + j];
+            }
+        }
+        return r;
+    });
+    reg(geo, "_CGPathCreateWithEllipseInRect", +[](double, double, double, double, const void*) -> void* { return nullptr; });
+    reg(geo, "_CGPathRelease", +[](void*) {});
+    reg(geo, "_CGDataProviderCreateWithData", +[](void*, const void*, size_t, void*) -> void* {
+        UE4_ONCE("CGDataProviderCreateWithData", "data providers are not available: NULL");
+        return nullptr;
+    });
+    reg(geo, "_CGImageGetWidth", +[](void*) -> size_t { return 0; });
+    reg(geo, "_CGImageGetHeight", +[](void*) -> size_t { return 0; });
+    reg(geo, "_CGImageRetain", +[](void* image) -> void* { return image; });
+    reg(geo, "_CGDisplayModeGetIODisplayModeID", +[](void*) -> int32_t { return 1; });
+    // Input access: the program has it (kIOHIDAccessTypeGranted).
+    reg("IOKit", "_IOHIDCheckAccess", +[](uint32_t) -> uint32_t { return 0; });
+    reg("IOKit", "_IOHIDRequestAccess", +[](uint32_t) -> bool { return true; });
+    reg("AppKit", "_NSBeep", +[]() {});
+    reg("Security", "_SSLSetError", +[](void*, int32_t) -> int32_t { return 0; });
+
+    // --- Video decoding by VideoToolbox (video_toolbox.cpp) ------------------------------------------------------------
+    register_video_toolbox(resolver);
+    // The one attachment a picture here has: the YCbCr matrix, where its stream names one.
+    reg("CoreVideo", "_CVBufferCopyAttachment", +[](void* pb, void* key, uint32_t* mode) -> void* {
+        if (mode) *mode = 0;
+        const int matrix = key && cf_is_string(key) && cf_string_utf8(key) == "CVImageBufferYCbCrMatrix" ? av::pixel_buffer_named_matrix(pb) : 0;
+        if (!matrix) return nullptr;
+        if (mode) *mode = 1;  // kCVAttachmentMode_ShouldPropagate
+        return cf_make_string(matrix == 709 ? "ITU_R_709_2" : matrix == 2020 ? "ITU_R_2020" : "ITU_R_601_4");
+    });
+
+    // --- Audio listeners: the phone's output does not change its shape under a running unit -----------------------------
+    reg("CoreAudio", "_AudioObjectAddPropertyListenerBlock", +[](uint32_t, const void*, void*, void*) -> int32_t { return 0; });
+    reg("CoreAudio", "_AudioObjectRemovePropertyListenerBlock", +[](uint32_t, const void*, void*, void*) -> int32_t { return 0; });
+    reg("AudioToolbox", "_AudioUnitAddPropertyListener", +[](void*, uint32_t, void*, void*) -> int32_t { return 0; });
+    reg("AudioToolbox", "_AudioUnitRemovePropertyListenerWithUserData", +[](void*, uint32_t, void*, void*) -> int32_t { return 0; });
+    for (const char* n : {"_AudioFormatGetPropertyInfo", "_AudioFormatGetProperty"}) {
+        reg("AudioToolbox", n, +[](uint32_t, uint32_t, const void*, uint32_t* size, void*) -> int32_t {
+            if (size) *size = 0;
+            return 0x70726F70;  // 'prop': kAudioFormatUnsupportedPropertyError
+        });
+    }
     // A double field of an input event: 0.0 (no field of ours carries one). Unresolved, d0 kept whatever it held.
     reg("CoreGraphics", "_CGEventGetDoubleValueField", +[](void*, uint32_t) -> double { return 0.0; });
     reg(sys, "_vm_read_overwrite", &compat_mach_vm_read_overwrite);
@@ -5253,17 +5483,24 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         return i < size_t(v.planes) ? v.stride[i] : 0;
     });
     reg(cv, "_CVPixelBufferGetBaseAddressOfPlane", +[](const void* pb, size_t i) -> void* {
+        av::pixel_buffer_ready(pb);
         const av::PixelBufferView v = view(pb);
         return i < size_t(v.planes) ? v.base[i] : nullptr;
     });
-    reg(cv, "_CVPixelBufferGetBaseAddress", +[](const void* pb) -> void* { return view(pb).base[0]; });
+    reg(cv, "_CVPixelBufferGetBaseAddress", +[](const void* pb) -> void* {
+        av::pixel_buffer_ready(pb);
+        return view(pb).base[0];
+    });
     reg(cv, "_CVPixelBufferGetPlaneCount", +[](const void* pb) -> size_t { return size_t(view(pb).planes); });
     reg(cv, "_CVPixelBufferIsPlanar", +[](const void* pb) -> bool { return view(pb).planes != 0; });
     reg(cv, "_CVPixelBufferGetPixelFormatType", +[](const void* pb) -> uint32_t { return view(pb).format; });
     reg(cv, "_CVPixelBufferGetDataSize", +[](const void* pb) -> size_t { return view(pb).bytes; });
-    // The pictures are in memory the CPU reads: locking has nothing to do (kCVReturnSuccess; kCVReturnInvalidArgument
-    // for a buffer that is not one).
-    reg(cv, "_CVPixelBufferLockBaseAddress", +[](const void* pb, uint64_t) -> int32_t { return view(pb).base[0] ? 0 : -6661; });
+    // The pictures are in memory the CPU reads: locking only waits for one that is still being decoded
+    // (kCVReturnSuccess; kCVReturnInvalidArgument for a buffer that is not one).
+    reg(cv, "_CVPixelBufferLockBaseAddress", +[](const void* pb, uint64_t) -> int32_t {
+        av::pixel_buffer_ready(pb);
+        return view(pb).base[0] ? 0 : -6661;
+    });
     reg(cv, "_CVPixelBufferUnlockBaseAddress", +[](const void* pb, uint64_t) -> int32_t { return view(pb).base[0] ? 0 : -6661; });
     reg(cv, "_CVPixelBufferRelease", &compat_cv_release);
     reg(cv, "_CVBufferRelease", &compat_cv_release);
@@ -5442,6 +5679,12 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sec, "_SecCodeCheckValidity", &sec_code_check);
     reg(sec, "_SecCodeCheckValidityWithErrors", &sec_code_check_with_errors);
     reg(sec, "_SecCodeCopySelf", &sec_code_copy_self);
+    // A program that is not signed for the sandbox has no entitlements: no task object, nothing to copy.
+    reg(sec, "_SecTaskCreateFromSelf", +[](const void*) -> void* { return nullptr; });
+    reg(sec, "_SecTaskCopyValueForEntitlement", +[](const void*, const void*, void** error) -> void* {
+        if (error) *error = nullptr;
+        return nullptr;
+    });
     reg(sec, "_SecCodeCopyDesignatedRequirement", &sec_copy_requirement);
     reg(sec, "_SecKeyCopyAttributes", &compat_sec_null1);
     reg(sec, "_SecKeyCopyExternalRepresentation", &compat_sec_null2);
@@ -5771,14 +6014,18 @@ bool set_mac_address(const std::string& text) {
     }
     std::lock_guard<std::mutex> lock(g_mac_mtx);
     g_mac_set = false;
+    darwin_set_en0_address(nullptr);
     if (text.empty()) return true;
     if (hex.size() != 12) {
-        MLR_LOGW(kTag, "Mac network address from the launcher (%zu characters) is not six bytes (aa:bb:cc:dd:ee:ff): no en0",
+        MLR_LOGW(kTag,
+                 "Mac network address from the launcher (%zu characters) is not six bytes (aa:bb:cc:dd:ee:ff): "
+                 "no IOKit en0",
                  text.size());
         return false;
     }
     for (int i = 0; i < 6; ++i) g_mac_address[i] = static_cast<uint8_t>(std::stoul(hex.substr(i * 2, 2), nullptr, 16));
     g_mac_set = true;
+    darwin_set_en0_address(g_mac_address);
     MLR_LOGI(kTag, "Mac network address from the launcher: en0 %02x:%02x:**:**:**:%02x (for Mac App Store receipt checks)",
              g_mac_address[0], g_mac_address[1], g_mac_address[5]);
     return true;
