@@ -279,6 +279,16 @@ private fun testConsoleLayout() {
         check(it.el.console, "console $id has the console look")
     }
     eq(e.items.first { i -> i.el.id == "lt" }.el.shape, ControlElement.Shape.TRIGGER, "the triggers are domed")
+    // An older file: its Gamepad layout becomes the console pad, another layout stays as it was.
+    val old = ControlProfiles.parse("""{"version": 3, "selected": "gamepad", "profiles": [
+        {"id": "gamepad", "name": "Gamepad", "type": "GAMEPAD", "template": "gamepad", "elements": [{"id": "a", "kind": "BUTTON", "bind": "PAD_BUTTON", "codes": [0]}]},
+        {"id": "mine", "name": "Mine", "type": "GAMEPAD", "template": "gamepad", "elements": [{"id": "b", "kind": "BUTTON", "bind": "PAD_BUTTON", "codes": [1]}]}]}""")
+    check(old != null, "a version 3 file is read")
+    old ?: return
+    old.adoptConsole()
+    eq(old.profiles[0].template, ControlTemplates.CONSOLE, "the built-in Gamepad is the console pad")
+    check(old.profiles[0].elements.any { it.id == "lt" }, "it has the console controls")
+    eq(old.profiles[1].elements.map { it.id }, listOf("b"), "another layout is not touched")
 }
 
 private fun testTemplates() {

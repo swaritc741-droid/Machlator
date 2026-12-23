@@ -36,7 +36,7 @@ object ControlStore {
         if (f.isFile) {
             val text = try { f.readText() } catch (_: Exception) { null }
             val read = text?.let { ControlProfiles.parse(it) }
-            if (read != null) return read
+            if (read != null) return read.also { if (it.loadedVersion < 4) it.adoptConsole() }
             if (text != null && text.isNotBlank()) runCatching { File(f.parentFile, "controls.broken.json").writeText(text) }
         }
         // Builds before the layouts kept the choice "gamepad / touch" in the live settings.

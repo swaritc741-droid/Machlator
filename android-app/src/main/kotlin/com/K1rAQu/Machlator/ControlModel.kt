@@ -833,6 +833,18 @@ class ControlProfiles(val profiles: MutableList<ControlProfile>, var selectedId:
         return true
     }
 
+    /**
+     * Version 4 (owner, 2026-12-23): the built-in Gamepad layout becomes the console pad, so no one has to make a new layout to get
+     * it. What the player had there is kept by ControlProfiles.save as controls.v<N>.json; other layouts are not touched.
+     */
+    fun adoptConsole() {
+        val i = profiles.indexOfFirst { it.id == ID_GAMEPAD && it.type == ControlProfile.Type.GAMEPAD }
+        if (i < 0 || profiles[i].template == ControlTemplates.CONSOLE) return
+        val old = profiles[i]
+        profiles[i] = ControlProfile(old.id, old.name, old.type, ControlTemplates.CONSOLE,
+            ControlTemplates.build(ControlTemplates.CONSOLE, old.type).toMutableList()).also { ControlProfile.ensureGear(it) }
+    }
+
     fun isBuiltIn(p: ControlProfile): Boolean = p.id == ID_GAMEPAD || p.id == ID_KBM
 
     /** [name], with a number behind it when another layout is called so already. */
@@ -890,9 +902,9 @@ class ControlProfiles(val profiles: MutableList<ControlProfile>, var selectedId:
     companion object {
         /**
          * 1: up to 0.1.19 (no "version" key). 2: press modes, aim, touchpads, radial menus, per-control options. 3: the buttons of
-         * the built-in keyboard-and-mouse layouts are shown in menus too.
+         * the built-in keyboard-and-mouse layouts are shown in menus too. 4: the built-in Gamepad layout is the console pad.
          */
-        const val VERSION = 3
+        const val VERSION = 4
         const val ID_GAMEPAD = "gamepad"
         const val ID_KBM = "kbm"
 
@@ -918,8 +930,8 @@ class ControlProfiles(val profiles: MutableList<ControlProfile>, var selectedId:
         /** The two layouts a game starts with: "Gamepad", and "Keyboard and mouse" from [kbmTemplate]. */
         fun defaults(kbmTemplate: String, touchFirst: Boolean): ControlProfiles {
             val list = mutableListOf(
-                ControlProfile(ID_GAMEPAD, str(R.string.gamepad), ControlProfile.Type.GAMEPAD, ControlTemplates.GAMEPAD,
-                    ControlTemplates.build(ControlTemplates.GAMEPAD, ControlProfile.Type.GAMEPAD).toMutableList()),
+                ControlProfile(ID_GAMEPAD, str(R.string.gamepad), ControlProfile.Type.GAMEPAD, ControlTemplates.CONSOLE,
+                    ControlTemplates.build(ControlTemplates.CONSOLE, ControlProfile.Type.GAMEPAD).toMutableList()),
                 ControlProfile(ID_KBM, str(R.string.keyboard_and_mouse), ControlProfile.Type.KBM, kbmTemplate,
                     ControlTemplates.build(kbmTemplate, ControlProfile.Type.KBM).toMutableList()),
             )
