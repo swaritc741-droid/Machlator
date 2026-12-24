@@ -94,13 +94,24 @@ void poll(const std::string& dir) {
     struct stat st {};
     const bool exists = ::stat(g_path.c_str(), &st) == 0;
     if (!exists) {
-        if (g_size >= 0) {
+        static bool s_defaults_set = false;
+        if (g_size >= 0 || !s_defaults_set) {
+            // Built-in list: RE Village's indirect mesh draws that hang a Mali (logs 20261224: 3 runs, 47 minutes, no GPU
+            // loss with them dropped; 5 of 5 earlier runs lost the GPU). The words are shader hashes of that build, so
+            // another game never matches. shortcut: a drop, the meshes of those draws are missing; upgrade when the
+            // argument guard replaces it. MACHLATOR_NO_DEFAULT_SKIP=1 turns it off.
+            const char* off = std::getenv("MACHLATOR_NO_DEFAULT_SKIP");
             std::lock_guard lock(g_mtx);
+            const bool had_file = g_size >= 0;
             g_words.clear();
-            g_on.store(false, std::memory_order_relaxed);
+            if (!(off && off[0] == '1')) {
+                g_words = {"vs:0d2d83a4093f", "vs:910d24c58d81"};
+            }
+            g_on.store(!g_words.empty(), std::memory_order_relaxed);
             g_size = -1;
-            MLR_LOGW(kTag, "SKIP: %s removed: nothing is skipped any more (%llu draws, %llu dispatches skipped in all)",
-                     kFile, static_cast<unsigned long long>(g_total_draws),
+            s_defaults_set = true;
+            MLR_LOGW(kTag, "SKIP: no %s%s: %zu built-in word(s) apply (%llu draws, %llu dispatches skipped so far)", kFile,
+                     had_file ? " any more" : "", g_words.size(), static_cast<unsigned long long>(g_total_draws),
                      static_cast<unsigned long long>(g_total_dispatches));
         }
     } else if (st.st_mtime != g_mtime || st.st_size != g_size) {
