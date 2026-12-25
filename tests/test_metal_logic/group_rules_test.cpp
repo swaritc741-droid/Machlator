@@ -435,9 +435,12 @@ std::vector<uint32_t> simd_shader(bool arithmetic, bool clustered) {
 void subgroup_safety() {
     using machlator::gfx::metal::safe_simd_delta;
     using machlator::gfx::metal::simd_cluster_count;
+    using machlator::gfx::metal::subgroup_cache_suffix;
 
     check(simd_cluster_count(16) == 1, "a 16-lane subgroup has no upper SIMD cluster");
     check(simd_cluster_count(32) == 2, "the translated 64-lane wave has two SIMD clusters");
+    check(subgroup_cache_suffix(32).empty(), "the default translated width keeps its cache path");
+    check(subgroup_cache_suffix(16) == "_s16", "a narrow subgroup gets a distinct shader-cache path");
     check(safe_simd_delta(15, 16) == 15, "the last valid relative-shuffle delta is preserved");
     check(safe_simd_delta(16, 16) == 15, "an out-of-range relative-shuffle delta is clamped");
     check(safe_simd_delta(UINT32_MAX, 16) == 15, "a wrapped relative-shuffle delta is clamped");

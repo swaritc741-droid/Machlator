@@ -1,4 +1,5 @@
 #include "metal_shaders.hpp"
+#include "metal_subgroup_safety.hpp"
 
 // Hash of the translator sources, given by tools/build_apk.py (init_shader_disk_cache). 0 in other builds.
 #ifndef MLR_TRANSLATOR_ID
@@ -1249,7 +1250,7 @@ std::string disk_cache_variant_suffix() {
     // texel buffer views check the range themselves (texel_read_check, 2026-12-20), 65536 = helper invocations kept
     // through texel reads (helper_texel_reads, Turnip on Adreno 8xx, 2026-12-21), 32768 = the blocks of 16 bound at the
     // buffer's own address (ubo_cbuffers_exact, Mali, 2026-12-22).
-    // No suffix = none of them (Turnip on Adreno 6xx / 7xx).
+    // No suffix = none of them at the default translated width (Turnip on Adreno 6xx / 7xx).
     // "_e<mask>": translator_env_switches() (developer environment switches; none in a normal run).
     const int quirks = (g_subgroup_clustered.load(std::memory_order_relaxed) ? 0 : 1) |
                        (g_u64_bitcast_split.load(std::memory_order_relaxed) ? 0 : 2) |
@@ -1273,6 +1274,11 @@ std::string disk_cache_variant_suffix() {
     char suffix[40] = "";
     int n = 0;
     if (quirks != 0) n = std::snprintf(suffix, sizeof(suffix), "_q%d", quirks);
+    // Lane-width-dependent lowering must not read SPIR-V cached for a different subgroup size.
+    const std::string subgroup = subgroup_cache_suffix(runtime_subgroup_lanes());
+    if (!subgroup.empty()) {
+        n += std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "%s", subgroup.c_str());
+    }
     if (env != 0) n += std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "_e%u", env);
     if (ab != 0) std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "_a%u", ab);
     return suffix;
