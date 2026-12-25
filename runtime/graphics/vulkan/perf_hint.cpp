@@ -65,6 +65,11 @@ using CloseFn = void (*)(void*);
 using RateFn = int64_t (*)(void*);
 using SetThreadsFn = int (*)(void*, const int32_t*, size_t);  // API 34
 using PreferEfficiencyFn = int (*)(void*, bool);              // API 35
+// API 35 work duration: lets the report carry the GPU's time, which the plain report cannot.
+using WdCreateFn = void* (*)();
+using WdReleaseFn = void (*)(void*);
+using WdSetFn = void (*)(void*, int64_t);
+using Report2Fn = int (*)(void*, void*);
 
 struct Api {
     GetManagerFn get_manager = nullptr;
@@ -75,6 +80,10 @@ struct Api {
     RateFn rate = nullptr;
     SetThreadsFn set_threads = nullptr;
     PreferEfficiencyFn prefer_efficiency = nullptr;
+    WdCreateFn wd_create = nullptr;
+    WdReleaseFn wd_release = nullptr;
+    WdSetFn wd_start = nullptr, wd_total = nullptr, wd_cpu = nullptr, wd_gpu = nullptr;
+    Report2Fn report2 = nullptr;
 };
 
 std::atomic<bool> g_on{false};
@@ -95,7 +104,7 @@ double g_gpu_ema = 0.0;
 double g_period_ema = 0.0;  // present-to-present period, 1/8 per frame
 int64_t g_target_ns = 0;
 struct Window {
-    uint64_t frames = 0, report_errors = 0, target_updates = 0, paced_frames = 0, cpu_frames = 0, lost_threads = 0;
+    uint64_t frames = 0, report_errors = 0, target_updates = 0, paced_frames = 0, cpu_frames = 0, lost_threads = 0, gpu_reports = 0;
     uint64_t boosted = 0;
     int last_error = 0;
     double actual_sum = 0, actual_max = 0, gpu_sum = 0, wait_sum = 0, target_sum = 0, period_sum = 0;
@@ -419,6 +428,13 @@ bool load_api() {
     g_api.rate = reinterpret_cast<RateFn>(sym("APerformanceHint_getPreferredUpdateRateNanos"));
     g_api.set_threads = reinterpret_cast<SetThreadsFn>(sym("APerformanceHint_setThreads"));
     g_api.prefer_efficiency = reinterpret_cast<PreferEfficiencyFn>(sym("APerformanceHint_setPreferPowerEfficiency"));
+    g_api.wd_create = reinterpret_cast<WdCreateFn>(sym("AWorkDuration_create"));
+    g_api.wd_release = reinterpret_cast<WdReleaseFn>(sym("AWorkDuration_release"));
+    g_api.wd_start = reinterpret_cast<WdSetFn>(sym("AWorkDuration_setWorkPeriodStartTimestampNanos"));
+    g_api.wd_total = reinterpret_cast<WdSetFn>(sym("AWorkDuration_setActualTotalDurationNanos"));
+    g_api.wd_cpu = reinterpret_cast<WdSetFn>(sym("AWorkDuration_setActualCpuDurationNanos"));
+    g_api.wd_gpu = reinterpret_cast<WdSetFn>(sym("AWorkDuration_setActualGpuDurationNanos"));
+    g_api.report2 = reinterpret_cast<Report2Fn>(sym("APerformanceHint_reportActualWorkDuration2"));
     if (!g_api.get_manager || !g_api.create || !g_api.update_target || !g_api.report || !g_api.close) {
         MLR_LOGW(kTag, "ADPF (P1): libandroid has no APerformanceHint API (getManager %p createSession %p); no session",
                  reinterpret_cast<void*>(g_api.get_manager), reinterpret_cast<void*>(g_api.create));
@@ -592,12 +608,13 @@ void log_window(int64_t now) {
         MLR_LOGI(kTag, "ADPF %.1fs (V2): %llu frames on %zu threads | target = pacing period avg %.1f ms (%s; %llu "
                  "updates), frame period avg %.1f ms | reported = %s; reported avg %.1f max %.1f ms, %llu frames as late "
                  "(frame clock raised) | GPU per frame avg %.1f ms, pacing waits avg %.1f ms | report errors %llu (last "
-                 "%d) | thermal headroom %s", secs,
+                 "%d) | GPU-duration reports %llu | thermal headroom %s", secs,
                  static_cast<unsigned long long>(g_win.frames), g_tids.size(), g_win.target_sum / n,
                  g_win.paced_frames * 2 > g_win.frames ? "the runtime's frame rate limit" : "measured present period",
                  static_cast<unsigned long long>(g_win.target_updates), g_win.period_sum / n, cpu,
                  g_win.actual_sum / n, g_win.actual_max, static_cast<unsigned long long>(g_win.boosted), g_win.gpu_sum / n,
-                 g_win.wait_sum / n, static_cast<unsigned long long>(g_win.report_errors), g_win.last_error, hb);
+                 g_win.wait_sum / n, static_cast<unsigned long long>(g_win.report_errors), g_win.last_error,
+                 static_cast<unsigned long long>(g_win.gpu_reports), hb);
     }
     g_win = Window{};
 }
@@ -751,7 +768,23 @@ void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period
             ++g_win.target_updates;
         }
     }
-    const int r = g_api.report(g_session, actual);
+    int r;
+    if (!legacy && g_api.report2 && g_api.wd_create && g_api.wd_release && g_api.wd_start && g_api.wd_total &&
+        g_api.wd_cpu && g_api.wd_gpu) {
+        // GPU-bound, the CPU part alone says "in time" and the governor leaves the GPU clock where it is. Report the
+        // whole frame with its GPU time, so a frame the GPU fills is seen as one. shortcut: one report per present,
+        // the GPU busy time is the runtime's own total (frame generation included); upgrade when per-queue times exist.
+        void* wd = g_api.wd_create();
+        g_api.wd_start(wd, now_ns - period);
+        g_api.wd_total(wd, period);
+        g_api.wd_cpu(wd, actual);
+        g_api.wd_gpu(wd, std::clamp<int64_t>(gpu, 0, period));
+        r = g_api.report2(g_session, wd);
+        g_api.wd_release(wd);
+        ++g_win.gpu_reports;
+    } else {
+        r = g_api.report(g_session, actual);
+    }
     if (r != 0) {
         ++g_win.report_errors;
         g_win.last_error = r;
