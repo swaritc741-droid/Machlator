@@ -11,6 +11,7 @@
 #include "metal_bg3fx.hpp"
 #include "metal_runtime_group_rules.hpp"
 #include "metal_runtime_group_size.hpp"
+#include "mali_texture_budget.hpp"
 #include "metal_runtime_particles.hpp"
 #include "metal_runtime_pso_wait.hpp"
 #include "metal_runtime_present_pacing.hpp"

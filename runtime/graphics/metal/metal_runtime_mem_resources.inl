@@ -770,8 +770,23 @@ uint64_t dev_max_working_set(MlrMTLDevice*, objc::SEL) {
         return bytes;
     }();
     if (s_vram_mib) return s_vram_mib;
-    if (const uint64_t forced = darwin_reported_memory_override()) return std::min(kCap, forced / 8 * 3);
-    if (const uint64_t ram = device::info().ram_bytes) return std::min(kCap, ram / 8 * 3);
+    const uint64_t forced = darwin_reported_memory_override();
+    const uint64_t ram = device::info().ram_bytes;
+    const uint64_t requested = forced ? std::min(kCap, forced / 8 * 3)
+                                      : ram ? std::min(kCap, ram / 8 * 3) : kCap;
+    bool mali_g715 = false;
+    if (g_vk) {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(g_vk->physical_device(), &props);
+        mali_g715 = mali::is_g715(props.vendorID, props.deviceName);
+    }
+    if (mali_g715) {
+        const uint64_t limited = mali::working_set_bytes(requested, true);
+        MLR_LOGW(kTag, "Mali-G715 memory profile: recommendedMaxWorkingSetSize %llu -> %llu MiB",
+                 static_cast<unsigned long long>(requested >> 20),
+                 static_cast<unsigned long long>(limited >> 20));
+        return limited;
+    }
     return kCap;
 }
 
@@ -1693,8 +1708,19 @@ uint32_t texture_max_side() {
     static const uint32_t side = [] {
         const char* v = std::getenv("MACHLATOR_TEXTURE_MAX");
         const long n = v ? std::strtol(v, nullptr, 10) : 0;
-        if (n <= 0) return 0u;
-        const uint32_t s = static_cast<uint32_t>(std::clamp<long>(n, 64, 16384));
+        bool mali_g715 = false;
+        if (g_vk) {
+            VkPhysicalDeviceProperties props{};
+            vkGetPhysicalDeviceProperties(g_vk->physical_device(), &props);
+            mali_g715 = mali::is_g715(props.vendorID, props.deviceName);
+        }
+        const uint32_t requested = n > 0 ? static_cast<uint32_t>(std::clamp<long>(n, 64, 16384)) : 0;
+        const uint32_t s = mali::texture_side(requested, v != nullptr, mali_g715);
+        if (s == 0) return 0u;
+        if (mali_g715 && s != requested) {
+            MLR_LOGW(kTag, "Mali-G715 memory profile: texture limit %u -> %u texels a side",
+                     requested, s);
+        }
         MLR_LOGI(kTag, "Texture size limit: block-compressed textures with levels (cubes and BC6H too) are made at most %u texels a side "
                  "(MACHLATOR_TEXTURE_MAX)", s);
         return s;

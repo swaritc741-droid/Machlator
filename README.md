@@ -175,6 +175,10 @@ close other apps before the start. 8 GB has not been tested on a real phone: the
 Texture limits only apply when configured with `MACHLATOR_TEXTURE_MAX`; they affect eligible block-compressed textures,
 not total RAM. GPU workarounds can trade stability for missing geometry and remain unverified on device.
 
+On Mali-G715, `MACHLATOR_TEXTURE_MAX` is clamped to 64 texels a side, including when the launcher requests 256.
+The recommended GPU working set is capped at 1024 MiB. An explicit texture-limit environment value of zero disables
+the texture limit. This memory profile is unverified on device and can visibly soften textures.
+
 Of the runtime switches, tick only that one to save memory, and untick it if the picture has glitches or the game hangs.
 Leave `MACHLATOR_DRIVER_HEAP` ticked: it is our memory allocator for Turnip, on by default.
 `MACHLATOR_SPARSE_KEEP` and `MACHLATOR_HEAP_GUARD` take more memory.

@@ -39,6 +39,7 @@ TESTS = {
     "vis_slots": ["tests/test_metal_logic/vis_slots_test.cpp"],
     "varying_link": ["tests/test_metal_logic/varying_link_test.cpp"],
     "turnip_patch": ["tests/test_metal_logic/turnip_patch_test.cpp"],
+    "mali_texture_budget": ["tests/test_metal_logic/mali_texture_budget_test.cpp"],
 }
 OUT = "/tmp/mlr_metal_logic_test"
 

@@ -327,7 +327,8 @@ inline Facts even_barriers(std::vector<uint32_t>& w) {
 struct Narrowed {
     uint32_t reductions = 0;  // over a cluster larger than the subgroup: now over the subgroup
     uint32_t numbers = 0;     // SubgroupSize / 32: now SubgroupSize / lanes
-    bool changed() const { return reductions || numbers; }
+    uint32_t shuffles = 0;     // absolute/xor shuffles: lane operands are narrowed to actual lanes
+    bool changed() const { return reductions || numbers || shuffles; }
 };
 
 // Rule 3, for a device whose subgroups have `lanes` threads, fewer than 32. Changes `w` only when the answer says so.
@@ -342,6 +343,7 @@ inline Narrowed narrow_simd_groups(std::vector<uint32_t>& w, uint32_t lanes) {
     std::unordered_map<uint32_t, uint32_t> constants;  // id -> value
     std::unordered_set<uint32_t> size_vars, sizes;     // the built-in's variables, and what was loaded from them
     uint32_t shift_id = 0;                             // the constant 5 the first of those numbers is shifted by
+    uint32_t u32_type = 0;
     bool arithmetic = false;
     const auto wide = [&](size_t i, uint32_t op, uint32_t count) {
         if (op < 349 || op > 364 || count < 7 || w[i + 4] != kClusteredReduce) return false;  // IAdd ... LogicalXor
@@ -357,6 +359,9 @@ inline Narrowed narrow_simd_groups(std::vector<uint32_t>& w, uint32_t lanes) {
         const uint32_t count = w[i] >> 16, op = w[i] & 0xffffu;
         if (count == 0 || count > w.size() - i) return Narrowed{};
         if (op == kOpCapability && w[i + 1] == kArithmetic) arithmetic = true;
+        if (op == 32 /* OpTypeInt */ && count >= 4 && w[i + 2] == 32 && w[i + 3] == 0) u32_type = w[i + 1];
+        if ((op == 345 /* OpGroupNonUniformShuffle */ || op == 346 /* OpGroupNonUniformShuffleXor */) &&
+            count >= 7) ++n.shuffles;
         if (op == kOpDecorate && count == 4 && w[i + 2] == kBuiltIn && w[i + 3] == kSubgroupSize) size_vars.insert(w[i + 1]);
         if (op == kOpConstant && count == 4) constants[w[i + 2]] = w[i + 3];
         if (op == kOpLoad && size_vars.count(w[i + 3])) sizes.insert(w[i + 2]);
@@ -370,14 +375,44 @@ inline Narrowed narrow_simd_groups(std::vector<uint32_t>& w, uint32_t lanes) {
     if (!n.changed()) return n;
     uint32_t lanes_shift = 0;
     while ((1u << lanes_shift) < lanes) ++lanes_shift;
-    const uint32_t lanes_id = w[3];  // the new constant
+    const uint32_t base_bound = w[3];
+    const uint32_t lanes_id = base_bound;  // the new lanes constant
+    uint32_t mask_id = 0, next_lane_id = 0;
+    std::vector<uint32_t> lane_ids;
+    lane_ids.reserve(n.shuffles);
+    if (n.shuffles && u32_type) {
+        mask_id = base_bound + 1;
+        next_lane_id = base_bound + 2;
+        lane_ids.resize(n.shuffles);
+        for (uint32_t& id : lane_ids) id = next_lane_id++;
+        w[3] = next_lane_id;
+    }
     std::vector<uint32_t> out;
     out.reserve(w.size() + 8);
     out.insert(out.end(), w.begin(), w.begin() + 5);
+    out[3] = w[3];
+    uint32_t shuffled = 0;
     for (size_t i = 5; i < w.size(); i += w[i] >> 16) {
         const uint32_t count = w[i] >> 16, op = w[i] & 0xffffu;
+        if (n.shuffles && u32_type && (op == 345 || op == 346) && count >= 7) {
+            const uint32_t lane_id = lane_ids[shuffled++];
+            out.push_back(head(197, 5));  // OpBitwiseAnd
+            out.push_back(u32_type);
+            out.push_back(lane_id);
+            out.push_back(w[i + 5]);      // original lane/mask operand
+            out.push_back(mask_id);
+        }
         const size_t copy = out.size();
         out.insert(out.end(), w.begin() + static_cast<ptrdiff_t>(i), w.begin() + static_cast<ptrdiff_t>(i + count));
+        if (n.shuffles && u32_type && op == 32 && w[i + 1] == u32_type) {
+            out.push_back(head(43, 4));  // OpConstant u32
+            out.push_back(u32_type);
+            out.push_back(mask_id);
+            out.push_back(lanes - 1);
+        }
+        if (n.shuffles && u32_type && (op == 345 || op == 346) && count >= 7) {
+            out[copy + 5] = lane_ids[shuffled - 1];
+        }
         if (wide(i, op, count)) {  // type, result, scope, operation, value, cluster size
             out[copy + 4] = kReduce;
             out.erase(out.begin() + static_cast<ptrdiff_t>(copy + 6));

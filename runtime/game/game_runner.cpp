@@ -2176,6 +2176,10 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
         gfx::metal::set_relaxed_precision(true, (std::string("fs ") + (relaxed_list ? relaxed_list : "")).c_str());
     } else if (relaxed_list && *relaxed_list) {
         gfx::metal::set_relaxed_precision(true, relaxed_list);
+    } else if (device::gpu_vendor_id() == 0x13B5) {
+        // Mali-G715: the volumetric fog and GPU-mesh-lighting kernels are pure shader workloads whose sensitive
+        // coordinates and addresses are outside fp16; no visual-effect-wide relaxation is enabled.
+        gfx::metal::set_relaxed_precision(true, "cs:1c7dd3f35257 cs:8902f619a35f");
     }  // otherwise off (the translator's default), and nothing is logged
     // The launcher sets the guard from the game's settings; the debugging marker turns it off over that.
     if (!m.thermal_guard) {
