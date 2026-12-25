@@ -135,6 +135,8 @@ bool read_cached_spirv(const std::string& path, std::vector<uint32_t>& out_spirv
 // and friends). Set once after the device is created and before the first translation; default = supported.
 void set_subgroup_clustered_supported(bool supported);
 bool subgroup_clustered_supported();
+void set_runtime_subgroup_lanes(uint32_t lanes);
+uint32_t runtime_subgroup_lanes();
 
 // Whether the driver's compiler handles OpBitcast u64 -> uvec2 correctly (the address guard splits every pointer it
 // checks that way). Qualcomm's does not: for a value loaded from a push constant or from memory the low word comes

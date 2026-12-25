@@ -428,6 +428,7 @@ bool ensure_bindless_infra() {
         // 6xx / 7xx report 128; vk_context.cpp "Wave size" line).
         const uint32_t wave = g_vk->translated_subgroup_size();
         set_translated_wave_size(wave);  // per-shader "Subgroups@<size>" lines below 64 lanes (diagnostics only)
+        set_runtime_subgroup_lanes(wave >= 64 ? 32 : wave);
         if ((sgp.supportedOperations & kUsed) != kUsed || (sgp.supportedStages & kStages) != kStages ||
             wave != vk::VkContext::kTranslatorWave) {
             // The translation models a 64-lane wave as two 32-lane SIMD-groups and uses these operations in

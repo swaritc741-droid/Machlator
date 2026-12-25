@@ -1639,6 +1639,18 @@ void set_subgroup_clustered_supported(bool supported) {
 
 bool subgroup_clustered_supported() { return g_subgroup_clustered.load(std::memory_order_relaxed); }
 
+namespace {
+std::atomic<uint32_t> g_runtime_subgroup_lanes{32};
+}
+
+void set_runtime_subgroup_lanes(uint32_t lanes) {
+    g_runtime_subgroup_lanes.store(lanes ? lanes : 32, std::memory_order_relaxed);
+}
+
+uint32_t runtime_subgroup_lanes() {
+    return g_runtime_subgroup_lanes.load(std::memory_order_relaxed);
+}
+
 void set_u64_split_by_bitcast_ok(bool ok) { g_u64_bitcast_split.store(ok, std::memory_order_relaxed); }
 
 bool u64_split_by_bitcast_ok() { return g_u64_bitcast_split.load(std::memory_order_relaxed); }

@@ -25,4 +25,9 @@ inline uint64_t working_set_bytes(uint64_t requested, bool g715) {
                           : std::min(requested, kG715WorkingSetBytes);
 }
 
+inline uint32_t subgroup_lane_mask(uint32_t lanes) {
+    if (lanes < 2 || lanes > 32 || (lanes & (lanes - 1)) != 0) return 31;
+    return lanes - 1;
+}
+
 }  // namespace machlator::gfx::metal::mali

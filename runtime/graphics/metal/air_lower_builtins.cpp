@@ -3185,18 +3185,21 @@ bool AirLowering::call_simd_shuffle(const AirInst& inst, const std::string& cnam
         uint32_t pred = 0;
         if (op == 345 && lv.kind == AirValue::Const) {
             // Constant cluster lane: the same uniform lane in both clusters.
-            const uint32_t c = spv.const_u32(static_cast<uint32_t>(lv.u_val) & 31u);
+            const uint32_t lanes = runtime_subgroup_lanes();
+            const uint32_t c = spv.const_u32(static_cast<uint32_t>(lv.u_val) & (lanes - 1));
             res = sg_cluster_read(x, rt, inst.explicit_type, c, c);
         } else if (op == 345 && (pred = ballot_ctz_pred(inst.args[1])) != 0) {
             res = sg_read_first_of(x, rt, inst.explicit_type, sg_ballot_vec(pred));
         } else if (op == 345) {  // simd_shuffle(x, lane), lane divergent: absolute shuffle
+            const uint32_t lanes = runtime_subgroup_lanes();
             uint32_t src = spv.alloc_id();
-            spv.emit_op(197 /* OpBitwiseOr */, {t_u32, src, sg_and(wl, ~31u), sg_and(lane, 31u)});
+            spv.emit_op(197 /* OpBitwiseOr */, {t_u32, src, sg_and(wl, ~(lanes - 1)), sg_and(lane, lanes - 1)});
             res = sg_shuffle(x, rt, inst.explicit_type, src);
         } else {
             // Relative shuffle by the (normally uniform) delta, then keep the own value where the
             // source lies outside this lane's cluster (Metal: undefined; up/down keep own value).
-            const uint32_t cl = sg_and(wl, 31u);
+            const uint32_t lanes = runtime_subgroup_lanes();
+            const uint32_t cl = sg_and(wl, lanes - 1);
             const uint32_t moved = sg_xfer(op, x, rt, inst.explicit_type, lane);
             uint32_t inside = spv.alloc_id();
             if (op == 347) {  // up: lane - delta
@@ -3204,7 +3207,7 @@ bool AirLowering::call_simd_shuffle(const AirInst& inst, const std::string& cnam
             } else {  // down: lane + delta
                 uint32_t cd = spv.alloc_id();
                 spv.emit_op(128 /* OpIAdd */, {t_u32, cd, cl, lane});
-                spv.emit_op(176 /* OpULessThan */, {t_bool, inside, cd, spv.const_u32(32)});
+                spv.emit_op(176 /* OpULessThan */, {t_bool, inside, cd, spv.const_u32(lanes)});
             }
             res = spv.alloc_id();
             spv.emit_op(169 /* OpSelect */, {rt, res, inside, moved, x});
@@ -3213,7 +3216,8 @@ bool AirLowering::call_simd_shuffle(const AirInst& inst, const std::string& cnam
         // xor with a mask < 32 stays inside the 32-lane cluster (quad masks are 1..3). Through sg_xfer like the other
         // forms: half and 8 / 16-bit values are widened and 64-bit ones split (no shaderSubgroupExtendedTypes);
         // until 2026-12-09 this path shuffled them as they were (invalid SPIR-V for f16 / i16 / i64).
-        uint32_t m = (op == 346) ? sg_and(lane, 31u) : lane;
+        const uint32_t lanes = runtime_subgroup_lanes();
+        uint32_t m = (op == 346) ? sg_and(lane, lanes - 1) : lane;
         res = sg_xfer(op, get_val(inst.args[0]), rt, inst.explicit_type, m);
     }
     mod.values[inst.val_idx].spv_id = res;
