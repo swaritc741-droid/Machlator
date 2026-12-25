@@ -1691,24 +1691,10 @@ std::atomic<bool> g_linear_alias{true};
 // each level it copies in both or in neither. A texture whose levels do not reach down to the limit keeps all of them.
 uint32_t texture_max_side() {
     static const uint32_t side = [] {
-        bool mali_g715 = false;
-        if (g_vk) {
-            VkPhysicalDeviceProperties props{};
-            vkGetPhysicalDeviceProperties(g_vk->physical_device(), &props);
-            mali_g715 = props.vendorID == 0x13B5 && std::strstr(props.deviceName, "Mali-G715") != nullptr;
-        }
         const char* v = std::getenv("MACHLATOR_TEXTURE_MAX");
         const long n = v ? std::strtol(v, nullptr, 10) : 0;
-        const uint32_t requested = n > 0 ? static_cast<uint32_t>(std::clamp<long>(n, 64, 16384)) : 0;
-        const uint32_t s = effective_texture_max_side(requested, v != nullptr, mali_g715);
-        if (s == 0) return 0u;
-        if (requested == 0) {
-            MLR_LOGW(kTag, "Mali-G715 memory profile: using a 128-texel texture limit by default");
-        }
-        if (requested != 0 && s != requested) {
-            MLR_LOGW(kTag, "Mali-G715 memory profile: texture limit lowered from %u to %u texels a side",
-                     requested, s);
-        }
+        if (n <= 0) return 0u;
+        const uint32_t s = static_cast<uint32_t>(std::clamp<long>(n, 64, 16384));
         MLR_LOGI(kTag, "Texture size limit: block-compressed textures with levels (cubes and BC6H too) are made at most %u texels a side "
                  "(MACHLATOR_TEXTURE_MAX)", s);
         return s;
