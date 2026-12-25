@@ -25,6 +25,7 @@ TESTS = {
     "gpu_addresses": ["tests/test_metal_logic/gpu_addresses_test.cpp"],
     "metal4_tables": ["tests/test_metal_logic/metal4_tables_test.cpp"],
     "open_cmdbufs": ["tests/test_metal_logic/open_cmdbufs_test.cpp"],
+    "pass_skip_command": ["tests/test_metal_logic/pass_skip_command_test.cpp"],
     "particles": ["tests/test_metal_logic/particles_test.cpp"],
     "present_fit": ["tests/test_metal_logic/present_fit_test.cpp"],
     "present_pacing": ["tests/test_metal_logic/present_pacing_test.cpp"],

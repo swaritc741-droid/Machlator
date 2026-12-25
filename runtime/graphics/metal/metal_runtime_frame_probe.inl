@@ -38,12 +38,18 @@
 // with the word ("fs:7249ab", the tags of PROBEBIND / GPU profile lines). Read again when the file changes (checked
 // twice a second by the probe's poll thread), so suspects can be switched on and off while the game runs; deleting the
 // file ends the skipping. The first skip of every (word, shader) pair is logged with the shader's name and tag, and the
-// counts every 5 s ("SKIP 5s" lines). Diagnostic only: the picture is wrong on purpose.
+// counts every 5 s ("SKIP 5s" lines). A "dump:cs:<tag>" word requests an AIR/SPIR-V dump the first time that live
+// shader is used, without skipping it. The file replaces the built-in skip list, so repeat any desired crash-skip words.
+// shortcut: a dump needs the matching function to be used during this run; use the offline cache dumper if not reached.
+// Diagnostic only: the picture is wrong on purpose.
 namespace pass_skip {
 constexpr const char* kFile = "machlator_skip_passes";
 std::atomic<bool> g_on{false};
 std::mutex g_mtx;                                    // a leaf lock
 std::vector<std::string> g_words;                    // guarded by g_mtx
+std::vector<std::string> g_dump_words;               // guarded by g_mtx
+std::vector<std::string> g_dump_requests;            // guarded by g_mtx; drained by poll(), never dump while recording
+std::unordered_set<std::string> g_dump_requested;    // shader tags already queued this run, guarded by g_mtx
 std::unordered_set<std::string> g_logged;            // "<word>|<tag>" pairs already logged, guarded by g_mtx
 std::unordered_map<std::string, uint64_t> g_counts;  // word -> skips since the last report, guarded by g_mtx
 uint64_t g_total_draws = 0, g_total_dispatches = 0;  // guarded by g_mtx
@@ -73,6 +79,19 @@ bool match_locked(const MlrMTLFunction* fn, std::string& hit) {
 bool skip(const MlrMTLFunction* a, const MlrMTLFunction* b, const char* what, bool dispatch) {
     if (!g_on.load(std::memory_order_relaxed)) return false;
     std::lock_guard lock(g_mtx);
+    auto queue_dump = [&](const MlrMTLFunction* fn) {
+        if (!fn) return;
+        const std::string tag = trace_fn_tag(fn);
+        for (const std::string& word : g_dump_words) {
+            if (pass_skip_detail::dump_word_matches(word, tag) && g_dump_requested.insert(tag).second) {
+                g_dump_requests.push_back(tag);
+                MLR_LOGI(kTag, "DUMP requested: %s (%s); queued without dropping work", tag.c_str(),
+                         fn->meta.name.c_str());
+            }
+        }
+    };
+    queue_dump(a);
+    if (!dispatch) queue_dump(b);
     std::string w;
     const MlrMTLFunction* f = match_locked(a, w) ? a : (match_locked(b, w) ? b : nullptr);
     if (!f) return false;
@@ -104,6 +123,7 @@ void poll(const std::string& dir) {
             std::lock_guard lock(g_mtx);
             const bool had_file = g_size >= 0;
             g_words.clear();
+            g_dump_words.clear();
             if (!(off && off[0] == '1')) {
                 g_words = {"vs:0d2d83a4093f", "vs:910d24c58d81"};
             }
@@ -124,23 +144,32 @@ void poll(const std::string& dir) {
                 if (char* c = std::strchr(line, '#')) *c = '\0';
                 char* save = nullptr;
                 for (char* tok = strtok_r(line, " \t\r\n,;", &save); tok; tok = strtok_r(nullptr, " \t\r\n,;", &save)) {
-                    // "dump:cs:<tag>" = write that shader's AIR / SPIR-V to the dump folder (compute shaders too), skip nothing.
-                    if (std::strncmp(tok, "dump:", 5) == 0) dumps.emplace_back(tok + 5);
-                    else if (words.size() < 64) words.emplace_back(tok);
+                    // "dump:cs:<tag>" = dump when the live compute shader is first used; skip nothing.
+                    if (pass_skip_detail::is_dump_word(tok)) {
+                        if (dumps.size() < 64) dumps.emplace_back(tok);
+                    } else if (words.size() < 64) {
+                        words.emplace_back(tok);
+                    }
                 }
             }
             std::fclose(f);
         }
-        for (const auto& t : dumps) dump_shader_by_tag(t, "machlator_skip_passes dump: word");
         std::string list;
         for (const auto& w : words) list += (list.empty() ? "" : " ") + w;
         std::lock_guard lock(g_mtx);
         g_words = std::move(words);
+        g_dump_words = std::move(dumps);
         g_logged.clear();
-        g_on.store(!g_words.empty(), std::memory_order_relaxed);
-        MLR_LOGW(kTag, "SKIP: %s read: %zu word(s)%s%s -- matching draws and dispatches are DROPPED (diagnostic)",
-                 g_path.c_str(), g_words.size(), g_words.empty() ? "" : ": ", list.c_str());
+        g_on.store(!g_words.empty() || !g_dump_words.empty(), std::memory_order_relaxed);
+        MLR_LOGW(kTag, "SKIP: %s read: %zu drop word(s), %zu dump word(s)%s%s -- dump requests never drop work",
+                 g_path.c_str(), g_words.size(), g_dump_words.size(), g_words.empty() ? "" : ": ", list.c_str());
     }
+    std::vector<std::string> dump_requests;
+    {
+        std::lock_guard lock(g_mtx);
+        dump_requests.swap(g_dump_requests);
+    }
+    for (const std::string& tag : dump_requests) dump_shader_by_tag(tag, "machlator_skip_passes dump command");
     if (++s_tick % 10 != 0) return;
     std::lock_guard lock(g_mtx);
     if (g_counts.empty()) return;

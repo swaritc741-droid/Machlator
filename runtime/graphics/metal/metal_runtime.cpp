@@ -28,6 +28,7 @@
 #include "vis_slots.hpp"
 #include "lost_pipelines.hpp"
 #include "open_cmdbufs.hpp"
+#include "pass_skip_command.hpp"
 
 #include <algorithm>
 #include <array>
