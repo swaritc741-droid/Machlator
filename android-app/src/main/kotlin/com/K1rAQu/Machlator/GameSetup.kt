@@ -34,7 +34,7 @@ class GameSetup(private val ctx: Context, val game: GameEntry) {
          * 8 GB phone (~7.4 GiB managed) is not offered "8 GB", which would be more than it has.
          */
         val GAME_RAM_OPTIONS_MB: List<Int>
-            get() = listOf(0) + listOf(8192, 6144, 4096).filter { DEVICE_RAM_MB == 0 || it < DEVICE_RAM_MB }
+            get() = listOf(0) + listOf(8192, 6144, 4096, 3072, 2048).filter { DEVICE_RAM_MB == 0 || it < DEVICE_RAM_MB }
         val GAME_RAM_LABELS: List<String>
             get() = GAME_RAM_OPTIONS_MB.map { if (it == 0) str(R.string.auto) else str(R.string.gb_2, it / 1024) }
 
