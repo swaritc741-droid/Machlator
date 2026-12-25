@@ -172,6 +172,10 @@ No Man's Sky, RoboCop: Rogue City and Assassin's Creed Shadows have a memory pro
 on by itself (textures of 512, 256 and 256). Set the textures and shadows in the game's own menu to low as well, and
 close other apps before the start. 8 GB has not been tested on a real phone: the big games may still be closed there.
 
+On a Mali-G715, Machlator uses a 128-texel limit for eligible block-compressed textures by default and clamps higher
+`MACHLATOR_TEXTURE_MAX` values to 128. This reduces texture memory but does not cap the game's total RAM use; game buffers,
+other textures, and Android's own memory use remain separate. This profile is unverified on device.
+
 Of the runtime switches, tick only that one to save memory, and untick it if the picture has glitches or the game hangs.
 Leave `MACHLATOR_DRIVER_HEAP` ticked: it is our memory allocator for Turnip, on by default.
 `MACHLATOR_SPARSE_KEEP` and `MACHLATOR_HEAP_GUARD` take more memory.
