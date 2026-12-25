@@ -115,29 +115,18 @@ void poll(const std::string& dir) {
     if (!exists) {
         static bool s_defaults_set = false;
         if (g_size >= 0 || !s_defaults_set) {
-            // RE8's transformed-mesh draw is re-enabled on Mali-G715 to test the missing-world-geometry report; this
-            // may restore draws but risks a GPU reset. Keep the skinning skip during this one-variable experiment.
-            // Other GPUs retain both crash skips (3 runs, 47 minutes clean vs 5 earlier losses). shortcut: re-enabling
-            // can lose the GPU; upgrade when an argument guard replaces the skip. MACHLATOR_NO_DEFAULT_SKIP=1 turns
-            // all default skips off.
+            // Built-in list: RE Village's indirect mesh draws that hung Mali in earlier runs. Both-skipped logs had 3
+            // clean runs over 47 minutes; the unskipped transform-mesh test has now lost the device at frame 4678.
+            // The latest log does not blame this shader, so this is only a risk-reduction, not a crash fix.
+            // shortcut: these drops remove real mesh draws; upgrade when an argument guard replaces the skip.
+            // MACHLATOR_NO_DEFAULT_SKIP=1 turns it off.
             const char* off = std::getenv("MACHLATOR_NO_DEFAULT_SKIP");
             std::lock_guard lock(g_mtx);
             const bool had_file = g_size >= 0;
             g_words.clear();
             g_dump_words.clear();
             if (!(off && off[0] == '1')) {
-                bool skip_transform_mesh = true;
-                if (g_vk) {
-                    VkPhysicalDeviceProperties props{};
-                    vkGetPhysicalDeviceProperties(g_vk->physical_device(), &props);
-                    skip_transform_mesh =
-                        device_profile::skip_compute_transform_mesh_by_default(props.vendorID, props.deviceName);
-                }
-                g_words = {"vs:0d2d83a4093f"};
-                if (skip_transform_mesh) g_words.emplace_back("vs:910d24c58d81");
-                else {
-                    MLR_LOGW(kTag, "Mali-G715 test: vs:910d24c58d81 is no longer skipped; GPU loss is possible");
-                }
+                g_words = {"vs:0d2d83a4093f", "vs:910d24c58d81"};
             }
             g_on.store(!g_words.empty(), std::memory_order_relaxed);
             g_size = -1;

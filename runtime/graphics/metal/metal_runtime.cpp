@@ -11,7 +11,6 @@
 #include "metal_bg3fx.hpp"
 #include "metal_runtime_group_rules.hpp"
 #include "metal_runtime_group_size.hpp"
-#include "mali_g715_profile.hpp"
 #include "metal_runtime_particles.hpp"
 #include "metal_runtime_pso_wait.hpp"
 #include "metal_runtime_present_pacing.hpp"

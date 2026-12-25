@@ -172,9 +172,8 @@ No Man's Sky, RoboCop: Rogue City and Assassin's Creed Shadows have a memory pro
 on by itself (textures of 512, 256 and 256). Set the textures and shadows in the game's own menu to low as well, and
 close other apps before the start. 8 GB has not been tested on a real phone: the big games may still be closed there.
 
-On Mali-G715, the default diagnostic skip for `vs:910d24c58d81` is disabled to test whether it causes missing world
-geometry; the skinning skip remains. This may cause GPU device loss and is unverified on device. Texture limits only
-apply when configured with `MACHLATOR_TEXTURE_MAX`; they affect eligible block-compressed textures, not total RAM.
+Texture limits only apply when configured with `MACHLATOR_TEXTURE_MAX`; they affect eligible block-compressed textures,
+not total RAM. GPU workarounds can trade stability for missing geometry and remain unverified on device.
 
 Of the runtime switches, tick only that one to save memory, and untick it if the picture has glitches or the game hangs.
 Leave `MACHLATOR_DRIVER_HEAP` ticked: it is our memory allocator for Turnip, on by default.
