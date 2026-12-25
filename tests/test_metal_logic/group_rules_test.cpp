@@ -2,6 +2,7 @@
 // a group too large for the device goes in parts, and SIMD-groups fit a subgroup of 16. With "<in.spv> <out.spv>
 // [lanes | x y z parts part]" it changes a module from a file, for spirv-val or a driver's own compiler.
 #include "graphics/metal/metal_runtime_group_rules.hpp"
+#include "graphics/metal/metal_subgroup_safety.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -431,6 +432,18 @@ std::vector<uint32_t> simd_shader(bool arithmetic, bool clustered) {
     return w;
 }
 
+void subgroup_safety() {
+    using machlator::gfx::metal::safe_simd_delta;
+    using machlator::gfx::metal::simd_cluster_count;
+
+    check(simd_cluster_count(16) == 1, "a 16-lane subgroup has no upper SIMD cluster");
+    check(simd_cluster_count(32) == 2, "the translated 64-lane wave has two SIMD clusters");
+    check(safe_simd_delta(15, 16) == 15, "the last valid relative-shuffle delta is preserved");
+    check(safe_simd_delta(16, 16) == 15, "an out-of-range relative-shuffle delta is clamped");
+    check(safe_simd_delta(UINT32_MAX, 16) == 15, "a wrapped relative-shuffle delta is clamped");
+    check(safe_simd_delta(0, 0) == 0, "zero subgroup width has a safe delta");
+}
+
 void simd_groups() {
     const auto find = [](const std::vector<uint32_t>& w, uint32_t code, uint32_t result) {
         for (size_t i = 5; i < w.size(); i += w[i] >> 16) {
@@ -507,6 +520,7 @@ int main(int argc, char** argv) {
     parts();
     every_thread_once();
     simd_groups();
+    subgroup_safety();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

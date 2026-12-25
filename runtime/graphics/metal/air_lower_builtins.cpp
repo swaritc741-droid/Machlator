@@ -6,6 +6,7 @@
 // lower_air_bitcode_to_spirv function in 0.1.231 (docs/runtime-audit.md, phase 5, S16).
 
 #include "air_lower.hpp"
+#include "metal_subgroup_safety.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -296,6 +297,11 @@ uint32_t AirLowering::sg_ballot_vec(uint32_t pred) {
 // (waterfall loops over its light lists) 31-40 ms per frame in 0.1.76 instead of ~3 ms. Two broadcasts with
 // uniform ids and a select stay loop-free.
 uint32_t AirLowering::sg_cluster_read(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t c0, uint32_t c1) {
+    const uint32_t lanes = runtime_subgroup_lanes();
+    if (simd_cluster_count(lanes) == 1) {
+        return sg_xfer(337 /* OpGroupNonUniformBroadcast */, val, rt, air_t,
+                       sg_and(c0, lanes - 1));
+    }
     uint32_t id1 = spv.alloc_id();
     spv.emit_op(197 /* OpBitwiseOr */, {t_u32, id1, sg_and(c1, 31u), spv.const_u32(32)});
     const uint32_t v0 = sg_xfer(337 /* OpGroupNonUniformBroadcast */, val, rt, air_t, sg_and(c0, 31u));
@@ -3197,18 +3203,32 @@ bool AirLowering::call_simd_shuffle(const AirInst& inst, const std::string& cnam
             res = sg_shuffle(x, rt, inst.explicit_type, src);
         } else {
             // Relative shuffle by the (normally uniform) delta, then keep the own value where the
-            // source lies outside this lane's cluster (Metal: undefined; up/down keep own value).
+            // source lies outside this lane's cluster (Metal: undefined; up/down keep own value). Clamp the
+            // operand too: some drivers evaluate the shuffle even when its result is later discarded.
             const uint32_t lanes = runtime_subgroup_lanes();
             const uint32_t cl = sg_and(wl, lanes - 1);
-            const uint32_t moved = sg_xfer(op, x, rt, inst.explicit_type, lane);
-            uint32_t inside = spv.alloc_id();
+            uint32_t delta_valid = spv.alloc_id();
+            spv.emit_op(176 /* OpULessThan */, {t_bool, delta_valid, lane, spv.const_u32(lanes)});
+            uint32_t safe_delta = 0;
+            const auto& lv = mod.values[inst.args[1]];
+            if (lv.kind == AirValue::Const) {
+                safe_delta = spv.const_u32(safe_simd_delta(static_cast<uint32_t>(lv.u_val), lanes));
+            } else {
+                safe_delta = spv.alloc_id();
+                spv.emit_op(169 /* OpSelect */,
+                            {t_u32, safe_delta, delta_valid, lane, spv.const_u32(lanes - 1)});
+            }
+            const uint32_t moved = sg_xfer(op, x, rt, inst.explicit_type, safe_delta);
+            uint32_t in_bounds = spv.alloc_id();
             if (op == 347) {  // up: lane - delta
-                spv.emit_op(174 /* OpUGreaterThanEqual */, {t_bool, inside, cl, lane});
+                spv.emit_op(174 /* OpUGreaterThanEqual */, {t_bool, in_bounds, cl, lane});
             } else {  // down: lane + delta
                 uint32_t cd = spv.alloc_id();
-                spv.emit_op(128 /* OpIAdd */, {t_u32, cd, cl, lane});
-                spv.emit_op(176 /* OpULessThan */, {t_bool, inside, cd, spv.const_u32(lanes)});
+                spv.emit_op(128 /* OpIAdd */, {t_u32, cd, cl, safe_delta});
+                spv.emit_op(176 /* OpULessThan */, {t_bool, in_bounds, cd, spv.const_u32(lanes)});
             }
+            uint32_t inside = spv.alloc_id();
+            spv.emit_op(167 /* OpLogicalAnd */, {t_bool, inside, delta_valid, in_bounds});
             res = spv.alloc_id();
             spv.emit_op(169 /* OpSelect */, {rt, res, inside, moved, x});
         }
@@ -3217,7 +3237,20 @@ bool AirLowering::call_simd_shuffle(const AirInst& inst, const std::string& cnam
         // forms: half and 8 / 16-bit values are widened and 64-bit ones split (no shaderSubgroupExtendedTypes);
         // until 2026-12-09 this path shuffled them as they were (invalid SPIR-V for f16 / i16 / i64).
         const uint32_t lanes = runtime_subgroup_lanes();
-        uint32_t m = (op == 346) ? sg_and(lane, lanes - 1) : lane;
+        uint32_t m = lane;
+        if (op == 346) {
+            m = sg_and(lane, lanes - 1);
+        } else if (op == 347 || op == 348) {
+            uint32_t valid = spv.alloc_id();
+            spv.emit_op(176 /* OpULessThan */, {t_bool, valid, lane, spv.const_u32(lanes)});
+            const auto& lv = mod.values[inst.args[1]];
+            if (lv.kind == AirValue::Const) {
+                m = spv.const_u32(safe_simd_delta(static_cast<uint32_t>(lv.u_val), lanes));
+            } else {
+                m = spv.alloc_id();
+                spv.emit_op(169 /* OpSelect */, {t_u32, m, valid, lane, spv.const_u32(lanes - 1)});
+            }
+        }
         res = sg_xfer(op, get_val(inst.args[0]), rt, inst.explicit_type, m);
     }
     mod.values[inst.val_idx].spv_id = res;

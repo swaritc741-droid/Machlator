@@ -70,9 +70,10 @@ inline void bump(std::atomic<uint64_t>& c, uint64_t d = 1) {
     c.store(c.load(std::memory_order_relaxed) + d, std::memory_order_relaxed);
 }
 
-// The freed memory malloc still keeps goes back to the system, on a thread of its own: bionic's M_PURGE at most every
-// 10 s, its whole-heap M_PURGE_ALL (Android 14) at most every 60 s. Called when little memory is left (the perf log's
-// check, MemAvailable under 1 GiB) and from Android's onTrimMemory. Before 0.4.14 freed memory went back only at
+// Freed malloc memory goes back to the system, on a thread of its own: bionic's M_PURGE at most every 10 s, its
+// whole-heap M_PURGE_ALL (Android 14) at most every 60 s. Also ask the Vulkan allocator to release empty blocks and
+// retained freed allocations. Called when little memory is left (the perf log's check, MemAvailable under 1 GiB) and
+// from Android's onTrimMemory. Before 0.4.14 freed memory went back only at
 // malloc's own pace, and the vendor's memory manager killed the game in a level load first (RoboCop, MemAvailable
 // 389 MiB). Rate-limited because purges hold the heap lock: a Baldur's Gate 3 Android port saw 1.7-4.5 s stalls when
 // it purged at every onTrimMemory (about every second). How long each purge took is logged.
@@ -83,6 +84,7 @@ void purge_malloc_heap(const char* why, long avail_mib) {
     if (now - s_last_ns.load(std::memory_order_relaxed) < 10'000'000'000LL) return;
     if (s_busy.exchange(true, std::memory_order_acq_rel)) return;
     s_last_ns.store(now, std::memory_order_relaxed);
+    if (g_vk) g_vk->trim_memory();
     const bool all = now - s_last_all_ns.load(std::memory_order_relaxed) >= 60'000'000'000LL;
     if (all) s_last_all_ns.store(now, std::memory_order_relaxed);
     std::thread([why, avail_mib, all] {
