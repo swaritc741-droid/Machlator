@@ -81,6 +81,7 @@ struct GpuAllocator::Block {
     bool mapped_on_demand = false;
     VkDeviceSize size = 0;
     VkDeviceSize fence_bytes = 0;
+    VkDeviceSize tail = 0;  // mapped memory after the last range that is never handed out (see make_block)
     VkDeviceAddress gpu = 0;
     uint32_t live = 0;
     int64_t empty_since_ns = 0;
@@ -365,12 +366,20 @@ GpuAllocator::Pool* GpuAllocator::pool(Kind kind, uint32_t type, bool mapped) {
     return p;
 }
 
+constexpr VkDeviceSize kTailGuard = 512 * 1024;
+
 std::unique_ptr<GpuAllocator::Block> GpuAllocator::make_block(Pool& p) {
     VkDevice dev = ctx_.device();
     auto b = std::make_unique<Block>();
     b->pool = &p;
     b->size = p.lim.block;
-    if (!ctx_.allocate_pool_block(b->size, p.type, b->mem)) return nullptr;
+    // A tail after the usable size: RE Village's GPU-driven kernels sometimes read 90-120 KB past the end of a small
+    // buffer (Mali TRANSLATION_FAULT, device lost, 3 logs); Apple's GPUs never fault on that. With a mapped tail a
+    // stray read near the block's end returns whatever is there instead of ending the queue.
+    // shortcut: only the end of a block is covered (strays in the middle already land in a neighbour's range), reads
+    // further than the tail still fault; upgrade when the faults name a real owner. Costs tail x buffer blocks of RAM.
+    if (p.kind == kLinear) b->tail = std::min<VkDeviceSize>(kTailGuard, p.lim.block / 8);
+    if (!ctx_.allocate_pool_block(b->size + b->tail, p.type, b->mem)) return nullptr;
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = b->size;
     bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
@@ -401,7 +410,7 @@ std::unique_ptr<GpuAllocator::Block> GpuAllocator::make_block(Pool& p) {
             }
         }
         if (b->whole != VK_NULL_HANDLE) vkDestroyBuffer(dev, b->whole, nullptr);
-        ctx_.free_pool_block(b->mem, b->size, false);
+        ctx_.free_pool_block(b->mem, b->size + b->tail, false);
         return nullptr;
     }
     if (ctx_.supports_bda()) {
@@ -459,7 +468,7 @@ void GpuAllocator::destroy_block(std::unique_ptr<Block> b) {
     VkDevice dev = ctx_.device();
     if (b->whole != VK_NULL_HANDLE) vkDestroyBuffer(dev, b->whole, nullptr);
     if (b->map) vkUnmapMemory(dev, b->mem);
-    ctx_.free_pool_block(b->mem, b->size, b->map != nullptr);
+    ctx_.free_pool_block(b->mem, b->size + b->tail, b->map != nullptr);
 }
 
 bool GpuAllocator::allocate(Kind kind, uint32_t mem_type, bool mapped, const VkMemoryRequirements& req,
