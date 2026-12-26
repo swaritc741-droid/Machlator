@@ -20,7 +20,7 @@ class AppRelease(
                  val published: String = "", val body: String = "")
 
     companion object {
-        const val REPO = "K1rAQu/Machlator"
+        const val REPO = "swaritc741-droid/Machlator"  // this fork: updates must not offer the original app
         private const val DOWNLOADS = "https://github.com/$REPO/releases/download/"
         private const val MAX_SIZE = 512L shl 20
         private const val NOTES_MAX = 280

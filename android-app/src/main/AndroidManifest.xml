@@ -35,7 +35,7 @@
          all https. -->
     <application
         android:name=".MachlatorApp"
-        android:label="Machlator"
+        android:label="RE8 Village"
         android:largeHeap="true"
         android:usesCleartextTraffic="true"
         android:icon="@mipmap/ic_launcher"
@@ -60,6 +60,14 @@
         <activity
             android:name=".LibraryActivity"
             android:exported="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|touchscreen" />
+
+        <!-- The front screen of this Resident Evil Village build: tap to start, Play / Game data / Options / About. -->
+        <activity
+            android:name=".Re8LauncherActivity"
+            android:exported="true"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@android:style/Theme.Material.NoActionBar"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|touchscreen">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

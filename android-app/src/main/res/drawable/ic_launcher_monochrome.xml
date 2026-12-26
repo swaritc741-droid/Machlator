@@ -1,27 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Themed-icon layer (Android 13+): minimalist Machlator gamepad silhouette. -->
+<!-- Themed icon: a crescent moon over a tower, the same shapes as the colour icon. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-
-    <!-- Minimalist gamepad body -->
     <path
-        android:pathData="M36,41H72C75.5,41 78,43.5 79,47L81,61C82,65.5 79,69 75.5,69C72,69 69.5,66.5 67,62.5L64.5,60H43.5L41,62.5C38.5,66.5 36,69 32.5,69C29,69 26,65.5 27,61L29,47C30,43.5 32.5,41 36,41Z"
-        android:strokeWidth="3.2"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeLineJoin="round" />
-
-    <!-- D-pad -->
+        android:pathData="M54,22 A14,14 0 1,0 54,50 A11,11 0 1,1 54,22 Z"
+        android:fillColor="#FFFFFF" />
     <path
-        android:pathData="M39,46.5V54.5M35,50.5H43"
-        android:strokeWidth="2.8"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeLineCap="round" />
-
-    <!-- Four circular face buttons -->
-    <path
-        android:pathData="M69,46.5A1.8,1.8 0 1,1 68.9,46.5ZM69,54.5A1.8,1.8 0 1,1 68.9,54.5ZM65,50.5A1.8,1.8 0 1,1 64.9,50.5ZM73,50.5A1.8,1.8 0 1,1 72.9,50.5Z"
-        android:fillColor="#FFFFFFFF" />
+        android:pathData="M36,80 L36,62 L42,52 L48,62 L48,56 L54,44 L60,56 L60,62 L66,52 L72,62 L72,80 Z"
+        android:fillColor="#FFFFFF" />
 </vector>
