@@ -1927,6 +1927,11 @@ void on_present(uint64_t fnum, uint64_t total_draws) {
             MLR_LOGI(kTag, "Frame probe: command files in the log folder are watched (Debug tab diagnostics on)");
             std::thread(poll_thread).detach();
         });
+    } else {
+        // Without diagnostics nothing polls, so the built-in skip words (RE Village's crashing mesh draws on Mali) never
+        // applied: the 2026-12-26 log lost the GPU at frame 6216 with no "SKIP:" line. No folder, so no file is read.
+        static std::once_flag s_defaults;
+        std::call_once(s_defaults, [] { pass_skip::poll(""); });
     }
     probe_if_planned(fnum);
     tex_dump::on_present(fnum);    // its own lock, before g_mtx
