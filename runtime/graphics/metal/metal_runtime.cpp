@@ -26,6 +26,7 @@
 #include "metal_runtime_group_loops.hpp"
 #include "metal_runtime_group_rules.hpp"
 #include "metal_runtime_group_size.hpp"
+#include "pass_skip_command.hpp"
 #include "metal_runtime_heap_faults.hpp"
 #include "metal_runtime_heap_rules.hpp"
 #include "metal_runtime_icb_batches.hpp"
