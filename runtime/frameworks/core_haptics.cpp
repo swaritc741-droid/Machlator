@@ -124,7 +124,11 @@ struct PlayerState {
     bool loop = false;
     bool muted = false;
     double paused_at = -1.0;
-    void* completion = nullptr;  // advanced player: void (^)(NSError*)
+    void* completion = nullptr;  // advanced player: void (^)(NSError*), called at the end of every playback
+    // Not under g_mix_mtx: what the block holds may go with it, and with that other players.
+    ~PlayerState() {
+        if (completion) darwin_Block_release(completion);
+    }
 };
 
 std::mutex g_mix_mtx;
@@ -173,6 +177,7 @@ void mixer_thread() {
     for (;;) {
         Amps amp;
         std::vector<void*> done;
+        std::vector<std::shared_ptr<PlayerState>> ended;  // let go after the lock
         {
             std::unique_lock lock(g_mix_mtx);
             if (g_playing.empty() && last_amp == Amps{}) g_mix_cv.wait(lock, [] { return !g_playing.empty(); });
@@ -182,11 +187,9 @@ void mixer_thread() {
                 PlayerState& p = **it;
                 const double l = (p.engine && p.engine->running.load()) ? player_level(p, t) : -1.0;
                 if (l < 0.0) {
-                    if (p.completion) {
-                        done.push_back(p.completion);
-                        p.completion = nullptr;
-                    }
+                    if (p.completion) done.push_back(darwin_Block_copy(p.completion));
                     p.start = -1.0;
+                    ended.push_back(*it);
                     it = g_playing.erase(it);
                     continue;
                 }
@@ -564,6 +567,7 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
             const uint64_t n = msg<uint64_t>(params, "count");
             for (uint64_t i = 0; i < n; ++i) add_event_param(e->ev, msg(params, "objectAtIndex:", i));
         }
+        drop_literal_refs(params);  // read, nothing of it is kept
         return e;
     };
     M(cls_event, "initWithEventType:parameters:relativeTime:", +[](EventObj* e, SEL, void* ty, void* ps, double t) -> void* {
@@ -596,6 +600,8 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
                 }
             }
         }
+        drop_literal_refs(events);
+        drop_literal_refs(params);
         set_error(error, nullptr);
         return new_pattern_obj(self, std::move(data));
     };
@@ -656,6 +662,10 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
                 (*p->state)->live_from = resolve_time(t) + dp->time;
             }
         }
+        // A program that steers a running player writes the list as a literal, @[intensity, sharpness], some eight hundred
+        // times a second: up to 0.5.96 each of them stayed for good, with its two parameters (Hogwarts Legacy, log of
+        // 2026-12-24: 95 thousand lists after ten minutes).
+        drop_literal_refs(params);
         set_error(error, nullptr);
         return p != nullptr;
     });
@@ -703,10 +713,12 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
     });
     M(g_cls_adv_player, "setCompletionHandler:", +[](PlayerObj* p, SEL, void* blk) {
         if (!p || !p->state) return;
-        void* copy = blk ? darwin_Block_copy(blk) : nullptr;
-        std::lock_guard lock(g_mix_mtx);
-        if ((*p->state)->completion) darwin_Block_release((*p->state)->completion);
-        (*p->state)->completion = copy;
+        void* block = blk ? darwin_Block_copy(blk) : nullptr;
+        {
+            std::lock_guard lock(g_mix_mtx);
+            std::swap((*p->state)->completion, block);
+        }
+        if (block) darwin_Block_release(block);
     });
 #undef M
 #undef CM

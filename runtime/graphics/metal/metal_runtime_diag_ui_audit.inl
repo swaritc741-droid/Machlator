@@ -19,10 +19,10 @@
 //     pass numbers as in the UIAUDIT lines). That shows whether an interface pass changed its target and whether its
 //     alpha is zero. The probe synchronizes every pass (a full barrier each): a fault that comes from a missing barrier
 //     can look fixed there; the first, unprobed frame of the window is the undisturbed one.
-// On by itself on the Adreno 840 (device::gpu_model_code() == 0x840); on any other GPU with the file
-// <log dir>/machlator_ui_audit, to compare with a phone that shows the interface. Words in that file: "off" (not even on
-// the 840), "noprobe" (no probed frames), and up to 6 numbers = the window times in seconds after the first frame
-// (default 25 60 150). Bounded: at most kMaxPassLines passes, kMaxStates states and kMaxCsLines compute encoders per
+// Only with the file <log dir>/machlator_ui_audit. Up to 0.6.10 it was on by itself on the Adreno 840, in every game: each
+// probed frame stopped the game for 0.9 to 1.3 s (Assassin's Creed Shadows, 2026-12-24: at 25, 60 and 150 s of every run).
+// Words in that file: "off", "noprobe" (no probed frames), and up to 6 numbers = the window times in seconds after the first
+// frame (default 25 60 150). Bounded: at most kMaxPassLines passes, kMaxStates states and kMaxCsLines compute encoders per
 // frame, kProbeCap sample sets per probed frame, no probe in a frame with more than kProbeMaxPasses passes (a world frame
 // has thousands of sample sets). Off = one relaxed atomic load per pass / draw / dispatch.
 namespace ui_audit {
@@ -388,7 +388,6 @@ void start_frame(uint64_t fnum, bool probed) {
 void init() {
     g_inited = true;
     g_t0 = std::chrono::steady_clock::now();
-    const bool a840 = device::gpu_model_code() == 0x840;
     const std::string dir = frame_probe::log_dir();
     const std::string path = dir.empty() ? std::string() : dir + "/machlator_ui_audit";
     bool marker = false, off = false;
@@ -410,7 +409,7 @@ void init() {
             std::fclose(f);
         }
     }
-    if (off || (!a840 && !marker)) {
+    if (off || !marker) {
         if (marker) MLR_LOGI(kTag, "UIAUDIT: %s says off: no interface audit", path.c_str());
         return;
     }
@@ -423,7 +422,7 @@ void init() {
     MLR_LOGI(kTag, "UIAUDIT: interface audit on (%s): windows at%s after the first frame, each one plain frame and %s; "
              "lines UIAUDIT (passes, states, compute, summary)%s. Blend numbers: VkBlendFactor / VkBlendOp, wm = "
              "VkColorComponentFlags (r1 g2 b4 a8); compare / stencil ops: MTLCompareFunction / MTLStencilOperation",
-             a840 && !marker ? "by itself on Adreno 840" : ("marker " + path).c_str(), when.c_str(),
+             ("marker " + path).c_str(), when.c_str(),
              g_probe_on ? "a probed frame 30 presents later" : "no probed frame (noprobe)",
              g_probe_on ? " and PROBE (texels of every attachment after each pass)" : "");
 }

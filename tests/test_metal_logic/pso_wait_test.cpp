@@ -161,6 +161,29 @@ int main() {
         check(!r.pool.missing(*d.s, BuildRank::kWanted) && d.s->value == 4 && r.pool.wait_for(*d.s, 1), "and they are there");
     }
     {
+        // Of those draws are left out for, the one most of them lack goes first, not the oldest.
+        Run r(1);
+        std::atomic<bool> begun{false}, go{false};
+        Zeroed a, s[4];
+        r.pool.submit(*a.s, Build{nullptr, 1, &begun, &go}, nullptr, true);
+        until(begun);
+        for (int i = 0; i < 4; ++i) r.pool.submit(*s[i].s, Build{nullptr, i + 2}, nullptr, true);
+        const int draws[4] = {1, 9, 3, 0};
+        for (int i = 0; i < 4; ++i) {
+            for (int k = 0; k < draws[i]; ++k) r.pool.missing(*s[i].s, BuildRank::kWanted);
+        }
+        check(r.pool.stats.wanted == 3 && r.pool.stats.queued == 4, "draws lack three of the four");
+        go = true;
+        for (auto& z : s) {
+            while (z.s->pending()) std::this_thread::yield();
+        }
+        check(g_order[1] == 3 && g_order[2] == 4 && g_order[3] == 2 && g_order[4] == 5, "nine draws, three, one, none");
+        check(r.pool.stats.wanted_done == 3 && r.pool.stats.wanted_ns >= r.pool.stats.wanted_max_ns && r.pool.stats.wanted_max_ns > 0,
+              "and the time until they came is counted");
+        r.pool.submit(*s[0].s, Build{nullptr, 6}, nullptr, true);
+        check(s[0].s->asks == 0 && r.pool.wait(*s[0].s) == 6 && r.pool.stats.wanted_done == 3, "a new build starts anew");
+    }
+    {
         // Releasing the owner never waits.
         Run r(1);
         std::atomic<bool> begun{false}, go{false};
@@ -349,6 +372,16 @@ int main() {
               "the drawing thread waits only as long as a cached pipeline takes");
         w.not_cached = true;
         check(w.more(w.start, w.start - 5 * ms, 16 * ms, true) == 0, "and not at all for a real compile");
+        w.draws = false;
+        w.for_draw = true;
+        check(w.loading(0) && w.more(w.start, 0, 16 * ms, true) == 0 && w.more(w.start, 0, 16 * ms, false) > 0,
+              "a program that makes pipelines for its draws: before its first frame as every other");
+        check(!w.loading(w.start - 5000 * ms) && w.more(w.start, w.start - 5000 * ms, 16 * ms, false) == 0,
+              "then a frame that is seconds late is no loading: the call returns, whether a thread is free or not");
+        check(w.more(w.start, w.start - 2 * ms, 16 * ms, true) == 0, "nor does it wait while frames keep coming");
+        w.not_cached = false;
+        check(w.more(w.start + 1 * ms, w.start - 2 * ms, 16 * ms, true) > 0 && w.more(w.start + 4 * ms, w.start - 2 * ms, 16 * ms, true) == 0,
+              "what the driver may have in its cache gets the time for it");
     }
     {
         PassHistory h;
@@ -395,6 +428,80 @@ int main() {
         PassHistory other;
         for (uint64_t f = 1; f < 9; ++f) other.redrawn(f, 1, 7, true);
         check(!other.redrawn(9, 2, 8, true, kView), "a shadow map drawn again says nothing about the view");
+    }
+    {
+        // Effects at half the size over a depth buffer nobody clears (Hogwarts Legacy): a draw or a copy fills it.
+        constexpr bool kView = true;
+        PassHistory h;
+        for (uint64_t f = 1; f < 5; ++f) h.redrawn(f, 1, 7, true, kView);  // the scene itself
+        check(!h.redrawn(5, 2, 8, false, kView) && !h.redrawn(6, 2, 8, false, kView), "a depth buffer nothing is known of: kept");
+        check(h.look(6, 2, 8).depth_age == -1 && h.look(6, 2, 8).frames == 2, "and the log can say so");
+        h.depth_started(7, 8);
+        check(h.redrawn(7, 2, 8, false, kView) && h.redrawn(8, 2, 8, false, kView), "filled in this frame or the last: drawn again");
+        check(h.look(8, 2, 8).depth_age == 1, "its age");
+        check(!h.redrawn(9, 2, 8, false, kView), "no longer filled: kept again");
+        check(h.redrawn(9, 2, 8, true, kView), "filled inside the pass: the answer changes there");
+        h.depth_started(20, 9);
+        check(h.redrawn(19, 3, 9, false, kView), "a thread one frame behind the one that filled it");
+        PassHistory atlas;
+        bool any = false;
+        for (uint64_t f = 1; f < 9; ++f) any = atlas.redrawn(f, 1, 7, false) || any;
+        check(!any, "a shadow atlas nobody fills as a whole stays one that is kept");
+    }
+    {
+        // A draw left out in the last frame of a pass: what it drew keeps the hole.
+        PassHistory h;
+        for (uint64_t f = 1; f < 10; ++f) {
+            for (uint64_t pass : {1, 2, 3}) h.redrawn(f, pass, 7, true);
+            if (f == 5) h.lacks(f, 1);
+            if (f == 9) h.lacks(f, 2);
+        }
+        check(h.not_again(9) == 0, "it may still be drawn again");
+        for (uint64_t f = 10; f < 400; ++f) h.redrawn(f, 3, 7, true);
+        check(h.not_again(9 + PassHistory::kAgain - 1) == 0, "for a while");
+        check(h.not_again(400) == 1 && h.not_again(1000) == 0, "the pass that never came back is told, once");
+        h.lacks(400, 99);
+        h.redrawn(401, 4, 7, true);
+        h.lacks(401, 4);
+        h.redrawn(900, 4, 7, true);  // drawn again after a long pause
+        check(h.not_again(2000) == 0, "one that came back late, or that nothing is known of, is not");
+    }
+    {
+        // The pass's colours are cleared in every frame, its depth buffer is kept.
+        constexpr bool kView = true;
+        using Colour = PassHistory::Colour;
+        PassHistory h;
+        const Colour cleared[]{{50, true}, {51, true}}, loaded[]{{50, false}, {51, false}}, one[]{{50, true}, {52, false}};
+        for (uint64_t f = 1; f < 3; ++f) {
+            h.redrawn(f, 2, 8, false);
+            check(!h.recoloured(f, 2, cleared, 2, false), "colours cleared, but a new pass: not yet");
+        }
+        h.redrawn(3, 2, 8, false);
+        check(h.recoloured(3, 2, cleared, 2, false), "in its third frame: a draw that only colours can be left out");
+        check(h.recoloured(3, 2, loaded, 2, false) && h.recoloured(4, 2, loaded, 2, false), "the pass goes on after a break");
+        h.redrawn(5, 2, 8, false);
+        check(!h.recoloured(5, 2, loaded, 2, false), "colours no longer cleared: they are kept");
+        check(!h.recoloured(5, 2, one, 2, false), "one of them kept is enough");
+        check(!h.recoloured(5, 2, nullptr, 0, false), "a pass without colours has none to clear");
+        check(!h.recoloured(5, 77, cleared, 2, kView), "a pass nobody asked about");
+        PassHistory v;
+        for (uint64_t f = 1; f < 5; ++f) v.redrawn(f, 1, 7, true, kView);
+        v.redrawn(5, 2, 8, false, kView);
+        check(v.recoloured(5, 2, cleared, 2, kView) && !v.recoloured(5, 2, cleared, 2, false), "the view's: from its first frame");
+    }
+    {
+        check(stands_for_pass(0, 0, 960, 540, 960, 540, 1920, 1080), "all of the pass");
+        check(stands_for_pass(-8, 0, 968, 540, 960, 540, 1920, 1080), "and more than that");
+        check(stands_for_pass(0, 0, 640, 360, 960, 540, 1920, 1080), "the view's part of a target kept at the largest size");
+        check(!stands_for_pass(0, 0, 320, 180, 960, 540, 1920, 1080), "not a thumbnail in its corner");
+        check(!stands_for_pass(320, 0, 960, 360, 960, 540, 1920, 1080), "nor a part somewhere else");
+        check(!stands_for_pass(0, 0, 960, 300, 960, 540, 1920, 1080), "nor its upper half");
+        check(stands_for_pass(0, 0, 2048, 2048, 2048, 2048, 1920, 1080), "the whole of a shadow map");
+        check(!stands_for_pass(0, 0, 1024, 1024, 2048, 2048, 1920, 1080), "not one tile of an atlas");
+        check(!stands_for_pass(0, 0, 1024, 576, 2048, 2048, 1920, 1080), "of whatever shape");
+        check(!stands_for_pass(0, 0, 0, 0, 960, 540, 1920, 1080) && !stands_for_pass(0, 0, 10, 10, 0, 0, 1920, 1080), "nothing");
+        const StencilUse keeps{}, marks{7, 0, 0, 2, 0xFF}, masked{7, 0, 0, 2, 0}, fails{2, 1, 0, 0, 0xFF}, never{7, 1, 0, 0, 0xFF};
+        check(!keeps.writes() && marks.writes() && !masked.writes() && fails.writes() && !never.writes(), "what writes a stencil");
     }
     {
         // One pixel under draws of one class, in two orders: the same depth, stencil and colours must be left.
@@ -553,6 +660,25 @@ int main() {
         pool.stop(std::chrono::milliseconds(10000));
         for (auto& t : threads) t.join();
         check(wrong == 0 && pool.stats.aside_now == 0 && pool.stats.running == 0 && pool.stats.queued == 0, "four threads: nothing lost");
+    }
+    {
+        // The thread builds none set aside while somebody waits. It ends the awaited build and looks again before the one
+        // who waits has woken: the end of that wait has to tell it.
+        Run r(1);
+        r.pool.set_ahead_of_need(8);
+        Zeroed needed, aside;
+        std::atomic<bool> begun{false}, go{false};
+        r.pool.submit(*needed.s, Build{nullptr, 1, &begun, &go}, nullptr, true);
+        until(begun);
+        r.pool.submit(*aside.s, Build{nullptr, 2}, nullptr, true, BuildRank::kAside);
+        std::thread later([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the wait below has begun
+            go = true;
+        });
+        r.pool.wait(*needed.s);
+        later.join();
+        check(r.pool.wait_for(*aside.s, 3'000'000'000), "one set aside is built once nobody waits any more");
+        r.pool.cancel(*aside.s);  // its slot goes before the pool
     }
     {
         check(!AsideRule::set_aside(50, 12000, 10, 0), "little is recorded: all are built");

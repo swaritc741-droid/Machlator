@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <string>
 #include <unordered_map>
@@ -355,8 +356,10 @@ void promote_const_buffer_allocas(AirModule& mod, const std::string& fn_name) {
                v.data_words.empty();
     };
 
+    // The value a chain of extractvalue / insertvalue ends at, or UINT32_MAX where that is only a part of a value (a
+    // member of a loaded struct) and not a value of its own.
     auto resolve_agg = [&](auto& self, uint32_t vid, std::vector<uint32_t> path, int depth) -> uint32_t {
-        if (depth > 96 || vid >= nv || def[vid] < 0) return vid;
+        if (depth > 96 || vid >= nv || def[vid] < 0) return path.empty() ? vid : UINT32_MAX;
         const AirInst& ins = mod.insts[static_cast<size_t>(def[vid])];
         if (ins.rec_code == 26 /* EXTRACTVAL */ && !ins.args.empty()) {
             std::vector<uint32_t> np(ins.indices.begin(), ins.indices.end());
@@ -370,10 +373,39 @@ void promote_const_buffer_allocas(AirModule& mod, const std::string& fn_name) {
                 if (rest.empty()) return ins.args[1];
                 return self(self, ins.args[1], std::move(rest), depth + 1);
             }
+            if (ins.indices.size() > path.size() && std::equal(path.begin(), path.end(), ins.indices.begin())) {
+                return UINT32_MAX;  // the insertion changes a part of what is asked for
+            }
             return self(self, ins.args[0], std::move(path), depth + 1);
         }
-        return vid;
+        return path.empty() ? vid : UINT32_MAX;
     };
+
+    // The instructions that use each value (arguments and phi inputs), in order: users[first_user[v] .. first_user[v + 1]).
+    // Every alloca is checked against the users of its own pointers only; until 2026-12-23 each one went through all
+    // instructions of the function three times, looking every argument up in two hash sets.
+    std::vector<uint32_t> first_user(nv + 1, 0), users;
+    auto each_operand = [&](const AirInst& ins, auto&& f) {
+        for (uint32_t a : ins.args) {
+            if (a < nv) f(a);
+        }
+        for (const auto& pi : ins.phi_incoming) {
+            if (pi.first >= 0 && static_cast<size_t>(pi.first) < nv) f(static_cast<uint32_t>(pi.first));
+        }
+    };
+    for (const AirInst& ins : mod.insts) each_operand(ins, [&](uint32_t a) { ++first_user[a + 1]; });
+    for (size_t v = 0; v < nv; ++v) first_user[v + 1] += first_user[v];
+    users.resize(first_user[nv]);
+    {
+        std::vector<uint32_t> at(first_user.begin(), first_user.end() - 1);
+        for (size_t i = 0; i < ni; ++i) {
+            each_operand(mod.insts[i], [&](uint32_t a) { users[at[a]++] = static_cast<uint32_t>(i); });
+        }
+    }
+    // What a value is to the alloca being checked: a pointer into it, or a cast of its address for a lifetime marker.
+    enum : uint8_t { kPtr = 1, kLifetime = 2 };
+    std::vector<uint8_t> role(nv, 0);
+    std::vector<uint32_t> with_role, uses;
 
     std::unordered_map<uint32_t, uint32_t> promote;  // alloca val_idx -> addrspace-2 Param val_idx
     std::vector<uint8_t> dead_inst(ni, 0);
@@ -387,8 +419,6 @@ void promote_const_buffer_allocas(AirModule& mod, const std::string& fn_name) {
             (mod.types[aet].kind != AirType::Struct && mod.types[aet].kind != AirType::Array)) {
             continue;
         }
-        std::unordered_set<uint32_t> ptrs{av};
-        std::unordered_set<uint32_t> lifetime_casts;
         std::vector<size_t> dead_for_alloca;
         bool ok = true;
         uint32_t src_param = UINT32_MAX;
@@ -396,25 +426,36 @@ void promote_const_buffer_allocas(AirModule& mod, const std::string& fn_name) {
         // Every pointer into the alloca first (its direct GEPs, the bitcasts of lifetime markers), then the uses: the
         // instructions are in block order, not dominance order, so a use listed before the GEP that defines its
         // pointer would otherwise go unchecked.
-        for (bool grew = true; grew;) {
-            grew = false;
-            for (size_t i = 0; i < ni; ++i) {
-                const AirInst& ins = mod.insts[i];
-                if (ins.val_idx >= nv || ins.args.empty()) continue;
-                if (ins.rec_code == 43 /* GEP */ && ins.args[0] == av && ins.explicit_type == aet) {
-                    grew |= ptrs.insert(ins.val_idx).second;
-                } else if (ins.rec_code == 3 /* CAST */ && ins.op_kind == 11 /* BITCAST */ &&
-                           (ins.args[0] == av || lifetime_casts.count(ins.args[0]))) {
-                    grew |= lifetime_casts.insert(ins.val_idx).second;
+        for (uint32_t v : with_role) role[v] = 0;
+        with_role.assign(1, av);
+        role[av] = kPtr;
+        uses.clear();
+        for (size_t w = 0; w < with_role.size(); ++w) {
+            const uint32_t v = with_role[w];
+            for (uint32_t u = first_user[v]; u < first_user[v + 1]; ++u) {
+                uses.push_back(users[u]);
+                const AirInst& ins = mod.insts[users[u]];
+                if (ins.val_idx >= nv || ins.args.empty() || ins.args[0] != v || role[ins.val_idx] != 0) continue;
+                if (v == av && ins.rec_code == 43 /* GEP */ && ins.explicit_type == aet) {
+                    role[ins.val_idx] = kPtr;
+                } else if ((v == av || role[v] == kLifetime) && ins.rec_code == 3 /* CAST */ &&
+                           ins.op_kind == 11 /* BITCAST */) {
+                    role[ins.val_idx] = kLifetime;
+                } else {
+                    continue;
                 }
+                with_role.push_back(ins.val_idx);
             }
         }
+        std::sort(uses.begin(), uses.end());
+        uses.erase(std::unique(uses.begin(), uses.end()), uses.end());
+        auto is_ptr = [&](uint32_t v) { return v < nv && role[v] == kPtr; };
+        auto is_lifetime = [&](uint32_t v) { return v < nv && role[v] == kLifetime; };
 
-        for (size_t i = 0; i < ni && ok; ++i) {
+        for (const size_t i : uses) {
             const AirInst& ins = mod.insts[i];
             for (const auto& pi : ins.phi_incoming) {
-                if (pi.first >= 0 && (ptrs.count(static_cast<uint32_t>(pi.first)) ||
-                                      lifetime_casts.count(static_cast<uint32_t>(pi.first)))) {
+                if (pi.first >= 0 && static_cast<size_t>(pi.first) < nv && role[static_cast<size_t>(pi.first)] != 0) {
                     ok = false;
                     break;
                 }
@@ -422,14 +463,13 @@ void promote_const_buffer_allocas(AirModule& mod, const std::string& fn_name) {
             if (!ok) break;
             bool uses_ptr = false, uses_lt = false;
             for (uint32_t a : ins.args) {
-                if (ptrs.count(a)) uses_ptr = true;
-                if (lifetime_casts.count(a)) uses_lt = true;
+                if (is_ptr(a)) uses_ptr = true;
+                if (is_lifetime(a)) uses_lt = true;
             }
             if (!uses_ptr && !uses_lt) continue;
 
             if (ins.rec_code == 3 /* CAST */ && ins.op_kind == 11 /* BITCAST */ && !ins.args.empty() &&
-                (ins.args[0] == av || lifetime_casts.count(ins.args[0])) && ins.val_idx < nv) {
-                lifetime_casts.insert(ins.val_idx);
+                (ins.args[0] == av || is_lifetime(ins.args[0])) && ins.val_idx < nv) {
                 dead_for_alloca.push_back(i);
             } else if (ins.rec_code == 34 /* CALL */ && ins.callee_val_idx < nv &&
                        (mod.values[ins.callee_val_idx].name.rfind("llvm.lifetime.start.", 0) == 0 ||
@@ -440,10 +480,10 @@ void promote_const_buffer_allocas(AirModule& mod, const std::string& fn_name) {
                 break;
             } else if (ins.rec_code == 43 /* GEP */ && !ins.args.empty() && ins.args[0] == av && ins.val_idx < nv &&
                        ins.explicit_type == aet) {
-                for (size_t k = 1; k < ins.args.size(); ++k) if (ptrs.count(ins.args[k])) ok = false;
-                if (ok) ptrs.insert(ins.val_idx);
+                for (size_t k = 1; k < ins.args.size(); ++k) if (is_ptr(ins.args[k])) ok = false;
+                if (!ok) break;
             } else if ((ins.rec_code == 24 || ins.rec_code == 44) /* STORE */ && ins.args.size() >= 2 &&
-                       ptrs.count(ins.args[0]) && ins.args[0] != av && !ptrs.count(ins.args[1])) {
+                       is_ptr(ins.args[0]) && ins.args[0] != av && !is_ptr(ins.args[1])) {
                 const int32_t gdi = def[ins.args[0]];
                 if (gdi < 0) { ok = false; break; }
                 const AirInst& dst_g = mod.insts[static_cast<size_t>(gdi)];
@@ -479,7 +519,7 @@ void promote_const_buffer_allocas(AirModule& mod, const std::string& fn_name) {
                 if (!store_ok) { ok = false; break; }
                 dead_for_alloca.push_back(i);
                 ++matched_stores;
-            } else if (ins.rec_code == 20 /* LOAD */ && !ins.args.empty() && ptrs.count(ins.args[0]) &&
+            } else if (ins.rec_code == 20 /* LOAD */ && !ins.args.empty() && is_ptr(ins.args[0]) &&
                        ins.args[0] != av) {
                 // Valid load through a GEP of `av`.
             } else {
@@ -508,52 +548,50 @@ void promote_const_buffer_allocas(AirModule& mod, const std::string& fn_name) {
         }
     }
 
-    // Iteratively eliminate dead pure instructions (now-unused GEPs, extractval, insertval, and side-effect-free
+    // Eliminate dead pure instructions (now-unused GEPs, extractval, insertval, and side-effect-free
     // constant-buffer LOADs that only existed to populate the promoted allocas).
     auto is_pure_dce = [](uint32_t rc) {
         return rc == 43 /* GEP */ || rc == 26 /* EXTRACTVAL */ || rc == 27 /* INSERTVAL */ || rc == 20 /* LOAD */;
     };
     uint32_t removed = 0;
     for (size_t i = 0; i < ni; ++i) removed += dead_inst[i];
-    for (bool changed = true; changed;) {
-        changed = false;
-        std::vector<uint32_t> uses(nv, 0);
-        for (size_t i = 0; i < ni; ++i) {
-            if (dead_inst[i]) continue;
-            const AirInst& ins = mod.insts[i];
-            for (uint32_t a : ins.args) {
-                if (a < nv) ++uses[a];
-            }
-            for (const auto& pi : ins.phi_incoming) {
-                if (pi.first >= 0 && static_cast<size_t>(pi.first) < nv) ++uses[static_cast<size_t>(pi.first)];
-            }
-            if (ins.callee_val_idx < nv) ++uses[ins.callee_val_idx];
+    std::vector<uint32_t> use_count(nv, 0);
+    for (size_t i = 0; i < ni; ++i) {
+        if (dead_inst[i]) continue;
+        each_operand(mod.insts[i], [&](uint32_t a) { ++use_count[a]; });
+        if (mod.insts[i].callee_val_idx < nv) ++use_count[mod.insts[i].callee_val_idx];
+    }
+    auto removable = [&](size_t i) {
+        if (dead_inst[i]) return false;
+        const AirInst& ins = mod.insts[i];
+        if (ins.val_idx >= nv || use_count[ins.val_idx] != 0 || !is_pure_dce(ins.rec_code)) return false;
+        if (ins.rec_code != 20) return true;
+        if (ins.args.empty() || ins.args[0] >= nv) return false;
+        uint32_t root = ins.args[0];
+        if (def[root] >= 0 && mod.insts[static_cast<size_t>(def[root])].rec_code == 43 &&
+            !mod.insts[static_cast<size_t>(def[root])].args.empty()) {
+            root = mod.insts[static_cast<size_t>(def[root])].args[0];
         }
-        for (size_t i = 0; i < ni; ++i) {
-            if (dead_inst[i]) continue;
-            const AirInst& ins = mod.insts[i];
-            if (ins.val_idx < nv && uses[ins.val_idx] == 0 && is_pure_dce(ins.rec_code)) {
-                if (ins.rec_code == 20) {
-                    if (ins.args.empty() || ins.args[0] >= nv) continue;
-                    uint32_t root = ins.args[0];
-                    if (def[root] >= 0 && mod.insts[static_cast<size_t>(def[root])].rec_code == 43 &&
-                        !mod.insts[static_cast<size_t>(def[root])].args.empty()) {
-                        root = mod.insts[static_cast<size_t>(def[root])].args[0];
-                    }
-                    const uint32_t pt = mod.values[ins.args[0]].type_id;
-                    const uint32_t rpt = root < nv ? mod.values[root].type_id : 0;
-                    const bool is_const_as =
-                        (pt < mod.types.size() && mod.types[pt].kind == AirType::Pointer &&
-                         mod.types[pt].addrspace == 2) ||
-                        (rpt < mod.types.size() && mod.types[rpt].kind == AirType::Pointer &&
-                         mod.types[rpt].addrspace == 2);
-                    if (!is_const_as) continue;
-                }
-                dead_inst[i] = 1;
-                ++removed;
-                changed = true;
+        const uint32_t pt = mod.values[ins.args[0]].type_id;
+        const uint32_t rpt = root < nv ? mod.values[root].type_id : 0;
+        return (pt < mod.types.size() && mod.types[pt].kind == AirType::Pointer && mod.types[pt].addrspace == 2) ||
+               (rpt < mod.types.size() && mod.types[rpt].kind == AirType::Pointer && mod.types[rpt].addrspace == 2);
+    };
+    std::vector<uint32_t> work;
+    for (size_t i = 0; i < ni; ++i) {
+        if (removable(i)) work.push_back(static_cast<uint32_t>(i));
+    }
+    while (!work.empty()) {
+        const uint32_t i = work.back();
+        work.pop_back();
+        if (dead_inst[i]) continue;
+        dead_inst[i] = 1;
+        ++removed;
+        each_operand(mod.insts[i], [&](uint32_t a) {
+            if (--use_count[a] == 0 && def[a] >= 0 && removable(static_cast<size_t>(def[a]))) {
+                work.push_back(static_cast<uint32_t>(def[a]));
             }
-        }
+        });
     }
 
     std::vector<AirInst> kept;
@@ -586,11 +624,30 @@ void promote_const_buffer_allocas(AirModule& mod, const std::string& fn_name) {
 //
 // Since v37 the pass also orders every uniform constant-load chain of the entry block (hoisted or not, also in
 // single-block shaders) by load level at the top of the entry block; see the comment above kLevelBudgetWords.
-void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name) {
-    if (translator_env_switches() & 1u) return;  // MLR_NO_CONST_HOIST (a disk cache variant of its own)
+//
+// Checked reads (2026-12-25). Metal's shader converter reads a constant-buffer field behind a check of the buffer's length:
+//     %c = icmp ugt i32 %bytes, 1203          ; %bytes = the length, read from the buffer's descriptor
+//     %p = select i1 %c, ptr addrspace(2) %cbuffer, ptr addrspace(2) null
+//     %v = load float, getelementptr float, ptr %p, i64 301
+// The select was no uniform address here, so no such read was a uniform constant load: in a kernel it stayed behind the
+// thread-in-grid branch, out of which the driver's preamble pass takes nothing, and ran in every thread (a cloud shadow
+// kernel of Assassin's Creed Shadows: 25 memory reads a thread, 1 without the branch); in a fragment or vertex function it
+// stayed in whatever branch or loop the game has it. Now a select between a uniform address and nil whose condition is made
+// of constants, uniform constant loads and integer arithmetic of those is a uniform address, and what its condition is made
+// of moves with it. The check itself stays: where it fails the load reads the null buffer, as before. What it gives is with
+// kTranslatorAbCheckedAccess in metal_shaders.hpp (nearly all of the kernels' and the fragment functions' part there is
+// this pass's). kTranslatorAbNoCheckedHoist takes it back. A function without such selects is translated as before.
+void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name, bool kernel) {
+    // set_const_hoist(false), or MLR_NO_CONST_HOIST: each a disk cache variant of its own.
+    if (!const_hoist() || (translator_env_switches() & 1u)) return;
+    const bool checked = (translator_ab() & kTranslatorAbNoCheckedHoist) == 0;
     // 64 vec4 of constant file. The a7xx FS / CS constant file holds ~448-512 vec4; fs:7249 used 16 vec4 of push
     // constants + preamble and ~31 vec4 of immediates (log 125910), so the preamble takes all of them.
     constexpr uint32_t kHoistBudgetWords = 256;
+    // A kernel with checked reads: its loads stand ahead of the grid branch or run in every thread, and none of that game's
+    // kernels has more than 512 words of them. A fragment function with a larger budget pays in registers (8 of 106 lost
+    // waves at 1024), so the other stages keep theirs.
+    constexpr uint32_t kCheckedKernelBudgetWords = 1024;
     constexpr int64_t kMaxCbufferBytes = 0x10000;
     const size_t nv = mod.values.size();
     const size_t ni = mod.insts.size();
@@ -609,10 +666,18 @@ void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name) {
                v.data_words.empty();
     };
     auto type_kind = [&](uint32_t tid) { return tid < mod.types.size() ? mod.types[tid].kind : AirType::Void; };
-    // Address space of a pointer value (GEP values carry their source element type, so look through to the base).
+    auto is_select = [](const AirInst& in) { return (in.rec_code == 29 || in.rec_code == 5) && in.args.size() >= 3; };
+    auto null_ptr = [&](uint32_t x) {
+        return x < nv && mod.values[x].kind == AirValue::Const && mod.values[x].is_null && !mod.values[x].is_undef &&
+               type_kind(mod.values[x].type_id) == AirType::Pointer;
+    };
+    // Address space of a pointer value (GEP values carry their source element type, so look through to the base; a select
+    // has the type of its first value, which may be such an address).
     auto ptr_as = [&](auto& self, uint32_t vid, int depth) -> int {
         if (vid >= nv || depth > 16) return -1;
         if (const AirInst* d = inst_of(vid); d != nullptr && d->rec_code == 43 /* GEP */ && !d->args.empty()) {
+            return self(self, d->args[0], depth + 1);
+        } else if (checked && d != nullptr && is_select(*d) && null_ptr(d->args[1]) && !null_ptr(d->args[0])) {
             return self(self, d->args[0], depth + 1);
         }
         const uint32_t t = mod.values[vid].type_id;
@@ -648,6 +713,8 @@ void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name) {
     // loaded from constant memory at a uniform address.
     std::vector<uint8_t> memo(nv, 0);  // 0 unknown, 1 uniform, 2 not
     std::vector<int64_t> memo_off(nv, 0);
+    std::function<bool(uint32_t, int)> uniform_val;  // set below: it needs uniform_const_load
+    uint32_t n_checks = 0;  // selects that are uniform addresses
     auto uniform_addr = [&](auto& self, uint32_t vid, int depth) -> bool {
         if (vid >= nv || depth > 32) return false;
         if (memo[vid] != 0) return memo[vid] == 1;
@@ -660,6 +727,15 @@ void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name) {
             if (d->rec_code == 43 /* GEP */) {
                 ok = self(self, d->args[0], depth + 1) && gep_const_offset(*d, off);
                 if (ok) off += memo_off[d->args[0]];
+            } else if (checked && is_select(*d) && null_ptr(d->args[0]) != null_ptr(d->args[1])) {
+                // The converter's check: the buffer or nil. Uniform when what decides is.
+                const uint32_t p = null_ptr(d->args[1]) ? d->args[0] : d->args[1];
+                memo[vid] = 2;  // while it is worked out
+                ok = self(self, p, depth + 1) && uniform_val(d->args[2], depth + 1);
+                if (ok) {
+                    off = memo_off[p];
+                    ++n_checks;
+                }
             } else if (d->rec_code == 3 /* CAST */ && d->op_kind == 11 /* BITCAST */ &&
                        type_kind(d->explicit_type) == AirType::Pointer) {
                 ok = self(self, d->args[0], depth + 1);
@@ -708,10 +784,51 @@ void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name) {
         const int64_t off = memo_off[in.args[0]];
         return off >= 0 && off + 4 * static_cast<int64_t>(w) <= kMaxCbufferBytes;
     };
+    // An integer that is the same in every invocation: a constant, a uniform constant load, and what trunc / zext / sext,
+    // add / sub / mul, the shifts, and / or / xor and the integer comparisons make of such (nothing that can trap).
+    std::vector<uint8_t> uval(nv, 0);  // 0 unknown, 1 uniform, 2 not
+    auto int_like = [&](uint32_t vid) {
+        const AirType::Kind k = vid < nv ? type_kind(mod.values[vid].type_id) : AirType::Void;
+        return k == AirType::Int || k == AirType::Bool;
+    };
+    uniform_val = [&](uint32_t vid, int depth) -> bool {
+        if (vid >= nv || depth > 48) return false;
+        if (uval[vid] != 0) return uval[vid] == 1;
+        bool ok = false;
+        const AirValue& v = mod.values[vid];
+        if (v.kind == AirValue::Const) {
+            ok = int_like(vid) && !v.is_undef && v.ce_rec_code == 0 && v.elems.empty() && v.data_words.empty();
+        } else if (const AirInst* d = inst_of(vid); d != nullptr) {
+            uval[vid] = 2;  // while it is worked out
+            if (d->rec_code == 20 /* LOAD */) {
+                ok = int_like(vid) && uniform_const_load(*d);
+            } else if (d->rec_code == 3 /* CAST */ && d->op_kind <= 2 /* trunc, zext, sext */ && d->args.size() == 1 && int_like(vid)) {
+                ok = uniform_val(d->args[0], depth + 1);
+            } else if (d->rec_code == 2 /* BINOP */ && d->args.size() == 2 && int_like(vid) &&
+                       (d->op_kind <= 2 /* add, sub, mul */ || (d->op_kind >= 7 && d->op_kind <= 12) /* shl .. xor */)) {
+                ok = uniform_val(d->args[0], depth + 1) && uniform_val(d->args[1], depth + 1);
+            } else if ((d->rec_code == 28 || d->rec_code == 9) /* CMP */ && d->args.size() == 2 && d->op_kind >= 32 /* integers */ &&
+                       int_like(d->args[0])) {
+                ok = uniform_val(d->args[0], depth + 1) && uniform_val(d->args[1], depth + 1);
+            }
+        }
+        uval[vid] = ok ? 1 : 2;
+        return ok;
+    };
+    // What may stand in a chain: an address, a load, and (checked reads) what a check is made of.
+    auto chain_member = [&](const AirInst& in) {
+        if (in.val_idx >= nv) return false;
+        if (in.rec_code == 20 /* LOAD */) return uniform_const_load(in);
+        if (in.rec_code == 43 /* GEP */ || (in.rec_code == 3 /* CAST */ && in.op_kind == 11 /* BITCAST */) || is_select(in)) {
+            return uniform_addr(uniform_addr, in.val_idx, 0);
+        }
+        return uniform_val(in.val_idx, 0);
+    };
 
     std::vector<uint8_t> hoist(ni, 0);
-    uint32_t budget = kHoistBudgetWords, n_loads = 0, n_words = 0;
-    // Marks the not-yet-hoisted address chain of `vid` (outside the entry block); returns the load words it adds.
+    uint32_t n_loads = 0, n_words = 0;
+    // Marks the not-yet-hoisted address chain of `vid` (outside the entry block); returns the load words it adds
+    // (UINT32_MAX: something in it may not move).
     auto chain_words = [&](auto& self, uint32_t vid, std::vector<int32_t>& out, int depth) -> uint32_t {
         if (depth > 32) return 0;
         const AirInst* d = inst_of(vid);
@@ -719,9 +836,34 @@ void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name) {
         const int32_t ii = def[vid];
         if (hoist[static_cast<size_t>(ii)] || std::find(out.begin(), out.end(), ii) != out.end()) return 0;
         uint32_t w = d->rec_code == 20 /* LOAD */ ? load_words(d->explicit_type) : 0;
-        if (!d->args.empty()) w += self(self, d->args[0], out, depth + 1);
+        if (!checked) {
+            if (!d->args.empty()) w += self(self, d->args[0], out, depth + 1);
+        } else {
+            // A select brings its condition, and that what it is made of.
+            if (!chain_member(*d)) return UINT32_MAX;
+            for (size_t a = 0; a < d->args.size(); ++a) {
+                const uint32_t more = self(self, d->args[a], out, depth + 1);
+                if (more == UINT32_MAX) return UINT32_MAX;
+                w += more;
+            }
+        }
         out.push_back(ii);
         return w;
+    };
+    // The budget of loads brought in from other blocks. A kernel's is the larger one from its first chain with a check on.
+    uint32_t budget = kHoistBudgetWords;
+    bool larger = false;
+    auto budget_of = [&](const std::vector<int32_t>& chain) {
+        if (kernel && checked && !larger) {
+            for (const int32_t c : chain) {
+                if (is_select(mod.insts[static_cast<size_t>(c)])) {
+                    larger = true;
+                    budget += kCheckedKernelBudgetWords - kHoistBudgetWords;
+                    break;
+                }
+            }
+        }
+        return budget;
     };
     if (mod.num_bbs > 1) {
         for (size_t i = 0; i < ni; ++i) {
@@ -729,7 +871,7 @@ void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name) {
             if (in.bb_idx == 0 || hoist[i] || !uniform_const_load(in)) continue;
             std::vector<int32_t> chain;
             const uint32_t cw = chain_words(chain_words, in.val_idx, chain, 0);
-            if (cw > budget) continue;
+            if (cw == UINT32_MAX || cw > budget_of(chain)) continue;
             budget -= cw;
             n_words += cw;
             for (int32_t c : chain) {
@@ -773,7 +915,7 @@ void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name) {
         if (in.val_idx >= nv) return false;
         // GEP values carry their source element type, not a pointer type: uniform_addr checks the base and the
         // constant offsets (GEP) or the pointer result type (bitcast).
-        if (in.rec_code == 43 /* GEP */ || (in.rec_code == 3 /* CAST */ && in.op_kind == 11 /* BITCAST */)) {
+        if (in.rec_code == 43 /* GEP */ || (in.rec_code == 3 /* CAST */ && in.op_kind == 11 /* BITCAST */) || (checked && is_select(in))) {
             return uniform_addr(uniform_addr, in.val_idx, 0);
         }
         return false;
@@ -788,7 +930,49 @@ void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name) {
             in_c[static_cast<size_t>(i)] = 1;
         }
     }
-    if (leaf_words + n_words > kLevelBudgetWords) {
+    // Checked reads: what the condition of a member select is made of. The integers of the entry block among it become
+    // members (those of other blocks are in the hoisted chains), the data loads among it are `needed`: without them the
+    // select would stay where it is, and every address and load behind it.
+    std::vector<uint8_t> needed(ni, 0);
+    bool checks = false;  // the function has member selects
+    if (checked && n_checks != 0) {
+        std::vector<uint32_t> work;
+        for (size_t i = 0; i < ni; ++i) {
+            if ((in_c[i] || hoist[i]) && is_select(mod.insts[i])) work.push_back(mod.insts[i].args[2]);
+        }
+        checks = !work.empty();
+        while (!work.empty()) {
+            const uint32_t v = work.back();
+            work.pop_back();
+            if (v >= nv || def[v] < 0 || needed[static_cast<size_t>(def[v])]) continue;
+            const size_t d = static_cast<size_t>(def[v]);
+            needed[d] = 1;
+            const AirInst& in = mod.insts[d];
+            if (in.rec_code == 20 /* LOAD */) continue;  // a member by itself, and so is its address
+            if (static_cast<int32_t>(d) < term && uniform_val(in.val_idx, 0)) in_c[d] = 1;
+            for (const uint32_t a : in.args) work.push_back(a);
+        }
+    }
+    const uint32_t level_budget = kernel && checks ? kCheckedKernelBudgetWords : kLevelBudgetWords;
+    if (leaf_words + n_words > level_budget && checks) {
+        // Too much data to keep live from the top. The loads are kept in their order until the budget is used up, those a
+        // check needs first: dropping all of them, as below, would drop every check and what stands behind it.
+        uint32_t left = level_budget > n_words ? level_budget - n_words : 0;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int32_t i = 0; i < term; ++i) {
+                const size_t ii = static_cast<size_t>(i);
+                const AirInst& in = mod.insts[ii];
+                if (!in_c[ii] || in.rec_code != 20 /* LOAD */ || type_kind(in.explicit_type) == AirType::Pointer) continue;
+                if ((pass == 0) != (needed[ii] != 0)) continue;
+                const uint32_t w = load_words(in.explicit_type);
+                if (w <= left) {
+                    left -= w;
+                } else {
+                    in_c[ii] = 0;
+                }
+            }
+        }
+    } else if (leaf_words + n_words > level_budget) {
         // Too much data to keep live from the top: move only the pointer skeleton (pointer loads and addresses).
         for (int32_t i = 0; i < term; ++i) {
             const AirInst& in = mod.insts[static_cast<size_t>(i)];

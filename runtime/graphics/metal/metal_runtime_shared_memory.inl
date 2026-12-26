@@ -13,6 +13,10 @@
 //
 // A region stays GPU memory after its buffers die (the next buffer over the same pages is bound at once) until the
 // program unmaps or replaces the pages: before that its contents go back into ordinary memory (before_unmap).
+//
+// A region may lie at more than one address of the program (vm_remap), and a buffer over several regions is a sparse
+// one: metal_runtime_shared_views.inl. What a program that write-protects its pages one by one leaves of the mappings is put
+// together again by metal_runtime_shared_joins.inl.
 
 namespace sharedmem {
 
@@ -21,14 +25,24 @@ struct Region {
     VkDeviceSize size = 0;
     uint32_t mem_type = 0;
     uint32_t buffers = 0;  // VkBuffers bound to it
-    bool mapped = false;   // at its address in the program's memory
+    int views = 0;         // addresses in the program's memory where it (or a part of it) is: MemoryViewTable counts
+    bool mapped = false;   // at its own address, by Vulkan
+    off_t object = -1;     // its place in the kernel driver's descriptor, once asked for (object_of)
+    // VkAllocatedBuffer::alias_addr of its first byte: two buffers over the same memory have addresses of their own, and a
+    // copy into one before a copy out of the other needs its barrier. Above the sparse heaps' (metal_runtime_mem_heaps.inl).
+    const uint64_t alias_base = (3ULL << 61) + ((next_id() & 0x1fffffULL) << 40);
+    static uint64_t next_id() {
+        static std::atomic<uint64_t> s_id{0};
+        return s_id.fetch_add(1, std::memory_order_relaxed);
+    }
 };
-using Table = SharedRegionTable<Region>;
+using Table = MemoryViewTable<Region>;
 
 std::atomic<bool> g_on{false};
 std::mutex g_mtx;  // everything below; taken by the threads that make / free buffers and that unmap memory
 Table g_table;
-std::unordered_map<uint64_t, Table::Ptr> g_by_buffer;  // VkBuffer handle -> what it is bound to
+using Bound = std::vector<Table::Ptr>;
+std::unordered_map<uint64_t, Bound> g_by_buffer;  // VkBuffer handle -> what it is bound to
 uint64_t g_shared_bytes = 0;
 
 // The range that is on the move, for the fault hook (signal context: atomics only), and the one before it: an access
@@ -84,25 +98,29 @@ struct Moving {
 // core::g_memory_protect_hook: the program's own mprotect. It waits for a move to end, and no move starts between a
 // look at what is protected and the new pages getting the same protection. Also called from the program's fault handler:
 // no code that holds g_mtx makes an access the program could be asked about.
+void note_protection(uintptr_t lo, uintptr_t hi, int prot);  // metal_runtime_shared_joins.inl
 int protect(void* addr, size_t len, int prot) {
     std::lock_guard lock(g_mtx);
-    return ::mprotect(addr, len, prot);
+    const int r = ::mprotect(addr, len, prot);
+    if (r == 0) note_protection(reinterpret_cast<uintptr_t>(addr), reinterpret_cast<uintptr_t>(addr) + len, prot);
+    return r;
 }
 
-bool movable(uintptr_t lo, uintptr_t hi, std::vector<MemoryPart>& read_only) {
+bool movable(uintptr_t lo, uintptr_t hi, std::vector<MemoryPart>& read_only, bool read_only_too = false) {
     std::unique_ptr<FILE, int (*)(FILE*)> f(std::fopen("/proc/self/maps", "re"), &std::fclose);
     if (!f) return false;
     char line[512];
-    bool line_start = true;
+    bool line_start = true, of_no_file = true;
     const auto next = [&](MapsLine& out) {
         while (std::fgets(line, sizeof(line), f.get())) {
             const bool first = line_start;
             line_start = std::strchr(line, '\n') != nullptr;  // the rest of a long path comes as lines of its own
-            unsigned long long a = 0, b = 0;
+            unsigned long long a = 0, b = 0, inode = 1;
             char prot[5] = {};
-            if (!first || std::sscanf(line, "%llx-%llx %4s", &a, &b, prot) != 3) continue;
+            if (!first || std::sscanf(line, "%llx-%llx %4s %*s %*s %llu", &a, &b, prot, &inode) < 3) continue;
             out = {static_cast<uintptr_t>(a), static_cast<uintptr_t>(b), prot[0] == 'r', prot[1] == 'w', prot[2] == 'x',
                    prot[3] == 's'};
+            if (out.hi > lo && out.lo < hi && (out.shared || inode != 0)) of_no_file = false;
             return true;
         }
         return false;
@@ -115,14 +133,16 @@ bool movable(uintptr_t lo, uintptr_t hi, std::vector<MemoryPart>& read_only) {
         }
         return at >= b;
     };
-    return movable_memory(lo, hi, next, ours, read_only);
+    if (movable_memory(lo, hi, next, ours, read_only)) return true;
+    // Refused only because all of it is write-protected?
+    return read_only_too && of_no_file && read_only.size() == 1 && read_only[0].lo == lo && read_only[0].hi == hi;
 }
 void protect_again(const std::vector<MemoryPart>& read_only) {
     for (const MemoryPart& p : read_only) ::mprotect(reinterpret_cast<void*>(p.lo), p.hi - p.lo, PROT_READ);
 }
 
 void free_if_unused(const Table::Ptr& r) {
-    if (r->mapped || r->buffers != 0 || r->mem == VK_NULL_HANDLE) return;
+    if (r->mapped || r->views != 0 || r->buffers != 0 || r->mem == VK_NULL_HANDLE) return;
     g_vk->free_block(r->mem, r->size, false);
     r->mem = VK_NULL_HANDLE;
     g_shared_bytes -= r->size;
@@ -139,12 +159,14 @@ bool put_ordinary_pages(uintptr_t lo, uintptr_t hi, const void* from) {
     return false;
 }
 
-// Makes [lo, hi) GPU memory. `inside`: regions wholly in it, whose place it takes. g_mtx held.
+// Makes [lo, hi) GPU memory. `inside`: regions wholly in it, whose place it takes. `read_only_too`: also where the program
+// has write-protected all of it. g_mtx held.
 Table::Ptr make_region(uintptr_t lo, uintptr_t hi, uint32_t mem_type, const std::vector<Table::Entry>& inside,
-                       const char*& why) {
+                       const char*& why, bool read_only_too = false) {
     const VkDeviceSize size = hi - lo;
+    darwin::cold::Change change(reinterpret_cast<const void*>(lo), static_cast<size_t>(size));
     std::vector<MemoryPart> read_only;
-    if (!movable(lo, hi, read_only)) {
+    if (!movable(lo, hi, read_only, read_only_too)) {
         why = "not all of it is the program's own ordinary memory";
         return nullptr;
     }
@@ -199,6 +221,7 @@ Table::Ptr make_region(uintptr_t lo, uintptr_t hi, uint32_t mem_type, const std:
                      reinterpret_cast<void*>(lo), first);
         }
     }
+    change.unmapped();
     protect_again(read_only);
     g_shared_bytes += size;
     for (const Table::Entry& e : inside) free_if_unused(e.region);
@@ -214,6 +237,9 @@ struct Want {
 };
 thread_local Want* t_want = nullptr;
 
+#include "metal_runtime_shared_views.inl"
+#include "metal_runtime_shared_joins.inl"
+
 bool place(void* ctx, const vk::MemoryPlaceRequest& req, vk::MemoryPlacement& out) {
     auto* want = static_cast<Want*>(ctx);
     const uintptr_t align = std::max<uintptr_t>(static_cast<uintptr_t>(g_vk->placed_map_alignment()),
@@ -225,15 +251,16 @@ bool place(void* ctx, const vk::MemoryPlaceRequest& req, vk::MemoryPlacement& ou
     const uintptr_t lo = want->addr;
     const uintptr_t hi = (lo + std::max<uint64_t>(want->len, req.req.size) + align - 1) & ~(align - 1);
     std::lock_guard lock(g_mtx);
+    if (req.sparse) return place_pieces(*want, req, lo, hi, out);
     std::vector<Table::Entry> found;
     Table::Ptr r;
-    uintptr_t start = lo;
+    VkDeviceSize offset = 0;
     switch (g_table.fit(lo, hi, found)) {
         case Table::Fit::kInside:
             r = found[0].region;
-            start = found[0].start;
+            offset = found[0].offset + (lo - found[0].start);
             break;
-        case Table::Fit::kOverlaps:
+        case Table::Fit::kPieces:
             want->why = "it lies partly over an earlier one";
             return false;
         case Table::Fit::kFree:
@@ -242,34 +269,36 @@ bool place(void* ctx, const vk::MemoryPlaceRequest& req, vk::MemoryPlacement& ou
             break;
     }
     if (!r) return false;
-    const VkDeviceSize offset = lo - start;
     if (!(req.req.memoryTypeBits & (1u << r->mem_type)) || offset % std::max<VkDeviceSize>(1, req.req.alignment) != 0) {
         want->why = "the buffer cannot be bound at that place";
         return false;
     }
     ++r->buffers;
-    g_by_buffer[req.handle] = r;
+    g_by_buffer[req.handle] = {r};
     out.memory = r->mem;
     out.offset = offset;
     out.mapped = reinterpret_cast<void*>(lo);
+    out.alias_addr = r->alias_base + offset;
     return true;
 }
 
 // Before the VkBuffer's handle can be reused; give_back after it is destroyed.
-Table::Ptr take(uint64_t handle) {
-    if (!g_on.load(std::memory_order_acquire)) return nullptr;
+Bound take(uint64_t handle) {
+    if (!g_on.load(std::memory_order_acquire)) return {};
     std::lock_guard lock(g_mtx);
     const auto it = g_by_buffer.find(handle);
-    if (it == g_by_buffer.end()) return nullptr;
-    Table::Ptr r = std::move(it->second);
+    if (it == g_by_buffer.end()) return {};
+    Bound b = std::move(it->second);
     g_by_buffer.erase(it);
-    return r;
+    return b;
 }
-void give_back(const Table::Ptr& r) {
-    if (!r) return;
+void give_back(const Bound& b) {
+    if (b.empty()) return;
     std::lock_guard lock(g_mtx);
-    --r->buffers;
-    free_if_unused(r);
+    for (const Table::Ptr& r : b) {
+        --r->buffers;
+        free_if_unused(r);
+    }
 }
 void cancel(void*, uint64_t handle) { give_back(take(handle)); }
 
@@ -282,11 +311,9 @@ bool holds(const void* addr, size_t len) {
 }
 
 // core::g_memory_unmap_hook: the program is about to unmap [addr, addr + len) or to map something else there.
-void before_unmap(void* addr, size_t len) {
-    const auto lo = reinterpret_cast<uintptr_t>(addr);
-    const uintptr_t hi = lo + len;
-    std::lock_guard lock(g_mtx);
+void drop_range(uintptr_t lo, uintptr_t hi) {  // g_mtx held
     for (const Table::Entry& e : g_table.touching(lo, hi)) {
+        if (drop_view(e, lo, hi)) continue;
         const size_t n = e.end - e.start;
         const bool whole = lo <= e.start && e.end <= hi;
         {
@@ -315,6 +342,30 @@ void before_unmap(void* addr, size_t len) {
                  n >> 10, whole ? "gives back" : "changes a part of");
         free_if_unused(e.region);
     }
+}
+void before_unmap(void* addr, size_t len) {
+    const auto lo = reinterpret_cast<uintptr_t>(addr);
+    std::lock_guard lock(g_mtx);
+    drop_range(lo, lo + len);
+}
+
+// core::g_memory_twice_hook: vm_remap of [src, src + len) to `dst`, sharing it.
+bool show_twice(void* src, size_t len, void* dst) {
+    std::lock_guard lock(g_mtx);
+    const char* why = nullptr;
+    const auto from = reinterpret_cast<uintptr_t>(src), to = reinterpret_cast<uintptr_t>(dst);
+    const bool ok = second_views_work(why) && map_twice(from, from + len, to, why);
+    static std::atomic<uint64_t> s_n[2]{};
+    const uint64_t n = s_n[ok].fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n > 8 && (n & (n - 1)) != 0) return ok;
+    if (ok) {
+        MLR_LOGI(kTag, "Shared memory: %p (%zu KiB) is now at %p too (#%llu); %zu range(s), %llu MiB in all", src, len >> 10, dst,
+                 static_cast<unsigned long long>(n), g_table.size(), static_cast<unsigned long long>(g_shared_bytes >> 20));
+    } else {
+        MLR_LOGW(kTag, "Shared memory: %p (%zu KiB) cannot be mapped at %p too (#%llu): %s", src, len >> 10, dst,
+                 static_cast<unsigned long long>(n), why ? why : "?");
+    }
+    return ok;
 }
 
 void note(const Want& w, bool shared) {

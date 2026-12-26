@@ -679,6 +679,11 @@ void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period
             MLR_LOGI(kTag, "ADPF (P1): hint session closed (switched off)");
         }
         g_scan_live.store(false, std::memory_order_relaxed);
+        if (g_scan_ready.load(std::memory_order_acquire)) {  // a list from before is of no use to the next session
+            std::lock_guard lk(g_scan_mtx);
+            g_scan_tids.clear();
+            g_scan_ready.store(false, std::memory_order_relaxed);
+        }
         g_probes.clear();
         g_last_ns = 0;
         g_log_ns = 0;

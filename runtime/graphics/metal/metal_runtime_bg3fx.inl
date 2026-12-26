@@ -100,6 +100,7 @@ struct KnownTarget {
 KnownTarget g_known[8];
 uint32_t g_known_next = 0;
 MlrMTLFXScaler* g_scalers[4]{};
+uint64_t g_scaler_used[4]{}, g_scaler_uses = 0;  // when each was asked for last
 struct Extra {
     MlrMTLTexture *still = nullptr, *unseen = nullptr;  // a velocity of zero; where a picture not to be shown goes
 };
@@ -336,14 +337,28 @@ bool on_dispatch(MlrMTLComputeCommandEncoder* enc, uint8_t kind) {
     return false;
 }
 
+// The scaler for this size and these formats. With all four taken, the one not asked for the longest makes room (up to
+// 0.5.82 there was none for a fifth: the player who tried five resolutions got the game's FSR 1 back until the next start).
 MlrMTLFXScaler* scaler_for(const Bg3Frame::Scene& s, const MlrMTLTexture* out) {
     std::lock_guard lock(g_mtx);
-    for (MlrMTLFXScaler*& slot : g_scalers) {
-        if (slot && slot->desc.in_w == s.w && slot->desc.in_h == s.h && slot->desc.out_w == out->width &&
-            slot->desc.out_h == out->height) {
-            return slot;
+    int at = 0;
+    for (int i = 0; i < 4; ++i) {
+        MlrMTLFXScaler* sc = g_scalers[i];
+        if (sc && sc->desc.in_w == s.w && sc->desc.in_h == s.h && sc->desc.out_w == out->width && sc->desc.out_h == out->height &&
+            sc->desc.color_fmt == s.hdr->mtl_pixel_format && sc->desc.depth_fmt == s.depth->mtl_pixel_format &&
+            sc->desc.output_fmt == out->mtl_pixel_format) {
+            g_scaler_used[i] = ++g_scaler_uses;
+            return sc;
         }
-        if (slot) continue;
+        if (g_scaler_used[i] < g_scaler_used[at]) at = i;  // 0 = never used: the free ones come first
+    }
+    if (g_scalers[at]) {
+        objc::release_object(std::exchange(g_scalers[at], nullptr));
+        const Extra old = std::exchange(g_extras[at], Extra{});
+        if (old.still) objc::release_object(old.still);
+        if (old.unseen) objc::release_object(old.unseen);
+    }
+    {
         auto* n = alloc_with_defaults<MlrMTLFXScaler>(g_cls_fx_temporal);
         if (!n) return nullptr;
         n->temporal = true;
@@ -353,16 +368,17 @@ MlrMTLFXScaler* scaler_for(const Bg3Frame::Scene& s, const MlrMTLTexture* out) {
         n->desc.out_h = out->height;
         n->desc.color_fmt = s.hdr->mtl_pixel_format;
         n->desc.depth_fmt = s.depth->mtl_pixel_format;
-        n->desc.motion_fmt = s.motion->mtl_pixel_format;
+        n->desc.motion_fmt = s.motion ? s.motion->mtl_pixel_format : 0;
         n->desc.output_fmt = out->mtl_pixel_format;
         n->reset = true;
         MLR_LOGI(kTag, "BG3FX: the temporal upscaler replaces FSR 1: %llux%llu -> %llux%llu",
                  static_cast<unsigned long long>(s.w), static_cast<unsigned long long>(s.h),
                  static_cast<unsigned long long>(out->width), static_cast<unsigned long long>(out->height));
-        slot = n;
+        objc::set_object_dtor(n, +[](objc::ObjcObject* o) { mtlfx::release_images(static_cast<MlrMTLFXScaler*>(o)); });
+        g_scalers[at] = n;
+        g_scaler_used[at] = ++g_scaler_uses;
         return n;
     }
-    return nullptr;
 }
 
 MlrMTLTexture* new_texture(uint64_t format, uint64_t w, uint64_t h) {
@@ -458,7 +474,7 @@ void on_compute_end(MlrMTLComputeCommandEncoder* enc) {
         g_bg3fx_temporal.store(false, std::memory_order_relaxed);
         forget_all();
         MLR_LOGE(kTag, "BG3FX: the temporal upscaler %s: the game's TAA and FSR 1 run from now on",
-                 sc ? "could not encode a frame" : "has no room for another size");
+                 sc ? "could not encode a frame" : "could not be made");
         return;
     }
     const uint64_t n = g_frames.fetch_add(1, std::memory_order_relaxed) + 1;

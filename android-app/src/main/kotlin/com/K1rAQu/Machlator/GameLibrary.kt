@@ -279,7 +279,9 @@ object GameLibrary {
      * Games the player confirmed playable on the phone (2026-12-07: Cyberpunk 2077, Lies of P, Control; 2026-12-10:
      * Civilization VI; 2026-12-14: the others; 2026-12-15: Path of Exile, Fallout: New Vegas; 2026-12-16: Resident
      * Evil Village; 2026-12-17: Death Stranding; 2026-12-20: No Man's Sky, Valheim, RoboCop: Rogue City, Dead Island 2;
-     * 2026-12-23: Path of Exile 2), by bundle id; Cyberpunk 2077 in its GOG copy.
+     * 2026-12-23: Path of Exile 2; 2026-12-24: Baldur's Gate 3, Frostpunk 2, NBA 2K26 Arcade), by bundle id, whatever
+     * store the copy is from ([LibraryIds.withoutStore]); Cyberpunk 2077 in its GOG copy. Cronos: The New Dawn was not played
+     * by them: a contributor plays and measured it (pull request 143, 2026-12-22, AYN Odin 3 with Turnip).
      * The README's table names the same games. Others are shown as experimental.
      */
     val CONFIRMED: Set<String> = setOf(
@@ -303,9 +305,15 @@ object GameLibrary {
         "com.coffeestain.valheim-steam", // Valheim
         "com.nacon.robocoproguecitysteam", // RoboCop: Rogue City
         "com.plaion.DeadIsland2",       // Dead Island 2
+        "com.bloober.Cronos",           // Cronos: The New Dawn
+        "com.larian.bg3",               // Baldur's Gate 3
+        "com.11bitstudios.frostpunk2",  // Frostpunk 2
+        "com.2ksports.nba2k26arcadeedition", // NBA 2K26 Arcade Edition
     )
 
-    fun isConfirmed(e: GameEntry): Boolean = e.bundleId in CONFIRMED
+    private val CONFIRMED_ANYWHERE: Set<String> = CONFIRMED.mapTo(HashSet()) { LibraryIds.withoutStore(it) }
+
+    fun isConfirmed(e: GameEntry): Boolean = LibraryIds.withoutStore(e.bundleId) in CONFIRMED_ANYWHERE
 
     /**
      * Confirmed games that draw with Vulkan themselves: their calls and shaders go to the phone's own driver with no Metal

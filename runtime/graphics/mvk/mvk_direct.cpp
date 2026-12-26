@@ -27,6 +27,7 @@
 #include "../../loader/macho_mapper.hpp"
 #include "../metal/compile_governor.hpp"
 #include "../metal/metal_api.hpp"
+#include "../metal/metal_runtime_only_drawn.hpp"
 #include "../vulkan/vk_context.hpp"
 #include "late_pipelines.hpp"
 #include "mvk_names.hpp"
@@ -665,6 +666,7 @@ void start_late_pipelines() {
     h.cache = g_ctx->pipeline_cache();
     h.cache_only = g_ctx->supports_cache_control();
     h.goes_on = g_goes_on;
+    h.only_drawn = metal::only_drawn();
     // As for the pipelines of Metal games (metal_runtime_pso_compile_pool.inl).
     const unsigned hc = static_cast<unsigned>(device::usable_cpu_count());
     h.usual = g_late_usual = std::clamp<unsigned>(hc > 2 ? hc - 2 : 1, 2u, 4u);
@@ -678,9 +680,10 @@ void start_late_pipelines() {
         MLR_LOGW(kTag, "The driver lacks a function for pipelines that are built after the game's call: each is built during it");
         return;
     }
-    MLR_LOGI(kTag, "Pipelines of the scene: %s, by %u threads, %u while nothing is shown; %s", g_goes_on
+    MLR_LOGI(kTag, "Pipelines of the scene: %s, by %u threads, %u while nothing is shown%s; %s", g_goes_on
              ? "put off from the start (the game's profile: it leaves out what is not there yet)"
              : "put off once the game is seen to go on without them", h.usual, h.most,
+             h.only_drawn ? ", each when a draw asks for it (MACHLATOR_ONLY_DRAWN=1)" : "",
              h.cache_only ? "what the driver's cache has is taken at once" : "the driver cannot be asked for its cache alone");
 }
 

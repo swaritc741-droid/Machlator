@@ -1,4 +1,5 @@
 #include "frameworks_core.hpp"
+#include "image_decode.hpp"
 #include "index_runs.hpp"
 
 #include <dirent.h>
@@ -50,6 +51,7 @@
 #include "../core/thread_annotations.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
+#include "../darwin/freed_memory.hpp"
 #include "../darwin/shell_open.hpp"
 #include "../darwin/thread_policy.hpp"
 #include "../objc/objc_runtime.hpp"
@@ -60,6 +62,7 @@
 #include "host_net_util.hpp"
 #include "pad_tap_logic.hpp"
 #include "responder_logic.hpp"
+#include "secure_transport.hpp"
 #include "vsync_pacer.hpp"
 #include "zip_extract.hpp"
 
@@ -394,14 +397,15 @@ void wake_main_run_loop() {
     g_wake_cv.notify_one();
 }
 
-// When pump_virtual_gamepad / pump_hid_gamepad has something to show next: the release of a short press
-// (pad_tap_logic.hpp); 0 = nothing.
+// When pump_virtual_gamepad / pump_hid_gamepad / pump_virtual_mouse has something to show next: the release of a short
+// press (pad_tap_logic.hpp); 0 = nothing.
 std::atomic<int64_t> g_gp_due_ns{0};
 std::atomic<int64_t> g_hid_due_ns{0};
+std::atomic<int64_t> g_ms_due_ns{0};
 
 // Waits at most wait_ns, less if an NSTimer comes due sooner; returns at once if a wake-up came since the last wait.
 void wait_main_run_loop_ns(int64_t wait_ns) {
-    for (const std::atomic<int64_t>* d : {&g_gp_due_ns, &g_hid_due_ns}) {
+    for (const std::atomic<int64_t>* d : {&g_gp_due_ns, &g_hid_due_ns, &g_ms_due_ns}) {
         if (const int64_t due = d->load(std::memory_order_acquire); due != 0) {
             wait_ns = std::min(wait_ns, std::max<int64_t>(due - now_steady_ns(), 1'000'000));
         }
@@ -518,8 +522,8 @@ struct NSEventObj : objc::ObjcObject {
     bool repeat;      // isARepeat
 };
 
-// Key code of a keyDown / keyUp that carries text from the Android keyboard (no key of a Mac keyboard: kVK 0x34 is
-// unassigned): -characters is the text, the engine sees a printable character of an unknown key.
+// Key code of a keyDown / keyUp that carries text from the Android keyboard which no key of a US keyboard types (no key of
+// a Mac keyboard: kVK 0x34 is unassigned): -characters is the text, the engine sees a printable character of an unknown key.
 constexpr uint16_t kTextKeyCode = 0x34;
 
 struct PendingInputEvent {
@@ -529,10 +533,11 @@ struct PendingInputEvent {
     uint16_t key_code = 0;
     int64_t button = 0;
     int64_t clicks = 0;
-    // What the key types: with kTextKeyCode the character from the Android keyboard, with a real key the character a
-    // connected keyboard gives in the phone's layout for it (0: the US layout's, key_char).
+    // What the key types: the character from the Android keyboard, or the one a connected keyboard gives in the phone's
+    // layout for its key (0: the US layout's, key_char).
     uint32_t text_cp = 0;
     bool repeat = false;
+    bool android_text = false;  // from the Android keyboard (push_text)
 };
 
 objc::ObjcClass* g_cls_nsevent = nullptr;
@@ -822,10 +827,19 @@ void* input_next_event(uint64_t mask, bool dequeue) {
     PendingInputEvent e;
     {
         std::lock_guard lock(g_input_mtx);
-        if (g_input_head >= g_input_queue.size()) return nullptr;
-        e = g_input_queue[g_input_head];
-        if (e.type < 64 && !(mask & (1ull << e.type))) return nullptr;
-        if (dequeue) ++g_input_head;
+        // As AppKit: the first event the mask takes; the ones before it stay for a later call with their mask.
+        size_t at = g_input_head;
+        while (at < g_input_queue.size() && g_input_queue[at].type < 64 && !(mask & (1ull << g_input_queue[at].type))) ++at;
+        if (at >= g_input_queue.size()) return nullptr;
+        e = g_input_queue[at];
+        if (dequeue) {
+            if (at == g_input_head) ++g_input_head;
+            else g_input_queue.erase(g_input_queue.begin() + static_cast<ptrdiff_t>(at));
+            if (g_input_head >= 256) {  // an event nobody takes keeps the list from ever being empty
+                g_input_queue.erase(g_input_queue.begin(), g_input_queue.begin() + static_cast<ptrdiff_t>(g_input_head));
+                g_input_head = 0;
+            }
+        }
     }
     constexpr size_t kRing = 512;
     static NSEventObj* s_ring[kRing] = {};
@@ -878,7 +892,7 @@ void* input_next_event(uint64_t mask, bool dequeue) {
         if (s_logged.fetch_add(1, std::memory_order_relaxed) < 24) {
             MLR_LOGI(kTag, "Key down to the game: key %u chars '%s' flags 0x%llx%s", e.key_code,
                      cf_string_utf8(slot->chars).c_str(), static_cast<unsigned long long>(e.flags),
-                     e.key_code == kTextKeyCode ? " (Android keyboard text)" : "");
+                     e.android_text ? " (Android keyboard text)" : "");
         }
     }
     return slot;
@@ -1346,8 +1360,10 @@ void deliver_pending_window_events() {
 }
 
 // --- CF C API ---
-void* cf_string_create_cstr(void*, const char* cstr, uint32_t) {
-    return make_nsstring(cstr ? cstr : "");
+// The encoding matters for MacRoman (0) alone here; the bytes of any other are taken as UTF-8.
+void* cf_string_create_cstr(void*, const char* cstr, uint32_t enc) {
+    if (!cstr) return make_nsstring("");
+    return make_nsstring(enc == 0 ? mac_roman_to_utf8(cstr) : std::string(cstr));
 }
 // CFStringCreateWithBytes honours the encoding (until 0.1.78 the bytes were always taken as UTF-8). Unreal's
 // FString -> CFString conversion (TCHARToCFString) passes UTF-32LE: a path like "/storage/..." became "/" followed by
@@ -1369,8 +1385,11 @@ void* cf_string_create_bytes(void*, const uint8_t* bytes, long num_bytes, uint32
     const size_t n = static_cast<size_t>(num_bytes);
     std::string out;
     switch (enc) {
-        case 0x08000100: case 0x0600: case 0: case 0x0BFF:  // UTF-8, ASCII, MacRoman (ASCII part), NonLossyASCII
+        case 0x08000100: case 0x0600: case 0x0BFF:  // UTF-8, ASCII, NonLossyASCII
             out.assign(reinterpret_cast<const char*>(bytes), n);
+            break;
+        case 0:  // MacRoman: read as UTF-8 until 0.6.3
+            out = mac_roman_to_utf8({reinterpret_cast<const char*>(bytes), n});
             break;
         case 0x0201: case 0x0500:  // ISOLatin1, WindowsLatin1
             for (size_t i = 0; i < n; ++i) cf_put_utf8(out, bytes[i]);
@@ -1446,11 +1465,12 @@ const char* cf_string_get_cstr_ptr(void* s) {
 // caller requesting kCFStringEncodingUnicode (0x0100, UTF-16) received UTF-8 bytes and decoded them as garbage UTF-16.
 const char* cf_string_get_cstr_ptr_enc(void* s, uint32_t enc) {
     if (!s || !cf_is_string(s)) return nullptr;
-    const bool utf8_compat = enc == 0x08000100 || enc == 0x0600 || enc == 0 || enc == 0x0BFF;
+    const bool utf8_compat = enc == 0x08000100 || enc == 0x0600 || enc == 0x0BFF;
     if (utf8_compat) return cf_string_get_cstr_ptr(s);
-    // For ASCII-only strings, ISO/Windows Latin-1 matches UTF-8 bytes directly; otherwise let caller fall back.
-    if (enc == 0x0201 || enc == 0x0500) {
+    // For ASCII-only strings, ISO/Windows Latin-1 and MacRoman match UTF-8 bytes directly; otherwise let caller fall back.
+    if (enc == 0x0201 || enc == 0x0500 || enc == 0) {
         const char* p = cf_string_get_cstr_ptr(s);
+        if (enc == 0 && mac_roman_keeps_utf8(p)) return p;
         for (const unsigned char* c = reinterpret_cast<const unsigned char*>(p); *c; ++c) {
             if (*c >= 0x80) return nullptr;
         }
@@ -1491,7 +1511,11 @@ void cf_string_append_cstring(void* str, const char* cstr, uint32_t encoding) {
         }
         return;
     }
-    if (encoding != 0x08000100 && encoding != 0x0600 && encoding != 0 && encoding != 0x0BFF) {
+    if (encoding == 0) {  // MacRoman; a path stays UTF-8 as it grows
+        o->utf8.append(mac_roman_keeps_utf8(o->utf8) ? std::string(cstr) : mac_roman_to_utf8(cstr));
+        return;
+    }
+    if (encoding != 0x08000100 && encoding != 0x0600 && encoding != 0x0BFF) {
         static std::atomic<int> s_logged{0};
         if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
             MLR_LOGW(kTag, "CFStringAppendCString: encoding 0x%x appended as UTF-8, caller %p", encoding,
@@ -1530,6 +1554,18 @@ bool cf_string_get_cstr(void* s, char* buf, long buf_sz, uint32_t enc) {
         buf[u.size()] = 0;
         return true;
     }
+    std::string str = extract_cfstring(s);
+    if (enc == 0 && !mac_roman_keeps_utf8(str)) {  // MacRoman: UTF-8 bytes until 0.6.3
+        const std::u16string u = utf8_to_utf16(str);
+        if (static_cast<long>(u.size() + 1) > buf_sz) return false;
+        for (size_t i = 0; i < u.size(); ++i) {
+            const int b = mac_roman_byte(u[i]);
+            if (b < 0) return false;  // as for a character Latin-1 does not have
+            buf[i] = static_cast<char>(b);
+        }
+        buf[u.size()] = 0;
+        return true;
+    }
     const bool utf8_compat = enc == 0x08000100 || enc == 0x0600 || enc == 0 || enc == 0x0BFF;
     if (!utf8_compat) {
         static std::atomic<int> s_logged{0};
@@ -1538,10 +1574,30 @@ bool cf_string_get_cstr(void* s, char* buf, long buf_sz, uint32_t enc) {
                      __builtin_return_address(0));
         }
     }
-    std::string str = extract_cfstring(s);
     if (static_cast<long>(str.size() + 1) > buf_sz) return false;
     std::memcpy(buf, str.c_str(), str.size() + 1);
     return true;
+}
+// CFStringGetFileSystemRepresentation(string, buffer, maxBufLen): the path as a C string, false when it does not fit with
+// its terminating zero. UTF-8 as it is, like -getFileSystemRepresentation:maxLength: here: macOS takes the accents apart
+// (for HFS+), Android's file names are the bytes they were made with.
+bool cf_string_get_file_system_representation(void* s, char* buf, long max_len) {
+    if (!s || !buf || max_len <= 0) return false;
+    std::string made;
+    const std::string_view path = cf_string_view(s, made);
+    if (static_cast<long>(path.size()) >= max_len) return false;
+    std::memcpy(buf, path.data(), path.size());
+    buf[path.size()] = 0;
+    return true;
+}
+// CFStringGetMaximumSizeOfFileSystemRepresentation(string): room for the above with the zero, by Apple's own formula: three
+// bytes a unit for an ASCII string, nine for any other (its accents taken apart).
+long cf_string_max_file_system_representation(void* s) {
+    if (!s) return 1;
+    std::string made;
+    const std::string_view path = cf_string_view(s, made);
+    const bool ascii = std::all_of(path.begin(), path.end(), [](char c) { return static_cast<uint8_t>(c) < 0x80; });
+    return cf_string_get_length(s) * (ascii ? 3 : 9) + 1;
 }
 
 // callbacks: NULL = the array does not own its values; anything else is kCFTypeArrayCallBacks here, and the array
@@ -1664,6 +1720,12 @@ void cf_release(void* obj) {
 }
 
 // --- NSString / NSData / NSArray / NSProcessInfo / NSApplication / NSScreen / NSWindow ObjC IMPs ---
+// A string a method of NSString makes out of its own for this very call: the pool's in an ARC program (autorelease_fresh);
+// elsewhere it stays with the one reference it has always been handed out with.
+void* made_string(const std::string& s) {
+    objc::ObjcObject* const o = make_nsstring(s);
+    return objc::fresh_objects_freed() ? objc::autorelease_fresh(o) : o;
+}
 // The +stringWith... constructors hand their result to the caller's pool: objc::autorelease_owed (released when that
 // pool closes if the string was only used where nothing keeps it, e.g. as a Metal label; left alone otherwise).
 void* nsstr_stringWithUTF8String(objc::ObjcClass*, objc::SEL, const char* s) {
@@ -1695,67 +1757,69 @@ bool nsstr_getFileSystemRepresentation(objc::ObjcObject* self, objc::SEL, char* 
 // bytes: a loop over the characters of a Russian string ran past its end.
 uint64_t nsstr_length(objc::ObjcObject* self, objc::SEL) {
     uint64_t n = 0;
-    for (const char ch : extract_cfstring(self)) {
+    std::string made;
+    for (const char ch : cf_string_view(self, made)) {
         const auto b = static_cast<uint8_t>(ch);
-        if ((b & 0xC0) != 0x80) n += b >= 0xF0 ? 2 : 1;
+        n += static_cast<uint64_t>((b & 0xC0) != 0x80) + static_cast<uint64_t>(b >= 0xF0);
     }
     return n;
 }
 uint64_t nsstr_lengthOfBytesUsingEncoding(objc::ObjcObject* self, objc::SEL, uint64_t /*enc*/) {
     return extract_cfstring(self).size();
 }
+bool strings_equal(const void* a, const void* b) {
+    std::string made_a, made_b;
+    return cf_string_view(a, made_a) == cf_string_view(b, made_b);
+}
 bool nsstr_isEqualToString(objc::ObjcObject* self, objc::SEL, void* other) {
-    if (!other) return false;
-    return extract_cfstring(self) == extract_cfstring(other);
+    return other && strings_equal(self, other);
 }
 bool nsstr_hasPrefix(objc::ObjcObject* self, objc::SEL, void* prefix) {
-    std::string a = extract_cfstring(self);
-    std::string p = extract_cfstring(prefix);
-    return a.size() >= p.size() && a.compare(0, p.size(), p) == 0;
+    std::string made_a, made_b;
+    return cf_string_view(self, made_a).starts_with(cf_string_view(prefix, made_b));
 }
 bool nsstr_hasSuffix(objc::ObjcObject* self, objc::SEL, void* suffix) {
-    std::string a = extract_cfstring(self);
-    std::string s = extract_cfstring(suffix);
-    return a.size() >= s.size() && a.compare(a.size() - s.size(), s.size(), s) == 0;
+    std::string made_a, made_b;
+    return cf_string_view(self, made_a).ends_with(cf_string_view(suffix, made_b));
 }
 void* nsstr_stringByAppendingString(objc::ObjcObject* self, objc::SEL, void* other) {
-    return make_nsstring(extract_cfstring(self) + extract_cfstring(other));
+    return made_string(extract_cfstring(self) + extract_cfstring(other));
 }
 void* nsstr_stringByAppendingPathComponent(objc::ObjcObject* self, objc::SEL, void* comp) {
     std::string a = extract_cfstring(self);
     std::string b = extract_cfstring(comp);
     if (!a.empty() && a.back() != '/' && !b.empty() && b.front() != '/') a += '/';
-    return make_nsstring(a + b);
+    return made_string(a + b);
 }
 void* nsstr_stringByDeletingLastPathComponent(objc::ObjcObject* self, objc::SEL) {
     std::string a = extract_cfstring(self);
     while (a.size() > 1 && a.back() == '/') a.pop_back();
     auto pos = a.rfind('/');
-    if (pos == std::string::npos) return make_nsstring("");
-    if (pos == 0) return make_nsstring("/");
-    return make_nsstring(a.substr(0, pos));
+    if (pos == std::string::npos) return made_string("");
+    if (pos == 0) return made_string("/");
+    return made_string(a.substr(0, pos));
 }
 void* nsstr_lastPathComponent(objc::ObjcObject* self, objc::SEL) {
     std::string a = extract_cfstring(self);
     while (a.size() > 1 && a.back() == '/') a.pop_back();
     auto pos = a.rfind('/');
-    if (pos == std::string::npos) return make_nsstring(a);
-    return make_nsstring(a.substr(pos + 1));
+    if (pos == std::string::npos) return made_string(a);
+    return made_string(a.substr(pos + 1));
 }
 void* nsstr_pathExtension(objc::ObjcObject* self, objc::SEL) {
     std::string a = extract_cfstring(self);
     auto slash = a.rfind('/');
     std::string base = (slash == std::string::npos) ? a : a.substr(slash + 1);
     auto dot = base.rfind('.');
-    if (dot == std::string::npos || dot == 0) return make_nsstring("");
-    return make_nsstring(base.substr(dot + 1));
+    if (dot == std::string::npos || dot == 0) return made_string("");
+    return made_string(base.substr(dot + 1));
 }
 void* nsstr_stringByDeletingPathExtension(objc::ObjcObject* self, objc::SEL) {
     std::string a = extract_cfstring(self);
     auto slash = a.rfind('/');
     auto dot = a.rfind('.');
-    if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return make_nsstring(a);
-    return make_nsstring(a.substr(0, dot));
+    if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return made_string(a);
+    return made_string(a.substr(0, dot));
 }
 
 void* nsdata_dataWithBytes(objc::ObjcClass* cls, objc::SEL, const void* bytes, size_t len) {
@@ -1766,13 +1830,27 @@ void* nsdata_dataWithBytes(objc::ObjcClass* cls, objc::SEL, const void* bytes, s
         const auto* p = static_cast<const uint8_t*>(bytes);
         d->bytes.assign(p, p + len);
     }
-    return objc::autorelease_object(d);
+    return objc::autorelease_fresh(d);
 }
 const void* nsdata_bytes(CFDataObj* self, objc::SEL) {
     return self && !self->bytes.empty() ? self->bytes.data() : nullptr;
 }
 size_t nsdata_length(CFDataObj* self, objc::SEL) {
     return self ? self->bytes.size() : 0;
+}
+// -initWithBytesNoCopy:length:freeWhenDone: and -initWithBytesNoCopy:length:. The bytes are copied, as with
+// +dataWithBytesNoCopy:length:freeWhenDone:; a buffer handed over to be freed is left alone (it may come from the
+// game's own allocator, which free() must not see). Factorio's picture loader starts with it; answered with nil, the loader
+// left its width and height unset, and the game asked for a buffer of 7.7 GiB.
+void* nsdata_init_no_copy(CFDataObj* self, const void* bytes, size_t len) {
+    if (!self) return nullptr;
+    new (&self->bytes) std::vector<uint8_t>();
+    objc::set_object_dtor(self, &cf_data_obj_dtor);
+    if (bytes && len > 0) {
+        const auto* p = static_cast<const uint8_t*>(bytes);
+        self->bytes.assign(p, p + len);
+    }
+    return self;
 }
 
 // --- Retaining (Foundation-like) mutable containers ---------------------------------------------------------------
@@ -1965,7 +2043,9 @@ void* nsdict_init(CFDictObj* self, objc::SEL) {
 }
 void* nsdict_objectForKey(CFDictObj* self, objc::SEL, void* key) {
     if (!self || !key) return nullptr;
-    auto it = self->kv.find(cf_dictionary_key(key));
+    // A string's key is its text (cf_value_key); one made at run time has it at hand.
+    const bool has_text = cf_is_string(key) && is_host_nsstring(static_cast<const objc::ObjcObject*>(key));
+    auto it = has_text ? self->kv.find(static_cast<const CFStringObj*>(key)->utf8) : self->kv.find(cf_dictionary_key(key));
     return (it != self->kv.end()) ? it->second : nullptr;
 }
 void nsdict_setObjectForKey(CFDictObj* self, objc::SEL, void* val, void* key) {
@@ -2000,18 +2080,25 @@ void* nsnc_addObserverForName(objc::ObjcObject*, objc::SEL, void* name, void* ob
     note_observer_locked(g_notif_entries.back());
     return tok;
 }
-void nsnc_removeObserver(objc::ObjcObject*, objc::SEL, void* obs) {
+// -removeObserver:name:object: ends only the observations of that name and that object; nil stands for any. A partition,
+// not remove_if: that one leaves copies of entries that stay in the tail, and their blocks were released (until 0.5.82).
+void nsnc_removeObserverNamed(objc::ObjcObject*, objc::SEL, void* obs, void* name, void* object) {
     if (!obs) return;
+    const std::string wanted = name ? extract_cfstring(name) : std::string();
     std::vector<void*> blocks;
     {
         std::lock_guard lock(g_notif_mtx);
-        auto it = std::remove_if(g_notif_entries.begin(), g_notif_entries.end(),
-                                 [obs](const NotifEntry& e) { return e.observer == obs || e.token == obs; });
+        auto it = std::stable_partition(g_notif_entries.begin(), g_notif_entries.end(), [&](const NotifEntry& e) {
+            return (e.observer != obs && e.token != obs) || (name && e.name != wanted) || (object && e.object != object);
+        });
         for (auto j = it; j != g_notif_entries.end(); ++j)
             if (j->block) blocks.push_back(j->block);
         g_notif_entries.erase(it, g_notif_entries.end());
     }
     for (void* b : blocks) darwin_Block_release(b);
+}
+void nsnc_removeObserver(objc::ObjcObject* self, objc::SEL sel, void* obs) {
+    nsnc_removeObserverNamed(self, sel, obs, nullptr, nullptr);
 }
 
 void* nstimer_scheduled(objc::ObjcClass* cls, objc::SEL, double ti, void* target, objc::SEL selector, void* user_info, bool repeats) {
@@ -2167,18 +2254,24 @@ bool nsapp_setActivationPolicy(objc::ObjcObject*, objc::SEL, int64_t) { return t
 void nsapp_activateIgnoringOtherApps(objc::ObjcObject*, objc::SEL, bool) {}
 void nsapp_finishLaunching(objc::ObjcObject*, objc::SEL) {
     if (g_app_delegate) {
+        // Both get the notification of that name, whose object is the application (Sniper Elite 4 asks it for that).
+        const auto tell = [](objc::SEL sel, const char* name) {
+            NSNotificationObj* n = make_notification(framework_string_constant(name), g_shared_app, nullptr);
+            objc::mlr_objc_msgSend(g_app_delegate, sel, n);
+            objc::release_object(n);
+        };
         // NSApplicationDelegate methods are optional: AppKit only sends the ones the delegate implements
         // (GameApplicationDelegate has no applicationWillFinishLaunching:, which logged as unimplemented).
         objc::SEL will_sel = objc::register_selector("applicationWillFinishLaunching:");
         const bool has_will = reinterpret_cast<bool (*)(void*, objc::SEL, objc::SEL)>(objc::mlr_objc_msgSend)(
             g_app_delegate, objc::register_selector("respondsToSelector:"), will_sel);
-        if (has_will) objc::mlr_objc_msgSend(g_app_delegate, will_sel, g_shared_app);
+        if (has_will) tell(will_sel, "NSApplicationWillFinishLaunchingNotification");
         objc::SEL did_sel = objc::register_selector("applicationDidFinishLaunching:");
         const bool has_did = reinterpret_cast<bool (*)(void*, objc::SEL, objc::SEL)>(objc::mlr_objc_msgSend)(
             g_app_delegate, objc::register_selector("respondsToSelector:"), did_sel);
         if (!has_did) return;
         MLR_LOGI(kTag, "Invoking [delegate applicationDidFinishLaunching:]");
-        objc::mlr_objc_msgSend(g_app_delegate, did_sel, g_shared_app);
+        tell(did_sel, "NSApplicationDidFinishLaunchingNotification");
         MLR_LOGI(kTag, "Returned from [delegate applicationDidFinishLaunching:]");
     }
 }
@@ -2587,8 +2680,17 @@ int64_t nsscreen_maximumFramesPerSecond(objc::ObjcObject*, objc::SEL) {
 void* nsurl_fileURLWithPath(objc::ObjcClass*, objc::SEL, void* path) {
     return make_nsstring(extract_cfstring(path));
 }
+// A string, never the address itself, which answers no -UTF8String (Sniper Elite 4 makes the names of its files from
+// +URLWithString: addresses, issue 165). A web address gives what stands between the host and the query.
 void* nsurl_path(objc::ObjcObject* self, objc::SEL) {
-    return self;
+    if (!self) return nullptr;
+    const std::string t = extract_cfstring(self);
+    const size_t scheme = t.find("://");
+    if (scheme == std::string::npos) return objc::autorelease_owed(make_nsstring(t));
+    const size_t from = std::min(t.find_first_of("/?#", scheme + 3), t.size());
+    const size_t end = std::min(t.find_first_of("?#", from), t.size());
+    void* coded = objc::autorelease_owed(make_nsstring(t.substr(from, end - from)));
+    return objc::mlr_objc_msgSend(coded, objc::register_selector("stringByRemovingPercentEncoding"));
 }
 
 void* nsbundle_bundlePath(objc::ObjcObject*, objc::SEL) {
@@ -2818,6 +2920,11 @@ struct GCElementObj : objc::ObjcObject {
     GCElementObj* parts[6];  // pad only: up, down, left, right, xAxis, yAxis
     const char* name;
     void* gamepad;
+    // For the interface of macOS 14 (frameworks_gc_live_input.inl).
+    const char* input_name;  // its GCInput name; none for the parts of a pad
+    void* live_value;        // -valueDidChangeHandler, -pressedDidChangeHandler, -touchedDidChangeHandler
+    void* live_pressed;
+    void* live_touched;
 };
 struct GCGamepadObj : objc::ObjcObject {
     GCElementObj* buttons[kSlotPadBase];  // indexed by GcSlot (A..RT)
@@ -2827,6 +2934,8 @@ struct GCGamepadObj : objc::ObjcObject {
     void* controller;
     bool is_snap;              // a -capture snapshot: elements read `snap`, not the live values
     float snap[kSlotCount];
+    double when[kSlotCount];   // a state of -[GCController input]: when each value came, and the newest of them
+    double stamp;
 };
 struct GCControllerObj : objc::ObjcObject {
     GCGamepadObj* gamepad;
@@ -2840,11 +2949,22 @@ VirtualGamepadState g_gp_pending;
 std::atomic<uint32_t> g_gp_seq{0};
 uint32_t g_gp_seen_seq = 0;
 std::atomic<float> g_gp_values[kSlotCount];  // state last delivered to the game (what -value reports)
+// When each value was shown to the game, and the last time anything was: the times -[GCController input] and its states
+// give (seconds, event_timestamp). Not gc_last_event: that is the newest input, which the game may not have been shown yet.
+std::atomic<double> g_gp_when_s[kSlotCount];
+std::atomic<double> g_gp_shown_s{0.0};
 GCControllerObj* g_vctrl = nullptr;
+std::function<GCControllerObj*(bool snapshot)> g_gc_build_controller;  // register_virtual_game_controller
 std::atomic<bool> g_gc_handlers_set{false};  // the game installed a value / pressed-changed handler
 bool pad_has_handlers() { return g_gc_handlers_set.load(std::memory_order_acquire); }
 std::atomic<bool> g_gc_element_handlers_set{false};  // ... on single buttons / sticks, not on the whole pad only
 std::atomic<bool> g_gc_pad_read{false};       // the game asked the controller for its profile (gc_gamepad_read_by_game)
+// frameworks_gc_live_input.inl
+void register_gc_live_input(objc::ObjcClass* cls_ctrl, objc::ObjcClass* cls_elem, objc::ObjcClass* cls_btn,
+                            objc::ObjcClass* cls_axis, objc::ObjcClass* cls_pad);
+void register_gc_live_symbols(loader::SymbolResolver& resolver);
+void gc_live_input_changed(const float* ov, const float* nv);
+bool gc_live_input_used();
 
 constexpr float kAnalogPressedThreshold = 0.25f;
 
@@ -2867,6 +2987,7 @@ struct GCMouseObj : objc::ObjcObject {
 std::mutex g_ms_mtx;
 double g_ms_dx = 0.0, g_ms_dy = 0.0, g_ms_sx = 0.0, g_ms_sy = 0.0;  // GameController axes: +x right, +y up
 uint32_t g_ms_buttons = 0;
+PadButtonTaps g_ms_taps;  // what the game has not been shown of them yet
 bool g_ms_dirty = false;
 std::atomic<float> g_ms_values[kMsCount];
 GCMouseObj* g_vmouse = nullptr;
@@ -2889,6 +3010,7 @@ struct GCKeyboardObj : objc::ObjcObject {
 };
 std::mutex g_kb_mtx;
 std::vector<std::pair<uint8_t, bool>> g_kb_pending;  // (HID usage, down), in order
+bool g_kb_fed[kKeyCount] = {};                       // each key as the last entry put there left it
 std::atomic<float> g_kb_values[kKeyCount];
 GCKeyboardObj* g_vkeyboard = nullptr;
 
@@ -2949,6 +3071,26 @@ void* gc_block_invoke(void* blk) {
     return blk ? *reinterpret_cast<void**>(static_cast<uint8_t*>(blk) + 0x10) : nullptr;
 }
 
+// A handler while it is called: the game may set another one from inside it or from another thread, which gives up the
+// slot's reference to this one. The lock covers only the pointer and the count, never the game's code.
+std::mutex g_gc_handler_mtx;
+class GcHandler {
+public:
+    explicit GcHandler(void* const* slot) {
+        std::lock_guard lock(g_gc_handler_mtx);
+        if (void* b = __atomic_load_n(slot, __ATOMIC_ACQUIRE)) blk_ = darwin_Block_copy(b);
+    }
+    ~GcHandler() {
+        if (blk_) darwin_Block_release(blk_);
+    }
+    GcHandler(const GcHandler&) = delete;
+    GcHandler& operator=(const GcHandler&) = delete;
+    operator void*() const { return blk_; }
+
+private:
+    void* blk_ = nullptr;
+};
+
 // Block signatures (Apple GameController headers):
 //   GCControllerButtonValueChangedHandler   void (^)(GCControllerButtonInput*, float value, BOOL pressed)
 //   GCControllerAxisValueChangedHandler     void (^)(GCControllerAxisInput*, float value)
@@ -2964,24 +3106,28 @@ void gc_set_handler(void** slot, void* block, const char* what, const char* elem
     if (block) g_gc_handlers_set.store(true, std::memory_order_release);
     if (block && !whole_pad) g_gc_element_handlers_set.store(true, std::memory_order_release);
     void* copy = block ? darwin_Block_copy(block) : nullptr;
-    void* old = __atomic_exchange_n(slot, copy, __ATOMIC_ACQ_REL);
-    if (old) darwin_Block_release(old);
+    void* old = nullptr;
+    {
+        std::lock_guard lock(g_gc_handler_mtx);
+        old = __atomic_exchange_n(slot, copy, __ATOMIC_ACQ_REL);
+    }
+    if (old) darwin_Block_release(old);  // outside the lock: what the block holds may go with it
     MLR_LOGI(kTag, "GameController: %s %s on %s", what, block ? "set" : "cleared", elem ? elem : "?");
 }
 
 void gc_fire_gamepad(GCElementObj* e) {
     if (!g_vctrl || !g_vctrl->gamepad) return;
-    void* blk = __atomic_load_n(&g_vctrl->gamepad->value_handler, __ATOMIC_ACQUIRE);
+    const GcHandler blk(&g_vctrl->gamepad->value_handler);
     if (auto fn = reinterpret_cast<GcGamepadFn>(gc_block_invoke(blk))) fn(blk, g_vctrl->gamepad, e);
 }
 
 void gc_fire_button(GCElementObj* e, float ov, float nv) {
     if (!e) return;
     const bool was = ov > kAnalogPressedThreshold, now = nv > kAnalogPressedThreshold;
-    void* blk = __atomic_load_n(&e->value_handler, __ATOMIC_ACQUIRE);
+    const GcHandler blk(&e->value_handler);
     if (auto fn = reinterpret_cast<GcButtonFn>(gc_block_invoke(blk))) fn(blk, e, nv, now);
     if (was != now) {
-        void* pblk = __atomic_load_n(&e->pressed_handler, __ATOMIC_ACQUIRE);
+        const GcHandler pblk(&e->pressed_handler);
         if (auto fn = reinterpret_cast<GcButtonFn>(gc_block_invoke(pblk))) fn(pblk, e, nv, now);
     }
     gc_fire_gamepad(e);
@@ -3073,7 +3219,9 @@ void pump_virtual_gamepad() {
     // Only value-changed handlers need the player index (Cyberpunk). A game that installs none and polls -value
     // (UE4 / Lies of P never sets -playerIndex) gets the state at once. So does one whose only handler is the whole
     // pad's (Baldur's Gate 3: valueChangedHandler on extendedGamepad, no player index ever; it got no input at all).
-    if ((player < 0 || player >= 4) && g_gc_element_handlers_set.load(std::memory_order_acquire)) {
+    // And one that reads -[GCController input]: Hades packed by NX2Apple names the player at the first press it is shown,
+    // so the press waited for the index and the index for the press.
+    if ((player < 0 || player >= 4) && g_gc_element_handlers_set.load(std::memory_order_acquire) && !gc_live_input_used()) {
         // A plugin that installs the handlers and never sets the index (an engine module names the player:
         // set_unassigned_pad_player; Unity's Rewired, engines/unity/rewired_pad.cpp): macOS delivers input without one.
         if (const int p = g_unassigned_pad_player.load(std::memory_order_acquire); p >= 0 && p < 4) {
@@ -3110,7 +3258,21 @@ void pump_virtual_gamepad() {
     float nv[kSlotCount], ov[kSlotCount];
     gp_compute(st, nv);
     // Publish the whole snapshot first: a handler may read -value of other elements.
-    for (int i = 0; i < kSlotCount; ++i) ov[i] = g_gp_values[i].exchange(nv[i], std::memory_order_relaxed);
+    // The time of the change is always later than the one before it, also for a release held back above: a program may take
+    // a state that is not newer than the last one for one it has seen (NX2Apple's front end does).
+    double at = g_gc_last_event_s[kGcDevPad].load(std::memory_order_relaxed);
+    if (const double last = g_gp_shown_s.load(std::memory_order_relaxed); !(at > last)) {
+        at = event_timestamp();
+        if (!(at > last)) at = std::nextafter(last, last + 1.0);
+    }
+    bool any_changed = false;
+    for (int i = 0; i < kSlotCount; ++i) {
+        ov[i] = g_gp_values[i].exchange(nv[i], std::memory_order_relaxed);
+        if (ov[i] == nv[i]) continue;
+        g_gp_when_s[i].store(at, std::memory_order_relaxed);
+        any_changed = true;
+    }
+    if (any_changed) g_gp_shown_s.store(at, std::memory_order_release);
     GCGamepadObj* gp = g_vctrl->gamepad;
     for (int s = 0; s < kSlotPadBase; ++s) {
         if (nv[s] != ov[s]) gc_fire_button(gp->buttons[s], ov[s], nv[s]);
@@ -3118,7 +3280,7 @@ void pump_virtual_gamepad() {
     // macOS calls -controllerPausedHandler as the menu button goes down, besides the button's own handlers. Baldur's
     // Gate 3 (issue 114) takes its Start from there only: up to 0.5.44 the block was dropped and Start did nothing.
     if (nv[kSlotMenu] > kAnalogPressedThreshold && ov[kSlotMenu] <= kAnalogPressedThreshold) {
-        void* blk = __atomic_load_n(&g_vctrl->paused_handler, __ATOMIC_ACQUIRE);
+        const GcHandler blk(&g_vctrl->paused_handler);
         if (auto fn = reinterpret_cast<GcPausedFn>(gc_block_invoke(blk))) fn(blk, g_vctrl);
     }
     for (int p = 0; p < 3; ++p) {
@@ -3130,15 +3292,16 @@ void pump_virtual_gamepad() {
         for (int k = 4; k < 6; ++k) {
             if (nv[base + k] == ov[base + k]) continue;
             GCElementObj* ax = pad->parts[k];
-            void* blk = __atomic_load_n(&ax->value_handler, __ATOMIC_ACQUIRE);
+            const GcHandler blk(&ax->value_handler);
             if (auto fn = reinterpret_cast<GcAxisFn>(gc_block_invoke(blk))) fn(blk, ax, nv[base + k]);
         }
         if (nv[base + 4] != ov[base + 4] || nv[base + 5] != ov[base + 5]) {
-            void* blk = __atomic_load_n(&pad->value_handler, __ATOMIC_ACQUIRE);
+            const GcHandler blk(&pad->value_handler);
             if (auto fn = reinterpret_cast<GcPadFn>(gc_block_invoke(blk))) fn(blk, pad, nv[base + 4], nv[base + 5]);
             gc_fire_gamepad(pad);
         }
     }
+    gc_live_input_changed(ov, nv);
     static uint32_t s_shown_buttons = 0;
     log_pad_to_game(st, s_shown_buttons, now_ns);
     s_shown_buttons = st.buttons;
@@ -3179,17 +3342,20 @@ void gc_mouse_feed(double dx, double dy, int button, bool down, double sx, doubl
     g_ms_dy += dy;
     g_ms_sx += sx;
     g_ms_sy += sy;
-    if (button >= 0 && button < 3) g_ms_buttons = down ? (g_ms_buttons | (1u << button)) : (g_ms_buttons & ~(1u << button));
+    if (button >= 0 && button < 3) {
+        g_ms_buttons = down ? (g_ms_buttons | (1u << button)) : (g_ms_buttons & ~(1u << button));
+        g_ms_taps.feed(g_ms_buttons);
+    }
     g_ms_dirty = true;
 }
 
 void gc_mouse_fire_button(GCElementObj* e, float ov, float nv) {
     if (!e) return;
     const bool now = nv > kAnalogPressedThreshold;
-    void* blk = __atomic_load_n(&e->value_handler, __ATOMIC_ACQUIRE);
+    const GcHandler blk(&e->value_handler);
     if (auto fn = reinterpret_cast<GcButtonFn>(gc_block_invoke(blk))) fn(blk, e, nv, now);
     if ((ov > kAnalogPressedThreshold) != now) {
-        void* pblk = __atomic_load_n(&e->pressed_handler, __ATOMIC_ACQUIRE);
+        const GcHandler pblk(&e->pressed_handler);
         if (auto fn = reinterpret_cast<GcButtonFn>(gc_block_invoke(pblk))) fn(pblk, e, nv, now);
     }
 }
@@ -3205,11 +3371,17 @@ void pump_virtual_mouse() {
     static bool s_wheel_held = false;
     double dx, dy, sx, sy;
     uint32_t buttons;
+    const int64_t now_ns = now_steady_ns();
+    const int64_t was_due = g_ms_due_ns.load(std::memory_order_relaxed);
     {
         std::lock_guard lock(g_ms_mtx);
-        if (!g_ms_dirty && !s_wheel_held) return;
+        if (!g_ms_dirty && !s_wheel_held && (was_due == 0 || now_ns < was_due)) return;
         dx = g_ms_dx; dy = g_ms_dy; sx = g_ms_sx; sy = g_ms_sy;
-        buttons = g_ms_buttons;
+        // As for the pad: a click that came and went between two turns of the run loop was lost while only the last
+        // state of the buttons was looked at (a tap on a touchpad is a press and a release at the same moment).
+        int64_t due_ns = 0;
+        buttons = g_ms_taps.shown(now_ns, due_ns);
+        g_ms_due_ns.store(due_ns, std::memory_order_release);
         g_ms_dx = g_ms_dy = g_ms_sx = g_ms_sy = 0.0;
         g_ms_dirty = false;
     }
@@ -3224,7 +3396,7 @@ void pump_virtual_mouse() {
     }
     GCMouseInputObj* in = g_vmouse->input;
     if (dx != 0.0 || dy != 0.0) {
-        void* blk = __atomic_load_n(&in->moved_handler, __ATOMIC_ACQUIRE);
+        const GcHandler blk(&in->moved_handler);
         using MovedFn = void (*)(void*, void*, float, float);
         if (auto fn = reinterpret_cast<MovedFn>(gc_block_invoke(blk))) fn(blk, in, static_cast<float>(dx), static_cast<float>(dy));
     }
@@ -3245,11 +3417,11 @@ void pump_virtual_mouse() {
         }
         for (int k = 4; k < 6; ++k) {
             if (nv[k] == ov[k]) continue;
-            void* blk = __atomic_load_n(&sc->parts[k]->value_handler, __ATOMIC_ACQUIRE);
+            const GcHandler blk(&sc->parts[k]->value_handler);
             if (auto fn = reinterpret_cast<GcAxisFn>(gc_block_invoke(blk))) fn(blk, sc->parts[k], nv[k]);
         }
         if (nv[4] != ov[4] || nv[5] != ov[5]) {
-            void* blk = __atomic_load_n(&sc->value_handler, __ATOMIC_ACQUIRE);
+            const GcHandler blk(&sc->value_handler);
             if (auto fn = reinterpret_cast<GcPadFn>(gc_block_invoke(blk))) fn(blk, sc, nv[4], nv[5]);
         }
     }
@@ -3302,7 +3474,11 @@ void gc_keyboard_feed(uint16_t mac_key, bool down) {
     if (!hid) return;
     gc_note_event(kGcDevKeyboard);
     std::lock_guard lock(g_kb_mtx);
-    if (g_kb_pending.size() < 512) g_kb_pending.emplace_back(hid, down);
+    // The repeats of a held key change nothing for the game, but filled the list while it loaded: the release was then
+    // dropped and the key stayed down. A press that finds the list full is dropped with its release.
+    if (g_kb_fed[hid] == down || (down && g_kb_pending.size() >= 512)) return;
+    g_kb_fed[hid] = down;
+    g_kb_pending.emplace_back(hid, down);
 }
 
 // Main run loop: GCKeyboardDidConnectNotification on the first key (macOS posts it for the keyboard it finds), then
@@ -3335,7 +3511,7 @@ void pump_virtual_keyboard() {
         if (ov == nv) continue;
         GCElementObj* e = in->keys[hid];
         gc_mouse_fire_button(e, ov, nv);
-        void* blk = __atomic_load_n(&in->key_handler, __ATOMIC_ACQUIRE);
+        const GcHandler blk(&in->key_handler);
         using KeyFn = void (*)(void*, void*, void*, int64_t, bool);
         if (auto fn = reinterpret_cast<KeyFn>(gc_block_invoke(blk))) fn(blk, in, e, hid, down);
         if (s_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -3373,14 +3549,22 @@ void register_virtual_game_controller() {
         return e;
     };
     // One object graph per controller: the live one (g_vctrl) and kGcSnapshots frozen copies for -capture.
-    auto build_controller = [&](bool snapshot) -> GCControllerObj* {
+    auto build_controller = [=](bool snapshot) -> GCControllerObj* {
     auto* gp = static_cast<GCGamepadObj*>(objc::alloc_object(cls_xbox, sizeof(GCGamepadObj)));
     gp->is_snap = snapshot;
     static const char* kButtonNames[kSlotPadBase] = {
         "buttonA", "buttonB", "buttonX", "buttonY", "leftShoulder", "rightShoulder",
         "leftThumbstickButton", "rightThumbstickButton", "buttonMenu", "buttonOptions", "buttonHome",
         "leftTrigger", "rightTrigger"};
-    for (int s = 0; s < kSlotPadBase; ++s) gp->buttons[s] = new_elem(cls_btn, kGcButton, s, kButtonNames[s], gp);
+    // The names GameController gives them (its GCInput constants).
+    static const char* kInputNames[kSlotPadBase] = {
+        "Button A", "Button B", "Button X", "Button Y", "Left Shoulder", "Right Shoulder", "Left Thumbstick Button",
+        "Right Thumbstick Button", "Button Menu", "Button Options", "Button Home", "Left Trigger", "Right Trigger"};
+    static const char* kPadInputNames[3] = {"Direction Pad", "Left Thumbstick", "Right Thumbstick"};
+    for (int s = 0; s < kSlotPadBase; ++s) {
+        gp->buttons[s] = new_elem(cls_btn, kGcButton, s, kButtonNames[s], gp);
+        gp->buttons[s]->input_name = kInputNames[s];
+    }
     static const char* kPadNames[3] = {"dpad", "leftThumbstick", "rightThumbstick"};
     static const char* kPartNames[3][6] = {
         {"dpad.up", "dpad.down", "dpad.left", "dpad.right", "dpad.xAxis", "dpad.yAxis"},
@@ -3390,18 +3574,15 @@ void register_virtual_game_controller() {
          "rightThumbstick.xAxis", "rightThumbstick.yAxis"}};
     for (int p = 0; p < 3; ++p) {
         GCElementObj* pad = new_elem(cls_pad, kGcPad, p, kPadNames[p], gp);
+        pad->input_name = kPadInputNames[p];
         const int base = kSlotPadBase + p * 6;
         for (int k = 0; k < 4; ++k) pad->parts[k] = new_elem(cls_btn, kGcButton, base + k, kPartNames[p][k], gp);
         for (int k = 4; k < 6; ++k) pad->parts[k] = new_elem(cls_axis, kGcAxis, base + k, kPartNames[p][k], gp);
         gp->pads[p] = pad;
     }
-    // -physicalInputProfile's dictionaries, by the names GameController gives (its GCInput constants and, for the
-    // parts of a direction pad, "<pad> Up" ... "<pad> Y Axis"). SDL has looked up the DualShock touchpad in them since
-    // 2.0.14, and 2.30 and later list a pad's axes and d-pads from them (Hades II's SDL 2.32).
-    static const char* kInputNames[kSlotPadBase] = {
-        "Button A", "Button B", "Button X", "Button Y", "Left Shoulder", "Right Shoulder", "Left Thumbstick Button",
-        "Right Thumbstick Button", "Button Menu", "Button Options", "Button Home", "Left Trigger", "Right Trigger"};
-    static const char* kPadInputNames[3] = {"Direction Pad", "Left Thumbstick", "Right Thumbstick"};
+    // -physicalInputProfile's dictionaries, by those names and, for the parts of a direction pad, "<pad> Up" ...
+    // "<pad> Y Axis". SDL has looked up the DualShock touchpad in them since 2.0.14, and 2.30 and later list a pad's axes
+    // and d-pads from them (Hades II's SDL 2.32).
     static const char* kPartInputNames[6] = {" Up", " Down", " Left", " Right", " X Axis", " Y Axis"};
     enum { kElements, kButtons, kAxes, kDpads };
     std::vector<const void*> keys[4], vals[4];
@@ -3433,6 +3614,7 @@ void register_virtual_game_controller() {
     GCGamepadObj* gp = ctrl->gamepad;
     g_vctrl = ctrl;
     for (auto& s : g_gc_snapshots) s = build_controller(true);
+    g_gc_build_controller = build_controller;
 
     using objc::IMP;
     // GCControllerElement / ButtonInput / AxisInput
@@ -3473,8 +3655,10 @@ void register_virtual_game_controller() {
     objc::register_method(cls_btn, "valueChangedHandler", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* {
         return e ? __atomic_load_n(&e->value_handler, __ATOMIC_ACQUIRE) : nullptr;
     }));
+    // A handler on the home button says nothing about players: a program may watch it for a menu of its own and read the
+    // rest of the pad in another way, naming a player at the first press (nxnative's front ends).
     objc::register_method(cls_btn, "setPressedChangedHandler:", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL, void* blk) {
-        if (e) gc_set_handler(&e->pressed_handler, blk, "pressedChangedHandler", e->name);
+        if (e) gc_set_handler(&e->pressed_handler, blk, "pressedChangedHandler", e->name, e->slot == kSlotHome);
     }));
     objc::register_method(cls_btn, "pressedChangedHandler", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* {
         return e ? __atomic_load_n(&e->pressed_handler, __ATOMIC_ACQUIRE) : nullptr;
@@ -3817,6 +4001,7 @@ void register_virtual_game_controller() {
     for (const char* nil_sel : {"haptics", "light", "motion", "battery"}) {
         objc::register_method(cls_ctrl, nil_sel, reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* { return nullptr; }));
     }
+    register_gc_live_input(cls_ctrl, cls_elem, cls_btn, cls_axis, cls_pad);
     MLR_LOGI(kTag, "GameController: virtual controller %p (extendedGamepad %p) registered", ctrl, gp);
 }
 
@@ -3910,6 +4095,40 @@ std::string utf16_to_utf8(const char16_t* u, size_t n) {
     return out;
 }
 
+// The upper half of MacRoman as Apple maps it since Mac OS 8.5 (0xDB is the euro sign, 0xF0 the apple in the private use
+// area). The lower half is ASCII.
+constexpr char16_t kMacRomanHigh[128] = {
+    0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1, 0x00E0, 0x00E2, 0x00E4, 0x00E3, 0x00E5, 0x00E7, 0x00E9, 0x00E8,
+    0x00EA, 0x00EB, 0x00ED, 0x00EC, 0x00EE, 0x00EF, 0x00F1, 0x00F3, 0x00F2, 0x00F4, 0x00F6, 0x00F5, 0x00FA, 0x00F9, 0x00FB, 0x00FC,
+    0x2020, 0x00B0, 0x00A2, 0x00A3, 0x00A7, 0x2022, 0x00B6, 0x00DF, 0x00AE, 0x00A9, 0x2122, 0x00B4, 0x00A8, 0x2260, 0x00C6, 0x00D8,
+    0x221E, 0x00B1, 0x2264, 0x2265, 0x00A5, 0x00B5, 0x2202, 0x2211, 0x220F, 0x03C0, 0x222B, 0x00AA, 0x00BA, 0x03A9, 0x00E6, 0x00F8,
+    0x00BF, 0x00A1, 0x00AC, 0x221A, 0x0192, 0x2248, 0x2206, 0x00AB, 0x00BB, 0x2026, 0x00A0, 0x00C0, 0x00C3, 0x00D5, 0x0152, 0x0153,
+    0x2013, 0x2014, 0x201C, 0x201D, 0x2018, 0x2019, 0x00F7, 0x25CA, 0x00FF, 0x0178, 0x2044, 0x20AC, 0x2039, 0x203A, 0xFB01, 0xFB02,
+    0x2021, 0x00B7, 0x201A, 0x201E, 0x2030, 0x00C2, 0x00CA, 0x00C1, 0x00CB, 0x00C8, 0x00CD, 0x00CE, 0x00CF, 0x00CC, 0x00D3, 0x00D4,
+    0xF8FF, 0x00D2, 0x00DA, 0x00DB, 0x00D9, 0x0131, 0x02C6, 0x02DC, 0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7};
+
+bool mac_roman_keeps_utf8(std::string_view utf8) { return !utf8.empty() && utf8[0] == '/'; }
+
+std::string mac_roman_to_utf8(std::string_view bytes) {
+    const bool ascii = std::all_of(bytes.begin(), bytes.end(), [](char c) { return static_cast<uint8_t>(c) < 0x80; });
+    if (ascii || (mac_roman_keeps_utf8(bytes) && utf8_to_utf16(bytes).find(u'\uFFFD') == std::u16string::npos)) {
+        return std::string(bytes);
+    }
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (const char c : bytes) {
+        const auto b = static_cast<uint8_t>(c);
+        append_utf8(out, b < 0x80 ? b : kMacRomanHigh[b - 0x80]);
+    }
+    return out;
+}
+
+int mac_roman_byte(char16_t unit) {
+    if (unit < 0x80) return unit;
+    const auto* const at = std::find(std::begin(kMacRomanHigh), std::end(kMacRomanHigh), unit);
+    return at != std::end(kMacRomanHigh) ? 0x80 + static_cast<int>(at - kMacRomanHigh) : -1;
+}
+
 void cf_log_once_per_class(const char* what, const void* obj, const void* caller) {
     struct PairHash {
         size_t operator()(const std::pair<const void*, const void*>& p) const noexcept {
@@ -3942,9 +4161,14 @@ bool cf_is_string(const void* obj) {
     return obj && plausible_object(obj) && instance_of(obj, g_cls_nsstring);
 }
 
+// An address (+URLWithString:) is no string, but it holds its text as one of ours does: a path, or the whole of a web
+// address. Up to 0.6.16 it read as "", so -path, -host, -URLByAppendingPathComponent: and -isEqual: knew nothing of it.
+static bool is_url(const void* s) { return g_cls_nsurl && plausible_object(s) && instance_of(s, g_cls_nsurl); }
+
 std::string cf_string_utf8(const void* s) {
     if (!s) return {};
     if (!cf_is_string(s)) {
+        if (is_url(s)) return static_cast<const CFStringObj*>(s)->utf8;
         cf_log_once_per_class("CFString / NSString contents of a non-string (read as \"\")", s,
                               __builtin_return_address(0));
         return {};
@@ -3955,6 +4179,39 @@ std::string cf_string_utf8(const void* s) {
     if (!c->str || c->length >= (1u << 24)) return {};
     if (c->flags == kCFConstUtf16) return utf16_to_utf8(reinterpret_cast<const char16_t*>(c->str), c->length);
     return std::string(c->str, c->length);
+}
+
+std::string_view cf_string_view(const void* s, std::string& made) {
+    if (s && cf_is_string(s)) {
+        const auto* obj = static_cast<const objc::ObjcObject*>(s);
+        if (is_host_nsstring(obj)) return static_cast<const CFStringObj*>(obj)->utf8;
+        const auto* c = static_cast<const AppleCFConstantString*>(s);
+        if (c->str && c->length < (1u << 24) && c->flags != kCFConstUtf16) return {c->str, c->length};
+    }
+    made = cf_string_utf8(s);
+    return made;
+}
+
+uint16_t cf_string_unit(const void* s, uint64_t i) {
+    if (s && cf_is_string(s) && !is_host_nsstring(static_cast<const objc::ObjcObject*>(s))) {
+        const auto* c = static_cast<const AppleCFConstantString*>(s);
+        if (c->flags == kCFConstUtf16 && c->str && c->length < (1u << 24)) {
+            return i < c->length ? static_cast<uint16_t>(reinterpret_cast<const char16_t*>(c->str)[i]) : 0;
+        }
+    }
+    // Up to the first byte that is not ASCII, byte i is unit i; a game walks a text with this call unit by unit.
+    std::string made;
+    const std::string_view t = cf_string_view(s, made);
+    const size_t want = i < t.size() ? static_cast<size_t>(i) + 1 : t.size();
+    size_t k = 0;
+    for (uint64_t eight; k + 8 <= want; k += 8) {
+        std::memcpy(&eight, t.data() + k, 8);
+        if (eight & 0x8080808080808080ULL) break;
+    }
+    while (k < want && static_cast<uint8_t>(t[k]) < 0x80) ++k;
+    if (k == want) return i < t.size() ? static_cast<uint8_t>(t[static_cast<size_t>(i)]) : 0;
+    const std::u16string u = utf8_to_utf16(t);
+    return i < u.size() ? static_cast<uint16_t>(u[static_cast<size_t>(i)]) : 0;
 }
 
 std::u16string cf_string_utf16(const void* s) {
@@ -4325,9 +4582,25 @@ void push_key(uint16_t key, bool down, uint32_t character, bool repeat) {
     wake_main_run_loop();
 }
 
-// Text from the Android keyboard: one keyDown / keyUp pair per character (key kTextKeyCode, -characters = the
-// character). A game with an active NSTextInputContext gets it through -insertText:replacementRange: (handleEvent:),
-// any other through the key event's characters, as from a Mac keyboard.
+// The key of a US keyboard that types `cp`, with Shift or without; kTextKeyCode: none does.
+uint16_t key_for_char(uint32_t cp, bool* shift) {
+    for (const bool with : {false, true}) {
+        for (uint16_t key = 0; key < 0x33; ++key) {
+            if (key_char(key, with) != cp || cp == 0) continue;
+            *shift = with;
+            return key;
+        }
+    }
+    *shift = false;
+    return kTextKeyCode;
+}
+
+// Text from the Android keyboard: one keyDown / keyUp pair per character (-characters = the character), of the key that
+// types it on a US keyboard, with Shift in the event's flags where it needs Shift. Until 0.6.18 every character came from
+// kTextKeyCode, a key no Mac has: a game that looks at -keyCode first left the text out (NBA 2K26 Arcade's name field, where
+// only the delete key, a real one, was answered: issue 182). A character no US key types still has that code. A game with an
+// active NSTextInputContext gets it through -insertText:replacementRange: (handleEvent:), any other through the key event's
+// characters, as from a Mac keyboard.
 void push_text(const std::string& utf8) {
     std::vector<uint32_t> cps;
     for (size_t i = 0; i < utf8.size();) {
@@ -4352,9 +4625,12 @@ void push_text(const std::string& utf8) {
             PendingInputEvent e;
             e.x = g_cursor_x;
             e.y = g_cursor_y;
-            e.key_code = kTextKeyCode;
+            bool shift = false;
+            e.key_code = key_for_char(cp, &shift);
             e.text_cp = cp;
-            e.flags = g_modifier_flags & ~(1ull << 20);  // never a Command shortcut
+            e.android_text = true;
+            // Never a shortcut (Control, Option, Command), and Shift as the character needs it.
+            e.flags = (g_modifier_flags & ~(0xFull << 17)) | (shift ? 1ull << 17 : 0);
             e.type = kEvKeyDown;
             input_enqueue_locked(e, false);
             e.type = kEvKeyUp;
@@ -4481,9 +4757,12 @@ objc::ObjcObject* make_char_set(objc::ObjcClass* cls, bool alnum, const char* ex
 
 #include "frameworks_core_extra.inl"
 #include "frameworks_net.inl"
+#include "frameworks_tls.inl"
 #include "frameworks_app_extra.inl"
+#include "frameworks_cloudkit.inl"
 #include "frameworks_plist.inl"
 #include "frameworks_foundation_more.inl"
+#include "frameworks_gc_live_input.inl"
 #include "frameworks_controls.inl"
 
 void note_shown_resize() {
@@ -4523,16 +4802,16 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nsstring, "stringByDeletingPathExtension", reinterpret_cast<objc::IMP>(&nsstr_stringByDeletingPathExtension));
     objc::register_method(g_cls_nsstring, "substringWithRange:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, uint64_t loc, uint64_t len) -> void* {
         const std::u16string s = cf_string_utf16(self);
-        if (loc >= s.size()) return make_nsstring("");
-        return make_nsstring(utf16_to_utf8(s.data() + loc, std::min<size_t>(static_cast<size_t>(len), s.size() - loc)));
+        if (loc >= s.size()) return made_string("");
+        return made_string(utf16_to_utf8(s.data() + loc, std::min<size_t>(static_cast<size_t>(len), s.size() - loc)));
     }));
     objc::register_method(g_cls_nsstring, "stringByTrimmingCharactersInSet:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void*) -> void* {
         std::string s = extract_cfstring(self);
         const char* ws = " \t\n\r\f\v";
         auto first = s.find_first_not_of(ws);
-        if (first == std::string::npos) return make_nsstring("");
+        if (first == std::string::npos) return made_string("");
         auto last = s.find_last_not_of(ws);
-        return make_nsstring(s.substr(first, last - first + 1));
+        return made_string(s.substr(first, last - first + 1));
     }));
 
     g_cls_nsdata = objc::register_class("NSData", nsobj, sizeof(CFDataObj));
@@ -4550,6 +4829,14 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         }));
     objc::register_method(g_cls_nsdata, "bytes", reinterpret_cast<objc::IMP>(&nsdata_bytes));
     objc::register_method(g_cls_nsdata, "length", reinterpret_cast<objc::IMP>(&nsdata_length));
+    objc::register_method(g_cls_nsdata, "initWithBytesNoCopy:length:freeWhenDone:", reinterpret_cast<objc::IMP>(
+        +[](CFDataObj* self, objc::SEL, const void* bytes, size_t len, bool) -> void* {
+            return nsdata_init_no_copy(self, bytes, len);
+        }));
+    objc::register_method(g_cls_nsdata, "initWithBytesNoCopy:length:", reinterpret_cast<objc::IMP>(
+        +[](CFDataObj* self, objc::SEL, const void* bytes, size_t len) -> void* {
+            return nsdata_init_no_copy(self, bytes, len);
+        }));
     g_cls_nsmutable_data = objc::register_class("NSMutableData", g_cls_nsdata, sizeof(CFDataObj));
 
     g_cls_nsarray = objc::register_class("NSArray", nsobj, sizeof(CFArrayObj));
@@ -4780,7 +5067,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nsnotification_center, "addObserver:selector:name:object:", reinterpret_cast<objc::IMP>(&nsnc_addObserver));
     objc::register_method(g_cls_nsnotification_center, "addObserverForName:object:queue:usingBlock:", reinterpret_cast<objc::IMP>(&nsnc_addObserverForName));
     objc::register_method(g_cls_nsnotification_center, "removeObserver:", reinterpret_cast<objc::IMP>(&nsnc_removeObserver));
-    objc::register_method(g_cls_nsnotification_center, "removeObserver:name:object:", reinterpret_cast<objc::IMP>(&nsnc_removeObserver));
+    objc::register_method(g_cls_nsnotification_center, "removeObserver:name:object:", reinterpret_cast<objc::IMP>(&nsnc_removeObserverNamed));
 
     g_cls_nsapp = objc::register_class("NSApplication", nsobj);
     objc::register_class_method(g_cls_nsapp, "sharedApplication", reinterpret_cast<objc::IMP>(&nsapp_sharedApplication));
@@ -7430,7 +7717,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
              // register_virtual_game_controller's classes (Control imports GCXboxGamepad and GCMouse)
              "GCControllerElement", "GCControllerButtonInput", "GCControllerAxisInput", "GCControllerDirectionPad",
              "GCPhysicalInputProfile", "GCExtendedGamepad", "GCXboxGamepad", "GCMouse", "GCMouseInput",
-             "GCDeviceCursor", "GCKeyboard", "GCKeyboardInput", "GCColor"}) {
+             "GCDeviceCursor", "GCKeyboard", "GCKeyboardInput", "GCColor",
+             "GCControllerLiveInput", "GCControllerInputState", "GCPhysicalInputElementCollection"}) {
         reg_cls(cname);
     }
     for (const char* cname : extra_classes) {
@@ -7471,6 +7759,36 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         reinterpret_cast<void*>(+[](void*) -> void* {
             return cf_dict_create_mutable(nullptr, 0, nullptr, nullptr);
         }));
+    // CFNetwork's questions about proxies, the same answer: there is none. Unity's web requests ask before each server
+    // (Unity 6: Football Manager 26's log); unresolved, they got NULL where macOS always has a dictionary.
+    const auto reg_net = [&](const char* name, auto ptr) {
+        resolver.register_host_library_symbol("CFNetwork", name, reinterpret_cast<void*>(ptr));
+    };
+    // The caller compares the type it finds with these constants, some by address: each is one object.
+    for (const char* sym : {"_kCFProxyTypeKey", "_kCFProxyHostNameKey", "_kCFProxyPortNumberKey", "_kCFProxyAutoConfigurationURLKey",
+                            "_kCFProxyAutoConfigurationJavaScriptKey", "_kCFProxyUsernameKey", "_kCFProxyPasswordKey", "_kCFProxyTypeNone",
+                            "_kCFProxyTypeHTTP", "_kCFProxyTypeHTTPS", "_kCFProxyTypeSOCKS", "_kCFProxyTypeFTP",
+                            "_kCFProxyTypeAutoConfigurationURL", "_kCFProxyTypeAutoConfigurationJavaScript"}) {
+        reg_net(sym, new void*(framework_string_constant(sym + 1)));
+    }
+    reg_net("_CFNetworkCopySystemProxySettings", +[]() -> void* { return cf_dict_create_mutable(nullptr, 0, nullptr, nullptr); });
+    // CFNetworkCopyProxiesForURL(url, settings): the proxies to try in order, here one entry that says "straight".
+    reg_net("_CFNetworkCopyProxiesForURL", +[](void*, void*) -> void* {
+        static int s_holds = 0;  // any callbacks: the containers hold what is put into them
+        void* const direct = cf_dict_create_mutable(nullptr, 0, &s_holds, &s_holds);
+        cf_dict_set_value(direct, framework_string_constant("kCFProxyTypeKey"), framework_string_constant("kCFProxyTypeNone"));
+        const void* list[] = {direct};
+        void* const proxies = cf_array_create(nullptr, list, 1, &s_holds);
+        objc::release_object(static_cast<objc::ObjcObject*>(direct));  // the array holds it
+        return proxies;
+    });
+    // CFNetworkCopyProxiesForAutoConfigurationScript(script, url, error): a script (PAC) cannot be run here. The settings
+    // above never name one, so only a program with a script of its own gets here.
+    reg_net("_CFNetworkCopyProxiesForAutoConfigurationScript", +[](void*, void*, void** error) -> void* {
+        MLR_LOGW(kTag, "CFNetworkCopyProxiesForAutoConfigurationScript: no scripts here, answered with an error");
+        if (error) *error = make_error(framework_string_constant("kCFErrorDomainCFNetwork"), 308 /* kCFErrorPACFileError */, nullptr);
+        return nullptr;
+    });
 
     reg_cf("_kCFBooleanTrue", &g_cf_boolean_true_ptr);
     reg_cf("_kCFBooleanFalse", &g_cf_boolean_false_ptr);
@@ -7483,6 +7801,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf("_CFStringGetCStringPtr", &cf_string_get_cstr_ptr_enc);
     reg_cf("_CFStringGetLength", &cf_string_get_length);
     reg_cf("_CFStringGetCString", &cf_string_get_cstr);
+    reg_cf("_CFStringGetFileSystemRepresentation", &cf_string_get_file_system_representation);
+    reg_cf("_CFStringGetMaximumSizeOfFileSystemRepresentation", &cf_string_max_file_system_representation);
     reg_cf("_CFStringCreateMutable", &cf_string_create_mutable);
     reg_cf("_CFStringAppendCString", &cf_string_append_cstring);
     reg_cf("_CFStringNormalize", &cf_string_normalize);
@@ -7624,6 +7944,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     for (const auto& n : kGcInputNames) {
         resolver.register_host_library_symbol("GameController", n.sym, new void*(framework_string_constant(n.name)));
     }
+    register_gc_live_symbols(resolver);
     {
         static float s_gc_haptic_duration_infinite = __FLT_MAX__;
         resolver.register_host_library_symbol("GameController", "_GCHapticDurationInfinite", &s_gc_haptic_duration_infinite);
@@ -7742,6 +8063,8 @@ void set_main_run_loop_extra_tick(void (*fn)()) { g_main_loop_extra_tick = fn; }
 void set_nslog_observer(void (*fn)(const std::string&)) { g_nslog_observer.store(fn, std::memory_order_release); }
 void set_open_url_sink(OpenUrlSink sink) { g_open_url_sink.store(sink, std::memory_order_release); }
 void set_file_panel_sink(FilePanelSink sink) { g_file_panel_sink.store(sink, std::memory_order_release); }
+void set_text_prompt_sink(TextPromptSink sink) { g_text_prompt_sink.store(sink, std::memory_order_release); }
+void text_prompt_answer(int id, int button, const std::string& text) { answer_text_prompt(id, button, text); }
 void file_panel_answer(int id, std::vector<std::string> paths, const std::string& note) {
     answer_panel(id, std::move(paths), note);
 }

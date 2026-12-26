@@ -88,6 +88,20 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeFilePanelAnswer(id: Int, paths: ByteArray, note: String)
 
+    // --- NSAlert with a text field: a dialog of the phone (TextPrompts) ---
+
+    /** Called by the runtime on the thread that shows the alert. [texts]: title, message, text, hint, the buttons, each ended by a zero byte. */
+    @JvmStatic
+    fun textPrompt(id: Int, secure: Boolean, texts: ByteArray): Boolean =
+        TextPrompts.open(id, secure, String(texts).split('\u0000').dropLast(1))
+
+    @JvmStatic
+    external fun nativeSetTextPromptSink(present: Boolean)
+
+    /** The button the player chose (its index among the alert's) and the text, in UTF-8. */
+    @JvmStatic
+    external fun nativeTextPromptAnswer(id: Int, button: Int, text: ByteArray)
+
     /** HostNet, while it reads an answer: how far the body has come ([handle]: the runtime's counter for the request). */
     @JvmStatic
     external fun nativeHttpProgress(handle: Long, received: Long, expected: Long)
@@ -303,10 +317,10 @@ object MachlatorJni {
     external fun nativeGetPerfStats(outStats: LongArray)
 
     /**
-     * Full-HUD "Pipelines" row. out (12): [0] graphics compiles running, [1] compute compiles running, [2] urgent queue,
+     * Full-HUD "Pipelines" row. out (13): [0] graphics compiles running, [1] compute compiles running, [2] urgent queue,
      * [3] background queue, [4] done from the driver's cache, [5] compiled from scratch, [6] AIR->SPIR-V translations,
      * [7] waits of game threads, [8] their time in ns, [9] draws left out, [10] last compile time in 0.1 ms, [11] game
-     * threads that stand still for a pipeline now; all other counts since start. Returns the last pipeline compiled from scratch ("gfx name" / "cs name", empty before one).
+     * threads that stand still for a pipeline now, [12] of [3], what the start has left; all other counts since start. Returns the last pipeline compiled from scratch ("gfx name" / "cs name", empty before one).
      */
     @JvmStatic
     external fun nativeGetPipelineStats(out: LongArray): String
@@ -549,6 +563,9 @@ object MachlatorJni {
     /** The hottest CPU sensor in degrees C (every 2 s): background compiles slow down by it. */
     @JvmStatic
     external fun nativeSetCpuTemp(celsius: Float)
+    /** The phone's watts (every 2 s) for the log's "Device state" lines; kind: PowerKind's place in its list. */
+    @JvmStatic
+    external fun nativeNotePower(kind: Int, watts: Float)
 
     // Low latency without frame generation (the next frame starts only as early as the GPU can begin it). Before or
     // while the game runs.
@@ -598,10 +615,11 @@ object MachlatorJni {
 
     // What the runtime does before the first frame: out[0] = stage (1 warm-up shaders, 2 warm-up pipelines,
     // 3 loading the game, 4 the game starts, 5 particle effects built ahead, 6 the shaders and pipelines the game would
-    // stand still for), out[1] = done, out[2] = total. In the order 6, 5, 1, 2, 3, 4.
+    // stand still for), out[1] = done, out[2] = total, out[3] = heat (0 .. 4), out[4] = seconds after which stage 5 ends at
+    // the latest (0 = with the last effect). In the order 6, 5, 1, 2, 3, 4.
     external fun nativeGetStartupProgress(out: IntArray)
 
-    // Ends stages 1 and 2: what is being compiled is finished, the game starts, the rest is compiled while it runs. In
+    // Ends stages 5, 1 and 2: what is being compiled is finished, the game starts, the rest is compiled while it runs. In
     // another stage, or a second time, the call does nothing.
     external fun nativeSkipStartupCompiling()
 
@@ -609,6 +627,8 @@ object MachlatorJni {
     // 1 = the game's own value multiplied by `value`. Set / Get return false while the variable is not available.
     /** One line into the runtime's log file (results of on-screen measurements). */
     external fun nativeLogLine(text: String)
+    /** The phone restarted during the last game ([PhoneRestart]): this game's log goes to the storage line by line. */
+    external fun nativePhoneRestarted(text: String)
     external fun nativeGameVarsReady(): Boolean
     external fun nativeGameVarSet(group: String, name: String, type: Int, mode: Int, value: Float): Boolean
     external fun nativeGameVarReset(group: String, name: String): Boolean
@@ -632,9 +652,10 @@ object MachlatorJni {
     external fun nativeSetFsrUiFix(hudless: Boolean, hudMask: Boolean)
 
     // FSR 3.1's options, before the run or during it: the upscaler's sharpness (0..100 of AMD's scale), its history
-    // through the GPU's cubic filter (false: AMD's Lanczos reads), the generator's motion search at half the frame's size.
+    // through the GPU's cubic filter (false: AMD's Lanczos reads), the generator's motion search at half the frame's size,
+    // nine samples for each pixel as in AMD's shader instead of five.
     @JvmStatic
-    external fun nativeSetFsr3Options(sharpnessPct: Int, deviceFilter: Boolean, halfFlow: Boolean)
+    external fun nativeSetFsr3Options(sharpnessPct: Int, deviceFilter: Boolean, halfFlow: Boolean, nineSamples: Boolean)
 
     // The display switched its refresh rate while the game runs (Hz): frame pacing follows it. Any time.
     @JvmStatic
@@ -652,6 +673,11 @@ object MachlatorJni {
     // What the player should be told about FSR 3.1 frame generation: FSR_HINT_* in GameActivity (0 = nothing).
     @JvmStatic
     external fun nativeGetFsrFgHint(): Int
+
+    // What the graphics driver lacks for the games, known once Vulkan has started (GpuProblem.text; 0 = nothing). One
+    // stored number: also after nativeRunGame returned because Vulkan did not start.
+    @JvmStatic
+    external fun nativeGetGpuProblem(): Int
 
     // CPU cores the game may run on (bit i = core i), applied to every thread of the process; threads created later
     // inherit it. Returns how many threads the kernel refused (0 = applied to all), -1 for an empty mask.

@@ -12,6 +12,7 @@ import com.K1rAQu.Machlator.SteamRegions
 import com.K1rAQu.Machlator.SteamRuntimePackage
 import com.K1rAQu.Machlator.StoreListing
 import com.K1rAQu.Machlator.StoreListing.State
+import com.K1rAQu.Machlator.HttpRedirect
 import com.K1rAQu.Machlator.TlsNames
 import com.K1rAQu.Machlator.WrapperCheck
 import java.io.File
@@ -223,6 +224,7 @@ fun runtimePackageTests(work: File) {
 
 fun tlsNameTests() {
     // RFC 6125 name matching of the game's SecTrust checks (HostNet.verifyChain).
+    redirects()
     check("exact", TlsNames.patternMatches("api.epicgames.dev", "API.EpicGames.dev"))
     check("wildcard one label", TlsNames.patternMatches("*.epicgames.dev", "api.epicgames.dev"))
     check("wildcard not the bare domain", !TlsNames.patternMatches("*.epicgames.dev", "epicgames.dev"))
@@ -308,4 +310,33 @@ fun main(args: Array<String>) {
     storeListingTests()
     println("\n$checks checks, $failures failed")
     if (failures > 0) kotlin.system.exitProcess(1)
+}
+
+private fun redirects() {
+    fun next(code: Int, method: String, url: String, to: String?) = HttpRedirect.next(code, method, url, to)
+    fun go(code: Int, method: String, url: String, to: String?) = next(code, method, url, to) as HttpRedirect.Next
+    val up = go(301, "GET", "http://a.example/x?q=1", "https://a.example/x?q=1")
+    eq("http to https is followed", up.url, "https://a.example/x?q=1")
+    check("the same host", up.sameHost && HttpRedirect.keeps("Authorization", up))
+    eq("https to http is not", next(302, "GET", "https://a.example/x", "http://a.example/x"), HttpRedirect.Refused.TO_PLAIN_HTTP)
+    eq("another scheme is not", next(302, "GET", "https://a.example/x", "ftp://a.example/x"), HttpRedirect.Refused.NOT_A_REDIRECT)
+    eq("no place to go", next(302, "GET", "https://a.example/x", null), HttpRedirect.Refused.NOT_A_REDIRECT)
+    eq("an answer that is no redirect", next(200, "GET", "https://a.example/x", "/y"), HttpRedirect.Refused.NOT_A_REDIRECT)
+    eq("not modified is none", next(304, "GET", "https://a.example/x", "/y"), HttpRedirect.Refused.NOT_A_REDIRECT)
+    eq("a path", go(302, "GET", "https://a.example/x/y?q", "/z").url, "https://a.example/z")
+    eq("a name beside it", go(302, "GET", "https://a.example/x/y?q", "z").url, "https://a.example/x/z")
+    for (code in listOf(301, 302, 303)) {
+        val n = go(code, "POST", "https://a.example/x", "/y")
+        check("$code: POST becomes GET without a body", n.method == "GET" && !n.withBody)
+        check("$code: nor headers about it", !HttpRedirect.keeps("Content-Type", n) && HttpRedirect.keeps("Accept", n))
+    }
+    for (code in listOf(307, 308)) {
+        val n = go(code, "POST", "https://a.example/x", "/y")
+        check("$code: the method and the body stay", n.method == "POST" && n.withBody && HttpRedirect.keeps("Content-Type", n))
+    }
+    eq("HEAD stays HEAD", go(303, "HEAD", "https://a.example/x", "/y").method, "HEAD")
+    val away = go(302, "GET", "https://a.example/x", "https://b.example/x")
+    check("a sign-in stays at its host", !HttpRedirect.keeps("authorization", away) && !HttpRedirect.keeps("Cookie", away) && HttpRedirect.keeps("Accept", away))
+    check("another port is another host", !go(302, "GET", "https://a.example/x", "https://a.example:8443/x").sameHost)
+    check("from a port of its own to https", !go(302, "GET", "http://a.example:8080/x", "https://a.example/x").sameHost)
 }

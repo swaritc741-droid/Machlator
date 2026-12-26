@@ -1,6 +1,8 @@
 // When the frames of the runtime's own frame generation (FSR 3.1 / LSFG at present) go to the display: how far apart the
-// presents of one game frame lie, and when each of them may go out. No Vulkan and no clock here, so tests/test_metal_logic
-// runs it on a PC against a model of game, GPU and display; metal_runtime_submit_commit.inl uses it.
+// presents of one game frame lie, and when each of them may go out; the same for ordinary frames under a frame rate limit
+// (EvenGrid), and a limit held at the present (PresentGrid, HeldPresents). No Vulkan and no clock here, so
+// tests/test_metal_logic runs it on a PC against a model of game, GPU and display; metal_runtime_submit_commit.inl and
+// metal_runtime_submit_completion.inl use it.
 #pragma once
 
 #include <algorithm>
@@ -9,6 +11,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <utility>
+#include <vector>
+
+#include "../../frameworks/vsync_pacer.hpp"
 
 namespace machlator::gfx::metal {
 
@@ -59,7 +65,9 @@ public:
             k_ = std::max(1, static_cast<int>((x + kHold) / p));
         }
         vsync_ = vsync;
-        held_ = x < p * k_ - 0.15;
+        // A present a refresh leaves the display no refresh to spare: a frame that lies waiting once lies there for good,
+        // also with a game that needs just as long (a limit of 30 on a 60 Hz panel). Such a game counts as held too.
+        held_ = x < p * k_ + (k_ == 1 ? 0.15 : -0.15);
         return k_ * vsync;
     }
     // The presents of a game frame take longer than the game would: it waits for them (pair_slot).
@@ -107,17 +115,131 @@ inline int64_t pair_slot(int64_t ready, int64_t last, int64_t step, bool first, 
 
 // A held game starts its next frame later by the time its finished frames would otherwise lie waiting for their slots: the
 // picture is as even, and what the player does reaches the screen a frame sooner. The delay is learned from the waits.
+// A present waits a step at most, because the one before it went out just then. With a present a refresh the step is no
+// longer than `keep` (one refresh), so until 2026-12-23 a queue was never seen there: RE Village at 30 + 30 on a 60 Hz panel
+// (log 034901) had every present ready 16.5 ms early and sent 50 ms after its commit, against 29 to 38 without the
+// queue. So a wait of more than three quarters of the step counts as one.
 class HeldStart {
 public:
     // `wait`: how long the last game frame's first present waited for its slot. Returns how long to sleep now.
     int64_t delay(bool held, int64_t wait, int64_t step, int64_t keep) {
         if (!held) return delay_ = 0;
+        keep = std::min(keep, step * 3 / 4);
         delay_ = std::clamp<int64_t>(delay_ + (wait - keep) / 4, 0, 2 * step);
         return delay_;
     }
 
 private:
     int64_t delay_ = 0;
+};
+
+// A frame rate limit held where the pictures go out, not where the next one is asked for: when a picture finished at `ready`
+// may be presented. The limiter's grid (vsync::limit_slot): the next ones make a late picture's delay up, one frame's worth
+// at most.
+class PresentGrid {
+public:
+    int64_t slot(int64_t ready, int64_t period) {  // period 0: not held
+        if (period <= 0) {
+            last_ = 0;
+            return ready;
+        }
+        // The panel's period is an estimate that moves by some ns: not a new limit.
+        if (last_ == 0 || std::llabs(period - period_) * 50 > period || ready - last_ > 4 * period) {
+            period_ = period;
+            return last_ = ready;
+        }
+        last_ = frameworks::vsync::limit_slot(last_, period, ready, period);
+        return std::max(last_, ready);
+    }
+
+private:
+    int64_t last_ = 0, period_ = 0;
+};
+
+// The pictures committed and not presented yet while the limit is held at the present, by the submission that shows them.
+// The game hears that a picture was shown (its drawables' presented handlers) once both the GPU and the present are done with
+// it, whichever comes last: completed() keeps a drawable for shown(), or says that its turn is now. The caller locks.
+class HeldPresents {
+public:
+    void expect(uint64_t seq) { waiting_.push_back({seq, {}}); }
+    size_t waiting() const { return waiting_.size(); }
+    // The GPU finished submission `seq`. True: `drawable` is kept until its picture was presented.
+    bool completed(uint64_t seq, void* drawable) {
+        for (Entry& e : waiting_) {
+            if (e.seq != seq) continue;
+            e.drawables.push_back(drawable);
+            return true;
+        }
+        return false;
+    }
+    // The picture of submission `seq` was presented, or never will be. Returns the drawables kept for it.
+    std::vector<void*> shown(uint64_t seq) {
+        std::vector<void*> kept;
+        for (size_t i = 0; i < waiting_.size(); ++i) {
+            if (waiting_[i].seq != seq) continue;
+            kept = std::move(waiting_[i].drawables);
+            waiting_.erase(waiting_.begin() + static_cast<std::ptrdiff_t>(i));
+            break;
+        }
+        return kept;
+    }
+
+private:
+    struct Entry {
+        uint64_t seq;
+        std::vector<void*> drawables;
+    };
+    std::vector<Entry> waiting_;  // two or three at most
+};
+
+// When an ordinary present goes out under a frame rate limit (MACHLATOR_EVEN_PRESENTS). The limit makes the game's frames
+// start evenly; they are finished now earlier, now later, and shown at once some stay on screen for a refresh too few or too
+// many (phone logs, limits of 30 and 60 on 120 Hz panels: 68 - 90 % stay for the usual number).
+// Here a frame goes out on a grid of the limit's period that lies as late as most frames need. The few worst of the last
+// kWindow do not move it: such a frame goes out as soon as it is finished and the next one is on the grid again (with
+// vsync::ShownGrid, which waits for the latest frame of all, one long frame in a hundred makes every picture 25 ms older).
+// No grid while the finish times are spread over more than a refresh and a quarter: a game slower than its limit is shown
+// as it comes.
+class EvenGrid {
+public:
+    // The frame is finished at `now`; period: the limit in whole refreshes; refresh: the panel's (0 = not known). Returns
+    // when it goes out. All ns.
+    int64_t slot(int64_t now, int64_t period, int64_t refresh) {
+        const int64_t away = std::llabs(now - last_);
+        if (last_ == 0 || refresh <= 0 || std::llabs(period - period_) * 50 > period || away > 4 * period) {
+            period_ = period;  // the first one, another limit, a pause
+            seen_ = 0;
+            on_ = false;
+            return last_ = now;
+        }
+        last_ += period;
+        off_[seen_++ % kWindow] = now - last_;
+        if (seen_ % kLook == 0) look(refresh);
+        return on_ ? std::max(now, last_) : now;
+    }
+    void reset() { last_ = 0; }
+
+private:
+    static constexpr size_t kWindow = 32, kLook = 8, kWorst = 6;  // one frame in kWorst may be later than the grid
+
+    void look(int64_t refresh) {
+        const size_t n = std::min(seen_, kWindow);
+        std::array<int64_t, kWindow> s = off_;
+        std::sort(s.begin(), s.begin() + static_cast<std::ptrdiff_t>(n));
+        const int64_t late = s[n - 1 - n / kWorst], middle = s[n / 2];
+        const bool was = std::exchange(on_, late - middle <= refresh * 5 / 4);
+        const int64_t move = on_ ? late + refresh / 32 : middle;
+        // Later as soon as it is needed, earlier only by most of a refresh: each move is a picture that stays too long or
+        // too short (in the test's model smaller steps gain 0 - 2.5 ms and lose up to 5 points of evenness).
+        if (on_ && was && move <= 0 && move > -refresh * 3 / 4) return;
+        last_ += move;
+        for (int64_t& o : off_) o -= move;
+    }
+
+    std::array<int64_t, kWindow> off_{};  // when the last frames were finished, against the grid
+    int64_t last_ = 0, period_ = 0;
+    size_t seen_ = 0;
+    bool on_ = false;
 };
 
 }  // namespace machlator::gfx::metal

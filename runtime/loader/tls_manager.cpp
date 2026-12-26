@@ -41,8 +41,8 @@ std::atomic<uint64_t> g_blocks{0};
 
 }  // namespace
 
-// This thread's ThreadTlsState::fast table, held in a real ELF thread-local (TLSDESC) that the assembly below
-// declares itself: the NDK's compiler defaults to emulated TLS, which is a function call that clobbers registers.
+// This thread's ThreadTlsState::fast table, held in an ELF thread-local (TLSDESC) that the assembly below declares
+// itself: it reads it without clobbering registers.
 extern "C" void mlr_tlv_set_thread_table(void** table);
 
 namespace {

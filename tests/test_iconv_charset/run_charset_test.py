@@ -33,7 +33,7 @@ def main() -> int:
     if r.returncode != 0:
         print("FAIL build")
         return 1
-    cmd = [str(exe)] if sys.platform != "win32" else ["wsl", "-e", str(exe)]
+    cmd = [str(exe)] if sys.platform != "win32" else ["wsl", "-e", f"/mnt/{exe.drive[0].lower()}{exe.as_posix()[2:]}"]
     rc = subprocess.run(cmd).returncode
     print("Charset test:", "PASS" if rc == 0 else f"FAIL (exit code {rc})")
     return rc

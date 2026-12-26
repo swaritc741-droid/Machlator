@@ -8,6 +8,7 @@
 #include <shared_mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -75,6 +76,7 @@ std::atomic<uint64_t> g_frame_draws{0};
 
 std::atomic<uint64_t> g_cached{0}, g_put_off{0}, g_built{0}, g_failed{0}, g_left_out{0};
 std::atomic<uint64_t> g_seen{0}, g_seen_ns{0}, g_seen_max{0};
+std::atomic<uint64_t> g_drawn{0};
 
 // --- pipelines that are not there yet ---
 
@@ -132,7 +134,7 @@ thread_local int t_urgency = -1;
 
 VkPipeline compile(Build& b) {
     if (t_index >= 0 && g_hooks.thread) {
-        const int urgency = static_cast<int>(b.rank);
+        const int urgency = std::max(static_cast<int>(b.rank) - static_cast<int>(BuildRank::kCreated), 0);  // Hooks::thread
         if (urgency != t_urgency) g_hooks.thread(static_cast<uint32_t>(t_index), t_urgency = urgency);
     }
     const int64_t t0 = now_ns();
@@ -235,10 +237,14 @@ std::shared_mutex g_commands_mtx;
 std::unordered_map<uint64_t, std::unique_ptr<Commands>> g_commands;
 
 Commands* commands(VkCommandBuffer cb, bool create) {
-    thread_local uint64_t t_cb = 0;
-    thread_local Commands* t_c = nullptr;
+    struct Last {
+        uint64_t cb = 0;
+        Commands* c = nullptr;
+    };
+    thread_local Last t_last;
+    Last& last = t_last;  // looked up once
     const uint64_t h = (uint64_t)cb;
-    if (t_cb == h && t_c) return t_c;
+    if (last.cb == h && last.c) return last.c;
     Commands* c = nullptr;
     {
         std::shared_lock lock(g_commands_mtx);
@@ -251,8 +257,7 @@ Commands* commands(VkCommandBuffer cb, bool create) {
         if (!slot) slot = std::make_unique<Commands>();
         c = slot.get();
     }
-    t_cb = h;
-    t_c = c;
+    last = {h, c};
     return c;
 }
 
@@ -372,7 +377,18 @@ VKAPI_ATTR VkResult VKAPI_CALL end_commands(VkCommandBuffer cb) {
 
 // The game draws with it: from here on the book knows when it was needed.
 void note_used(Late& l) {
-    if (!l.used.load(std::memory_order_relaxed) && !l.used.exchange(true, std::memory_order_relaxed)) book::drawn(l.id);
+    if (l.used.load(std::memory_order_relaxed) || l.used.exchange(true, std::memory_order_relaxed)) return;
+    g_drawn.fetch_add(1, std::memory_order_relaxed);
+    book::drawn(l.id);
+}
+
+// How many of its compute pipelines does the game use at all? For the log: they are built during its call.
+std::mutex g_compute_mtx;
+std::unordered_set<uint64_t> g_compute;  // bound; under g_compute_mtx
+std::atomic<uint64_t> g_compute_n{0};
+void note_compute(VkPipeline p) {
+    std::lock_guard lock(g_compute_mtx);
+    if (g_compute.insert((uint64_t)p).second) g_compute_n.store(g_compute.size(), std::memory_order_relaxed);
 }
 
 VKAPI_ATTR void VKAPI_CALL bind_pipeline(VkCommandBuffer cb, VkPipelineBindPoint at, VkPipeline p) {
@@ -389,6 +405,8 @@ VKAPI_ATTR void VKAPI_CALL bind_pipeline(VkCommandBuffer cb, VkPipelineBindPoint
             watch_bind(p);
         }
         if (c) c->missing = nullptr;
+    } else if (at == VK_PIPELINE_BIND_POINT_COMPUTE) {
+        note_compute(p);
     }
     g_next_CmdBindPipeline(cb, at, p);
 }
@@ -569,7 +587,8 @@ Made create(const VkGraphicsPipelineCreateInfo& ci, VkPipeline* out) {
     pool().hurry(now - presented > kNoPicture);  // until the next picture
     g_put_off.fetch_add(1, std::memory_order_relaxed);
     *out = (VkPipeline)(kTag << 32 | index);
-    if (!pool().submit(l.slot, std::move(b), &l, /*background=*/true)) (void)pool().wait(l.slot);  // the process ends
+    const BuildRank rank = g_hooks.only_drawn ? BuildRank::kAside : BuildRank::kCreated;
+    if (!pool().submit(l.slot, std::move(b), &l, /*background=*/true, rank)) (void)pool().wait(l.slot);  // the process ends
     return Made::kLate;
 }
 
@@ -623,12 +642,14 @@ void stop(std::chrono::milliseconds limit) {
     if (!g_on.load(std::memory_order_relaxed)) return;
     const size_t dropped = pool().stop(limit);
     if (const Stats s = stats(); s.put_off != 0) {
-        char text[300];
+        char text[420];
         std::snprintf(text, sizeof(text), "Pipelines of the scene: %llu put off, %llu built, %llu refused by the driver, %zu not "
-                      "built any more; %llu were in the driver's cache; %llu draws left out meanwhile",
+                      "built any more; %llu were in the driver's cache; %llu draws left out meanwhile; the game has drawn with "
+                      "%llu of those put off, and used %llu compute pipelines",
                       static_cast<unsigned long long>(s.put_off), static_cast<unsigned long long>(s.built),
                       static_cast<unsigned long long>(s.failed), dropped, static_cast<unsigned long long>(s.cached),
-                      static_cast<unsigned long long>(s.draws_left_out));
+                      static_cast<unsigned long long>(s.draws_left_out), static_cast<unsigned long long>(s.drawn),
+                      static_cast<unsigned long long>(s.compute));
         say(text);
     }
 }
@@ -650,6 +671,9 @@ Stats stats() {
     s.queued = p.queued.load(r);
     s.wanted = p.wanted.load(r);
     s.running = p.running.load(r);
+    s.aside = p.aside_now.load(r);
+    s.drawn = g_drawn.load(r);
+    s.compute = g_compute_n.load(r);
     return s;
 }
 
@@ -668,8 +692,9 @@ std::string summary() {
         return {};
     }
     const uint64_t seen = s.seen_late - d.seen_late;
-    char text[600];
-    std::snprintf(text, sizeof(text), "pipelines of the scene: %llu in the driver's cache, %llu put off, %llu built (%llu refused) | "
+    char text[800];
+    const int n = std::snprintf(text, sizeof(text),
+                  "pipelines of the scene: %llu in the driver's cache, %llu put off, %llu built (%llu refused) | "
                   "%llu were on the screen before they were ready: %.0f ms on average, %.0f ms at most; %llu draws left out, %.0f ms "
                   "waited, %llu passes not drawn again without them | now %u on the screen wait, %u more are built ahead, %u in "
                   "work",
@@ -679,6 +704,11 @@ std::string summary() {
                   seen ? static_cast<double>(s.seen_late_ns - d.seen_late_ns) / static_cast<double>(seen) / 1e6 : 0.0,
                   static_cast<double>(longest) / 1e6, static_cast<unsigned long long>(s.draws_left_out - d.draws_left_out),
                   static_cast<double>(s.wait_ns - d.wait_ns) / 1e6, static_cast<unsigned long long>(s.not_again - d.not_again), s.wanted, s.queued - std::min(s.queued, s.wanted), s.running);
+    if (n > 0 && static_cast<size_t>(n) < sizeof(text)) {
+        std::snprintf(text + n, sizeof(text) - static_cast<size_t>(n), " | so far the game has drawn with %llu of the %llu put off, "
+                      "and used %llu compute pipelines; %u wait for their first draw", static_cast<unsigned long long>(s.drawn),
+                      static_cast<unsigned long long>(s.put_off), static_cast<unsigned long long>(s.compute), s.aside);
+    }
     return text;
 }
 

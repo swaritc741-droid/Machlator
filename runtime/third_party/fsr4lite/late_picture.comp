@@ -1,0 +1,118 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// Moves the picture that the NPU finished one frame late to where the current frame has things. Machlator's own file, under
+// this folder's licence (GPL-3.0, LICENSE); fsr412_lite.c runs it after K2.
+//
+// With the network on the NPU the picture of frame N - 1 is there in frame N. Shown as it is, all that moves stands where it
+// was a frame before, while the game draws the rest of the frame (its interface, its effects) for frame N. The game's motion
+// vectors say where each pixel of frame N was in frame N - 1:
+//   * there the late picture is read, through a Catmull-Rom filter (a bilinear one would soften it at every frame);
+//   * where nothing was there to read (the edge of the screen, ground that something nearer covered in frame N - 1, a cut) the
+//     current frame's own colour is stretched. The network's picture of these places comes with the next frame.
+// Covered ground shows by the depth of frame N - 1, which is kept for it. Beside the depth its vectors are kept, because the depth
+// alone is not enough: at an outline the jitter shows now the thing in front, now what is behind it, and every such pixel
+// flickered in a picture where nothing moved. Ground is uncovered only by something that moves otherwise than the ground does.
+// The vector is the pixel's own, not that of the nearest depth around it as in the upscalers: those look for a sample's
+// history, this one moves finished pixels, and an outline that drags its surroundings along would double itself.
+// The network's own history stays as the network left it; what is moved here is only shown.
+//
+//   glslc --target-env=vulkan1.1 -O late_picture.comp -o data/late_picture.spv
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler Linear;  // clamped to the edge
+layout(set = 0, binding = 1) uniform texture2D Late;       // output size
+layout(set = 0, binding = 2) uniform texture2D Color;      // the current frame, as the game gives it
+layout(set = 0, binding = 3) uniform texture2D Depth;
+layout(set = 0, binding = 4) uniform texture2D Motion;
+layout(set = 0, binding = 5) uniform texture2D LateScene;  // SceneOut of the frame the late picture is of
+layout(set = 0, binding = 6) uniform writeonly image2D Output;
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D SceneOut;  // render size: depth (1 near, 0 far), vector in output pixels
+
+layout(set = 0, binding = 8, std140) uniform Consts
+{
+    vec2 size;            // of the output
+    vec2 renderSize;      // of the current frame, and of the late picture's
+    vec2 lateRenderSize;
+    vec2 jitter;
+    vec2 lateJitter;
+    vec2 mvScale;         // motion texture -> parts of the picture, previous = current + vector
+    float lateGain;       // this frame's pre-exposure / the late picture's
+    uint flags;
+} c;
+const uint kSceneKnown = 1u;  // LateScene holds the late frame's depth and vectors
+const uint kReversed = 2u;    // the game's depth is 1 near
+const uint kDrop = 4u;        // a cut: nothing of the late picture belongs to this frame
+
+float nearness(ivec2 texel)
+{
+    const float d = texelFetch(Depth, texel, 0).x;
+    return (c.flags & kReversed) != 0u ? d : 1.0 - d;
+}
+
+// Where this input texel was in the last frame, as the way there in output pixels.
+vec2 vector(ivec2 texel)
+{
+    const vec2 v = texelFetch(Motion, texel, 0).xy * c.mvScale;
+    return any(isnan(v)) || any(isinf(v)) ? vec2(0.0) : v * c.size;
+}
+
+// Catmull-Rom without the four corners of its 4x4 texels, kept between the four texels around the position: a bright light
+// has no dark ring around it then.
+vec3 latePicture(vec2 at)
+{
+    const vec2 p = at - 0.5;
+    const vec2 b = floor(p), f = p - b;
+    const vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    const vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    const vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    const vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    const vec2 w12 = w1 + w2, rcp = 1.0 / c.size;
+    const ivec2 most = ivec2(c.size) - 1;
+    const ivec2 lo = clamp(ivec2(b), ivec2(0), most), hi = clamp(ivec2(b) + 1, ivec2(0), most);
+    const vec3 t00 = texelFetch(Late, lo, 0).xyz, t10 = texelFetch(Late, ivec2(hi.x, lo.y), 0).xyz;
+    const vec3 t01 = texelFetch(Late, ivec2(lo.x, hi.y), 0).xyz, t11 = texelFetch(Late, hi, 0).xyz;
+    vec3 sum = (t00 * w1.x + t10 * w2.x) * w1.y + (t01 * w1.x + t11 * w2.x) * w2.y;
+    const vec2 mid = b + 0.5 + w2 / w12;  // between the two inner texels, by their weights
+    sum += textureLod(sampler2D(Late, Linear), vec2(b.x - 0.5, mid.y) * rcp, 0.0).xyz * (w0.x * w12.y);
+    sum += textureLod(sampler2D(Late, Linear), vec2(b.x + 2.5, mid.y) * rcp, 0.0).xyz * (w3.x * w12.y);
+    sum += textureLod(sampler2D(Late, Linear), vec2(mid.x, b.y - 0.5) * rcp, 0.0).xyz * (w12.x * w0.y);
+    sum += textureLod(sampler2D(Late, Linear), vec2(mid.x, b.y + 2.5) * rcp, 0.0).xyz * (w12.x * w3.y);
+    sum /= w12.x * w12.y + (w0.x + w3.x) * w12.y + w12.x * (w0.y + w3.y);
+    return clamp(sum, min(min(t00, t10), min(t01, t11)), max(max(t00, t10), max(t01, t11)));
+}
+
+void main()
+{
+    const ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    // For the next frame. The output is never smaller than the render size, so this covers all of it.
+    if (all(lessThan(pos, ivec2(c.renderSize)))) imageStore(SceneOut, pos, vec4(nearness(pos), vector(pos), 0.0));
+    if (any(greaterThanEqual(pos, ivec2(c.size)))) return;
+
+    // The input texel under this pixel (its sample lies at its centre - jitter), and where that was a frame ago.
+    const vec2 at = (vec2(pos) + 0.5) * (c.renderSize / c.size) + c.jitter;
+    const ivec2 texel = clamp(ivec2(floor(at)), ivec2(0), ivec2(c.renderSize) - 1);
+    const vec2 mv = vector(texel);
+    const vec2 from = vec2(pos) + 0.5 + mv;
+    bool lost = (c.flags & kDrop) != 0u || any(lessThan(from, vec2(0.0))) || any(greaterThan(from, c.size));
+    if (!lost && (c.flags & kSceneKnown) != 0u)
+    {
+        const ivec2 then = clamp(ivec2(floor(from / c.size * c.lateRenderSize + c.lateJitter)), ivec2(0), ivec2(c.lateRenderSize) - 1);
+        const vec3 there = texelFetch(LateScene, then, 0).xyz;
+        const vec2 apart = there.yz - mv;
+        lost = there.x > nearness(texel) * 1.15 + 1.0e-5 && dot(apart, apart) > 0.25;
+    }
+
+    vec3 col;
+    if (lost)
+    {
+        const vec2 uv = clamp(at, vec2(0.5), c.renderSize - 0.5) / vec2(textureSize(Color, 0));
+        col = textureLod(sampler2D(Color, Linear), uv, 0.0).xyz;
+        if (any(isnan(col))) col = vec3(0.0);
+    }
+    else
+    {
+        col = latePicture(from) * c.lateGain;
+    }
+    imageStore(Output, pos, vec4(clamp(col, vec3(0.0), vec3(64000.0)), 1.0));
+}

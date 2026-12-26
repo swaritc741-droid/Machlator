@@ -15,8 +15,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace machlator::gfx::metal {
@@ -61,8 +63,12 @@ struct VaryingLink {
     uint8_t to[32] = {};   // by the Location the function was translated with
     uint32_t outputs = 0;  // Locations it was translated with
     uint32_t written = 0;  // Locations it writes once moved
-    bool moved = false;    // false: the two fit as they are
+    bool moved = false;    // some output goes elsewhere
+    // Inputs of the fragment function no output feeds: the vertex module writes (0, 0, 0, 1) there (fill_varying_outputs).
+    // filled_int: of those, integer inputs.
+    uint32_t filled = 0, filled_int = 0;
 
+    bool changes_module() const { return moved || filled != 0; }  // false: the two fit as they are
     // For the names of pipeline parts.
     std::string key() const {
         std::string k;
@@ -72,12 +78,18 @@ struct VaryingLink {
             std::snprintf(b, sizeof(b), "%x>%x,", v, to[v]);
             k += b;
         }
+        for (uint32_t v = 0; v < 32; ++v) {
+            if (!(filled >> v & 1u)) continue;
+            std::snprintf(b, sizeof(b), "+%x%s,", v, filled_int >> v & 1u ? "i" : "");
+            k += b;
+        }
         return k;
     }
 };
 
-// Tags by Location; 0 = the Location's own (varying_tag_of_location).
-inline VaryingLink link_varyings(uint32_t out_mask, const uint32_t (&out_tags)[32], uint32_t in_mask, const uint32_t (&in_tags)[32]) {
+// Tags by Location; 0 = the Location's own (varying_tag_of_location). in_int_mask: the inputs that are integers.
+inline VaryingLink link_varyings(uint32_t out_mask, const uint32_t (&out_tags)[32], uint32_t in_mask, const uint32_t (&in_tags)[32],
+                                 uint32_t in_int_mask = 0) {
     VaryingLink l;
     l.outputs = out_mask;
     const auto tag = [](const uint32_t(&tags)[32], uint32_t loc) { return tags[loc] ? tags[loc] : varying_tag_of_location(loc); };
@@ -114,6 +126,8 @@ inline VaryingLink link_varyings(uint32_t out_mask, const uint32_t (&out_tags)[3
         l.written |= 1u << f;
     }
     for (uint32_t v = 0; v < 32; ++v) l.moved |= (out_mask >> v & 1u) && l.to[v] != v;
+    l.filled = in_mask & ~l.written;
+    l.filled_int = l.filled & in_int_mask;
     return l;
 }
 
@@ -139,6 +153,98 @@ inline uint32_t move_varying_outputs(std::vector<uint32_t>& spv, const VaryingLi
         ++n;
     });
     return n;
+}
+
+// Adds an output of the constant (0, 0, 0, 1) at every Location of link.filled to a vertex (or tessellation evaluation)
+// module: what Direct3D gives for a varying the vertex shader leaves out. Vulkan leaves such an input undefined, and
+// Qualcomm's compiler may fail on the pair. The number of outputs added; 0 = the module is as it was.
+inline uint32_t fill_varying_outputs(std::vector<uint32_t>& spv, const VaryingLink& link) {
+    if (link.filled == 0 || spv.size() < 5) return 0;
+    size_t entry = 0, decorations = 0, functions = 0, body = 0;  // where they start; body: past the entry point's variables
+    uint32_t main_id = 0, f32 = 0, u32 = 0, v4f = 0, v4u = 0, ptr_v4f = 0, ptr_v4u = 0;
+    bool in_main = false;
+    for (size_t i = 5; i < spv.size() && body == 0;) {
+        const uint32_t op = spv[i] & 0xFFFF, wc = spv[i] >> 16;
+        if (wc == 0 || i + wc > spv.size()) return 0;
+        const uint32_t* a = &spv[i + 1];
+        if (op == 15 /* OpEntryPoint */ && wc >= 4) {
+            if (entry != 0) return 0;  // the translator's modules have one
+            entry = i;
+            main_id = a[1];
+        }
+        if (decorations == 0 && op >= 19 && op <= 59 && op != 54) decorations = i;  // the first type
+        if (op == 22 && wc >= 3 && a[1] == 32) f32 = a[0];
+        if (op == 21 && wc >= 4 && a[1] == 32 && a[2] == 0) u32 = a[0];
+        if (op == 23 && wc >= 4 && a[2] == 4) {
+            if (f32 != 0 && a[1] == f32) v4f = a[0];
+            if (u32 != 0 && a[1] == u32) v4u = a[0];
+        }
+        if (op == 32 && wc >= 4 && a[1] == 3 /* Output */) {
+            if (v4f != 0 && a[2] == v4f) ptr_v4f = a[0];
+            if (v4u != 0 && a[2] == v4u) ptr_v4u = a[0];
+        }
+        if (op == 54 /* OpFunction */) {
+            if (functions == 0) functions = i;
+            in_main = wc >= 5 && a[1] == main_id;
+        }
+        if (in_main && op == 248 /* OpLabel */) {
+            body = i + wc;
+            while (body < spv.size() && (spv[body] & 0xFFFF) == 59 /* OpVariable */ && (spv[body] >> 16) != 0) body += spv[body] >> 16;
+        }
+        i += wc;
+    }
+    if (entry == 0 || decorations == 0 || functions == 0 || body == 0 || body > spv.size()) return 0;
+    uint32_t bound = spv[3];
+    std::vector<uint32_t> decorate, declare, store, ids;
+    const auto op = [](std::vector<uint32_t>& to, uint32_t code, std::initializer_list<uint32_t> a) {
+        to.push_back(static_cast<uint32_t>(a.size() + 1) << 16 | code);
+        to.insert(to.end(), a.begin(), a.end());
+    };
+    uint32_t value[2] = {}, ptr[2] = {};  // of floats, of integers
+    const auto prepare = [&](uint32_t k) {
+        uint32_t &scalar = k ? u32 : f32, &vec = k ? v4u : v4f, &p = k ? ptr_v4u : ptr_v4f;
+        if (scalar == 0) {
+            scalar = bound++;
+            if (k) op(declare, 21 /* OpTypeInt */, {scalar, 32, 0});
+            else op(declare, 22 /* OpTypeFloat */, {scalar, 32});
+        }
+        if (vec == 0) op(declare, 23 /* OpTypeVector */, {vec = bound++, scalar, 4});
+        if (p == 0) op(declare, 32 /* OpTypePointer */, {p = bound++, 3 /* Output */, vec});
+        const uint32_t zero = bound++, one = bound++;
+        op(declare, 43 /* OpConstant */, {scalar, zero, 0});
+        op(declare, 43 /* OpConstant */, {scalar, one, k ? 1u : 0x3F800000u});
+        op(declare, 44 /* OpConstantComposite */, {vec, value[k] = bound++, zero, zero, zero, one});
+        ptr[k] = p;
+    };
+    for (uint32_t v = 0; v < 32; ++v) {
+        if (!(link.filled >> v & 1u)) continue;
+        const uint32_t k = link.filled_int >> v & 1u;
+        if (value[k] == 0) prepare(k);
+        const uint32_t var = bound++;
+        op(decorate, 71 /* OpDecorate */, {var, 30 /* Location */, v});
+        op(declare, 59 /* OpVariable */, {ptr[k], var, 3 /* Output */});
+        op(store, 62 /* OpStore */, {var, value[k]});
+        ids.push_back(var);
+    }
+    const uint32_t entry_words = spv[entry] >> 16;
+    if (entry_words + ids.size() > 0xFFFF) return 0;
+    std::vector<uint32_t> out;
+    out.reserve(spv.size() + ids.size() + decorate.size() + declare.size() + store.size());
+    size_t from = 0;
+    const auto put = [&](size_t at, const std::vector<uint32_t>& words) {
+        out.insert(out.end(), spv.begin() + static_cast<std::ptrdiff_t>(from), spv.begin() + static_cast<std::ptrdiff_t>(at));
+        out.insert(out.end(), words.begin(), words.end());
+        from = at;
+    };
+    put(entry + entry_words, ids);
+    put(decorations, decorate);
+    put(functions, declare);
+    put(body, store);
+    put(spv.size(), {});
+    out[3] = bound;
+    out[entry] += static_cast<uint32_t>(ids.size()) << 16;
+    spv = std::move(out);
+    return static_cast<uint32_t>(ids.size());
 }
 
 }  // namespace machlator::gfx::metal

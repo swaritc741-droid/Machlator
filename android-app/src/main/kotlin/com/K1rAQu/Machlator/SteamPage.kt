@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 
 /**
@@ -24,6 +25,12 @@ class SteamPage(private val activity: Activity, private val ui: UiKit, /** Opens
         val steam = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         col.addView(steam, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         follow(steam)
+
+        // One switch for both ways and every game (owner, 2026-12-25; two debug switches of each game before).
+        col.addView(ui.section(str(R.string.saves)))
+        col.addView(ui.rows(ui.toggle(str(R.string.steam_cloud_sync), str(R.string.steam_cloud_sync_note), SteamStore.syncsSaves(activity)) {
+            SteamStore.setSyncsSaves(activity, it)
+        }.first), ui.panelLp())
 
         col.addView(ui.section(str(R.string.account_and_downloads)))
         // What friends see while Steam for games (the host) is signed in; a change applies at once when it is.
@@ -88,25 +95,33 @@ class SteamPage(private val activity: Activity, private val ui: UiKit, /** Opens
     }
 
     private var shown = ""
+    private var stage: TextView? = null
+    private var bar: WorkBar? = null
 
-    /** The card of Steam for games follows its state (a download, the host signing in) while it is on the screen. */
+    /**
+     * The card of Steam for games follows its state (a download, the host signing in) while it is on the screen. The page may be
+     * on it already: LauncherSettings.refresh fills it again in place (the player is back from Steam's own app), and a listener
+     * added then hears of no attaching. Up to 0.5.86 such a page stood still: the client was downloaded without a sign of it.
+     */
     private fun follow(box: LinearLayout) {
         shown = ""
         val hand = Handler(Looper.getMainLooper())
         val tick = object : Runnable { override fun run() { fillSteam(box); fillUpdates(); hand.postDelayed(this, 1000L) } }
         val changed: () -> Unit = { activity.runOnUiThread { if (box.isAttachedToWindow) fillSteam(box) } }
+        fun begin() {
+            SteamRuntime.onChange = changed
+            hand.removeCallbacks(tick)
+            hand.post(tick)
+        }
         box.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-            override fun onViewAttachedToWindow(v: View) {
-                SteamRuntime.onChange = changed
-                hand.removeCallbacks(tick)
-                hand.postDelayed(tick, 1000L)
-            }
+            override fun onViewAttachedToWindow(v: View) = begin()
             override fun onViewDetachedFromWindow(v: View) {
                 hand.removeCallbacks(tick)
                 if (SteamRuntime.onChange === changed) SteamRuntime.onChange = null
             }
         })
         fillSteam(box)
+        if (box.isAttachedToWindow) begin()
         if (SteamHost.signedIn(activity) && SteamRuntime.available == null && SteamRuntime.busy == null) SteamRuntime.check(activity)
     }
 
@@ -116,19 +131,29 @@ class SteamPage(private val activity: Activity, private val ui: UiKit, /** Opens
         val busy = SteamRuntime.busy
         val signedIn = SteamHost.signedIn(activity)
         val alive = installed != null && SteamHost.alive(activity)
+        val share = SteamRuntime.progress
+        val downloading = busy != null && SteamRuntime.downloading
         val line = when {
-            busy != null -> busy + if (SteamRuntime.progress > 0f) " ${(SteamRuntime.progress * 100).toInt()}%" else ""
+            busy != null -> busy + if (share > 0f && share < 1f) " ${(share * 100).toInt()}%" else ""
             installed != null -> str(R.string.steam_client_installed, installed) + (newer?.let { str(R.string.update_available_2, it) } ?: "")
             else -> str(R.string.steam_client_not_downloaded)
         }
         val error = SteamRuntime.lastError
         val host = if (installed != null) str(R.string.steam_host) + SteamHost.describe(activity) else ""
-        val now = listOf(line, host, "$error", "$signedIn$alive${busy != null}").joinToString("\n")
-        if (now == shown) return
+        // While it downloads the card stays as it is and only the numbers in it move.
+        val now = listOf(if (downloading) "download ${share > 0f}" else line, host, "$error", "$signedIn$alive${busy != null}").joinToString("\n")
+        if (now == shown) {
+            stage?.text = line
+            bar?.share = share
+            return
+        }
         shown = now
+        stage = null
+        bar = null
         box.removeAllViews()
         val rows = ArrayList<View>()
-        rows += ui.action(str(R.string.valve_client), listOf(line, host).filter { it.isNotEmpty() }.joinToString("\n"), onClick = null)
+        rows += if (downloading) download(line, share)
+            else ui.action(str(R.string.valve_client), listOf(line, host).filter { it.isNotEmpty() }.joinToString("\n"), onClick = null)
         if (busy == null && !signedIn) rows += ui.action(str(R.string.sign_in_to_steam), "", color = Ui.ACCENT) { signIn() }
         if (busy == null && signedIn) {
             if (installed == null) rows += ui.action(str(R.string.download_the_steam_client_from_valve), "", color = Ui.ACCENT) { SteamRuntime.download(activity) }
@@ -150,5 +175,21 @@ class SteamPage(private val activity: Activity, private val ui: UiKit, /** Opens
         if (error != null) box.addView(ui.body(str(R.string.error) + error, Ui.DANGER, 13f).apply { setPadding(ui.px(4), 0, ui.px(4), ui.px(8)) })
         box.addView(ui.rows(*rows.toTypedArray()), ui.panelLp())
         box.addView(ui.note(str(R.string.games_that_use_steamworks_achievements_friends)))
+    }
+
+    /** The row of the client while it downloads: what is being done and how far it is (a sliding block before the first number). */
+    private fun download(line: String, share: Float): View = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(0, ui.px(12), 0, ui.px(16))
+        addView(TextView(activity).apply {
+            text = str(R.string.valve_client)
+            setTextColor(Ui.TEXT)
+            textSize = 15.5f
+            typeface = Ui.MEDIUM
+        })
+        stage = ui.body(line, Ui.MUTED, 13f).apply { setPadding(0, ui.px(2), 0, 0) }
+        addView(stage)
+        val moving = if (share > 0f) WorkBar(activity, Ui.ACCENT).also { it.share = share; bar = it } else BusyBar(activity)
+        addView(moving, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, ui.px(8)).apply { topMargin = ui.px(12) })
     }
 }

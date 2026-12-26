@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../loader/lazy_code.hpp"
 
 namespace machlator::game {
 namespace {
@@ -24,6 +25,9 @@ bool all_words_match(uintptr_t base, const VerifiedInsnPatch* patches, size_t co
         // Another (shorter) build of the game may have nothing at this address: refused like any other mismatch. The
         // kernel does the read, so an unmapped address is an error and not a crash.
         if (const uintptr_t page = at & ~static_cast<uintptr_t>(getpagesize() - 1); page != readable_page) {
+            // Code that has not come from the game's file yet (loader/lazy_code.hpp) comes now: to the kernel's read
+            // below it would be no memory, and the page is made writable further down.
+            loader::lazy_code::make_present(reinterpret_cast<const void*>(page), static_cast<size_t>(getpagesize()));
             uint32_t word = 0;
             iovec to{&word, sizeof(word)}, from{reinterpret_cast<void*>(at), sizeof(word)};
             if ((at & 3) != 0 || (process_vm_readv(getpid(), &to, 1, &from, 1, 0) < 0 && errno == EFAULT)) {

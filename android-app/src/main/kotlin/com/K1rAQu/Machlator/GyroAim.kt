@@ -6,7 +6,10 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.Build
+import android.view.InputDevice
 import android.view.Surface
+import java.util.Locale
 
 /**
  * The phone's gyroscope for aiming (LiveSettings.gyroMode): how fast the phone turns, as the player sees it on the
@@ -17,38 +20,96 @@ import android.view.Surface
  * out of the screen). The game runs in landscape, either way round, so the axes are mapped by the display's rotation:
  * "look right" is the turn about the screen's vertical axis, "look up" the tilt of the screen's top towards the
  * player (the screen is a window: tilting its top towards oneself points it up).
+ *
+ * With a real controller it is that one's own gyroscope, when Android offers it (DualSense, DualShock 4, Switch Pro), and
+ * the turn goes to its right stick ([toPad], GyroStick). A controller that is part of the device, as on a handheld console,
+ * turns with the screen: there it is the device's.
  */
-class GyroAim(private val activity: Activity, private val onTurn: (yawRight: Float, pitchUp: Float, dt: Float) -> Unit) :
-    SensorEventListener {
-    private val manager = activity.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-    private val sensor: Sensor? = manager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
-    private var listening = false
+class GyroAim(
+    private val activity: Activity,
+    private val onTurn: (yawRight: Float, pitchUp: Float, dt: Float, toPad: Boolean) -> Unit,
+) : SensorEventListener {
+    private companion object {
+        const val SONY = 0x054c
+        const val NINTENDO = 0x057e
+        /** 200 readings a second (us), the most an app gets without the HIGH_SAMPLING_RATE_SENSORS permission. */
+        const val PERIOD_US = 5000
+    }
+
+    /** Where the readings come from now. */
+    private class Source(val manager: SensorManager, val sensor: Sensor, val controller: InputDevice?, val toPad: Boolean)
+
+    /** What each controller says while it lies still, by its id: kept while the game is out of sight. */
+    private val rests = HashMap<Int, GyroRest>()
+
+    private var source: Source? = null
     private var lastNs = 0L
+    private var lastReport = ""
 
-    /** The phone has a gyroscope. */
-    val available: Boolean get() = sensor != null
-
-    fun start() {
-        if (listening || sensor == null || manager == null) return
+    /** Listens for the on-screen controls, or with [controllers] for the real ones that play; none of them turns: it stops. */
+    fun start(controllers: List<InputDevice> = emptyList()) {
+        val want = if (controllers.isEmpty()) ofDevice(false)
+        else controllers.firstNotNullOfOrNull { ofController(it) } ?: if (controllers.any { !it.isExternal }) ofDevice(true) else null
+        val now = source
+        if (want != null && now != null && want.toPad == now.toPad && want.controller?.id == now.controller?.id) return
+        stop()
+        if (controllers.isNotEmpty()) {
+            report("Gyroscope aiming: " + when {
+                want == null -> "no gyroscope in the connected controller"
+                want.controller == null -> "the device's own gyroscope, with its built-in controller"
+                else -> "the gyroscope of '${want.controller.name}'"
+            })
+        }
+        if (want == null) return
         lastNs = 0L
-        // 200 readings a second (5000 us, the most an app gets without the HIGH_SAMPLING_RATE_SENSORS permission).
         // SENSOR_DELAY_GAME is 50 a second: fewer than the frames drawn, so the aim moved in steps.
-        listening = manager.registerListener(this, sensor, 5000)
+        if (runCatching { want.manager.registerListener(this, want.sensor, PERIOD_US) }.getOrDefault(false)) source = want
     }
 
     fun stop() {
-        if (!listening) return
-        manager?.unregisterListener(this)
-        listening = false
-        onTurn(0f, 0f, 0f)
+        val was = source ?: return
+        source = null
+        runCatching { was.manager.unregisterListener(this) }  // the controller may be gone
+        onTurn(0f, 0f, 0f, was.toPad)
+    }
+
+    private fun report(line: String) {
+        if (line == lastReport) return
+        lastReport = line
+        MachlatorJni.nativeLogLine(line)
+    }
+
+    private fun ofDevice(toPad: Boolean): Source? {
+        val m = activity.getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return null
+        return m.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let { Source(m, it, null, toPad) }
+    }
+
+    /** Android 12 can throw for controllers without sensors: there only those known to have them are asked. */
+    private fun ofController(d: InputDevice): Source? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU && d.vendorId != SONY && d.vendorId != NINTENDO) return null
+        return runCatching {
+            val m = d.sensorManager
+            m.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let { Source(m, it, d, true) }
+        }.getOrNull()
     }
 
     override fun onSensorChanged(e: SensorEvent) {
+        val from = source ?: return
         val dt = if (lastNs == 0L) 0f else ((e.timestamp - lastNs) / 1e9f).coerceIn(0f, 0.1f)
         lastNs = e.timestamp
-        if (dt <= 0f || e.values.size < 2) return
+        if (dt <= 0f || e.values.size < 3) return
         val gx = e.values[0]
         val gy = e.values[1]
+        if (from.controller != null) {
+            val (yaw, pitch) = GyroStick.turnOf(from.controller.vendorId, gx, gy, e.values[2])
+            val rest = rests.getOrPut(from.controller.id) { GyroRest() }
+            if (rest.reading(yaw, pitch, dt)) {
+                report(String.format(Locale.US, "Gyroscope aiming: the controller lies still and says %.3f to the right, %.3f up " +
+                    "(rad/s): taken off from now on", rest.yaw, rest.pitch))
+            }
+            onTurn(yaw - rest.yaw, pitch - rest.pitch, dt, true)
+            return
+        }
         // A vector of the phone in screen axes (x right, y up), by how the picture is turned.
         val sx: Float
         val sy: Float
@@ -59,7 +120,7 @@ class GyroAim(private val activity: Activity, private val onTurn: (yawRight: Flo
             else -> { sx = gx; sy = gy }
         }
         // Turning about "up" by the right-hand rule swings the screen's face to the right, so the view goes left.
-        onTurn(-sy, sx, dt)
+        onTurn(-sy, sx, dt, from.toPad)
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}

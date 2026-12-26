@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,16 @@ namespace machlator::darwin {
 //   struct passwd); regex; clonefile / copyfile; exec of another macOS program (set_exec_handler), posix_spawn as the error macOS
 //   gives for a program that cannot run; ncurses' terminal set-up and curl_global_init.
 void register_libsystem_ext(loader::SymbolResolver& resolver);
+
+// memset_pattern4 / 8: `len` bytes of the pattern, `period` (4 or 8) bytes long, the last copy cut short. The places need
+// no alignment.
+inline void fill_pattern(void* dst, const void* pattern, size_t period, size_t len) {
+    uint8_t block[16];
+    for (size_t i = 0; i < sizeof(block); ++i) block[i] = static_cast<const uint8_t*>(pattern)[i % period];
+    auto* d = static_cast<uint8_t*>(dst);
+    for (; len >= sizeof(block); len -= sizeof(block), d += sizeof(block)) std::memcpy(d, block, sizeof(block));
+    std::memcpy(d, block, len);
+}
 
 // The user's language and region as macOS names them, from the phone's locale (MACHLATOR_LOCALE, a BCP 47 tag the
 // launcher sets; "en-US" without it): CFLocale / NSLocale answer from it.

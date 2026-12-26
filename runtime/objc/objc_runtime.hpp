@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <initializer_list>
 #include <new>
@@ -33,6 +34,16 @@ struct SelNameHash {
     size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
 };
 using MethodTable = std::unordered_map<std::string, IMP, SelNameHash, std::equal_to<>>;
+
+// An instance variable added at run time with class_addIvar (objc2's ClassBuilder, Rust's AccessKit in Godot).
+// `alignment` is the log2 of the byte alignment, as objc/runtime.h asks; `offset` is from the start of the object.
+struct ObjcIvar {
+    const char* name = nullptr;
+    const char* type = nullptr;
+    ptrdiff_t offset = 0;
+    size_t size = 0;
+    uint8_t alignment = 0;
+};
 
 struct ObjcClass {
     ObjcClass* isa = nullptr;         // metaclass
@@ -82,6 +93,11 @@ struct ObjcClass {
     bool custom_alloc_with_zone = false;
     bool from_game = false;  // registered from a game image (register_macho_objc_metadata)
     bool game_memory = false;  // its instances lie in memory of the game's own allocator (add_game_memory_root)
+    // True only between objc_allocateClassPair and objc_registerClassPair: the window in which class_addIvar is allowed.
+    bool dynamic_unregistered = false;
+    // Ivars added to a dynamic class before it is registered (class_addIvar). They follow the superclass's instance
+    // size, in the order added, and are never changed once the class is in use. A deque: Ivar is a pointer to one.
+    std::deque<ObjcIvar> ivars;
 };
 
 // Method cache statistics of objc_msgSend (slow-path lookups = cache misses, entries = cached (isa, SEL) pairs).
@@ -236,6 +252,14 @@ bool arc_program();
 // For a factory of ours that made `obj` for this very call and keeps no pointer to it: released with the pool in an ARC
 // program (set_arc_program), as autorelease_object says otherwise. Returns obj.
 ObjcObject* autorelease_made(ObjcObject* obj);
+// The same for what else our factories make for the call: data, the contents of a file or a folder, the tree out of a JSON
+// text, a string made of another one. Up to 0.5.82 each kept its one reference for good (Hogwarts Legacy, 2026-12-23: 2.1
+// million objects after five minutes, most of them the trees that describe its shaders). A switch of its own, because host
+// code that kept one of them by plain pointer would only now be left with a dead one. On unless told otherwise, and only
+// in an ARC program: in any other autorelease_fresh is autorelease_object.
+void set_fresh_objects_freed(bool on);
+bool fresh_objects_freed();
+ObjcObject* autorelease_fresh(ObjcObject* obj);
 
 // --- Objects in memory of the game's own allocator (0.5.28) ---------------------------------------------------------
 // An engine may place the instances of its classes itself: Unreal's FApplePlatformObject takes memory from the engine's

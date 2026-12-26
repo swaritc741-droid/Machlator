@@ -29,6 +29,12 @@ struct LaunchPlan {
     // To be set, in this order. Nothing here replaces a variable the player or the launch script set, except a
     // relative DM_SAVE, which becomes a full path.
     std::vector<std::pair<std::string, std::string>> env;
+    // The player chose MetalFX in the game's settings (DM_PRESENT_UPSCALE, DM_UPSCALER), and the runtime's switch does not
+    // keep it off (MACHLATOR_METAL4_SCALER=0). Without it the program never hears of a Metal 4 compiler.
+    bool metalfx = false;
+    // DLSS of a Switch 2 game goes to MetalFX's temporal scaler; without it the program enlarges such a picture bilinearly.
+    // Off with MACHLATOR_METAL4_DLSS=0.
+    bool dlss = true;
     size_t from_files = 0, from_defaults = 0;  // how many of them the env files and launcher.json gave
 };
 

@@ -41,6 +41,9 @@
 
 #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER                                   12
 
+// Machlator: the game's vectors, for the outline test in PrepareReactivity (13 and 14 are the samplers).
+#define FSR3UPSCALER_BIND_SRV_INPUT_MOTION_VECTORS                          15
+
 #include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
 #include "fsr3upscaler/ffx_fsr3upscaler_common.h"
 #include "fsr3upscaler/ffx_fsr3upscaler_prepare_reactivity.h"

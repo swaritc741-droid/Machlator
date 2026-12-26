@@ -96,6 +96,15 @@ int main() {
         check(take(k, 0, 3 * kMiB + 400000, p) && p.mem == 2, "a quarter larger is fine");
         check(take(k, 1, 3 * kMiB, p) && p.mem == 3 && k.bytes() == 0 && k.count() == 0, "its own type");
     }
+    {  // A largest piece of its own, whatever the cap is.
+        KeptMemory k;
+        k.set_cap(192 * kMiB, 448 * kMiB, 48 * kMiB);
+        std::vector<KeptMemory::Piece> gone;
+        k.keep({1, 48 * kMiB, 0, 1}, gone);
+        check(gone.empty() && k.count() == 1, "a piece of the size given is kept");
+        k.keep({2, 48 * kMiB + 1, 0, 2}, gone);
+        check(gone.size() == 1 && gone[0].mem == 2, "a larger one is not");
+    }
     {
         KeptMemory k;
         k.set_cap(16 * kMiB);

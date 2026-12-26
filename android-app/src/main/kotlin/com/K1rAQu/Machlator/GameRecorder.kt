@@ -22,7 +22,9 @@ class GameRecorder(private val activity: Activity, private val live: LiveSetting
     private val state = LongArray(10)
     private var ended = 0L
     private var file: File? = null
-    private var asked = false  // started here, not yet seen ended
+    /** Started here, not yet seen ended: [tick] has to go on. */
+    var asked = false
+        private set
     private var stopping = false
 
     /** A small red dot with the time, at the top of the screen while a recording runs. It is not in the video. */

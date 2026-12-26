@@ -52,7 +52,8 @@ struct PipelineWarmupResult;  // metal_api.hpp
 // Builds what is not built yet, before the game starts, in this order:
 //   1. recorded pipelines the game would stand still for: their work cannot be left out until they are there;
 //   2. the kernels of this file in `shader_files` (the game's .metallib files that lie in its bundle) that the game would
-//      stand still for, five minutes of one start at most when the game follows: one thread then goes on while it runs;
+//      stand still for. When the game follows, five minutes of one start at most, and half a minute for those that will most
+//      likely not be needed (use_is_unsure): one thread then goes on while it runs;
 //   3. the other recorded pipelines: the game goes on without them until they are there.
 // How much of it (a setting of the game in the launcher, LiveSettings.START_*):
 enum class StartupBuild : int {
@@ -62,10 +63,15 @@ enum class StartupBuild : int {
     kAll = 3,         // all three, then the game
 };
 PipelineWarmupResult build_before_start(const std::vector<std::string>& shader_files, StartupBuild how, bool game_follows);
-// The start screen's "Skip compiling", for part 3: the shaders and pipelines in work are finished and kept, the game
+
+// Of PipelineHudStats::queue_background, what the start has left for the running game: nothing on the screen waits for it.
+uint32_t pipelines_left_by_start();
+// The start screen's "Skip compiling", for parts 2 and 3: the shaders and pipelines in work are finished and kept, the game
 // starts, and the others are built while it runs. False = it is not the time for it, or it was asked for already: nothing
 // happens.
 bool skip_startup_compiling();
+// Of part 2: the start goes on after so many seconds at the latest, whatever is built by then. 0 = after all of them.
+uint32_t startup_seconds_left();
 // The start-up stages of parts 2 and 1, with a count (the values of StartupStage end at 4; part 3 has 1 and 2).
 constexpr int kStartupStageParticles = 5;
 constexpr int kStartupStageFirst = 6;
@@ -101,6 +107,19 @@ constexpr size_t kMaxKernels = 3000;
 inline int build_rank(KernelKind kind, bool made_before, bool many) {
     if (kind == KernelKind::EffectStep || kind == KernelKind::GraphStep) return 1;
     return kind != KernelKind::Particles ? 0 : made_before && !many ? 1 : 2;
+}
+// RE Engine makes the kernels of every effect it has as it starts, and a run dispatches a few of them: 2 of 816 in the first
+// eight minutes of Resident Evil Village (0.5.94, log 231715), 11 in all the runs before log 153752. That the game has made
+// one says nothing, and each that is missing costs one stop of 0.3 to 1 s; the second start waited more than three and a
+// half minutes for the other 814 (0.5.95, log 000628).
+constexpr bool use_is_unsure(KernelKind k) { return k == KernelKind::EffectStep; }
+constexpr int64_t kMaxWaitNs = 300'000'000'000;      // a start with a game waits for its kernels no longer than that
+constexpr int64_t kMaxWaitUnsureNs = 30'000'000'000;  // and for those of unsure use no longer than that
+// How long the start still waits at most. `waited`: since it began to. `unsure`: of that, since only kernels of unsure use were
+// left; below 0 = there are others.
+constexpr int64_t start_wait_left(int64_t waited, int64_t unsure) {
+    const int64_t all = kMaxWaitNs - waited;
+    return std::max<int64_t>(0, unsure < 0 ? all : std::min(all, kMaxWaitUnsureNs - unsure));
 }
 // A change of what kernel_kind() answers: the function index (FunctionRecord::kind) is started anew.
 constexpr int kKernelKindVersion = 6;

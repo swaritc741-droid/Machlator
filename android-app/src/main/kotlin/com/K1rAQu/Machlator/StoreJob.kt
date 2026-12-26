@@ -22,7 +22,7 @@ object StoreJob {
         @Volatile var total = 0L; internal set
         @Volatile var phase = StoreDownload.PHASE_DOWNLOAD; internal set
         @Volatile var error: String? = null; internal set
-        @Volatile var speed = 0L; internal set  // bytes a second, over the last second
+        @Volatile var speed = 0L; internal set  // bytes a second, over the last seconds ([DownloadSpeed])
         @Volatile internal var stop = false
         /** The player cancelled it while it was at work: removed (with what it downloaded) as soon as its worker ends. */
         @Volatile var discarding = false; internal set
@@ -164,7 +164,7 @@ object StoreJob {
             val job = if (old != null && old.dest == plan.dest.absolutePath) old else Job(store, id, plan.name, plan.dest.absolutePath)
             job.plan = plan; job.source = source
             job.total = plan.bytes; job.done = plan.bytes - remaining
-            job.error = null; job.stop = false
+            job.error = null; job.stop = false; job.resumeOnEnd = false; job.pauseNote = null; job.afterGame = false; job.waitWifi = false; job.retryAt = 0L
             job.state = State.QUEUED
             jobs = jobs.filter { it !== old } + job
             save(app)
@@ -229,7 +229,9 @@ object StoreJob {
         synchronized(this) {
             when (DownloadControl.cross(phaseOf(job.state), job.discarding)) {
                 DownloadControl.Cross.NONE -> return
-                DownloadControl.Cross.DISCARD_NOW -> now = true
+                // Out of the line under the same lock: until 0.5.83 its turn could come before discard() ran, which leaves
+                // a download at work alone, and the cross did nothing.
+                DownloadControl.Cross.DISCARD_NOW -> { jobs = jobs.filter { it !== job }; now = true }
                 DownloadControl.Cross.STOP_THEN_DISCARD -> { job.discarding = true; job.stop = true; now = false }
             }
         }
@@ -587,7 +589,7 @@ object StoreJob {
                     onProgress?.invoke()
                 }
                 var lastTick = System.nanoTime()
-                var lastBytes = -1L
+                val speed = DownloadSpeed()
                 var lastSave = lastTick
                 val outcome = down.run(plan, THREADS, progress@{ d, t, ph ->
                     job.phase = ph
@@ -598,11 +600,8 @@ object StoreJob {
                         job.touched = true
                     }
                     val now = System.nanoTime()
-                    if (lastBytes < 0) lastBytes = d
-                    if (now - lastTick >= 1_000_000_000L) {
-                        job.speed = if (ph == StoreDownload.PHASE_DOWNLOAD) ((d - lastBytes) * 1_000_000_000L / (now - lastTick)).coerceAtLeast(0) else 0
-                        lastTick = now; lastBytes = d
-                    }
+                    if (ph != StoreDownload.PHASE_DOWNLOAD) { speed.clear(); job.speed = 0 }
+                    else if (now - lastTick >= 1_000_000_000L) { job.speed = speed.at(now, d); lastTick = now }
                     if (now - lastSave > 15_000_000_000L) { lastSave = now; save(app) }
                     onProgress?.invoke()
                 }) { job.stop }

@@ -115,4 +115,22 @@ inline float read_pcm_sample(const StreamDesc& d, const uint8_t* p) {
     return static_cast<float>(static_cast<int32_t>(u)) * (1.0f / 2147483648.0f);
 }
 
+// `n` samples, each `step` bytes after the one before, as read_pcm_sample reads them, into every `out_step`-th float of `out`
+// (which must not lie over them). What a game plays comes through here. The two formats games were seen to use, 32-bit float
+// and 16-bit, are asked for once a run; read_pcm_sample asks at each sample and calls memcpy, whose length it cannot know.
+inline void read_pcm_samples(const StreamDesc& d, const uint8_t* p, size_t step, size_t n, float* out, size_t out_step = 1) {
+    const uint32_t kind = d.mFormatFlags & (kFmtFlagFloat | kFmtFlagBigEndian | kFmtFlagSignedInt);
+    if ((kind & ~kFmtFlagSignedInt) == kFmtFlagFloat && d.mBitsPerChannel == 32) {
+        for (size_t i = 0; i < n; ++i) std::memcpy(out + i * out_step, p + i * step, sizeof(float));
+    } else if (kind == kFmtFlagSignedInt && d.mBitsPerChannel == 16) {
+        for (size_t i = 0; i < n; ++i) {
+            int16_t v;
+            std::memcpy(&v, p + i * step, sizeof(v));
+            out[i * out_step] = static_cast<float>(v) * (1.0f / 32768.0f);
+        }
+    } else {
+        for (size_t i = 0; i < n; ++i) out[i * out_step] = read_pcm_sample(d, p + i * step);
+    }
+}
+
 }  // namespace machlator::audio

@@ -7,7 +7,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.ByteBuffer
@@ -55,7 +54,7 @@ class EpicSession(private val log: (String) -> Unit = {}) {
     // ---------------------------------------------------------------- HTTP and JSON
 
     internal fun request(url: String, bearer: String?, form: String? = null, basic: Boolean = false, limit: Int = 128 shl 20): ByteArray {
-        val c = URL(url).openConnection() as HttpURLConnection
+        val c = Https.open(url)
         c.connectTimeout = 15_000
         c.readTimeout = 60_000
         c.setRequestProperty("User-Agent", USER_AGENT)
@@ -119,7 +118,7 @@ class EpicSession(private val log: (String) -> Unit = {}) {
     /** Ends the session on Epic's side too (best effort: the kept token is deleted in any case). */
     fun revoke(t: Tokens) {
         runCatching {
-            val c = URL("$SESSIONS_URL/${t.access}").openConnection() as HttpURLConnection
+            val c = Https.open("$SESSIONS_URL/${t.access}")
             c.requestMethod = "DELETE"
             c.setRequestProperty("User-Agent", USER_AGENT)
             c.setRequestProperty("Authorization", "bearer ${t.access}")

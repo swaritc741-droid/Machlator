@@ -22,10 +22,12 @@
 #include <cstring>
 #include <unordered_map>
 
+#include "../darwin/freed_memory.hpp"
 #include "../core/logger.hpp"
 #include "../media/game_recorder.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "frameworks_core.hpp"
+#include "movie_planes.hpp"
 
 namespace machlator::frameworks::av {
 namespace {
@@ -319,6 +321,16 @@ std::shared_ptr<VideoFrame> frame_from_image(AImage* img, int w, int h, int64_t 
         AImage_getPlaneRowStride(img, i, &row[i]);
         AImage_getPlanePixelStride(img, i, &pix[i]);
     }
+    const MoviePlane layout[3] = {{p[0], len[0], row[0], pix[0]}, {p[1], len[1], row[1], pix[1]}, {p[2], len[2], row[2], pix[2]}};
+    if (const char* bad = movie_planes_unreadable(layout, w & ~1, h & ~1)) {
+        if (why) {
+            char b[320];
+            std::snprintf(b, sizeof(b), "image %dx%d format 0x%x: %s (rows %d / %d / %d bytes, values %d / %d / %d apart, %d / %d / %d bytes)",
+                          iw, ih, ifmt, bad, row[0], row[1], row[2], pix[0], pix[1], pix[2], len[0], len[1], len[2]);
+            *why = b;
+        }
+        return nullptr;
+    }
     auto f = new_frame(w & ~1, h & ~1, pts);
     w = f->width;
     h = f->height;
@@ -472,7 +484,7 @@ std::shared_ptr<VideoFrame> picture_from_bytes(const uint8_t* src, size_t size, 
 void make_bgra(VideoFrame& f) {
     if (!f.bgra.empty() || f.width <= 0 || f.height <= 0) return;
     const int w = f.width, h = f.height;
-    std::vector<uint8_t> out(static_cast<size_t>(w) * h * 4);
+    PictureBytes out(static_cast<size_t>(w) * h * 4);
     struct K { float ky, rv, gu, gv, bu; };
     K k = f.matrix == 601    ? K{1.16438f, 1.59603f, 0.39176f, 0.81297f, 2.01723f}
           : f.matrix == 2020 ? K{1.16438f, 1.67867f, 0.18733f, 0.65042f, 2.14177f}
@@ -584,6 +596,7 @@ MediaInfo probe(const MediaLocation& where, const std::shared_ptr<std::atomic<bo
     info.video_fourcc = fourcc_for_mime(info.video_mime);
 
     // A decoder for it.
+    MLR_LOG_STEP(kTag, "movie: is there a decoder for %s?", info.video_mime.c_str());
     AMediaCodec* dec = AMediaCodec_createDecoderByType(info.video_mime.c_str());
     if (!dec) {
         info.error = "no decoder for " + info.video_mime;
@@ -866,6 +879,7 @@ void Playback::video_thread() {
         MLR_LOGE(kTag, "movie '%s': video track not opened (%s): no pictures", path_.c_str(), err.c_str());
         return idle();
     }
+    MLR_LOG_STEP(kTag, "movie: a decoder for %s is made and set up", info_.video_mime.c_str());
     AMediaCodec* codec = AMediaCodec_createDecoderByType(info_.video_mime.c_str());
     // To an AImageReader first (YUV_420_888 hands out any decoder's layout through its plane strides); decoders that
     // cannot draw into one decode to byte buffers.
@@ -887,6 +901,7 @@ void Playback::video_thread() {
             codec = nullptr;
         }
     }
+    MLR_LOG_STEP(kTag, "movie: the video decoder starts");
     if (!codec || AMediaCodec_start(codec) != AMEDIA_OK) {
         MLR_LOGE(kTag, "movie '%s': the %s decoder did not start: no pictures", path_.c_str(), info_.video_mime.c_str());
         if (codec) AMediaCodec_delete(codec);
@@ -1082,7 +1097,8 @@ void Playback::audio_thread() {
         AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
         AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_GAME);
         AAudioStreamBuilder_setContentType(b, AAUDIO_CONTENT_TYPE_MOVIE);
-        const aaudio_result_t r = AAudioStreamBuilder_openStream(b, &stream);
+        MLR_LOG_STEP(kTag, "movie: its sound stream is opened");
+    const aaudio_result_t r = AAudioStreamBuilder_openStream(b, &stream);
         AAudioStreamBuilder_delete(b);
         if (r != AAUDIO_OK) {
             MLR_LOGW(kTag, "movie: sound stream not opened (%s)", AAudio_convertResultToText(r));
@@ -1291,7 +1307,7 @@ void Playback::audio_thread() {
 void make_i420(VideoFrame& f) {
     if (!f.i420.empty() || f.width <= 0 || f.height <= 0 || f.data.empty()) return;
     const int w = f.width, h = f.height, cw = w / 2, ch = h / 2;
-    std::vector<uint8_t> out(static_cast<size_t>(w) * h + 2 * static_cast<size_t>(cw) * ch);
+    PictureBytes out(static_cast<size_t>(w) * h + 2 * static_cast<size_t>(cw) * ch);
     for (int y = 0; y < h; ++y) std::memcpy(out.data() + static_cast<size_t>(w) * y, f.plane(0) + f.y_stride * y, w);
     uint8_t* cb = out.data() + static_cast<size_t>(w) * h;
     uint8_t* cr = cb + static_cast<size_t>(cw) * ch;
@@ -1757,7 +1773,7 @@ void* make_block_buffer(uint8_t* memory, size_t offset, size_t data_length, bool
     auto* b = objc::make_object<BlockBufferObj>(g_bb_cls);
     objc::set_object_dtor(b, +[](objc::ObjcObject* x) {
         auto* o = static_cast<BlockBufferObj*>(x);
-        std::free(o->memory_free);
+        darwin::free_keeping_readable(o->memory_free);
         o->~BlockBufferObj();
     });
     b->coded = true;

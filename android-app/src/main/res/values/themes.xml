@@ -164,8 +164,11 @@
     <!-- The game screen. It lives in a process of its own, and while that process came up the system showed its
          empty starting window: a blank screen for a second or two between "Start" and the game's loading picture.
          Without the preview the launcher's screen, which already shows that picture, stays until the game screen has
-         drawn its first frame. -->
+         drawn its first frame.
+         The window lies under the camera cutout too: Android 15 and later do that by themselves, before it the system left
+         a black band beside the camera (issue 94), and the buttons were not where the layout editor had shown them. -->
     <style name="Theme.Machlator.Game">
         <item name="android:windowDisablePreview">true</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">always</item>
     </style>
 </resources>

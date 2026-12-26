@@ -133,4 +133,15 @@ DllStatus cacheVariant(const std::string& cachePath, Variant& outVariant);
 // result is vkCreateShaderModule's / vkCreateComputePipelines' verdict.
 bool downgradeSpirv(std::vector<uint32_t>& words, uint32_t targetVersion);
 
+// Machlator: in how many parts a pass of the chain is best run (1, 2 or 4). The quality chain's widest passes (16 values
+// in, 16 out) carry some 600 constant vectors: more than an Adreno's constant file holds for a kernel (512), so its
+// compiler wrote registers to memory and a quarter of the threads ran; one generated picture took over 100 ms. The parts
+// are the same module, each with its share of the images written (keepSpirvWrites): the compiler drops the rest, the
+// weights fit, and together they write exactly what the whole pass writes.
+uint32_t spirvParts(const std::vector<uint32_t>& words);
+
+// Machlator: the module with the image writes of part `part` of `parts` only (shares in the order of the bindings).
+// False, leaving `words` untouched, when the module does not write its images the way the translator does.
+bool keepSpirvWrites(std::vector<uint32_t>& words, uint32_t part, uint32_t parts);
+
 } // namespace lsfg

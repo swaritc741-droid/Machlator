@@ -1384,7 +1384,7 @@ void register_app_extras(loader::SymbolResolver& resolver) {
         const std::string text = data ? std::string(data->bytes.begin(), data->bytes.end()) : std::string();
         std::string why;
         void* v = JsonReader(text, (options & 1) != 0).read((options & kJsonFragments) != 0, &why);
-        if (v) return objc::autorelease_object(static_cast<ObjcObject*>(v));
+        if (v) return objc::autorelease_fresh(static_cast<ObjcObject*>(v));
         MLR_LOGW(kTag, "NSJSONSerialization: %zu bytes are not JSON: %s", text.size(), why.c_str());
         set_cocoa_error(error, 3840, "The data couldn\xE2\x80\x99t be read because it isn\xE2\x80\x99t in the correct format. " + why);
         return nullptr;
@@ -1400,7 +1400,7 @@ void register_app_extras(loader::SymbolResolver& resolver) {
             set_cocoa_error(error, 3852, why);
             return nullptr;
         }
-        return objc::autorelease_object(new_data(reinterpret_cast<const uint8_t*>(out.data()), out.size()));
+        return objc::autorelease_fresh(new_data(reinterpret_cast<const uint8_t*>(out.data()), out.size()));
     });
     CM(json, "isValidJSONObject:", +[](ObjcClass*, SEL, void* obj) -> bool {
         const CfKind kind = cf_kind_of(obj);

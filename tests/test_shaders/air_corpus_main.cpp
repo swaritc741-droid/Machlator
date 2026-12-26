@@ -239,6 +239,8 @@ static ShaderStage stage_from_name(const std::string& n) {
     if (n.find("_vs_") != std::string::npos) return ShaderStage::Vertex;
     if (n.find("_fs_") != std::string::npos) return ShaderStage::Fragment;
     if (n.find("_cs_") != std::string::npos) return ShaderStage::Compute;
+    if (n.find("_ms_") != std::string::npos) return ShaderStage::Mesh;
+    if (n.find("_os_") != std::string::npos) return ShaderStage::Object;
     return ShaderStage::Unknown;
 }
 
@@ -247,6 +249,8 @@ static const char* stage_tag(ShaderStage s) {
         case ShaderStage::Vertex: return "vs";
         case ShaderStage::Fragment: return "fs";
         case ShaderStage::Compute: return "cs";
+        case ShaderStage::Mesh: return "ms";
+        case ShaderStage::Object: return "os";
         default: return "other";
     }
 }
@@ -310,6 +314,10 @@ int main(int argc, char** argv) {
     }
     // MLR_CORPUS_ALIGNED_LOADS=1: buffer-root words state the AIR alignment (set_aligned_word_loads, Mali).
     if (std::getenv("MLR_CORPUS_ALIGNED_LOADS")) machlator::gfx::metal::set_aligned_word_loads(true);
+    // MLR_CORPUS_NO_HOIST=1: constant loads stay where they are used (set_const_hoist, PanVK).
+    if (std::getenv("MLR_CORPUS_NO_HOIST")) machlator::gfx::metal::set_const_hoist(false);
+    // MLR_CORPUS_LOOP_EXITS=1: counted loops end when the count is reached or passed (Mali).
+    if (std::getenv("MLR_CORPUS_LOOP_EXITS")) machlator::gfx::metal::set_loop_exit_bounds(true);
     // MLR_CORPUS_AB=<mask>: translator A/B bits (kTranslatorAb*, marker machlator_translator_ab), e.g. 16 =
     // legacy_root_load.
     if (const char* ab = std::getenv("MLR_CORPUS_AB")) {
@@ -349,9 +357,13 @@ int main(int argc, char** argv) {
         std::vector<std::vector<const MetallibFunction*>> callable_variants;
         size_t kernels = 0;
         const bool rt_link = std::getenv("MLR_CORPUS_NO_RT_LINK") == nullptr;
+        const auto own_stage = [](ShaderStage s) {  // a pipeline stage; others are ray tracing parts
+            return s == ShaderStage::Vertex || s == ShaderStage::Fragment || s == ShaderStage::Compute ||
+                   s == ShaderStage::Mesh || s == ShaderStage::Object;
+        };
         for (const auto& fn : all) {
             if (fn.stage == ShaderStage::Compute && fn.name.rfind("rgs_", 0) == 0) ++kernels;
-            if (fn.stage == ShaderStage::Vertex || fn.stage == ShaderStage::Fragment || fn.stage == ShaderStage::Compute) continue;
+            if (own_stage(fn.stage)) continue;
             size_t n = std::find(callable_names.begin(), callable_names.end(), fn.name) - callable_names.begin();
             if (n == callable_names.size()) {
                 callable_names.push_back(fn.name);
@@ -393,8 +405,7 @@ int main(int argc, char** argv) {
                 std::vector<uint32_t> words;
                 std::string err;
                 bool good = false;
-                if (rt_link && fn.stage != ShaderStage::Vertex && fn.stage != ShaderStage::Fragment &&
-                    fn.stage != ShaderStage::Compute) {
+                if (rt_link && !own_stage(fn.stage)) {
                     // Not a stage of its own: it is checked as part of the kernels it is linked into.
                     std::printf("%s\t%s\tlinked\t\n", stem, stage_tag(fn.stage));
                     continue;
@@ -459,7 +470,26 @@ int main(int argc, char** argv) {
     }
 
     std::vector<machlator::gfx::metal::FunctionConstantValue> fc_values;
-    const bool fc_on = read_constants(fc_values);
+    bool fc_on = read_constants(fc_values);
+
+    // MLR_CORPUS_MESH_THREADS=1: mesh and object functions as for drawMeshThreads with a grid that is no multiple of the
+    // threadgroup (kMeshThreadsConstant). MLR_CORPUS_LINK=<file.air.bc>: a visible function linked to every function.
+    if (std::getenv("MLR_CORPUS_MESH_THREADS")) {
+        machlator::gfx::metal::FunctionConstantValue v;
+        v.name = machlator::gfx::metal::kMeshThreadsConstant;
+        v.type = 53;  // bool
+        v.bytes = {1};
+        fc_values.push_back(std::move(v));
+        fc_on = true;
+    }
+    MetallibFunction link;
+    std::vector<const MetallibFunction*> linked;
+    if (const char* path = std::getenv("MLR_CORPUS_LINK")) {
+        std::ifstream f(path, std::ios::binary);
+        link.name = "linked";  // the only one: found whatever the reference calls it
+        link.bitcode.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        linked.push_back(&link);
+    }
 
     std::vector<fs::path> files;
     for (const auto& e : fs::recursive_directory_iterator(in_dir)) {
@@ -471,7 +501,7 @@ int main(int argc, char** argv) {
     }
     std::sort(files.begin(), files.end());
 
-    size_t ok = 0, fail = 0;
+    size_t ok = 0, fail = 0, wrong_declarations = 0;
     for (const auto& p : files) {
         std::string n = p.filename().string();
         std::ifstream f(p, std::ios::binary);
@@ -511,11 +541,35 @@ int main(int argc, char** argv) {
             }
         }
 
+        // MLR_CORPUS_DECLARATIONS=1: the parameters and outputs read without the code must be those read with it.
+        if (std::getenv("MLR_CORPUS_DECLARATIONS")) {
+            namespace air = machlator::gfx::metal::air;
+            air::AirModule whole, decl;
+            std::string e1, e2;
+            const auto text = [](const air::AirModule& m) {
+                std::string s = std::to_string(m.entry_fn_val_idx) + " " + std::to_string(m.patch_type) + " " +
+                                std::to_string(m.patch_cps) + (m.early_fragment_tests ? " early" : "");
+                for (const auto& p : m.param_meta) {
+                    s += "|" + std::to_string(p.arg_idx) + p.semantic + std::to_string(p.location_idx) + "x" +
+                         std::to_string(p.location_count) + (p.unused ? "-" : "+") + p.arg_name + ":" + p.type_name + p.user_name +
+                         std::to_string(p.arg_size) + "," + std::to_string(p.arg_align) + p.access;
+                    for (const auto& a : p.arg_members) s += "/" + a.name + std::to_string(a.offset) + a.kind + std::to_string(a.id);
+                }
+                for (const auto& o : m.output_meta) s += "|" + o.semantic + std::to_string(o.render_target) + o.type_name + o.user_name;
+                return s;
+            };
+            const bool a = air::decode_air_module(fn, whole, e1), b = air::decode_air_declarations(fn, decl, e2);
+            if (a && (!b || text(whole) != text(decl))) {
+                std::fprintf(stderr, "DECLARATIONS %s differ (%s)\n", n.c_str(), e2.c_str());
+                ++wrong_declarations;
+            }
+        }
+
         std::vector<uint32_t> words;
         std::string err;
         bool good = false;
         try {
-            good = machlator::gfx::metal::lower_air_bitcode_to_spirv(fn, words, err);
+            good = machlator::gfx::metal::lower_air_bitcode_to_spirv(fn, words, err, linked.empty() ? nullptr : &linked);
         } catch (const std::exception& ex) {
             err = std::string("exception: ") + ex.what();
         }
@@ -534,5 +588,5 @@ int main(int argc, char** argv) {
         }
     }
     std::fprintf(stderr, "translated=%zu failed=%zu\n", ok, fail);
-    return 0;
+    return wrong_declarations ? 1 : 0;
 }

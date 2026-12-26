@@ -210,7 +210,8 @@ bool create_context_locked() MLR_REQUIRES(g_turbo_mtx) {
         ioctl(g_kgsl_fd, kIoctlDrawctxtDestroy, &d);
         return false;
     }
-    void* map = mmap(nullptr, a.mmapsize, PROT_READ | PROT_WRITE, MAP_SHARED, g_kgsl_fd, (off_t)a.id << 12);
+    void* map = mmap(nullptr, a.mmapsize, PROT_READ | PROT_WRITE, MAP_SHARED, g_kgsl_fd,
+                     static_cast<off_t>(a.id) * getpagesize());  // the kernel takes the page number for the id
     if (map == MAP_FAILED) {
         MLR_LOGE(kTag, "MAX CLOCK: mmap of the command buffer failed: %s (errno %d)", strerror(errno), errno);
         KgslGpumemFreeId f{a.id, 0};

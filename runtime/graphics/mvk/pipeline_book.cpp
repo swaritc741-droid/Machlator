@@ -639,15 +639,19 @@ void describe_shader(A& a, VkShaderModuleCreateInfo& ci) {
 template <typename T>
 ItemPtr take(Kind kind, const T& ci) {
     Save a;
-    if constexpr (std::is_same_v<T, VkShaderModuleCreateInfo>) describe_shader(a, const_cast<T&>(ci));
-    else describe(a, const_cast<T&>(ci));
+    if constexpr (std::is_same_v<T, VkShaderModuleCreateInfo>) {
+        a.s.reserve(ci.codeSize + 64);  // Item::raw is this very string: grown by doubling it would hold up to twice the shader
+        describe_shader(a, const_cast<T&>(ci));
+    } else {
+        describe(a, const_cast<T&>(ci));
+    }
     auto it = std::make_shared<Item>();
     it->kind = kind;
     it->why = std::move(a.why);
     if (!it->why.empty()) return it;
     it->needs = std::move(a.needs);
     it->id = id_of(kind, a.s);
-    if (!g_file.has(it->id)) it->raw = std::move(a.s);
+    if (!g_full.load(std::memory_order_relaxed) && !g_file.has(it->id)) it->raw = std::move(a.s);  // full: never written
     return it;
 }
 
@@ -868,7 +872,8 @@ VkResult created(Kind kind, VkResult r, const Info* ci, const VkAllocationCallba
     if (r != VK_SUCCESS) return r;
     ItemPtr it;
     {
-        std::shared_lock lock(g_mtx);
+        std::shared_lock lock(g_mtx, std::defer_lock);
+        if constexpr (!std::is_same_v<Info, VkShaderModuleCreateInfo>) lock.lock();  // a shader needs no other object
         it = take(kind, *ci);
     }
     it->handle = bits(*out);
@@ -1008,16 +1013,22 @@ Later keep(const VkGraphicsPipelineCreateInfo& ci) {
     if (!g_on) return l;
     Save a;
     a.numbered = true;
-    std::unique_lock lock(g_mtx);
-    describe(a, const_cast<VkGraphicsPipelineCreateInfo&>(ci));
-    if (!a.why.empty()) return l;
-    for (const ItemPtr& it : a.needs) {
-        if (it->kind == Kind::kShader ? !g_file.has(it->id) : it->allocator) return l;
+    {
+        std::unique_lock lock(g_mtx);
+        describe(a, const_cast<VkGraphicsPipelineCreateInfo&>(ci));
+        if (!a.why.empty()) return l;
+        for (const ItemPtr& it : a.needs) {
+            if (it->kind != Kind::kShader && it->allocator) return l;
+        }
+        l.impl_ = std::make_unique<Later::Impl>();
+        for (const ItemPtr& it : a.needs) it->users += it->kind != Kind::kShader;
+        l.impl_->raw = std::move(a.s);
+        l.impl_->needs = std::move(a.needs);
     }
-    for (const ItemPtr& it : a.needs) it->users += it->kind != Kind::kShader;
-    l.impl_ = std::make_unique<Later::Impl>();
-    l.impl_->raw = std::move(a.s);
-    l.impl_->needs = std::move(a.needs);
+    // Without g_mtx: the file may be busy with a write, and every object the game makes meanwhile would wait with it.
+    for (const ItemPtr& it : l.impl_->needs) {
+        if (it->kind == Kind::kShader && !g_file.has(it->id)) return {};
+    }
     return l;
 }
 

@@ -114,6 +114,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         }
         /** How long the game may take to save and end when the player quits (quitGame). */
         private const val QUIT_GAME_MS = 6000L
+        private const val KEY_PID = "game_process"
         /** The longest the process stays for an upload to Steam Cloud, and for its end once the player does not wait. */
         private const val UPLOAD_MS = 30 * 60_000L
         private const val STOP_UPLOAD_MS = 60_000L
@@ -215,7 +216,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private var fgWindowFrames = 0L
     private var fgRate = 0.0
     // The HUD's pipeline rows: pipelines being built, queued and done (two rows; the second only while something happens).
-    private val pipeStats = LongArray(12)
+    private val pipeStats = LongArray(13)
     // The game's MetalFX upscaler (nativeGetMtlfxState): its first pass, and the HUD's FSR 4 row.
     private val mtlfxState = IntArray(9)
     // The HUD of a game from a PC: transfer rate and how many reads the phone's cache answered (runtime/vfs).
@@ -490,8 +491,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val saver = pm.isPowerSaveMode
         val charge = if (pct < 0) null else if (pct <= 15 && !plugged) hud.colored("$pct%", Ui.DANGER) else "$pct%"
-        val power = if (hud.shows(HudItem.POWER)) phonePower.look(battery) else null
-        val powerText = power?.let {
+        // Read with the HUD's watts off as well: the log's "Device state" lines carry them.
+        val power = phonePower.look(battery)
+        if (power != null) MachlatorJni.nativeNotePower(power.kind.ordinal, power.watts.toFloat())
+        val powerText = power?.takeIf { hud.shows(HudItem.POWER) }?.let {
             when (it.kind) {
                 PowerKind.CHARGING -> hud.colored(it.text(), Ui.OK)
                 PowerKind.HELPING -> hud.colored(it.text(), Ui.WARN)
@@ -702,7 +705,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     @Volatile private var storeSigningIn = false
     /** "Start without Steam" pressed while the Steam host signs in. */
     @Volatile private var steamSkipped = false
-    private val startupProgress = IntArray(4)  // stage, done, total, compile heat level
+    private val startupProgress = IntArray(5)  // stage, done, total, compile heat level, seconds the effects have left
     private var startupSinceMs = 0L
     private var gfxApplied = false
 
@@ -764,7 +767,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val secs = (SystemClock.elapsedRealtime() - startupSinceMs) / 1000
         MachlatorJni.nativeGetStartupProgress(startupProgress)
         val (stage, done, total) = startupProgress
-        loadingView.set(stage, done, total, secs, startupProgress[3],
+        loadingView.set(stage, done, total, secs, startupProgress[3], startupProgress[4],
             skip = if (psoWarmupOnly) null else ({ MachlatorJni.nativeSkipStartupCompiling() }))
     }
 
@@ -834,6 +837,18 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         Toast.makeText(this, text, Toast.LENGTH_LONG).show()
     }
 
+    // The driver lacks something the games cannot do without: said once, and kept on the card, since the picture is then
+    // black or wrong and nothing else says why.
+    private var gpuProblemShown = false
+
+    private fun checkGpuProblem() {
+        if (gpuProblemShown) return
+        val text = GpuProblem.text(MachlatorJni.nativeGetGpuProblem()) ?: return
+        gpuProblemShown = true
+        hud.warn(text)
+        Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+    }
+
     // The thermal guard halved the frame rate: said once each time it begins, or the player looks for the fault in the game.
     private var heldByHeat = false
 
@@ -863,9 +878,22 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         settingsPanel.factsChanged()
     }
 
+    /** The game's surface is gone: the app is in the background. */
+    private var surfaceGone = false
+
     private val perfUpdater = object : Runnable {
         override fun run() {
             if (!launched) return
+            // In the background nobody sees any of this (surfaceCreated goes on with it at once). The temperatures go on: the
+            // runtime's compile threads and the log's thermal line use them.
+            if (surfaceGone && !psoWarmupOnly && !recorder.asked) {
+                onSensorThread {
+                    updateTemps()
+                    lastLoadWallMs = 0L  // the loads are counted afresh after it, not over the whole time away
+                }
+                perfHandler.postDelayed(this, 2000L)
+                return
+            }
             MachlatorJni.nativeGetPerfStats(perfStats)
             recorder.tick()
             val fpsX10 = perfStats[0]
@@ -883,6 +911,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             if (tick % 4 == 0) {
                 checkMetalFxRun()
                 checkFsrFgHint()
+                checkGpuProblem()
                 checkThermalGuard()
             }
             // LSFG stands in for FSR 3.1 while the game gives no motion vectors (fsrHint 1).
@@ -960,7 +989,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
      * display really runs at reaches frame pacing through checkDisplayRate. Not on the PSO compile screen.
      */
     private fun updatePreferredDisplayMode() {
-        if (psoWarmupOnly || gameReturned) return
+        if (psoWarmupOnly || gameReturned || keepsRefreshRate) return
         val d = display ?: return
         val cur = d.mode
         val sameSize = d.supportedModes.filter {
@@ -986,6 +1015,13 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         voteSurfaceFrameRate(fastest.refreshRate)
     }
 
+    /** A test switch: neither the mode nor the vote is asked for (a phone that restarts at the first picture, issue 178). */
+    private val keepsRefreshRate by lazy {
+        val off = intent.getStringArrayExtra(EXTRA_ENV_VARS).orEmpty().any { it == "${RuntimeVars.FAST_DISPLAY}=0" }
+        if (off) MachlatorJni.nativeLogLine("Display mode: left as it is (${RuntimeVars.FAST_DISPLAY}=0)")
+        off
+    }
+
     /** Frame-rate vote of the game's surface (see updatePreferredDisplayMode); again for every new surface. */
     private fun voteSurfaceFrameRate(hz: Float) {
         if (!::surfaceView.isInitialized) return
@@ -1005,7 +1041,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     /**
      * The HUD's "Pipelines" rows, every 0.5 s. Busy: what is being built (graphics / compute), how many the game stands
-     * still for right now (its draws and dispatches), what is queued (first what a left-out draw has asked for), done
+     * still for right now (its draws and dispatches), what is queued (first what a left-out draw has asked for, then the
+     * rest the game wants, then what the start has left over from earlier runs, which nothing on the screen needs), done
      * (from the driver's cache / compiled, AIR->SPIR-V translations), waits and left-out draws over the last 5 s, and the
      * last compile with its time.
      * Quiet: one short row, "Pipelines: idle, N built". Both say so when background compiling is switched off: the game then
@@ -1033,7 +1070,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         hud.pipe.text = hud.line(
             str(R.string.pipelines_building) to String.format(Locale.US, str(R.string.d_gfx_d_compute), s[0], s[1]),
             str(R.string.the_game_waits_for) to "${s[11]}",
-            str(R.string.queue) to String.format(Locale.US, str(R.string.d_first_d_background), s[2], s[3]),
+            str(R.string.queue) to (String.format(Locale.US, str(R.string.d_first_d_background), s[2], maxOf(0L, s[3] - s[12])) +
+                if (s[12] > 0L) String.format(Locale.US, str(R.string.queue_d_later), s[12]) else ""),
             str(R.string.done_2) to String.format(Locale.US, str(R.string.d_cached_d_new_d_translated), s[4], s[5], s[6]),
             *noBackground,
         )
@@ -1092,6 +1130,14 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Made again by Android after the player closed the game from the launcher (GameClosing): nothing to go back to.
+        val was = savedInstanceState?.getInt(KEY_PID) ?: 0
+        if (was != 0 && was != Process.myPid() && GameClosing.closedByPlayer(this, was)) {
+            finish()
+            Process.killProcess(Process.myPid())
+            return
+        }
+        GameClosing.forgetClosed(this)
         front = this
         // This screen comes up on the picture the launcher already shows (the same LoadingView): no animation of its
         // coming up, whoever starts it, or that picture is seen appearing a second time over itself.
@@ -1203,12 +1249,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             controlsView,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
+        for (v in controlsView.stickViews) {
+            root.addView(v, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.LEFT))
+        }
         root.addView(hud.root)
         root.addView(
             controlsView.pointerView,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.LEFT),
         )
-        gyroAim = GyroAim(this) { yaw, pitch, dt -> controlsView.gyro(yaw, pitch, dt) }
+        gyroAim = GyroAim(this) { yaw, pitch, dt, toPad -> if (toPad) gyroStick.turn(yaw, pitch) else controlsView.gyro(yaw, pitch, dt) }
         // A connected keyboard and mouse: the mouse's arrow lies over the controls, under the panel and the editor.
         keyMouse = KeyboardMouse(this, surfaceView, gamePlays = { gameTakesInput() }, runtimeAlive = { launched && !gameReturned },
             onUsed = { keyMouseUsed() }, onSettings = { if (settingsPanel.isShown) settingsPanel.hide() else openSettings() })
@@ -1444,15 +1493,27 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         controlsView.baseAlpha = live.padOpacity / 100f
         controlsView.scale = live.padScale / 100f
         controlsView.hapticLevel = live.padHaptics
-        controlsView.setGyro(live.gyroMode, live.gyroSens, live.gyroInvertX, live.gyroInvertY)
+        controlsView.setGyro(live.gyroMode, live.gyroSens, live.gyroSensY, live.gyroInvertX, live.gyroInvertY)
+        gyroStick.mode = live.gyroMode
+        gyroStick.sens = live.gyroSens
+        gyroStick.sensY = live.gyroSensY
+        gyroStick.invertX = live.gyroInvertX
+        gyroStick.invertY = live.gyroInvertY
         applyGyro()
     }
 
-    /** The gyroscope is listened to only while aiming with it is on, the game is in front and no real controller plays. */
+    /**
+     * The gyroscope is listened to only while aiming with it is on and the game is in front: the phone's for the on-screen
+     * controls, a real controller's own for that one.
+     */
     private fun applyGyro() {
         if (!::gyroAim.isInitialized) return
-        val on = live.gyroMode != ControlsEngine.GYRO_OFF && live.padEnabled && !physicalConnected && resumed && !psoWarmupOnly
-        if (on) gyroAim.start() else gyroAim.stop()
+        val on = live.gyroMode != ControlsEngine.GYRO_OFF && resumed && !psoWarmupOnly
+        when {
+            on && physicalConnected -> gyroAim.start(PhysicalGamepad.devices())
+            on && live.padEnabled -> gyroAim.start()
+            else -> gyroAim.stop()
+        }
     }
 
     private var resumed = false
@@ -1588,11 +1649,14 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         Toast.makeText(this, how + "\n" + where, Toast.LENGTH_LONG).show()
     }
 
+    /** A real controller's state on its way to the game, with its gyroscope's turn in the right stick. */
+    private val gyroStick = GyroStick(padRouter) { gameTakesInput() }
+
     private val physicalPad = PhysicalGamepad(onModeButton = {
         openedByPad = true
         if (settingsPanel.isShown) settingsPanel.hide() else openSettings()
         openedByPad = false
-    }, out = padRouter)
+    }, out = gyroStick)
 
     private lateinit var padNav: PadNav
     private var openedByPad = false
@@ -1644,6 +1708,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             }
             keyMouse.padGone()
             applyPadSettings()
+        } else if (now) {
+            applyGyro()  // another controller, or its sensors came after it
         }
         if (announce && changed) {
             Toast.makeText(
@@ -1680,12 +1746,36 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         return super.dispatchKeyEvent(event)
     }
 
+    /**
+     * A controller's sticks and triggers come as it reports them, as touches do, not gathered into one event per display
+     * frame. Android takes this from the view that has the focus and asks it anew at every change of the focus, so each one
+     * that gets it asks; the window itself does while none has it.
+     */
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        val decor = window.decorView
+        fun ask(focused: View?) = (focused ?: decor).requestUnbufferedDispatch(android.view.InputDevice.SOURCE_CLASS_JOYSTICK)
+        decor.viewTreeObserver.addOnGlobalFocusChangeListener { _, now -> ask(now) }
+        ask(decor.findFocus())
+    }
+
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
         if (quitting) return true
         if (UiForms.isShown) return super.dispatchGenericMotionEvent(ev)  // the form's (Android moves the focus with a stick)
         if (physicalPad.onMotion(ev)) return true
-        if (keyMouse.onPointer(ev)) return true
+        if (keyMouse.onPointer(ev) || keyMouse.onStylus(ev)) return true
         return super.dispatchGenericMotionEvent(ev)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(KEY_PID, Process.myPid())
+    }
+
+    /** Every way out of the game's screen: the launcher then waits for this process instead of refusing a start. */
+    override fun finish() {
+        GameClosing.mark(this)
+        super.finish()
     }
 
     override fun onDestroy() {
@@ -1698,10 +1788,12 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         sensorThread.quitSafely()
         if (front === this) front = null
         FilePanels.destroyed(this)
+        TextPrompts.destroyed(this)
         super.onDestroy()
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        surfaceGone = false
         // A new layer behind the same Surface object: its frame-rate vote is set again on the next HUD tick.
         votedSurface = null
         if (launched) {
@@ -1756,7 +1848,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // made with the two extra images its generated frames need (LSFG gets them through its DLL).
         MachlatorJni.nativeSetFrameGenEngine(if (psoWarmupOnly) LiveSettings.FG_ENGINE_LSFG else LiveSettings.effectiveFgEngine(live.fgEngine, mfxRan))
         MachlatorJni.nativeSetFsrUiFix(!psoWarmupOnly && live.fsrUiHudless, !psoWarmupOnly && live.fsrHudMask)
-        MachlatorJni.nativeSetFsr3Options(live.fsrSharpness, live.fsrDeviceFilter, live.fsrHalfFlow)
+        MachlatorJni.nativeSetFsr3Options(live.fsrSharpness, live.fsrDeviceFilter, live.fsrHalfFlow, live.fsrQuality)
         MachlatorJni.nativeSetMtlfxUpscaler(live.upscalerInUse())
         // The spatial upscaler (a game that runs no MetalFX upscaler): the surface already has the screen's size for it.
         MachlatorJni.nativeSetPresentUpscaler(spatialUpscalerInUse(), live.spatialSharpness)
@@ -1790,6 +1882,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         if (!psoWarmupOnly) MachlatorJni.attachUrlOpener(this)
         if (!psoWarmupOnly) UiForms.attach()
         if (!psoWarmupOnly) FilePanels.attach()
+        if (!psoWarmupOnly) TextPrompts.attach()
         // Steam Cloud saves that differ on both sides: the player chooses on the start screen (steam_cloud.cpp).
         if (!psoWarmupOnly) MachlatorJni.attachCloudChoice { line -> askCloudChoice(line) }
         if (!psoWarmupOnly) MachlatorJni.attachCloudUpload { line -> showCloudUpload(line) }
@@ -1810,6 +1903,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             val heldSince = SystemClock.elapsedRealtime()
             runCatching { screenSettled.await(SCREEN_SETTLE_TIMEOUT_MS + 1000L, java.util.concurrent.TimeUnit.MILLISECONDS) }
             android.util.Log.i("MLR_START", "the start waited ${SystemClock.elapsedRealtime() - heldSince} ms for the screen ($screenSettledBy)")
+            if (!psoWarmupOnly) PhoneRestart.check(this)
             // A game started through a launch script (launcher.sh / Launch.sh): what the library read from it, as data.
             GameLibrary.current?.takeIf { it.launchArgs.isNotEmpty() || it.launchEnv.isNotEmpty() || it.launchCwd.isNotEmpty() }?.let {
                 if (!psoWarmupOnly) MachlatorJni.nativeSetLaunchScript(it.launchArgs.toTypedArray(), it.launchEnv.toTypedArray(), it.launchCwd)
@@ -1875,6 +1969,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 exePath,
                 GameLibrary.current?.bundleId ?: "",
             )
+            // The one call that is allowed now: a stored number, the reason when Vulkan did not start.
+            val gpuProblem = if (code != 0) GpuProblem.text(MachlatorJni.nativeGetGpuProblem()) else null
             // The runtime is gone once nativeRunGame returned (it saved the pipeline cache and flushed the log
             // itself): nothing native may be called from here on.
             gameReturned = true
@@ -1893,6 +1989,12 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                     // The game's main() returned after it asked for another app: the launcher starts that one.
                     if (logPath.isNotEmpty()) Relaunch.handOver(this, java.io.File(java.io.File(logPath).parentFile, Relaunch.FILE_NAME))
                     GameKeepAliveService.stop(this)
+                    if (gpuProblem != null) {
+                        launched = false
+                        hud.say(gpuProblem)
+                        perfHandler.postDelayed({ finish(); Process.killProcess(Process.myPid()) }, 8000L)
+                        return@runOnUiThread
+                    }
                     finish()
                     Process.killProcess(Process.myPid())
                 }
@@ -1918,6 +2020,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     override fun onPause() {
         super.onPause()
         FilePanels.paused(this)
+        TextPrompts.paused(this)
         // A process in the background may be ended at any moment: the video is completed now.
         if (launched && !gameReturned) MachlatorJni.nativeStopRecording(0)
         // Fingers lifted while backgrounded never deliver ACTION_UP: release everything in the game.
@@ -1942,6 +2045,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         applyGameFocus()
         applyGyro()
         FilePanels.resumed(this)
+        TextPrompts.resumed(this)
     }
 
     // What the game was last told about its focus (null: nothing yet).
@@ -1972,6 +2076,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     // Android lets no thread touch the surface once this returns: the runtime releases its swapchain inside the call
     // (waits for the GPU to go idle, a frame at most; docs/runtime-audit.md V1).
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        surfaceGone = true
         if (launched && !gameReturned) MachlatorJni.nativeSurfaceLost()
     }
 
@@ -2263,9 +2368,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             android.system.Os.setenv("SteamClientService", SteamHost.SERVICE, true)
             android.system.Os.setenv("STEAM_SSL_CERT_FILE", File(SteamRuntime.root(this), "home/cacert.pem").path, true)
             // The game's Steam Cloud saves, brought together before it starts and uploaded when it ends (steam_cloud.cpp;
-            // the debug variables may still turn it off: they are set later, in the runtime).
-            if (intent.getBooleanExtra(EXTRA_STEAM_CLOUD_SAVES, false)) android.system.Os.setenv("MACHLATOR_CLOUD_SAVES", "sync", true)
-            else android.system.Os.unsetenv("MACHLATOR_CLOUD_SAVES")
+            // the debug variables may still turn it off: they are set later, in the runtime). "off" puts a line in the log.
+            val syncs = intent.getBooleanExtra(EXTRA_STEAM_CLOUD_SAVES, false)
+            android.system.Os.setenv("MACHLATOR_CLOUD_SAVES", if (syncs) "sync" else "off", true)
             // The add-ons the launcher installed with this game: Valve's client on the phone installed nothing and
             // says "not installed" for each (steam_bridge.cpp; The Long Dark offered to download WINTERMUTE).
             val addOns = SteamStore.installedAddOnIds(this, appId)

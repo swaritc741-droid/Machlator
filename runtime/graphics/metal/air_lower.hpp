@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "air_cfg_struct.hpp"
+#include "air_field_checks.hpp"
 #include "air_module.hpp"
 #include "metal_shaders.hpp"
 #include "varying_link.hpp"
@@ -89,7 +90,9 @@ inline void copy_guard(AirValue& d, const AirValue& s) {
     d.guarded_dyn_signed = s.guarded_dyn_signed;
     d.guarded_dyn_vec4_reach = s.guarded_dyn_vec4_reach;
     d.guarded_dyn_base = s.guarded_dyn_base;
+    d.guarded_dyn_zeros = s.guarded_dyn_zeros;
     d.guard_mask = s.guard_mask;
+    d.zero_unless = s.zero_unless;
 }
 
 // Metal links vertex outputs to fragment inputs by their [[user(name)]] string, not by position: a fragment shader
@@ -276,6 +279,13 @@ private:
         bool (AirLowering::*lower)(const AirInst& inst, const std::string& cname);
     };
     static const Builtin kBuiltins[];
+    // By called function: the entry of kBuiltins that took its last call, plus one (lower_call).
+    std::vector<uint8_t> taken_by;
+    // Where a call's result goes. In a damaged file a function whose result is wanted may return nothing: that goes nowhere.
+    AirValue no_result;
+    AirValue& result_of(const AirInst& inst) {
+        return inst.val_idx < mod.values.size() ? mod.values[inst.val_idx] : no_result;
+    }
 
     // Nested types (function-local types until 0.1.231).
 
@@ -300,6 +310,10 @@ private:
         uint32_t img_t, var, texel_t;
         bool is_int;
     };
+    // Calls on a multisampled texture (texture2d_ms, depth2d_ms) with real multisampling: the view declared for them.
+    bool is_ms_call(const std::string& callee) const;
+    Tex2DView ms_view_for(const std::string& callee);
+    uint32_t load_ms_image(uint32_t texture_arg, const Tex2DView& view);
 
     // Level-of-detail / offset operands of an air.sample_texture_* call. AIR layouts (every signature in the
     // shadermetal + staticshadermetal corpora, collected with tools/air_call_sigs.py):
@@ -316,6 +330,7 @@ private:
         bool min_lod = false;  // a min_lod_clamp the lowering does not translate: the caller fails the translation
     };
     bool min_lod_logged = false;  // a min_lod_clamp of this shader was ignored and logged (sample_lod)
+    bool run_time_offset_logged = false;  // a sample of this shader has an offset that is no constant (sample_lod)
 
     struct PendingPhi {
         size_t op_start = 0;
@@ -503,7 +518,9 @@ private:
     bool call_interpolate(const AirInst& inst, const std::string& cname);
     std::unordered_map<uint32_t, VertexInputVar> vertex_inputs{};  // arg_idx -> [[attribute(n)]] input
     uint32_t in_front_facing{};
+    uint32_t in_barycentric[2]{};  // [[barycentric_coord]]: perspective correct, linear on the screen
     uint32_t in_sample_mask{};  // BuiltIn SampleMask input (uint[1]) for a [[sample_mask]] parameter
+    uint32_t in_sample_id{}, in_sample_pos{};  // BuiltIn SampleId / SamplePosition for a [[sample_id]] parameter
     // Post-tessellation vertex function ([[patch(triangle|quad, N)]], mod.patch_type != 0): lowered as a
     // TessellationEvaluation shader. One Input array per control-point field (Location from the
     // patch_control_point_input list, read by MTL_CONTROL_POINT_FN calls), TessCoord, PrimitiveId.
@@ -527,6 +544,12 @@ private:
     std::unordered_set<uint32_t> global_wg_vars{};  // globals placed in Workgroup storage
     // Workgroup [N x i8] arrays (TGSM) touched by 32-bit atomics are backed by [N/4 x uint] in SPIR-V so
     // OpAtomic* receives a Workgroup uint* instead of an invalid Workgroup uchar* (Death Stranding CS).
+    struct ThreadgroupArg {
+        uint32_t index = 0;  // [[threadgroup(index)]]
+        uint32_t elem = 0;   // AIR type of an element, and its bytes
+        uint32_t size = 0;
+    };
+    std::unordered_map<uint32_t, ThreadgroupArg> wg_args{};  // by the global that stands for it
     std::unordered_map<uint32_t, uint32_t> wg_u32_words{};  // global val_idx -> u32 word count (N / 4)
     std::unordered_set<uint32_t> wg_u32_spv_arr_types{};    // SPIR-V [N/4 x u32] array types
 
@@ -564,6 +587,8 @@ private:
     // texture through the float-typed image is undefined in Vulkan (format numeric type must match the
     // OpTypeImage Sampled Type), so .u./.s. reads and gathers use these aliases instead.
     uint32_t t_img2d_arr_u{}, var_tex_u{}, t_img2d_arr_s{}, var_tex_s{};
+    // Multisampled views of binding 0 (a multisampled texture's descriptor is in the same slot): [0] float, [1] uint, [2] int.
+    uint32_t t_img2d_ms[3]{}, var_tex_ms[3]{};
     // The same for 3D (binding 3) and cube (binding 4) textures: [0] uint, [1] int.
     uint32_t t_img3d_i[2]{}, var_tex3d_i[2]{}, t_imgcube_i[2]{}, var_texcube_i[2]{};
 
@@ -577,6 +602,10 @@ private:
     // point (722 UAV flag writes, light/tile atomics) still happened for discarded fragments. The conditional demote
     // lives in its own function: a call does not split the AIR block (OpPhi predecessors are block start labels).
     uint32_t demote_fn{}, demote_fn_t{};
+    // Atomic add / sub / min / max of a float in a buffer (float_atomic_fn); 0 = not used.
+    uint32_t float_atomic_fns[4]{}, float_atomic_fn_t{};
+    uint32_t float_atomic_fn(uint32_t kind);
+    void emit_float_atomic_fns();
     // Texture-buffer element decode / encode (call_texture_buffer), in functions of their own for the same reason:
     // a branch takes the raw 32-bit kinds (R32Uint / R32Sint / R32Float: one load or store) past the switch over all
     // formats. Until v59 every access decoded (and a write encoded and merged with two atomics) every format and
@@ -599,7 +628,7 @@ private:
         tb_view_write_fn_t{};
     std::unordered_set<uint32_t> tb_written{};  // texture values the shader writes or updates as texture buffers
     bool is_rw_texbuf_read(const AirInst& ins);
-    void declare_texture_buffers();
+    void declare_texture_buffers(const std::vector<const AirInst*>& image_calls);
     void emit_tb_view_read_fn(bool storage, uint32_t k);
     void emit_tb_view_write_fn(uint32_t k);
 
@@ -645,8 +674,6 @@ private:
     // anything else reads the null buffer at (addr & (kNullGuardLimit - 1)). The runtime warns if Vulkan
     // ever hands out a buffer address outside these limits (metal_runtime kMinGuardedBda / kMaxGuardedBda; Turnip's
     // start at 4 GiB).
-    // GPU buffer VAs share one region of 2^kVaRegionShift bytes (see AirLowering::in_va_region).
-    static constexpr uint32_t kVaRegionShift = 36;
     static constexpr uint64_t kWildAddrLimit = 1ULL << 40;
     static constexpr uint64_t kMinValidAddr = 1ULL << 24;
     uint32_t t_v2u32{};
@@ -660,6 +687,10 @@ private:
     bool zext_by_join{};
     uint32_t zext_u64(uint32_t v32);
     uint32_t null_lo{}, null_hi{};
+    // A u32 that is 0 at run time and that the driver's compiler cannot know (air_loop_exits.hpp); 0: the shader has no loop
+    // that needs it.
+    uint32_t loop_zero{};
+    bool loop_zero_wanted{};
     // Dynamic offsets from a guarded root (GEP with a runtime index) are added as a 32-bit word index masked by the
     // root's guard_mask instead of a second full guard on the 64-bit sum: a redirected root keeps at most
     // 4 * kDynNullWordMask bytes of dynamic offset, so root + dyn + const stays below kWriteSinkOffset.
@@ -690,6 +721,16 @@ private:
     // (non-32-bit components, unaligned offset); the caller then uses emit_phys_load.
     uint32_t t_ptr_psb_u32_s4{};
     uint32_t t_rarr_u32_s4{};  // uint[] with ArrayStride 4, member of the read-only Block
+    // emit_row_load: uvec2 / 3 / 4 by its word count: pointer to it and array of it, ArrayStride 8 / 16 / 16.
+    uint32_t t_ptr_row[5]{}, t_rarr_row[5]{};
+    // guarded_dyn -> what it is the sum of: (sum of index * words) & mask; words 0 = a byte offset (index >> 2). row_number
+    // makes the element's number of it. Filled with kTranslatorAbRowLoads only.
+    struct DynTerms {
+        std::vector<std::pair<uint32_t, uint32_t>> terms;  // u32 id of the index, words an element
+        uint32_t mask = 0;
+    };
+    std::unordered_map<uint32_t, DynTerms> dyn_terms_of{};
+    uint32_t row_number(uint32_t dyn, uint32_t shift);
     // EXP kExpQcomUboCbuffers (metal_shaders.hpp kUboSet): guarded root of a `constant` [[buffer(0..7)]] parameter ->
     // its uniform block variable and the u32 word delta ((address & (kUboAlign - 1)) / 4). emit_root_load reads loads
     // at constant offsets off such a root from the block. Empty when the experiment is off.
@@ -802,6 +843,24 @@ private:
     std::vector<uint8_t> lane_load_val{};  // lane_load_wanted, built on first use
     bool lane_load_wanted(uint32_t vid);
     bool try_lane_load(const AirInst& inst, uint64_t align);
+    // One bounds check for all fields a shader reads of an element (air_field_checks.hpp).
+    std::unordered_map<uint32_t, FieldCheck> field_checks{};  // by the select's value, built on first use
+    bool field_checks_known = false;
+    struct FieldGroup {  // what the check gave, in the block being written (spv.blocks_begun())
+        uint32_t block = ~0u;
+        uint32_t of_root = 0, of_mask = 0;  // the guard of the buffer it was made for
+        uint32_t root = 0, mask = 0;        // the buffer, or the null buffer
+        uint32_t words = 0;                 // the first field's word number, 0 out of range
+        uint32_t in_range = 0;
+    };
+    std::unordered_map<uint32_t, FieldGroup> field_groups{};    // by FieldCheck::group
+    std::unordered_map<uint32_t, uint32_t> field_words{};  // select's value -> FieldGroup::words it was given
+    bool field_guard(const AirInst& inst);
+    bool field_gep(const AirInst& inst);
+    bool usable_here(uint32_t vid) const;
+    // The shader converter's checked write (checked_store_guard).
+    std::vector<uint8_t> store_only{};  // by value: stores take it as their address, nothing else takes it; built on first use
+    bool checked_store_guard(const AirInst& inst, uint32_t cond);
 
     // --- State set up by local_pointer_lowering() (or used from there on).
     uint32_t cur_bb{};
@@ -835,6 +894,8 @@ private:
 
     // --- air_lower.cpp: Driver, types and values.
     uint32_t map_type(uint32_t tid);
+    uint32_t make_type(uint32_t tid);
+    std::vector<uint32_t> type_ids;  // map_type's answers by AIR type, 0 = not asked yet
     uint32_t const_from_data_words(uint32_t type_id, const std::vector<uint64_t>& words);
     uint32_t const_from_scalar_words(uint32_t type_id, const std::vector<uint64_t>& words);
     bool is_const_zero(uint32_t v_idx);
@@ -845,6 +906,7 @@ private:
     int const_flag(uint32_t vid);
     uint32_t as_f32(uint32_t vid);
     bool begin();
+    void threadgroup_params_to_globals();
     void declare_types();
     void declare_globals();
     void begin_entry_function();
@@ -877,12 +939,17 @@ private:
     uint32_t write_coord(uint32_t xyz_v3u32);
     uint32_t ro_block_ptr_type(uint32_t member_t);
     uint32_t ro_member_ptr(uint32_t member_t, uint32_t addr_u64);
-    uint32_t in_va_region(uint32_t hi);
-    uint32_t region_guard(uint32_t addr_u64);
     uint32_t emit_phys_load(uint32_t spv_val_type, uint64_t align, uint32_t addr_u64, bool already_guarded = false, bool read_only = false);
+    // Values of any type in buffer memory: structs and arrays part by part.
+    bool in_parts(uint32_t air_t) const;
+    template <class F>
+    void for_parts(uint32_t air_t, F&& part);
+    uint32_t emit_load_of(uint32_t air_t, uint64_t align, uint32_t addr_u64, bool read_only);
+    void emit_store_of(uint32_t air_t, uint64_t align, uint32_t addr_u64, uint32_t value);
     uint32_t emit_stage_args_load(uint32_t spv_val_type, uint64_t align, uint32_t addr_u64);
     uint32_t emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t root, uint32_t off, uint32_t dyn = 0, bool read_only = false,
-                            uint64_t align = 4, uint32_t dyn_vec4_reach = UINT32_MAX);
+                            uint64_t align = 4, uint32_t dyn_vec4_reach = UINT32_MAX, uint32_t row_zeros = 0);
+    uint32_t emit_row_load(uint32_t words, uint32_t root, uint32_t off, uint32_t dyn, bool read_only, uint64_t align);
     std::pair<uint32_t, uint32_t> first_leaf_ptr(const LocalPtrRef& lp, uint32_t want_bits = 0, uint32_t* steps = nullptr);
     uint32_t multi_elem(const MultiLocalPtr& m);
     std::vector<uint32_t> multi_chains(const MultiLocalPtr& m);
@@ -924,6 +991,7 @@ private:
     uint32_t wg_atomic_operand(uint16_t spv_op, uint32_t rt, uint32_t val);
     void resolve_ce(uint32_t vid);
     void lower_gep(const AirInst& inst);
+    bool local_vector_path(uint32_t pvi, uint32_t vec_air, LocalPtrPath& p);
     void lower_load(const AirInst& inst);
     void lower_store(const AirInst& inst);
     void lower_atomicrmw(const AirInst& inst);
@@ -949,6 +1017,11 @@ private:
 
     // --- air_lower_ops.cpp: Arithmetic, comparisons, casts, vector and aggregate operations.
     void lower_binop(const AirInst& inst);
+    // Integers of widths no machine has (air_lower_ops.cpp).
+    uint32_t odd_width(uint32_t air_type) const;
+    uint32_t int_const(uint32_t air_type, uint64_t v);
+    uint32_t clear_above(uint32_t v, uint32_t air_type);
+    uint32_t extend_sign(uint32_t v, uint32_t air_type);
     void lower_unop(const AirInst& inst);
     void lower_freeze(const AirInst& inst);
     void lower_shufflevector(const AirInst& inst);
@@ -1012,6 +1085,10 @@ private:
     uint32_t sg_read_first_of(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t bal);
     bool waterfall_bf(const AirInst& bf);
     uint32_t glsl1(const AirInst& inst, uint32_t ext_op, uint32_t a);
+    void lower_derivative(const AirInst& inst, uint16_t op);
+    uint32_t atomic_int_bits(uint32_t air_type) const;
+    bool use_int64_atomics(bool threadgroup, const std::string& what);
+    bool atomic_minmax64(const AirInst& inst, const std::string& cname, const std::string& opn, bool is_signed);
     bool call_ray_query(const AirInst& inst, const std::string& cname);
     bool call_fabs(const AirInst& inst, const std::string& cname);
     bool call_fast_floor(const AirInst& inst, const std::string& cname);
@@ -1062,12 +1139,16 @@ private:
     bool call_reverse_bits(const AirInst& inst, const std::string& cname);
     bool call_simd_reduce_vertex(const AirInst& inst, const std::string& cname);
     bool call_simd_reduce(const AirInst& inst, const std::string& cname);
+    bool only_compared_with_zero(const AirInst& inst) const;
     bool call_simd_ballot(const AirInst& inst, const std::string& cname);
     bool call_ctz(const AirInst& inst, const std::string& cname);
     bool call_llvm_ctpop(const AirInst& inst, const std::string& cname);
     bool call_simd_is_first(const AirInst& inst, const std::string& cname);
     bool call_llvm_abs(const AirInst& inst, const std::string& cname);
     bool call_llvm_usat(const AirInst& inst, const std::string& cname);
+    bool call_llvm_ssat(const AirInst& inst, const std::string& cname);
+    bool call_llvm_bswap(const AirInst& inst, const std::string& cname);
+    bool call_with_overflow(const AirInst& inst, const std::string& cname);
     bool call_popcount(const AirInst& inst, const std::string& cname);
     void lower_bit_op(const AirInst& inst, const std::string& cname, bool reverse);
     bool call_llvm_bitreverse(const AirInst& inst, const std::string& cname);
@@ -1083,9 +1164,117 @@ private:
     bool call_load_coherent(const AirInst& inst, const std::string& cname);
     bool call_render_command(const AirInst& inst, const std::string& cname);
     bool call_simd_shuffle(const AirInst& inst, const std::string& cname);
+    bool call_quad_broadcast(const AirInst& inst, const std::string& cname);
     void lower_call(const AirInst& inst);
     void declare_subgroup_and_demote();
     void emit_clip_emulation_test();
+    // MLR_MESH_BEGIN
+    // --- air_lower_mesh.cpp: mesh and object functions, lowered as compute functions with mesh_kind set.
+public:
+    enum class MeshKind : uint8_t { None, Mesh, Object };
+    void set_mesh(const MetallibFunction& function) {
+        mesh_fn = &function;
+        mesh_kind = function.stage == ShaderStage::Mesh ? MeshKind::Mesh : MeshKind::Object;
+    }
+
+private:
+    struct MeshField {  // of the vertex or primitive struct of mesh<V, P, ...>
+        std::string semantic;  // "data" = [[user(name)]]
+        std::string user_name, type_name;
+        uint32_t index = 0;  // the number the air.set_*_data_mesh calls know it by
+        uint32_t clip_count = 1;
+        bool primitive = false, invariant = false, is_int = false;
+        uint32_t var = 0;
+    };
+    struct ByteMemory {  // the payload, a [[threadgroup(n)]] parameter, a threadgroup or local variable read by bytes: words
+        uint32_t var = 0, storage = 0;
+    };
+    struct MeshStoreFn {
+        uint32_t id = 0, fn_t = 0, storage = 0, elem_t = 0;
+    };
+    MeshKind mesh_kind = MeshKind::None;
+    const MetallibFunction* mesh_fn = nullptr;
+    std::vector<MeshField> mesh_fields{};
+    uint32_t mesh_max_verts{}, mesh_max_prims{}, mesh_corners{};  // corners of a primitive: 1, 2 or 3
+    bool mesh_late_count{};  // the count is known only after the outputs are written
+    bool mesh_count_wg{};    // the count / grid is kept in threadgroup memory
+    bool mesh_whole_primitives{};  // each primitive's indices come from one thread in one place: written at once, not gathered
+    uint32_t mesh_count_var{}, mesh_payload_var{}, mesh_cull_var{}, mesh_index_t{}, mesh_index_out{}, mesh_index_wg{};
+    uint32_t mesh_index_fn{}, mesh_index_fn_t{};
+    std::unordered_map<uint32_t, ByteMemory> mesh_bytes{};  // by value (parameter, global or alloca)
+    std::map<std::pair<uint32_t, uint32_t>, MeshStoreFn> mesh_store_fns{};  // {variable, length of the path}
+    uint32_t mesh_md_u32(uint32_t id) const;
+    const std::string& mesh_md_str(uint32_t id) const;
+    bool mesh_decode();
+    bool mesh_read_type();
+    bool mesh_plan();
+    void mesh_declare();
+    void mesh_execution_modes();
+    bool mesh_bind_parameter(AirValue& v, const AirParamMeta& pm);
+    void mesh_grid_clip();
+    void mesh_barrier();
+    uint32_t mesh_ballot_word(uint32_t bal);
+    uint32_t mesh_group_read(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t lane);
+    uint32_t mesh_group_first(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t bal);
+    uint32_t mesh_to_u32(uint32_t vid);
+    uint32_t mesh_lanes(uint32_t vid, bool is_int);
+    void mesh_store(uint32_t var, uint32_t storage, uint32_t elem_t, const std::vector<uint32_t>& path, uint32_t val);
+    uint32_t mesh_pointer_root(uint32_t vid);
+    const ByteMemory* mesh_byte_root(uint32_t vid);
+    bool mesh_bytes_atomic(const ByteMemory& m, const AirInst& inst, uint32_t at);
+    uint32_t mesh_word_ptr(const ByteMemory& m, uint32_t at, uint32_t add);
+    uint32_t mesh_bit_shift(uint32_t at, uint32_t add, uint32_t bytes);
+    uint32_t mesh_bytes_load(const ByteMemory& m, uint32_t air_t, uint32_t at, uint32_t add);
+    bool mesh_bytes_store(const ByteMemory& m, uint32_t air_t, uint32_t val, uint32_t at, uint32_t add);
+    bool mesh_lower_memory(const AirInst& inst);
+    bool mesh_lower_inst(const AirInst& inst);
+    void mesh_ret(const AirInst& inst);
+    void mesh_emit_functions();
+    // MLR_MESH_END
+
+    // --- air_lower_matrix.cpp: SIMD-group matrices (<64 x half>, <64 x float>).
+    struct MatForms {
+        uint32_t own = 0;      // the lane's two elements
+        uint32_t row[2] = {};  // its row, 2 x 4 elements
+        uint32_t cols[8] = {};  // its two columns, one vec2 a row
+    };
+    struct MatMemory;
+    bool mat_used{};                         // the function calls a matrix function
+    bool mat_carry_row{}, mat_carry_cols{};  // forms that are members of a matrix's SPIR-V type
+    std::vector<uint8_t> mat_ready{};        // per AIR value: all its forms can be had without asking other lanes
+    std::vector<uint8_t> mat_need{};         // per AIR value: the forms its uses ask for
+    std::unordered_map<uint32_t, MatForms> mat_forms{};  // forms a value was made with
+    std::map<std::pair<uint32_t, uint32_t>, std::pair<uint32_t, uint32_t>> mat_addr_of{};  // (base, offset) -> address, block
+    uint32_t mat_lane_row{}, mat_lane_col{}, mat_lane_bit[5]{};
+    std::map<uint32_t, uint32_t> two_step_first{};                 // "first of two rounds" phi -> the counter beside it
+    std::map<uint32_t, uint32_t> two_step_latch{};                 // that counter -> block of its second value
+    std::vector<uint8_t> mat_unroll_bb{};                          // loop headers whose counter picks a matrix of an array
+    bool is_matrix_type(uint32_t tid) const;
+    std::string matrix_call(const AirInst& inst) const;
+    void plan_matrices();
+    void plan_matrix_loops();
+    uint32_t matrix_type(uint32_t scalar);
+    void setup_matrix_lane();
+    uint32_t matrix_scalar_air(uint32_t vid) const;
+    const MatForms* matrix_forms_here(uint32_t vid) const;
+    uint32_t matrix_member(uint32_t vid, uint32_t member, uint32_t type);
+    uint32_t matrix_own(uint32_t vid);
+    std::vector<uint32_t> matrix_gather(uint32_t own, uint32_t scalar, std::initializer_list<uint32_t> bit);
+    std::vector<uint32_t> matrix_row(uint32_t vid);
+    std::vector<uint32_t> matrix_cols(uint32_t vid);
+    void set_matrix(const AirInst& inst, uint32_t scalar, const MatForms& f);
+    bool local_scalar_path(uint32_t pvi, LocalPtrPath& p, uint32_t& scalar_air);
+    bool matrix_memory(const AirInst& inst, uint32_t first_arg, uint32_t scalar, bool store, MatMemory& m);
+    uint32_t matrix_offset(MatMemory& m, bool lane_row, bool lane_col);
+    uint32_t matrix_fetch(const MatMemory& m, uint32_t off, uint32_t row, uint32_t col, uint32_t n);
+    uint32_t matrix_local_index(const MatMemory& m, uint32_t at, uint32_t c);
+    uint32_t matrix_local_ptr(const MatMemory& m, uint32_t at, uint32_t c, uint32_t* bit = nullptr);
+    void matrix_load(const AirInst& inst, uint32_t scalar);
+    void matrix_store(const AirInst& inst, uint32_t scalar);
+    void matrix_multiply(const AirInst& inst, uint32_t res_scalar);
+    bool call_simdgroup_matrix(const AirInst& inst, const std::string& cname);
+    void matrix_extract(const AirInst& inst);
+    void matrix_insert(const AirInst& inst);
 };
 
 }  // namespace machlator::gfx::metal::air

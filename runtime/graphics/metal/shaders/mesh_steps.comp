@@ -1,0 +1,211 @@
+#version 460
+// Mesh pipelines without VK_EXT_mesh_shader (metal_runtime_mesh_compute.hpp): the steps between the game's own functions, which
+// run as compute shaders and leave their results in an arena. One module, four pipelines by STEP:
+//
+//   0  a draw whose number of threadgroups is in a buffer: reads it, writes the arguments of the first dispatch
+//   1  behind the object function: which mesh threadgroups there are, in Metal's order, and memory for what they say
+//   2  behind the mesh function: where the primitives of each threadgroup begin, memory for the indices, the draw's arguments
+//   3  the indices, in Metal's order: a primitive that is not to be seen has the same vertex three times
+//
+// Memory comes from the arena by atomicAdd, in units of 16 bytes. What does not fit is not drawn, and nothing is written
+// outside: every number below is 0 then. It goes back to `used`, so that whoever is content with less still finds it, and is
+// counted in `missed`, by which the runtime takes a larger arena. The last part of it is for the indices, which are asked for
+// when all vertices are there: without it a full arena would show nothing at all.
+// STEP 1 and 2 are one threadgroup a draw: each thread adds up its part, then all parts below its own.
+//
+//   glslc --target-env=vulkan1.2 -O -mfmt=num mesh_steps.comp -o mesh_steps.spv.inc
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 0) const uint THREADS = 64;
+layout(constant_id = 1) const uint STEP = 3;
+
+// MeshDrawHead, metal_runtime_mesh_compute.hpp
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Head {
+    uint64_t arena;
+    uint corners;       // 1 points, 2 lines, 3 triangles
+    uint flags;         // kMeshHead...
+    uvec3 grid;         // threadgroups of the draw
+    uint groups;        // ... in all
+    uint objects_at;    // MeshObject[groups]
+    uint entries_at;    // uint[meshes]: which object threadgroup started it
+    uint meshes;        // mesh threadgroups
+    uint records_at;    // MeshRecord[meshes]
+    uvec3 first_args;   // dispatch of the first function (STEP 0)
+    uint prim_bytes;    // of a primitive in the arena
+    uvec3 mesh_args;    // dispatch of the mesh function
+    uint payload_units; // of each object threadgroup, behind objects_at; 0: it asks for them itself
+    uvec3 index_args;   // dispatch of STEP 3
+    uint pad1;
+    uint indices, instances, first_index, vertex_offset, first_instance;  // VkDrawIndexedIndirectCommand
+    uint pad2;
+    uint64_t app_args;  // STEP 0 reads the number of threadgroups here
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Arena {
+    vec4 nowhere;  // the position of vertex 0: outside of every picture
+    uint used, end, missed, last;  // end: of what is not indices, which may go on to `last`
+};
+struct Object {
+    uint meshes, first, payload_at, pad;
+    uvec4 grid;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Objects { Object o[]; };
+struct Record {
+    uint vertex_first, prim_first, counts, index_first;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Records { Record r[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Fours { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+
+layout(push_constant, std430) uniform Params { layout(offset = 8) uint64_t head; } pc;  // kMeshHeadPush
+
+const uint kPerPrimitive = 1u, kCull = 2u, kHasObject = 4u;
+const uint kMostMeshes = 1u << 22;  // threadgroups of a draw, as VK_EXT_mesh_shader promises
+
+shared uint s_sum[THREADS];
+shared uint s_at, s_records, s_total;
+
+// `units` of 16 bytes, or 0 (never a valid place: the arena begins with its own head).
+uint take(Arena a, uint units, uint end) {
+    if (units == 0u) return 0u;
+    if (units <= end) {
+        const uint at = atomicAdd(a.used, units);
+        if (at + units <= end && at + units > at) return at;
+        atomicAdd(a.used, 0u - units);  // nobody else has got any in the meantime: `used` was past the end
+    }
+    atomicAdd(a.missed, min(units, a.last));
+    return 0u;
+}
+
+// Dispatches have a limit of 65535 threadgroups in a direction. The shaders take NumWorkGroups.x as the width.
+uvec3 split(uint n) {
+    return n <= 65535u ? uvec3(n, min(n, 1u), 1u) : uvec3(1024u, (n + 1023u) / 1024u, 1u);
+}
+
+uint sum_below(uint t) {
+    uint n = 0u;
+    for (uint k = 0u; k < t; ++k) n += s_sum[k];
+    return n;
+}
+
+void read_arguments(Head h) {
+    Words from = Words(h.app_args);
+    const uint x = from.w[0], y = from.w[1], z = from.w[2];
+    const uint64_t xy = uint64_t(x) * uint64_t(y);
+    uint n = 0u;
+    if (max(x, max(y, z)) <= 65535u && xy <= uint64_t(kMostMeshes) && xy * uint64_t(z) <= uint64_t(kMostMeshes)) n = x * y * z;
+    Arena a = Arena(h.arena);
+    const bool object = (h.flags & kHasObject) != 0u;
+    // MeshObject is 32 bytes, MeshRecord 16.
+    const uint64_t units = uint64_t(n) * uint64_t(object ? 2u + h.payload_units : 1u);
+    const uint at = take(a, units <= uint64_t(a.end) ? uint(units) : 0xFFFFFFFFu, a.end);
+    if (at == 0u) n = 0u;
+    if (object) {
+        h.objects_at = at;
+    } else {
+        h.records_at = at;
+        h.meshes = n;
+    }
+    h.groups = n;
+    const uvec3 grid = uvec3(n != 0u ? x : 0u, y, z);
+    h.grid = grid;
+    if (object) h.first_args = grid;
+    else h.mesh_args = grid;
+}
+
+void sum_objects(Head h) {
+    Arena a = Arena(h.arena);
+    Objects objects = Objects(h.arena + uint64_t(h.objects_at) * 16u);
+    const uint t = gl_LocalInvocationIndex, n = h.groups, part = (n + THREADS - 1u) / THREADS;
+    const uint from = min(t * part, n), to = min(from + part, n);
+    uint sum = 0u;
+    for (uint i = from; i < to; ++i) sum = min(sum + objects.o[i].meshes, kMostMeshes + 1u);
+    s_sum[t] = sum;
+    barrier();
+    if (t == 0u) {
+        uint total = 0u;
+        for (uint k = 0u; k < THREADS; ++k) total = min(total + s_sum[k], kMostMeshes + 1u);
+        // MeshRecord is 16 bytes, an entry 4.
+        const uint at = total <= kMostMeshes ? take(a, total + (total + 3u) / 4u, a.end) : 0u;
+        if (at == 0u) total = 0u;
+        h.meshes = total;
+        h.records_at = at;
+        h.entries_at = at + total;
+        h.mesh_args = split(total);
+        s_at = at + total;
+        s_total = total;
+    }
+    barrier();
+    if (s_total == 0u) return;
+    Words entries = Words(h.arena + uint64_t(s_at) * 16u);
+    uint first = sum_below(t);
+    for (uint i = from; i < to; ++i) {
+        const uint m = objects.o[i].meshes;
+        objects.o[i].first = first;
+        for (uint k = 0u; k < m; ++k) entries.w[first + k] = i;
+        first += m;
+    }
+}
+
+void sum_meshes(Head h) {
+    Arena a = Arena(h.arena);
+    Records records = Records(h.arena + uint64_t(h.records_at) * 16u);
+    const uint t = gl_LocalInvocationIndex, n = h.meshes, part = (n + THREADS - 1u) / THREADS;
+    const uint from = min(t * part, n), to = min(from + part, n);
+    uint sum = 0u;
+    for (uint i = from; i < to; ++i) sum += records.r[i].counts >> 16;
+    s_sum[t] = sum;
+    barrier();
+    if (t == 0u) {
+        const uint total = sum_below(THREADS), at = take(a, (total * h.corners + 3u) / 4u, a.last);
+        h.index_args = split(at != 0u ? n : 0u);
+        h.indices = at != 0u ? total * h.corners : 0u;
+        h.instances = 1u;
+        h.first_index = at * 4u;
+        h.vertex_offset = 0u;
+        h.first_instance = 0u;
+        s_at = at;
+    }
+    barrier();
+    if (s_at == 0u) return;
+    uint first = s_at * 4u + sum_below(t) * h.corners;
+    for (uint i = from; i < to; ++i) {
+        records.r[i].index_first = first;
+        first += (records.r[i].counts >> 16) * h.corners;
+    }
+}
+
+void put_indices(Head h) {
+    const uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (group >= h.meshes) return;
+    const uvec4 r = Fours(h.arena + uint64_t(h.records_at) * 16u).v[group];  // Record
+    const uint prims = r.z >> 16, verts = r.z & 0xFFFFu;
+    if (gl_LocalInvocationIndex >= prims) return;
+    const uint corners = h.corners, flags = h.flags, stride = h.prim_bytes / 4u;
+    Words from = Words(h.arena + uint64_t(r.y) * uint64_t(h.prim_bytes));
+    Words to = Words(h.arena + uint64_t(r.w) * 4u);
+    for (uint p = gl_LocalInvocationIndex; p < prims; p += THREADS) {
+        const uint packed = from.w[p * stride];
+        const uvec3 v = uvec3(packed, packed >> 8, packed >> 16) & 0xFFu;
+        bool seen = (flags & kCull) == 0u || from.w[p * stride + 1u] == 0u;
+        for (uint c = 0u; c < corners; ++c) seen = seen && v[c] < verts;
+        for (uint c = 0u; c < corners; ++c) {
+            const uint index = (flags & kPerPrimitive) != 0u ? (r.y + p) * 4u + c : r.x + v[c];
+            to.w[p * corners + c] = seen ? index : 0u;
+        }
+    }
+}
+
+void main() {
+    Head h = Head(pc.head);
+    if (STEP == 0u) {
+        if (gl_LocalInvocationIndex == 0u) read_arguments(h);
+    } else if (STEP == 1u) {
+        sum_objects(h);
+    } else if (STEP == 2u) {
+        sum_meshes(h);
+    } else {
+        put_indices(h);
+    }
+}

@@ -115,8 +115,10 @@ private:
     // (pipelined), the ones another thread is fetching are waited for (unless `prefetch`). Callers hold f->rw shared.
     bool fetch_blocks(File* f, const std::vector<uint32_t>& blocks, bool prefetch);
     bool fetch_claimed(File* f, std::vector<uint32_t> blocks, bool prefetch);
-    void ensure_room(uint64_t need, const File* fetching);
+    void ensure_room(uint64_t need, const File* held, const File* wanted = nullptr, uint32_t first = 0, uint32_t last = 0);
     int cache_fd(File* f);
+    // A file that is all there needs no writing descriptor: else one stays open for every file ever read.
+    void close_cache_fd(File* f);
     std::string remote_rel(const std::string& rel) const;
     void maybe_log_stats();
 
@@ -125,6 +127,7 @@ private:
         uint32_t root = 0;
         std::unordered_map<std::string, uint32_t> handles;
         std::deque<std::string> order;
+        std::vector<uint8_t> body;  // the reply being read (up to a block): only the holder of the connection uses it
     };
     struct Pool {
         std::mutex mu;

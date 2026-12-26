@@ -26,7 +26,7 @@ is written to the log by name.
 
 ## Status
 
-Early development. Developed and tested on a single phone: **OPPO K13 Turbo Pro** (Snapdragon 8s Gen 4, Adreno 825,
+Early development. Developed and tested mostly on one phone: **OPPO K13 Turbo Pro** (Snapdragon 8s Gen 4, Adreno 825,
 Android 16, 12 GB RAM, not rooted). Expect crashes, graphical errors, long first starts while shaders compile, heat,
 and changes between versions.
 
@@ -51,11 +51,13 @@ and changes between versions.
 | No Man's Sky | Hello Games' own | **Supported** |
 | Valheim | Unity 6 | **Supported** |
 | RoboCop: Rogue City | Unreal Engine 5 | **Supported** |
+| Cronos: The New Dawn | Unreal Engine 5 | **Supported**: 30-40 FPS at 720p, measured by a contributor on an AYN Odin 3 (Adreno 830, 16 GB) with Turnip; not tried on other devices |
 | Dead Island 2 | Unreal Engine 4 | **Supported** |
+| Baldur's Gate 3 (Steam, Mac build 4.1.1) | Divinity Engine 4 | **Supported** |
+| Frostpunk 2 | Unreal Engine 5 | **Supported** |
+| NBA 2K26 Arcade Edition | Visual Concepts' own | **Supported** |
 | Stray | Unreal Engine 4 | Experimental |
 | Palworld | Unreal Engine 5 | Experimental |
-| Frostpunk 2 | Unreal Engine 5 | Experimental |
-| Baldur's Gate 3 (Steam, Mac build 4.1.1) | Divinity Engine 4 | Experimental |
 | Most other Unity games | Unity | Start without problems; performance not verified |
 
 "Supported" means the game is playable on the test phone; some features, such as online multiplayer, may not work.
@@ -99,17 +101,22 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
   pipeline cache kept between starts.
 - **Custom Vulkan drivers.** Install Mesa **Turnip** or Qualcomm driver packages (adrenotools `.zip`) from the launcher.
 - **In-game overlay.** HUD (FPS, temperatures, CPU / GPU / RAM load) and live settings.
-- English, Ukrainian and Russian interface.
+- **Start from a frontend.** Beacon and other Android frontends can start a game of the library by its id (usually the
+  "Bundle id" in the game's **Details**):
+  `am start -n com.K1rAQu.Machlator/com.K1rAQu.Machlator.LaunchGameActivity -e game_id <id>`
+  (the part before the `/` is the package name of the APK you installed, see **Install and update** below)
+- English, Ukrainian, Russian, Spanish and Brazilian Portuguese interface.
 
 ## Requirements
 
 **Phone**
 
 - Android 12 or newer (API 31+), 64-bit ARM (arm64-v8a). No root needed.
-- A Snapdragon SoC with an **Adreno 7xx or 8xx** GPU and Vulkan 1.3. Adreno 825 (Snapdragon 8s Gen 4) is the only
-  tested GPU. **Mali** has basic, experimental support: Resident Evil Village reaches its scenes on a Mali-G68 with a
-  PanVK driver, slowly, and stops there on the phone's own driver. Xclipse and PowerVR have not been tried.
-- RAM: 12 GB is the only tested size. 8 GB phones may run lighter games; big games can be closed by the system for
+- A Snapdragon SoC with an **Adreno 7xx or 8xx** GPU and Vulkan 1.3. Adreno 825 (Snapdragon 8s Gen 4) and
+  Adreno 840 (Snapdragon 8 Elite Gen 5) are the ones we test on. **Mali** has basic, experimental support: in players'
+  logs from a Mali-G720, Resident Evil Village ran at 13-30 FPS, with errors in the picture. **Xclipse** works with a
+  RADV driver: a player ran Cyberpunk 2077 on a Galaxy S24 FE. PowerVR has not been tried.
+- RAM: 12 and 16 GB are the tested sizes. 8 GB phones may run lighter games; big games can be closed by the system for
   lack of memory. What to turn on for that: [Phones with 8 or 12 GB of RAM](#phones-with-8-or-12-gb-of-ram).
 - Free storage for the games, plus room for the shader cache (several GB for large games). The games can be on a USB
   drive or a memory card; the shader cache stays in the phone's own storage.
@@ -169,7 +176,7 @@ every setting below is on that game's screen and applies at its next start.
 | `MACHLATOR_SPARSE_HEAPS`: the game's memory heaps take only what is used. Experimental, Turnip only, for games without a profile that reserve far more than they fill (mostly Unreal Engine) | Debug → turn on Apply debug settings, then Logs and diagnostics → Runtime switches → Memory | if it still closes | on |
 
 No Man's Sky, RoboCop: Rogue City and Assassin's Creed Shadows have a memory profile: on a phone with 12 GB or less it is
-on by itself (textures of 512, 256 and 256). Set the textures and shadows in the game's own menu to low as well, and
+on by itself (textures of 512, 256 and 256), for Assassin's Creed Shadows on one with 16 GB as well (without "Memory only where it is used" there). Set the textures and shadows in the game's own menu to low as well, and
 close other apps before the start. 8 GB has not been tested on a real phone: the big games may still be closed there.
 
 Texture limits only apply when configured with `MACHLATOR_TEXTURE_MAX`; they affect eligible block-compressed textures,

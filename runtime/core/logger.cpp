@@ -13,10 +13,12 @@
 #include <fcntl.h>
 #include <mutex>
 #include <new>
+#include <pthread.h>
 #include <string>
 #include <thread>
 #include <unistd.h>
 #include <unordered_set>
+#include <utility>
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -118,17 +120,46 @@ int logcat_prio(LogLevel level) {
 // Queue layout: g_q_file holds the finished file lines; g_q_logcat holds logcat records
 // [level byte][tag]\0[message]\0. g_write_mtx serialises draining (batches reach the file in queue order).
 std::mutex g_q_mtx;
-std::condition_variable g_q_cv;
+// Never destroyed: the writer waits on it while the process ends. Made when first asked for: another file's static
+// initialiser may log before this file's own initialisers have run.
+std::condition_variable& queue_cv() {
+    static auto& cv = *new std::condition_variable;
+    return cv;
+}
 std::string g_q_file;    // guarded by g_q_mtx
 std::string g_q_logcat;  // guarded by g_q_mtx
+bool g_writer_idle = false;  // guarded by g_q_mtx: the writer sleeps until a line comes
 std::mutex g_write_mtx;
 std::atomic<bool> g_writing{false};  // a drained batch is being written (flush_log_from_crash waits for it)
 std::once_flag g_writer_once;
 constexpr size_t kQueueWakeBytes = 64 * 1024;          // wake the writer early above this
 constexpr size_t kQueueSyncBytes = 4 * 1024 * 1024;    // producers drain themselves above this (writer stalled)
 
+// When what is written also goes to the storage. A phone that restarts by itself (a fault in the GPU's kernel driver, or no
+// memory left) loses what the system still held: both logs of issue 178 ended in zeros a quarter of a second after the game's
+// start. So the writer asks for it once a second in the first three minutes, where such restarts were seen, and every ten
+// seconds after that; not without new lines.
+std::atomic<bool> g_unsynced{false};
+constexpr std::chrono::seconds kSyncEvery{1}, kSyncEveryLater{10}, kSyncOftenFor{180};
+std::atomic<bool> g_closely{false};  // keep_log_closely()
+
+// No lock of the logger is held meanwhile: the storage may take long, and the crash handler does not wait for one.
+void sync_file() {
+    int fd = -1;
+    {
+        std::lock_guard wlock(g_write_mtx);  // the file is not closed meanwhile
+        if (const int log = g_log_fd.load(std::memory_order_acquire); log >= 0) fd = ::fcntl(log, F_DUPFD_CLOEXEC, 0);
+    }
+    if (fd < 0) return;
+    ::fdatasync(fd);
+    ::close(fd);
+}
+
 void write_batch(const std::string& file, const std::string& logcat, int fd) {
-    if (fd >= 0 && !file.empty()) write_all_fd(fd, file.data(), file.size());
+    if (fd >= 0 && !file.empty()) {
+        write_all_fd(fd, file.data(), file.size());
+        g_unsynced.store(true, std::memory_order_relaxed);
+    }
 #ifdef __ANDROID__
     for (size_t p = 0; p < logcat.size();) {
         const int prio = logcat_prio(static_cast<LogLevel>(logcat[p]));
@@ -157,14 +188,43 @@ void drain_queue() {
     g_writing.store(false, std::memory_order_release);
 }
 
+// While lines come, the queue is written every 100 ms. After 100 ms without one the writer sleeps until the next line, and
+// writes that one 100 ms later like any other: a game that logs nothing wakes no thread (10 times a second until 0.5.89).
+// It does not sleep on right after a batch, so a steady log costs the threads that write it no wake-up call. Lines not yet on
+// the storage wake it once more, when their time has come.
 void writer_main() {
+    pthread_setname_np(pthread_self(), "mlr-log");
+    using Clock = std::chrono::steady_clock;
+    std::condition_variable& cv = queue_cv();
+    const auto queued = []() -> size_t { return g_q_file.size() + g_q_logcat.size(); };
+    const Clock::time_point start = Clock::now();
+    Clock::time_point next_sync = start;
+    const auto closely = [&] { return g_closely.load(std::memory_order_relaxed) && Clock::now() - start < kSyncOftenFor; };
+    const auto sync_if_due = [&] {
+        const Clock::time_point now = Clock::now();
+        if ((now < next_sync && !closely()) || !g_unsynced.exchange(false, std::memory_order_relaxed)) return;
+        sync_file();
+        next_sync = Clock::now() + (now - start < kSyncOftenFor ? kSyncEvery : kSyncEveryLater);
+    };
     for (;;) {
         {
             std::unique_lock lock(g_q_mtx);
-            g_q_cv.wait_for(lock, std::chrono::milliseconds(100),
-                            [] { return g_q_file.size() + g_q_logcat.size() >= kQueueWakeBytes; });
+            cv.wait_for(lock, std::chrono::milliseconds(closely() ? 10 : 100), [&] { return queued() >= kQueueWakeBytes; });
+            if (queued() == 0) {
+                g_writer_idle = true;
+                const auto woken = [] { return !g_writer_idle; };
+                if (!g_unsynced.load(std::memory_order_relaxed)) {
+                    cv.wait(lock, woken);
+                } else if (closely() || !cv.wait_until(lock, next_sync, woken)) {
+                    g_writer_idle = false;
+                    lock.unlock();
+                    sync_if_due();
+                }
+                continue;
+            }
         }
         drain_queue();
+        sync_if_due();
     }
 }
 
@@ -178,6 +238,16 @@ void start_writer() {
 }  // namespace
 
 void flush_log() { drain_queue(); }
+
+void keep_log_closely() { g_closely.store(true, std::memory_order_relaxed); }
+
+bool log_kept_closely() { return g_closely.load(std::memory_order_relaxed); }
+
+void store_log() {
+    drain_queue();
+    g_unsynced.store(false, std::memory_order_relaxed);
+    sync_file();
+}
 
 void flush_log_from_crash() {
     // The crashed thread may hold a logger lock (fault inside the logger): never block on one. A batch the writer
@@ -367,8 +437,10 @@ void log_msg(LogLevel level, const char* tag, const char* fmt, ...) {
     if (line_len > 0 || to_logcat) {
         start_writer();
         size_t queued = 0;
+        bool wake = false;
         {
             std::lock_guard qlock(g_q_mtx);
+            wake = std::exchange(g_writer_idle, false);
             g_q_file.append(line, line_len);
             if (to_logcat) {
                 g_q_logcat.push_back(static_cast<char>(level));
@@ -379,11 +451,8 @@ void log_msg(LogLevel level, const char* tag, const char* fmt, ...) {
             }
             queued = g_q_file.size() + g_q_logcat.size();
         }
-        if (level == LogLevel::Error || queued >= kQueueSyncBytes) {
-            drain_queue();
-        } else if (queued >= kQueueWakeBytes) {
-            g_q_cv.notify_one();
-        }
+        if (wake || queued >= kQueueWakeBytes) queue_cv().notify_one();
+        if (level == LogLevel::Error || queued >= kQueueSyncBytes) drain_queue();
     }
 
     if (sink) sink(level, tag, buf);

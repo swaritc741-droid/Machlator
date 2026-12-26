@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
@@ -663,10 +664,11 @@ class MainActivity : Activity(), TurnedScreen {
         // pipelines are compiled, not on this page), then the game starts with Valve's client or, if the player chooses,
         // offline. Only a Steam install shows the switch, so only one starts with Steam (a stored "on" of another game is kept).
         val steamApp = if (setup.steamMode && !psoWarmupOnly && setup.canUseSteamMode()) setup.steamAppId() else 0
-        // Steam Cloud saves, both ways, with every start with Steam (owner, 2026-12-18 and 22: on by default on Android; the
-        // debug switch MACHLATOR_CLOUD_SAVES=off turns it off): the runtime needs the game's save rules, which the
-        // launcher's own Steam session reads meanwhile.
-        val cloudSaves = steamApp > 0 && !(dbg && "MACHLATOR_CLOUD_SAVES=off" in LogStorage.parseEnvVars(setup.envVars))
+        // Steam Cloud saves, both ways, with every start with Steam (owner, 2026-12-18 and 22: on by default on Android), unless
+        // switched off in the Steam settings: the runtime needs the game's save rules, which the launcher's own Steam session
+        // reads meanwhile. MACHLATOR_CLOUD_SAVES=off among a game's variables still counts for that game: up to 0.6.14 it was
+        // a debug switch, and saves the player kept to themself must not go up after an update.
+        val cloudSaves = steamApp > 0 && SteamStore.syncsSaves(this) && !(dbg && "MACHLATOR_CLOUD_SAVES=off" in LogStorage.parseEnvVars(setup.envVars))
         if (cloudSaves) SteamStore.writeCloudRules(this, steamApp, dataDir)
         startGameNow(psoWarmupOnly, gameRoot, exe, driver, mesa, dbg, logFile, dataDir, steamApp, cloudSaves)
     }
@@ -707,8 +709,10 @@ class MainActivity : Activity(), TurnedScreen {
             val java = (GameProfiles.javaOptionsByItself(game.bundleId, GameSetup.DEVICE_RAM_MB) + " " +
                 setup.javaOptions.lines().joinToString(" ") { it.trim() }).trim()
             val saving = listOfNotNull(setup.textureMaxSide().takeIf { it > 0 }?.let { "${RuntimeVars.TEXTURE_MAX}=$it" },
-                if (setup.sparseHeaps()) "${RuntimeVars.SPARSE_HEAPS}=1" else null)
-            val driverVars = if (GameProfiles.hangsWithLrz(game.bundleId)) listOf("${RuntimeVars.TURNIP_NOLRZ}=1") else emptyList()
+                if (setup.sparseHeaps()) "${RuntimeVars.SPARSE_HEAPS}=1" else null,
+                if (setup.coldMemory()) "${RuntimeVars.COLD_MEMORY}=1" else null)
+            val driverVars = listOfNotNull(if (GameProfiles.hangsWithLrz(game.bundleId)) "${RuntimeVars.TURNIP_NOLRZ}=1" else null,
+                if (GameProfiles.flickersWithPreamble(game.bundleId, Build.SOC_MODEL)) "${RuntimeVars.TURNIP_NOPREAMBLE}=1" else null)
             val env = saving + driverVars + options.env + (if (java.isEmpty()) emptyList() else listOf("_JAVA_OPTIONS=$java")) +
                 (if (dbg) LogStorage.parseEnvVars(setup.envVars) else emptyList())
             putExtra(GameActivity.EXTRA_ENV_VARS, env.toTypedArray())
@@ -716,7 +720,7 @@ class MainActivity : Activity(), TurnedScreen {
             putExtra(GameActivity.EXTRA_PERF_DIAG, dbg && setup.perfDiag)
             putExtra(GameActivity.EXTRA_GPU_BREADCRUMBS, dbg && setup.gpuBreadcrumbs)
             putExtra(GameActivity.EXTRA_SPLIT_DRAWS, if (dbg) setup.splitDraws else MachlatorJni.SPLIT_DRAWS_AUTO)
-            putExtra(GameActivity.EXTRA_AB_FLAGS, if (dbg) setup.abFlags else 0)
+            putExtra(GameActivity.EXTRA_AB_FLAGS, (if (dbg) setup.abFlags else 0) or setup.profileFlags())
             putExtra(GameActivity.EXTRA_LSFG_DLL, setup.lsfgDll().takeIf { it.exists() }?.absolutePath ?: "")
             putExtra(GameActivity.EXTRA_GAME_RAM_MB, setup.gameRamMb)
             putExtra(GameActivity.EXTRA_DISCORD_STUB, setup.discordStub)
@@ -774,9 +778,12 @@ class MainActivity : Activity(), TurnedScreen {
             )
             runOnUiThread {
                 if (isFinishing) return@runOnUiThread
+                // Picked, then confirmed: two bare lines above a lone "Cancel" did not look like something to tap (issue 42).
+                var picked = 0
                 AlertDialog.Builder(this)
                     .setTitle(str(R.string.clear_the_shader_cache_the_game))
-                    .setItems(items) { _, which -> clearShaderCache(keepPsoLibrary = which == 0) }
+                    .setSingleChoiceItems(items, picked) { _, which -> picked = which }
+                    .setPositiveButton(str(R.string.clear)) { _, _ -> clearShaderCache(keepPsoLibrary = picked == 0) }
                     .setNegativeButton(str(R.string.cancel), null)
                     .show()
             }

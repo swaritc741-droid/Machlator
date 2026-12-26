@@ -30,6 +30,9 @@ class SteamDownload(private val session: SteamSession, private val log: (String)
         override val servers: Int get() = cdn.size
         override fun serverName(server: Int): String = cdn.let { it.getOrNull(server % it.size.coerceAtLeast(1))?.host } ?: "?"
 
+        // Steam's list has the least loaded first, and those are the ones of the region it was asked for.
+        override fun near(server: Int): Boolean = cdn.let { l -> l.getOrNull(server)?.cellId == l.firstOrNull()?.cellId }
+
         override fun recover(): Boolean {
             val r = reconnect ?: return false
             val (s, list) = r()

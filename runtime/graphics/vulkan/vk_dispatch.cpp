@@ -37,7 +37,6 @@ const char* library_of(const void* fn) {
 // pipeline_destroys()
 std::atomic<uint64_t> g_pipes_destroyed{0};
 std::atomic<int64_t> g_pipe_destroyed_ns{0};
-bool g_keep_pipelines = false;                        // set before any other thread has the device
 PFN_vkDestroyPipeline g_destroy_pipeline = nullptr;  // the driver's
 
 VKAPI_ATTR void VKAPI_CALL counted_destroy_pipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* alloc) {
@@ -45,22 +44,18 @@ VKAPI_ATTR void VKAPI_CALL counted_destroy_pipeline(VkDevice device, VkPipeline 
     g_pipes_destroyed.fetch_add(1, std::memory_order_relaxed);
     g_pipe_destroyed_ns.store(std::chrono::steady_clock::now().time_since_epoch() / std::chrono::nanoseconds(1),
                               std::memory_order_relaxed);
-    if (!g_keep_pipelines) g_destroy_pipeline(device, pipeline, alloc);
+    g_destroy_pipeline(device, pipeline, alloc);
 }
 
 void count_pipeline_destroys() {
     if (!vkDestroyPipeline || vkDestroyPipeline == &counted_destroy_pipeline) return;
-    const char* v = std::getenv("MACHLATOR_KEEP_PIPELINES");
-    g_keep_pipelines = v && std::strcmp(v, "1") == 0;
     g_destroy_pipeline = vkDestroyPipeline;
     vkDestroyPipeline = &counted_destroy_pipeline;
-    if (g_keep_pipelines) MLR_LOGW(kTag, "Pipelines are never destroyed in this run (MACHLATOR_KEEP_PIPELINES=1, a test)");
 }
 }  // namespace
 
 PipelineDestroys pipeline_destroys() {
-    return {g_pipes_destroyed.load(std::memory_order_relaxed), g_pipe_destroyed_ns.load(std::memory_order_relaxed),
-            g_keep_pipelines};
+    return {g_pipes_destroyed.load(std::memory_order_relaxed), g_pipe_destroyed_ns.load(std::memory_order_relaxed)};
 }
 
 void set_device_dispatch(bool device_table) {

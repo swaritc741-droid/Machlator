@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <string_view>
 
@@ -23,6 +24,12 @@ inline TurnipOptions turnip_options(std::string_view debug, std::string_view aut
         return std::string(value);
     };
     TurnipOptions out{pick(debug, "TU_DEBUG"), pick(autotune, "TU_AUTOTUNE_ALGO"), pick(ir3, "IR3_SHADER_DEBUG")};
+    // The launcher names the games that flicker with the compiler's preamble (GameProfiles.flickersWithPreamble). Here, before
+    // the cache names are made from the option; the player's own choice stays.
+    if (const char* off = std::getenv("MACHLATOR_TURNIP_NOPREAMBLE");
+        turnip && out.ir3.empty() && off && std::strcmp(off, "1") == 0) {
+        out.ir3 = "nopreamble";
+    }
     bool forced = false;
     std::string_view flags = out.debug;
     while (!flags.empty()) {

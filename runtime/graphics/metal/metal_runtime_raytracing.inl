@@ -57,6 +57,7 @@ struct AccelStruct : objc::ObjcObject {
     uint64_t gpu_id = 0;
     VkDeviceAddress address = 0;
     bool top_level = false;  // set by its first build
+    bool no_room = false;    // never built, its build needed more memory than it has; guarded by g_accel_mtx
     bool built = false;      // a build (or a copy from a built structure) was encoded into it; guarded by g_accel_mtx
     uint64_t built_seq = 0;  // order of top-level builds (newest wins a descriptor slot)
 };
@@ -77,6 +78,7 @@ objc::ObjcClass* g_cls_accel_enc = nullptr;
 std::mutex g_accel_mtx;                   // guards the table and the query pool below
 std::vector<AccelStruct*> g_accel_table;  // index = gpu_id - kAccelGpuIdBase; nullptr = free
 std::vector<uint32_t> g_accel_free;
+std::vector<AccelStruct*> g_top_levels;   // those of the table that are top-level structures
 uint64_t g_tlas_builds = 0;
 VkQueryPool g_compact_pool = VK_NULL_HANDLE;  // ACCELERATION_STRUCTURE_COMPACTED_SIZE queries, used as a ring
 constexpr uint32_t kCompactQueries = 4096;
@@ -101,6 +103,34 @@ uint64_t array_count(objc::ObjcObject* arr) {
 objc::ObjcObject* array_at(objc::ObjcObject* arr, uint64_t i) {
     return static_cast<objc::ObjcObject*>(reinterpret_cast<void* (*)(void*, objc::SEL, uint64_t)>(objc::mlr_objc_msgSend)(
         arr, objc::register_selector("objectAtIndex:"), i));
+}
+
+// Caller holds g_accel_mtx.
+void set_top_level_locked(AccelStruct* a, bool top) {
+    if (a->top_level == top) return;
+    a->top_level = top;
+    if (top) {
+        g_top_levels.push_back(a);
+    } else {
+        std::erase(g_top_levels, a);
+    }
+}
+
+// Bytes of one vertex position: Metal's vertexStride 0 stands for the size of vertexFormat.
+uint64_t vertex_size(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_R8G8B8_SINT: case VK_FORMAT_R8G8B8_UNORM: case VK_FORMAT_R8G8B8_SNORM:
+            return 3;
+        case VK_FORMAT_R16G16B16_UINT: case VK_FORMAT_R16G16B16_SINT: case VK_FORMAT_R16G16B16_UNORM:
+        case VK_FORMAT_R16G16B16_SNORM: case VK_FORMAT_R16G16B16_SFLOAT:
+            return 6;
+        case VK_FORMAT_R32G32B32_UINT: case VK_FORMAT_R32G32B32_SINT: case VK_FORMAT_R32G32B32_SFLOAT:
+            return 12;
+        default: break;
+    }
+    uint32_t bytes = 0, dim = 0;
+    vk_format_block_info(f, bytes, dim);
+    return bytes;
 }
 
 // The acceleration structure a gpuResourceID names (caller holds g_accel_mtx).
@@ -168,7 +198,7 @@ bool translate(objc::ObjcObject* desc, Build& b, bool with_data) {
                 refuse("triangle geometry transformationMatrixLayout (only RowMajor)", tg->transform_layout);
                 return false;
             }
-            const uint64_t stride = tg->vertex_stride ? tg->vertex_stride : 12;
+            const uint64_t stride = tg->vertex_stride ? tg->vertex_stride : vertex_size(vf.vk);
             VkAccelerationStructureGeometryKHR vg{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
             vg.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
             vg.flags = tg->opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
@@ -277,7 +307,7 @@ bool translate(objc::ObjcObject* desc, Build& b, bool with_data) {
                 vi.instanceCustomIndex = f[3] & 0xFFFFFF;
                 wide_ids += f[3] > 0xFFFFFF;
                 const AccelStruct* blas = accel_of_locked(as_id);
-                vi.accelerationStructureReference = blas ? blas->address : 0;  // 0 = an inactive instance
+                vi.accelerationStructureReference = blas && !blas->no_room ? blas->address : 0;  // 0 = an inactive instance
                 unknown += as_id != 0 && !blas;
                 dst[i] = vi;
             }
@@ -322,6 +352,7 @@ void accel_dtor(objc::ObjcObject* obj) {
             g_accel_table[a->gpu_id - kAccelGpuIdBase] = nullptr;
             g_accel_free.push_back(static_cast<uint32_t>(a->gpu_id - kAccelGpuIdBase));
         }
+        set_top_level_locked(a, false);
     }
     if (a->handle == VK_NULL_HANDLE && a->storage.buffer == VK_NULL_HANDLE) return;
     DeferredRelease d;
@@ -514,6 +545,22 @@ void encode_build(AccelEncoder* e, AccelStruct* src, AccelStruct* dst, objc::Obj
     if (need.accelerationStructureSize > dst->size) warn_accel_once("a build into a structure smaller than it needs", desc_str);
     if (scratch_need > scratch_have) warn_accel_once("a build with less scratch memory than it needs", desc_str);
     if (!src_built) warn_accel_once("a refit of a structure no build was encoded for", desc_str);
+    // Neither may happen: the build would write past the end, into memory of something else. Too little scratch memory gets
+    // a buffer of its own. A structure that is too small stays as it is; a refit goes on, since it writes no more than its
+    // source has (one that was compacted is smaller than what a build asks for).
+    vk::VkAllocatedBuffer own_scratch{};
+    bool room = src || need.accelerationStructureSize <= dst->size;
+    if (room && scratch_need > scratch_have) {
+        room = g_vk->create_buffer(scratch_need + align, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                   own_scratch);
+        if (room) b.info.scratchData.deviceAddress = (own_scratch.device_address + align - 1) / align * align;
+    }
+    if (!room) {
+        if (b.staging.buffer != VK_NULL_HANDLE) g_vk->destroy_buffer(b.staging);
+        std::lock_guard lock(g_accel_mtx);
+        dst->no_room = !dst->built;
+        return;
+    }
     const VkAccelerationStructureBuildRangeInfoKHR* ranges = b.ranges.data();
     {
         RecGuard rg(e->cmd_buf);
@@ -532,17 +579,19 @@ void encode_build(AccelEncoder* e, AccelStruct* src, AccelStruct* dst, objc::Obj
                           b.top_level ? (src ? "as:tlas-refit" : "as:tlas-build") : (src ? "as:blas-refit" : "as:blas-build"),
                           std::move(desc_str));
     }
-    if (b.staging.buffer != VK_NULL_HANDLE) {  // the converted instances live until the GPU has run the build
+    for (vk::VkAllocatedBuffer* used : {&b.staging, &own_scratch}) {  // they live until the GPU has run the build
+        if (used->buffer == VK_NULL_HANDLE) continue;
         DeferredRelease d;
         d.ticket = make_retire_ticket();
-        d.buf = b.staging;
+        d.buf = *used;
         std::lock_guard lock(g_release_mtx);
         g_releases.push_back(std::move(d));
     }
     std::lock_guard lock(g_accel_mtx);
     dst->built = true;
+    dst->no_room = false;
     if (b.top_level) {
-        dst->top_level = true;
+        set_top_level_locked(dst, true);
         dst->built_seq = ++g_tlas_builds;
     }
 }
@@ -596,14 +645,21 @@ void enc_write_compacted(AccelEncoder* e, objc::SEL, AccelStruct* a, MlrMTLBuffe
     xfer_range(buf->vk_buf, offset, wide ? 8 : 4, wb, we);
     RecGuard rg(e->cmd_buf);
     flush_compute_writes_locked(e->cmd_buf);
-    vkCmdResetQueryPool(e->cmd_buf->cmd, g_compact_pool, query, 1);
-    vkCmdWriteAccelerationStructuresPropertiesKHR(e->cmd_buf->cmd, 1, &a->handle,
-                                                  VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, g_compact_pool, query);
+    // Only primitive structures are built to be compacted (translate): a top-level one is as large as it is.
+    if (!top_level) {
+        vkCmdResetQueryPool(e->cmd_buf->cmd, g_compact_pool, query, 1);
+        vkCmdWriteAccelerationStructuresPropertiesKHR(e->cmd_buf->cmd, 1, &a->handle,
+                                                      VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, g_compact_pool, query);
+    }
     // The copy of the result is a transfer write into the game's buffer, ordered and made visible like the blit
     // encoder's buffer copies.
     xfer_begin_locked(e->cmd_buf, 0, 0, wb, we);
-    vkCmdCopyQueryPoolResults(e->cmd_buf->cmd, g_compact_pool, query, 1, buf->vk_buf.buffer, offset, wide ? 8 : 4,
-                              (wide ? VK_QUERY_RESULT_64_BIT : 0) | VK_QUERY_RESULT_WAIT_BIT);
+    if (top_level) {
+        vkCmdUpdateBuffer(e->cmd_buf->cmd, buf->vk_buf.buffer, offset, wide ? 8 : 4, &a->size);
+    } else {
+        vkCmdCopyQueryPoolResults(e->cmd_buf->cmd, g_compact_pool, query, 1, buf->vk_buf.buffer, offset, wide ? 8 : 4,
+                                  (wide ? VK_QUERY_RESULT_64_BIT : 0) | VK_QUERY_RESULT_WAIT_BIT);
+    }
     accel_unit_locked(e->cmd_buf, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_TRANSFER_BIT,
                       "as:size-query", txt);
 }
@@ -613,13 +669,15 @@ void enc_copy(AccelEncoder* e, AccelStruct* src, AccelStruct* dst, bool compact)
     VkCopyAccelerationStructureInfoKHR ci{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
     ci.src = src->handle;
     ci.dst = dst->handle;
-    ci.mode = compact ? VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR : VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR;
     bool src_built, src_top;
     {
         std::lock_guard lock(g_accel_mtx);
         src_built = src->built;
         src_top = src->top_level;
     }
+    // A top-level structure is not built to be compacted (see the size query): copied as it is.
+    ci.mode = compact && !src_top ? VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR
+                                  : VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR;
     char txt[160];
     std::snprintf(txt, sizeof(txt), "accel %s %s id=0x%llx from=0x%llx size=%llu->%llu%s", compact ? "compact" : "clone",
                   src_top ? "TLAS" : "BLAS", static_cast<unsigned long long>(dst->gpu_id),
@@ -643,7 +701,8 @@ void enc_copy(AccelEncoder* e, AccelStruct* src, AccelStruct* dst, bool compact)
     }
     std::lock_guard lock(g_accel_mtx);
     dst->built = src->built;
-    dst->top_level = src->top_level;
+    dst->no_room = src->no_room;
+    set_top_level_locked(dst, src->top_level);
     if (dst->top_level) dst->built_seq = ++g_tlas_builds;
 }
 
@@ -654,10 +713,11 @@ bool top_level_slots(VkAccelerationStructureKHR out[kRtAccelSlots]) {
     std::lock_guard lock(g_accel_mtx);
     const AccelStruct* slot[kRtAccelSlots] = {};
     const AccelStruct* newest = nullptr;
-    for (const AccelStruct* a : g_accel_table) {
-        if (!a || !a->top_level) continue;
+    for (const AccelStruct* a : g_top_levels) {
         const AccelStruct*& s = slot[a->gpu_id & (kRtAccelSlots - 1)];
-        if (s) refuse("two live top-level structures share a descriptor slot, slot", a->gpu_id & (kRtAccelSlots - 1));
+        static std::atomic<uint32_t> s_told{0};  // bits of the slots reported
+        const uint32_t bit = 1u << (a->gpu_id & (kRtAccelSlots - 1));
+        if (s && (s_told.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) refuse("two live top-level structures share a descriptor slot, slot", a->gpu_id & (kRtAccelSlots - 1));
         if (!s || a->built_seq > s->built_seq) s = a;
         if (!newest || a->built_seq > newest->built_seq) newest = a;
     }
@@ -815,7 +875,7 @@ VkPipelineLayout pipeline_layout() {
     VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     li.bindingCount = 1;
     li.pBindings = &b;
-    const VkPushConstantRange pcr{VK_SHADER_STAGE_ALL, 0, sizeof(PushConstantsData)};
+    const VkPushConstantRange pcr{VK_SHADER_STAGE_ALL, 0, shared_push_range()};
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pl.setLayoutCount = 2;
     pl.pushConstantRangeCount = 1;
@@ -1099,6 +1159,7 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
     MLR_RT_PROP(g_cls_inst_desc, InstanceDesc, "setInstanceTransformationMatrixLayout:", "instanceTransformationMatrixLayout", uint64_t, matrix_layout)
 
     g_cls_accel = objc::register_class("MlrMTLAccelerationStructure", nsobj, sizeof(AccelStruct));
+    objc::register_method(g_cls_accel, "device", reinterpret_cast<objc::IMP>(+[](AccelStruct*, objc::SEL) -> void* { return g_default_device; }));
     objc::register_method(g_cls_accel, "size", reinterpret_cast<objc::IMP>(+[](AccelStruct* a, objc::SEL) -> uint64_t { return a ? a->size : 0; }));
     objc::register_method(g_cls_accel, "allocatedSize", reinterpret_cast<objc::IMP>(+[](AccelStruct* a, objc::SEL) -> uint64_t { return a ? a->size : 0; }));
     objc::register_method(g_cls_accel, "gpuResourceID", reinterpret_cast<objc::IMP>(+[](AccelStruct* a, objc::SEL) -> uint64_t { return a ? a->gpu_id : 0; }));
@@ -1107,6 +1168,7 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
     objc::register_method(g_cls_accel, "setPurgeableState:", reinterpret_cast<objc::IMP>(+[](AccelStruct*, objc::SEL, uint64_t) -> uint64_t { return 2; }));
 
     g_cls_accel_enc = objc::register_class("MlrMTLAccelerationStructureCommandEncoder", nsobj, sizeof(AccelEncoder));
+    objc::register_method(g_cls_accel_enc, "device", reinterpret_cast<objc::IMP>(+[](AccelEncoder*, objc::SEL) -> void* { return g_default_device; }));
     objc::register_method(g_cls_accel_enc, "buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:", reinterpret_cast<objc::IMP>(&enc_build));
     objc::register_method(g_cls_accel_enc, "refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:", reinterpret_cast<objc::IMP>(&enc_refit));
     // MTLAccelerationStructureRefitOptions (vertex data / per-primitive data) only say which inputs changed; the refit
@@ -1243,6 +1305,7 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
     objc::register_method(g_cls_linked, "groups", reinterpret_cast<objc::IMP>(+[](LinkedFunctions*, objc::SEL) -> void* { return nullptr; }));
 
     g_cls_fn_handle = objc::register_class("MlrMTLFunctionHandle", nsobj, sizeof(FunctionHandle));
+    objc::register_method(g_cls_fn_handle, "device", reinterpret_cast<objc::IMP>(+[](FunctionHandle*, objc::SEL) -> void* { return g_default_device; }));
     for (auto [cls, name, ctor] : {std::tuple{&g_cls_vft_desc, "MTLVisibleFunctionTableDescriptor", "visibleFunctionTableDescriptor"},
                                    std::tuple{&g_cls_ift_desc, "MTLIntersectionFunctionTableDescriptor", "intersectionFunctionTableDescriptor"}}) {
         *cls = objc::register_class(name, nsobj, sizeof(FunctionTableDesc));
@@ -1251,6 +1314,7 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
         MLR_RT_PROP(*cls, FunctionTableDesc, "setFunctionCount:", "functionCount", uint64_t, function_count)
     }
     g_cls_fn_table = objc::register_class("MlrMTLFunctionTable", nsobj, sizeof(FunctionTable));
+    objc::register_method(g_cls_fn_table, "device", reinterpret_cast<objc::IMP>(+[](FunctionTable*, objc::SEL) -> void* { return g_default_device; }));
     objc::add_protocols(g_cls_fn_table, {"MTLVisibleFunctionTable", "MTLIntersectionFunctionTable", "MTLResource", "MTLAllocation"});
     objc::register_method(g_cls_fn_table, "setFunction:atIndex:", reinterpret_cast<objc::IMP>(+[](FunctionTable* t, objc::SEL, FunctionHandle* h, uint64_t i) {
         table_set(t, i, h && h->isa == g_cls_fn_handle ? h->id : 0);
@@ -1272,7 +1336,7 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
     // them at a buffer index adds nothing here.
     for (const char* sel : {"setIntersectionFunctionTable:atBufferIndex:", "setVisibleFunctionTable:atBufferIndex:",
                             "setAccelerationStructure:atBufferIndex:"}) {
-        objc::register_method(g_cls_compute_enc, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, uint64_t) {}));
+        objc::register_method(g_cls_compute_enc, sel, MLR_ENC_IMP(+[](objc::ObjcObject*, objc::SEL, void*, uint64_t) {}));
     }
 }
 #undef MLR_RT_PROP

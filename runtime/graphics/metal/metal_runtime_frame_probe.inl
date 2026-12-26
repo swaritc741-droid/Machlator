@@ -649,7 +649,7 @@ Stage* stage_for(VkFormat fmt) {
 void record(MlrMTLCommandBuffer* cb, MlrMTLTexture* tex, uint32_t mip, uint32_t layer, const std::string& what,
             bool changes_only = false, uint32_t slice = ~0u) MLR_REQUIRES(g_vk_cmd_mtx) {
     if (!cb || cb->cmd == VK_NULL_HANDLE || !tex || tex->vk_img.image == VK_NULL_HANDLE || tex->is_swapchain_image ||
-        tex->tbuf_vk != VK_NULL_HANDLE ||
+        tex->tbuf_vk != VK_NULL_HANDLE || tex->vk_img.samples > 1 ||
         (tex->vk_usage != 0 && !(tex->vk_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))) {
         return;
     }
@@ -1161,7 +1161,7 @@ Stage* rd_half_stage(VkFormat fmt, uint32_t w, uint32_t h) {
 void rd_capture(MlrMTLCommandBuffer* cb, MlrMTLTexture* tex, uint32_t mip, uint32_t layer, uint32_t pass,
                 const std::string& what, bool compute) MLR_REQUIRES(g_vk_cmd_mtx) {
     if (!cb || cb->cmd == VK_NULL_HANDLE || !tex || tex->vk_img.image == VK_NULL_HANDLE || tex->is_swapchain_image ||
-        tex->tbuf_vk != VK_NULL_HANDLE || tex->vk_img.depth > 1 ||
+        tex->tbuf_vk != VK_NULL_HANDLE || tex->vk_img.depth > 1 || tex->vk_img.samples > 1 ||
         (tex->vk_usage != 0 && !(tex->vk_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))) {
         return;
     }
@@ -1546,7 +1546,7 @@ uint32_t decode(VkFormat f, const uint8_t* p, float out[4]) {
     auto u32i = [&](int i) { uint32_t v; std::memcpy(&v, p + 4 * i, 4); return static_cast<float>(v); };
     auto s32i = [&](int i) { int32_t v; std::memcpy(&v, p + 4 * i, 4); return static_cast<float>(v); };
     switch (f) {
-        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SRGB: out[0] = u8(0) / 255.f; return 1;
+        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SRGB: case kVkFormatA8: out[0] = u8(0) / 255.f; return 1;
         case VK_FORMAT_R8_SNORM: out[0] = s8(0) / 127.f; return 1;
         case VK_FORMAT_R8_UINT: case VK_FORMAT_S8_UINT: out[0] = u8(0); return 1;
         case VK_FORMAT_R8_SINT: out[0] = s8(0); return 1;
@@ -1666,6 +1666,21 @@ std::string log_dir() {
     return slash != std::string::npos && slash > 0 ? dir.substr(0, slash) : std::string();
 }
 
+// <log dir>/machlator_dump_shaders: tags of shaders ("cs:0cfe97d691a6", as in the "GPU top" lines), apart by blanks or lines.
+// The file is taken away, and the AIR and SPIR-V of each go to the dump folder.
+constexpr const char* kDumpCommandFile = "machlator_dump_shaders";
+void dump_asked_shaders(const std::string& dir) {
+    const std::string path = dir + "/" + kDumpCommandFile;
+    std::vector<std::string> tags;
+    {
+        std::ifstream f(path);
+        if (!f) return;
+        for (std::string tag; tags.size() < 64 && f >> tag;) tags.push_back(tag);
+    }
+    if (::unlink(path.c_str()) != 0) return;  // else it would be asked for twice a second
+    for (const std::string& tag : tags) dump_shader_by_tag(tag, "asked for");
+}
+
 // Watches <log dir>/machlator_probe twice a second: takes its first line as the label, deletes the file and asks
 // on_present for a probe.
 void poll_thread() {
@@ -1685,13 +1700,14 @@ void poll_thread() {
     const std::string path = dir + "/" + kCommandFile;
     const std::string rd_path = dir + "/" + kRdCommandFile;
     MLR_LOGI(kTag, "PROBE: on-demand frame probes: create %s (first line = label of the result); whole render targets "
-             "of a frame: %s; shaders to drop while the game runs: %s/%s", path.c_str(), rd_path.c_str(), dir.c_str(),
-             pass_skip::kFile);
+             "of a frame: %s; shaders to drop while the game runs: %s/%s; to write to a file: %s/%s", path.c_str(),
+             rd_path.c_str(), dir.c_str(), pass_skip::kFile, dir.c_str(), kDumpCommandFile);
     bool stopped = false;
     for (uint32_t n = 0;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         pass_skip::poll(dir);
         tex_dump::poll(dir);
+        dump_asked_shaders(dir);
         if (stopped) continue;
         if (n >= kMaxOnDemand) {
             MLR_LOGW(kTag, "PROBE: %u on-demand probes done, %s and %s are no longer watched", kMaxOnDemand,
@@ -2415,6 +2431,8 @@ void after_pass(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_vk_cmd_mtx) {
             r.note = "swapchain image: not read";
         } else if (vk_format_is_depth(img.format)) {
             r.note = "depth / stencil: not read";
+        } else if (img.samples > 1) {
+            r.note = "multisampled: not read";
         } else if (t->vk_usage != 0 && !(t->vk_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
             r.note = "image has no TRANSFER_SRC usage: not read";
         } else if (cur == VK_IMAGE_LAYOUT_UNDEFINED) {

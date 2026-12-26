@@ -219,6 +219,18 @@
 // binding number.
 layout (set = 0, binding = 20) uniform sampler s_LinearClamp;
 
+// Machlator (2026-12-24): for gathers of images that cannot be read through a linear filter. A gather here takes the
+// texels a loop of AMD's reads one by one; MlrFootprint puts them in the order of GetBilinearSamplingData's offsets
+// ((0, 0), (1, 0), (0, 1), (1, 1) from iBasePos). Texels outside the image or the frame hold whatever the edge has: the
+// loops leave them out, as before. Declared only in the passes that gather, so that the others stay as they were.
+#if defined(FFX_FRAMEINTERPOLATION_BIND_SRV_INPUT_DEPTH) || \
+    defined(FFX_FRAMEINTERPOLATION_BIND_SRV_RECONSTRUCTED_DEPTH_PREVIOUS_FRAME) || \
+    defined(FFX_FRAMEINTERPOLATION_BIND_SRV_OPTICAL_FLOW_MOTION_VECTOR_FIELD_X)
+layout (set = 0, binding = 21) uniform sampler s_PointClamp;
+#define MlrFootprint(sampler, tex, iBasePos) \
+    (textureGather(sampler(tex, s_PointClamp), FfxFloat32x2((iBasePos) + 1) / FfxFloat32x2(textureSize(tex, 0))).wzxy)
+#endif
+
 // Machlator: the generated frame is an image of the runtime's with a fixed format (rgba8 or rgba16f, one permutation of
 // the two passes that write it each; AMD's "app controlled format" needs shaderStorageImageRead/WriteWithoutFormat).
 // It may hold its colour in the byte order of a BGRA texture it is then copied into as raw bytes: cbFI's spare word
@@ -296,6 +308,14 @@ layout (constant_id = 1) const bool kMlrDistortionGiven = false;
     {
         return ffxAsFloat(texelFetch(r_reconstructed_depth_previous_frame, iPxInput, 0).x);
     }
+    FfxFloat32x4 MlrGatherReconstructedDepthPreviousFrame(FFX_PARAMETER_IN FfxInt32x2 iBasePos)
+    {
+        return ffxAsFloat(MlrFootprint(usampler2D, r_reconstructed_depth_previous_frame, iBasePos));
+    }
+    FfxFloat32x4 MlrGatherDilatedDepth(FFX_PARAMETER_IN FfxInt32x2 iBasePos)  // read by the same pass
+    {
+        return MlrFootprint(sampler2D, r_dilated_depth, iBasePos);
+    }
 #endif
 
 #ifdef FFX_FRAMEINTERPOLATION_BIND_SRV_RECONSTRUCTED_DEPTH_INTERPOLATED_FRAME
@@ -345,6 +365,11 @@ layout (constant_id = 1) const bool kMlrDistortionGiven = false;
         FfxUInt32 packedY = texelFetch(r_optical_flow_motion_vector_field_y, iPxSample, 0).x;
 
         return FfxUInt32x2(packedX, packedY);
+    }
+    void MlrGatherOpticalFlowFieldMv(FFX_PARAMETER_IN FfxInt32x2 iBasePos, FFX_PARAMETER_OUT FfxUInt32x4 packedX, FFX_PARAMETER_OUT FfxUInt32x4 packedY)
+    {
+        packedX = MlrFootprint(usampler2D, r_optical_flow_motion_vector_field_x, iBasePos);
+        packedY = MlrFootprint(usampler2D, r_optical_flow_motion_vector_field_y, iBasePos);
     }
 #endif
 
@@ -496,6 +521,14 @@ layout (constant_id = 1) const bool kMlrDistortionGiven = false;
     {
         const FfxInt32x2 p = clamp(iPxPos, FfxInt32x2(0, 0), RenderSize() - FfxInt32x2(1, 1));
         const FfxFloat32 d = texelFetch(r_input_depth, FfxInt32x3(p, 0), 0).x;
+        return kMlrStandardDepth ? 1.0 - d : d;
+    }
+
+    // The four texels around the corner between iPxPos - 1 and iPxPos: x = (-1, 0), y = (0, 0), z = (0, -1), w = (-1, -1).
+    FfxFloat32x4 MlrGatherInputDepth(FfxInt32x2 iPxPos)
+    {
+        const FfxFloat32x2 fUv = FfxFloat32x2(iPxPos) / FfxFloat32x2(textureSize(r_input_depth, 0).xy);
+        const FfxFloat32x4 d = textureGather(sampler2DArray(r_input_depth, s_PointClamp), FfxFloat32x3(fUv, 0.0));
         return kMlrStandardDepth ? 1.0 - d : d;
     }
 #endif

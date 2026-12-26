@@ -1,7 +1,6 @@
 #include "air_cfg_struct.hpp"
 
 #include <algorithm>
-#include <functional>
 
 namespace machlator::gfx::metal::cfg {
 
@@ -271,7 +270,19 @@ bool build_structured_plan(const std::vector<BlockTerm>& terms, std::vector<Plan
         out.push_back(std::move(it));
     };
 
-    std::function<bool(uint32_t, uint32_t)> do_tree;
+    // What is still to be emitted, the next step last. A list and not recursion: the depth follows the length of the
+    // function, not its nesting (whatever comes after a merge is one level further down), and the translator runs on
+    // the thread that asks for the pipeline. A compute shader of Ocarina of Time (1.2 MB of bitcode) went past the end
+    // of a 1 MiB stack here, on the console layer's queue thread (log 2026-12-23 020714).
+    enum class Do : uint8_t { Tree, Arm, ArmClose, IfClose, Case, CaseClose, SwitchClose, BlockClose, LoopClose };
+    struct Step {
+        Do what;
+        uint32_t x = 0;            // the block (Tree, *Close) or the block that branches (Arm, Case)
+        uint32_t fall = kNoBlock;  // where the open code goes on
+        uint32_t k = 0;            // Arm / Case: its number and its target
+        uint32_t target = 0;
+    };
+    std::vector<Step> todo;
     auto do_branch = [&](uint32_t x, uint32_t t, uint32_t fall) -> bool {
         if (is_back(x, t)) {
             if (!in_ctx(CtxKind::Loop, t)) {
@@ -293,7 +304,8 @@ bool build_structured_plan(const std::vector<BlockTerm>& terms, std::vector<Plan
             err = "inlined successor not dominated by its branch";
             return false;
         }
-        return do_tree(t, fall);
+        todo.push_back({Do::Tree, t, fall});
+        return true;
     };
     auto code_and_term = [&](uint32_t x, uint32_t fall) -> bool {
         emit(Op::Code, x);
@@ -314,14 +326,11 @@ bool build_structured_plan(const std::vector<BlockTerm>& terms, std::vector<Plan
                 }
                 emit(Op::IfBegin, x);
                 ctx.push_back({CtxKind::If, x});
-                for (uint32_t k = 0; k < 2; ++k) {
-                    emit(Op::ArmBegin, k);
-                    emit(Op::StorePhis, x, t.succ[k]);
-                    if (!do_branch(x, t.succ[k], fall)) return false;
-                    emit(Op::ArmEnd, 0, 0, fall);
+                todo.push_back({Do::IfClose, x});
+                for (uint32_t k = 2; k-- > 0;) {
+                    todo.push_back({Do::ArmClose, x, fall});
+                    todo.push_back({Do::Arm, x, fall, k, t.succ[k]});
                 }
-                emit(Op::IfEnd, x);
-                ctx.pop_back();
                 return true;
             }
             case TermKind::Switch: {
@@ -331,64 +340,92 @@ bool build_structured_plan(const std::vector<BlockTerm>& terms, std::vector<Plan
                 for (uint32_t s : t.succ) {
                     if (std::find(sw.targets.begin(), sw.targets.end(), s) == sw.targets.end()) sw.targets.push_back(s);
                 }
-                const std::vector<uint32_t> targets = sw.targets;
-                out.push_back(std::move(sw));
                 ctx.push_back({CtxKind::Switch, x});
-                for (uint32_t k = 0; k < targets.size(); ++k) {
-                    emit(Op::CaseBegin, k);
-                    emit(Op::StorePhis, x, targets[k]);
-                    if (!do_branch(x, targets[k], fall)) return false;
-                    emit(Op::CaseEnd, 0, 0, fall);
+                todo.push_back({Do::SwitchClose, x});
+                for (uint32_t k = static_cast<uint32_t>(sw.targets.size()); k-- > 0;) {
+                    todo.push_back({Do::CaseClose, x, fall});
+                    todo.push_back({Do::Case, x, fall, k, sw.targets[k]});
                 }
-                emit(Op::SwitchEnd, x);
-                ctx.pop_back();
+                out.push_back(std::move(sw));
                 return true;
             }
         }
         return true;
     };
-    // Wraps `core` in BlockBegin/End for ys[i..] (ys[i] outermost) and emits each y's tree after its block.
-    std::function<bool(const std::vector<uint32_t>&, size_t, uint32_t, const std::function<bool(uint32_t)>&)> wrap =
-        [&](const std::vector<uint32_t>& ys, size_t i, uint32_t fall, const std::function<bool(uint32_t)>& core) {
-            if (i == ys.size()) return core(fall);
-            const uint32_t y = ys[i];
+    // Opens a block for each of ys (ys[0] outermost); each y's tree follows the end of its block. Returns where the
+    // code inside the innermost one goes on.
+    auto open_blocks = [&](const std::vector<uint32_t>& ys, uint32_t fall) -> uint32_t {
+        for (uint32_t y : ys) {
             emit(Op::BlockBegin, y);
             ctx.push_back({CtxKind::Block, y});
             ++stats.merges;
-            if (!wrap(ys, i + 1, y, core)) return false;
-            emit(Op::BlockEnd, y);
-            ctx.pop_back();
-            return do_tree(y, fall);
-        };
-    do_tree = [&](uint32_t x, uint32_t fall) -> bool {
+            todo.push_back({Do::BlockClose, y, fall});
+            fall = y;
+        }
+        return fall;
+    };
+    auto do_tree = [&](uint32_t x, uint32_t fall) -> bool {
         ++stats.blocks;
         if (stats.blocks > nr) {
             err = "block emitted twice";
             return false;
         }
-        std::vector<uint32_t> merges;
-        for (uint32_t c : children[x]) {
-            if (merge[c]) merges.push_back(c);
-        }
-        if (!header[x]) {
-            return wrap(merges, 0, fall, [&](uint32_t f) { return code_and_term(x, f); });
-        }
         // Loop: merge children outside the loop wrap the loop (a loop exit to the innermost one is a plain
         // break), the ones inside the loop are wrapped inside its body.
         std::vector<uint32_t> outside, inside;
-        for (uint32_t c : merges) (body[x][c] ? inside : outside).push_back(c);
-        return wrap(outside, 0, fall, [&](uint32_t f) {
-            emit(Op::LoopBegin, x, 0, f);
+        for (uint32_t c : children[x]) {
+            if (merge[c]) (header[x] && body[x][c] ? inside : outside).push_back(c);
+        }
+        fall = open_blocks(outside, fall);
+        if (header[x]) {
+            emit(Op::LoopBegin, x, 0, fall);
             ctx.push_back({CtxKind::Loop, x});
             ++stats.loops;
-            if (!wrap(inside, 0, f, [&](uint32_t f2) { return code_and_term(x, f2); })) return false;
-            emit(Op::LoopEnd, x);
-            ctx.pop_back();
-            return true;
-        });
+            todo.push_back({Do::LoopClose, x});
+            fall = open_blocks(inside, fall);
+        }
+        return code_and_term(x, fall);
     };
 
-    if (!do_tree(0, kNoBlock)) return false;
+    todo.push_back({Do::Tree, 0});
+    while (!todo.empty()) {
+        const Step s = todo.back();
+        todo.pop_back();
+        switch (s.what) {
+            case Do::Tree:
+                if (!do_tree(s.x, s.fall)) return false;
+                break;
+            case Do::Arm:
+            case Do::Case:
+                emit(s.what == Do::Arm ? Op::ArmBegin : Op::CaseBegin, s.k);
+                emit(Op::StorePhis, s.x, s.target);
+                if (!do_branch(s.x, s.target, s.fall)) return false;
+                break;
+            case Do::ArmClose:
+                emit(Op::ArmEnd, 0, 0, s.fall);
+                break;
+            case Do::CaseClose:
+                emit(Op::CaseEnd, 0, 0, s.fall);
+                break;
+            case Do::IfClose:
+                emit(Op::IfEnd, s.x);
+                ctx.pop_back();
+                break;
+            case Do::SwitchClose:
+                emit(Op::SwitchEnd, s.x);
+                ctx.pop_back();
+                break;
+            case Do::LoopClose:
+                emit(Op::LoopEnd, s.x);
+                ctx.pop_back();
+                break;
+            case Do::BlockClose:
+                emit(Op::BlockEnd, s.x);
+                ctx.pop_back();
+                todo.push_back({Do::Tree, s.x, s.fall});
+                break;
+        }
+    }
     if (stats.blocks != nr) {
         err = "not every reachable block was emitted";
         return false;

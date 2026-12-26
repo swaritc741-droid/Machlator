@@ -53,6 +53,9 @@ internal object PicturePage {
         if (OverlayModel.spatialUpscalers(h.facts)) spatial(h) else metalFx(h, item)
     }
 
+    private fun fsr3Options(live: LiveSettings) =
+        MachlatorJni.nativeSetFsr3Options(live.fsrSharpness, live.fsrDeviceFilter, live.fsrHalfFlow, live.fsrQuality)
+
     /** The game's own MetalFX upscaler: which implementation runs it. */
     @Suppress("UNUSED_PARAMETER")
     private fun metalFx(h: OverlayHost, item: OverlayItem) {
@@ -67,7 +70,7 @@ internal object PicturePage {
         var npuSwitch: android.widget.Switch? = null
         // FSR 3.1's own options: shown while it is the one that runs the upscaler.
         val fsrRows = ArrayList<OverlayRow>()
-        fun fsrOptions() = MachlatorJni.nativeSetFsr3Options(live.fsrSharpness, live.fsrDeviceFilter, live.fsrHalfFlow)
+        fun fsrOptions() = fsr3Options(live)
         fun refresh() {
             MachlatorJni.nativeGetMtlfxState(st)
             val active = st[0] != 0
@@ -117,6 +120,12 @@ internal object PicturePage {
         }
         npuRow = npu.first
         npuSwitch = npu.second
+        fsrRows += h.selectRow(str(R.string.fsr_3_1_mode), str(R.string.fsr_3_1_mode_about),
+            listOf(str(R.string.performance_2), str(R.string.quality)), if (live.fsrQuality) 1 else 0) { i ->
+            live.fsrQuality = i == 1
+            fsrOptions()
+            h.save()
+        }.row
         fsrRows += h.sliderRow(str(R.string.fsr_3_1_sharpness), "", 0, 100, live.fsrSharpness, 5, { "$it %" },
             onChange = { v ->
                 live.fsrSharpness = v
@@ -274,7 +283,7 @@ internal object PicturePage {
         fsrRows += h.switchRow(str(R.string.fast_motion_search),
             str(R.string.at_half_the_frame_s_size), live.fsrHalfFlow) { on ->
             live.fsrHalfFlow = on
-            MachlatorJni.nativeSetFsr3Options(live.fsrSharpness, live.fsrDeviceFilter, live.fsrHalfFlow)
+            fsr3Options(live)
             h.save()
         }.first
         fsrRows += h.switchRow(str(R.string.keep_the_hud_still),

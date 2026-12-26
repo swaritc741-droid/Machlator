@@ -15,6 +15,21 @@ namespace machlator::darwin {
 void free_keeping_readable(void* p);
 void* realloc_keeping_readable(void* p, size_t size);
 
+// Blocks of a malloc zone the program made itself (malloc_create_zone). The large ones come from one stretch of memory
+// (large_blocks.hpp) and not from malloc, where each costs two or three of the process's 65530 mappings. free and realloc
+// above know them, so does block_size (malloc_size). MACHLATOR_ZONE_BLOCKS=0: all of them are malloc's, as before.
+void zone_blocks_off();  // before the program runs: the heap checker wants every block for itself
+void* zone_block_malloc(size_t size);
+void* zone_block_calloc(size_t count, size_t size);
+void* zone_block_memalign(size_t align, size_t size);
+void* zone_block_realloc(void* p, size_t size);
+size_t block_size(const void* p);
+size_t zone_blocks_trim();  // freed blocks' memory that was kept goes back to the system: bytes
+struct ZoneBlocks {
+    uint64_t blocks = 0, bytes = 0, peak_blocks = 0, peak_bytes = 0, refused = 0;
+};
+ZoneBlocks zone_blocks_stats();
+
 // For tests: the ranges kept now.
 size_t freed_ranges_kept();
 

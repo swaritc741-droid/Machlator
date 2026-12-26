@@ -53,25 +53,33 @@ LsfgShaders::LsfgShaders(const Device& device_, const std::string& cache_path,
     if (lowered)
         SHADER_LOGI("Lowered %u modules to SPIR-V 0x%x for this device", lowered, spirv_target);
 
+    uint32_t wide = 0;
     for (const Module& module : set.modules) {
-        VkShaderModuleCreateInfo module_ci{};
-        module_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-        module_ci.codeSize = module.words.size() * sizeof(uint32_t);
-        module_ci.pCode = module.words.data();
+        uint32_t parts = spirvParts(module.words);
+        std::vector<VkShaderModule>& handles = modules[module.id];
+        for (uint32_t part = 0; part < parts; ++part) {
+            std::vector<uint32_t> words = module.words;
+            if (parts > 1 && !keepSpirvWrites(words, part, parts)) parts = 1;   // (never after the first part: all or none)
+            VkShaderModuleCreateInfo module_ci{};
+            module_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            module_ci.codeSize = words.size() * sizeof(uint32_t);
+            module_ci.pCode = words.data();
 
-        VkShaderModule handle = VK_NULL_HANDLE;
-        if (vkd.CreateShaderModule(device, &module_ci, nullptr, &handle) != VK_SUCCESS) {
-            SHADER_LOGE("vkCreateShaderModule failed for shader %u", module.id);
-            Release();
-            return;
+            VkShaderModule handle = VK_NULL_HANDLE;
+            if (vkd.CreateShaderModule(device, &module_ci, nullptr, &handle) != VK_SUCCESS) {
+                SHADER_LOGE("vkCreateShaderModule failed for shader %u", module.id);
+                Release();
+                return;
+            }
+            handles.push_back(handle);
         }
-        modules.emplace(module.id, handle);
+        wide += parts > 1;
     }
 
     valid = modules.size() == kShaderCount;
     if (valid) {
-        SHADER_LOGI("Created %zu LSFG shader modules, variant=%s", modules.size(),
-                    variantName(set.variant));
+        SHADER_LOGI("Created %zu LSFG shader modules, variant=%s, %u wide ones run in parts", modules.size(),
+                    variantName(set.variant), wide);
     } else {
         SHADER_LOGE("Expected %u shader modules, got %zu", kShaderCount, modules.size());
         Release();
@@ -84,17 +92,18 @@ LsfgShaders::~LsfgShaders() {
 
 void LsfgShaders::Release() {
     if (device != VK_NULL_HANDLE) {
-        for (auto& [id, module] : modules) {
-            vkd.DestroyShaderModule(device, module, nullptr);
+        for (auto& [id, parts] : modules) {
+            for (const VkShaderModule module : parts) vkd.DestroyShaderModule(device, module, nullptr);
         }
     }
     modules.clear();
     valid = false;
 }
 
-VkShaderModule LsfgShaders::Get(uint32_t shader_id) const {
+const std::vector<VkShaderModule>& LsfgShaders::Get(uint32_t shader_id) const {
+    static const std::vector<VkShaderModule> none;
     const auto it = modules.find(shader_id);
-    return it == modules.end() ? VK_NULL_HANDLE : it->second;
+    return it == modules.end() ? none : it->second;
 }
 
 }

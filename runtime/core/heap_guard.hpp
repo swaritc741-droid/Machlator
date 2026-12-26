@@ -39,4 +39,7 @@ uint64_t check();
 // (the registers) that points into the arena what block that is.
 void report_from_crash(const uintptr_t* values, int count);
 
+// What the system's own malloc puts blocks of 1 to 8 bytes at multiples of. The game and the runtime get 16 (mac_blocks.hpp).
+int system_alignment();
+
 }  // namespace machlator::core::heap_guard

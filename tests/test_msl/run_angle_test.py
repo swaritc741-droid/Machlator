@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """MSL in the shape of ANGLE's Metal back end (tests/test_msl/angle/*.metal) through the MSL source compiler, on a
-Linux or macOS PC with the host C++ compiler (g++ / clang++).
+PC with the host C++ compiler ($CXX, g++, clang++ or zig).
 
 ANGLE (libGLESv2.dylib) is the OpenGL ES of SDL and cocos2d-x games on macOS (Astro Duel 2): every shader such a game
 draws with reaches newLibraryWithSource: in this shape. Each source must compile for every vertex-fetch variant,
@@ -26,7 +26,8 @@ SOURCES = [TEST_DIR / "msl_bench_main.cpp", ROOT / "tests" / "test_shaders" / "a
     METAL / f"{n}.cpp" for n in (
         "msl_preprocess", "msl_lexer", "msl_parser", "msl_to_air",
         "air_decode", "air_layout", "air_const_hoist", "air_rt_link", "air_lower", "air_lower_interface",
-        "air_lower_memory", "air_lower_cfg", "air_lower_ops", "air_lower_textures", "air_lower_builtins",
+        "air_lower_memory", "air_lower_cfg", "air_lower_ops", "air_lower_textures", "air_lower_matrix", "air_lower_mesh",
+        "air_lower_builtins",
         "air_cfg_struct", "metal_shaders", "spirv_relaxed", "constexpr_sampler")]
 
 sys.path.insert(0, str(ROOT / "tools"))
@@ -49,8 +50,10 @@ EXPECTED_TRAIT_FOLDS = {
 
 def build() -> Path:
     cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
-    if not cxx:
-        raise SystemExit("no host C++ compiler (g++ / clang++)")
+    zig = shutil.which("zig")
+    if not cxx and not zig:
+        raise SystemExit("no host C++ compiler (g++ / clang++ / zig)")
+    cc = [cxx] if cxx else [zig, "c++"]
     obj_dir = WORK / "obj"
     obj_dir.mkdir(parents=True, exist_ok=True)
     headers = list(METAL.glob("*.hpp"))
@@ -60,12 +63,12 @@ def build() -> Path:
         o = obj_dir / (s.stem + ".o")
         objs.append(o)
         if not o.exists() or o.stat().st_mtime < max(s.stat().st_mtime, newest_header):
-            procs.append(subprocess.Popen([cxx, "-std=c++20", "-include", "cstring", "-include", "cstdint", "-O1",
+            procs.append(subprocess.Popen([*cc, "-std=c++20", "-include", "cstring", "-include", "cstdint", "-O1",
                                            "-w", "-I", str(ROOT / "runtime"), "-c", str(s), "-o", str(o)]))
     if any(p.wait() != 0 for p in procs):
         raise SystemExit("compile failed")
     exe = WORK / "msl_bench"
-    subprocess.run([cxx, *map(str, objs), "-o", str(exe)], check=True)
+    subprocess.run([*cc, *map(str, objs), "-o", str(exe)], check=True)
     return exe
 
 

@@ -19,6 +19,8 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
+//
+// Changed for Machlator (2026-12-24): the nine depths around a pixel come from four gathers (FindNearestDepth).
 
 #ifndef FFX_FRAMEINTERPOLATION_RECONSTRUCT_DILATED_VELOCITY_AND_PREVIOUS_DEPTH_H
 #define FFX_FRAMEINTERPOLATION_RECONSTRUCT_DILATED_VELOCITY_AND_PREVIOUS_DEPTH_H
@@ -67,12 +69,22 @@ void FindNearestDepth(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAMETER_IN FfxIn
     // pull out the depth loads to allow SC to batch them
     FfxFloat32 depth[9];
     FfxInt32 iSampleIndex = 0;
-    FFX_UNROLL
-    for (iSampleIndex = 0; iSampleIndex < iSampleCount; ++iSampleIndex) {
-
-        FfxInt32x2 iPos = iPxPos + iSampleOffsets[iSampleIndex];
-        depth[iSampleIndex] = LoadInputDepth(iPos);
-    }
+    // Machlator: four gathers instead of nine reads. The neighbours outside the frame are not looked at below; the middle
+    // one is outside for the threads past the frame's edge, which take the edge's texel as before.
+    const FfxFloat32x4 fTopLeft     = MlrGatherInputDepth(iPxPos);
+    const FfxFloat32x4 fTopRight    = MlrGatherInputDepth(iPxPos + FfxInt32x2(1, 0));
+    const FfxFloat32x4 fBottomLeft  = MlrGatherInputDepth(iPxPos + FfxInt32x2(0, 1));
+    const FfxFloat32x4 fBottomRight = MlrGatherInputDepth(iPxPos + FfxInt32x2(1, 1));
+    depth[0] = fTopLeft.y;
+    depth[1] = fTopRight.y;
+    depth[2] = fBottomLeft.y;
+    depth[3] = fTopLeft.z;
+    depth[4] = fTopLeft.x;
+    depth[5] = fBottomLeft.x;
+    depth[6] = fBottomRight.y;
+    depth[7] = fTopLeft.w;
+    depth[8] = fTopRight.z;
+    if (!IsOnScreen(iPxPos, iPxSize)) depth[0] = LoadInputDepth(iPxPos);
 
     // find closest depth
     fNearestDepthCoord = iPxPos;

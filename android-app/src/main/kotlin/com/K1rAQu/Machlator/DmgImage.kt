@@ -19,13 +19,12 @@ import java.util.zip.Inflater
  * 4, zlib and raw chunks, one HFS+ volume of 8 GiB):
  *  - [DmgImage]: the UDIF container. A 512-byte "koly" trailer at the end of the file points at an XML property list;
  *    its resource-fork/blkx entries are the partitions, each a table ("mish") of chunks: a run of 512-byte sectors of
- *    the partition and where its bytes are in the file (stored raw, packed with zlib, LZFSE or LZMA, or not stored:
+ *    the partition and where its bytes are in the file (stored raw, packed with zlib, bzip2, LZFSE or LZMA, or not stored:
  *    zeros).
  *  - [HfsVolume]: the HFS+ file system inside the largest partition: the volume header, the catalog B-tree (every
  *    folder and file with its data fork's extents) and the extents-overflow B-tree (files in more than 8 pieces).
  *
- * Not read yet, and said so by name instead of producing wrong files: encrypted images, chunks compressed with ADC or
- * bzip2.
+ * Not read yet, and said so by name instead of producing wrong files: encrypted images, chunks compressed with ADC.
  */
 open class DmgFormatException(message: String) : IOException(message)
 
@@ -43,6 +42,7 @@ class ChunkReader(private val source: ImageSource, chunks: List<DmgImage.Chunk>)
     private var cachedData = ByteArray(0)
     // The LZMA decoder's dictionary (megabytes) goes from one chunk to the next instead of being made anew for each.
     private val xzArrays = BasicArrayCache()
+    private val bzip2 by lazy { Bzip2() }  // keeps a block's table too
 
     private fun chunkBytes(c: DmgImage.Chunk): ByteArray = if (cachedChunk === c) cachedData else inAnyWay { w ->
         try {
@@ -88,6 +88,17 @@ class ChunkReader(private val source: ImageSource, chunks: List<DmgImage.Chunk>)
         val out = ByteArray(outLen.toInt())
         if (c.type == DmgImage.CHUNK_LZMA) {
             unpackXz(comp, out)
+            cachedChunk = c
+            cachedData = out
+            return out
+        }
+        if (c.type == DmgImage.CHUNK_BZIP2) {
+            val n = try {
+                bzip2.decode(comp, 0, comp.size, out)
+            } catch (e: Bzip2.FormatException) {
+                throw DmgFormatException("a bzip2 chunk is damaged: ${e.message}")
+            }
+            if (n != out.size) throw DmgFormatException("a bzip2 chunk unpacked to $n bytes instead of ${out.size}: the image is damaged")
             cachedChunk = c
             cachedData = out
             return out
@@ -195,7 +206,7 @@ class ChunkReader(private val source: ImageSource, chunks: List<DmgImage.Chunk>)
                     inAnyWay { w -> readSteadily(w, at, buf, to, n) }
                 }
                 DmgImage.CHUNK_ZERO, DmgImage.CHUNK_IGNORE -> java.util.Arrays.fill(buf, o, o + n, 0)
-                DmgImage.CHUNK_ZLIB, DmgImage.CHUNK_LZFSE, DmgImage.CHUNK_LZMA -> System.arraycopy(chunkBytes(c), inChunk.toInt(), buf, o, n)
+                DmgImage.CHUNK_ZLIB, DmgImage.CHUNK_BZIP2, DmgImage.CHUNK_LZFSE, DmgImage.CHUNK_LZMA -> System.arraycopy(chunkBytes(c), inChunk.toInt(), buf, o, n)
                 else -> throw DmgImage.unsupportedPacking(c.type)
             }
             p += n; o += n; left -= n
@@ -398,15 +409,17 @@ class DmgImage(val file: File, private val source: ImageSource = FileSource(file
         const val CHUNK_RAW = 1
         const val CHUNK_IGNORE = 2
         const val CHUNK_ZLIB = 0x80000005.toInt()
+        const val CHUNK_BZIP2 = 0x80000006.toInt()
         const val CHUNK_LZFSE = 0x80000007.toInt()
         const val CHUNK_LZMA = 0x80000008.toInt()
 
         /** Chunk types whose bytes are in the image file (the others are zeros and take no room there). */
-        fun isStored(type: Int): Boolean = type == CHUNK_RAW || type == CHUNK_ZLIB || type == CHUNK_LZFSE || type == CHUNK_LZMA
+        fun isStored(type: Int): Boolean =
+            type == CHUNK_RAW || type == CHUNK_ZLIB || type == CHUNK_BZIP2 || type == CHUNK_LZFSE || type == CHUNK_LZMA
         /** Every chunk type this reader knows what to do with. */
         fun isSupported(type: Int): Boolean = isStored(type) || type == CHUNK_ZERO || type == CHUNK_IGNORE
         fun unsupportedPacking(type: Int) = DmgFormatException("the image is packed with ${chunkTypeName(type)}: not supported yet " +
-            "(zlib, LZFSE, LZMA and unpacked images are)")
+            "(zlib, bzip2, LZFSE, LZMA and unpacked images are)")
         const val CHUNK_COMMENT = 0x7FFFFFFE
         const val CHUNK_END = 0xFFFFFFFF.toInt()
 
@@ -416,7 +429,7 @@ class DmgImage(val file: File, private val source: ImageSource = FileSource(file
             CHUNK_IGNORE -> "ignore"
             0x80000004.toInt() -> "ADC"
             CHUNK_ZLIB -> "zlib"
-            0x80000006.toInt() -> "bzip2"
+            CHUNK_BZIP2 -> "bzip2"
             CHUNK_LZFSE -> "LZFSE"
             CHUNK_LZMA -> "LZMA"
             else -> "chunk type 0x" + Integer.toHexString(type)

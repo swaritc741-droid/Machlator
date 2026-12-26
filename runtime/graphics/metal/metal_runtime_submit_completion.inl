@@ -83,7 +83,7 @@ void* adopt_cb_transient(MlrMTLCommandBuffer* cb, objc::ObjcObject* obj, bool re
         if (!legacy_record_paths()) {
             const uint32_t slot = cb->keep_n.fetch_add(1, std::memory_order_relaxed);
             if (slot < MlrMTLCommandBuffer::kKeepInline) {
-                cb->keep_inline[slot] = obj;
+                cb->parts.get().keep_inline[slot] = obj;
                 return returned_to_game ? objc::autorelease_object(obj) : obj;
             }
         }
@@ -121,7 +121,7 @@ void cb_drop_unsubmitted(MlrMTLCommandBuffer* cb);  // metal_runtime_submit_cmd_
 // that never commits or releases an enqueued buffer would hang a Mac; here it costs a late frame and a log line). The
 // order among buffers that were never enqueued and are committed from different threads at the same moment stays what
 // it was: whoever reaches the submission lock first.
-void cb_commit_now(MlrMTLCommandBuffer* cb);  // metal_runtime_submit_commit.inl
+bool cb_commit_now(MlrMTLCommandBuffer* cb);  // metal_runtime_submit_commit.inl
 namespace enqueue_order {
 constexpr int64_t kHoldLimitNs = 100'000'000;
 struct Held {
@@ -319,16 +319,64 @@ void release_for(MlrMTLCommandBuffer* cb) {
     }
 }
 }  // namespace enqueue_order
+namespace mtl_events {  // metal_runtime_submit_event_order.inl
+void drop(MlrMTLCommandBuffer* cb);
+void wait_for(MlrMTLCommandBuffer* cb);
+bool any_held();
+std::string take_stats();
+}  // namespace mtl_events
+// The objects `cb` kept alive in its own table (adopt_cb_transient) lose that reference: the GPU is done with the command
+// buffer, or it was never committed.
+void cb_release_kept(MlrMTLCommandBuffer* cb) {
+    const uint32_t kept = std::min(cb->keep_n.exchange(0, std::memory_order_acq_rel), MlrMTLCommandBuffer::kKeepInline);
+    if (kept == 0) return;
+    objc::ObjcObject** const table = cb->parts.get().keep_inline;  // the one adopt_cb_transient wrote into
+    for (uint32_t i = 0; i < kept; ++i) {
+        if (objc::ObjcObject* k = table[i]) {
+            table[i] = nullptr;
+            enc_let_go(k);
+            objc::release_object(k);
+        }
+    }
+}
+
+// Command buffers alive, and those of them whose GPU work has completed: such a one is held by the game, or by a thread
+// without an autorelease pool, which keeps what it autoreleased until it ends (metal_runtime_cmd_parts.hpp). For the
+// "Command buffers" line of the log.
+std::atomic<int64_t> g_cb_alive{0}, g_cb_finished_alive{0};
+
+// Nothing records into `cb` any more: what only its recording needed goes (metal_runtime_cmd_parts.hpp). `finished`: the
+// GPU has completed it and its handlers have run (the completion thread, last thing before it lets the command buffer
+// go); false: the object is being destroyed. A call a program still makes on a finished command buffer finds new, empty
+// tables: pc_known says so for the push constants, the others count from zero already (upload_n after the run was
+// closed, keep_n after the completion).
+void cb_recording_done(MlrMTLCommandBuffer* cb, bool finished) {
+    cb->pc_known = 0;
+    cb->parts.drop();
+    cb->xfer.drop();
+    cb->scratch.drop();
+    delete std::exchange(cb->readback, nullptr);  // made again by the next copy out of a texture, if one comes
+    // Empty since the commit; their memory is not the object's and would stay behind it (the object is freed as memory).
+    std::vector<MlrMTLBuffer*>().swap(cb->host_read_writes);
+    std::vector<MlrMTLCommandBuffer::StagingCheck>().swap(cb->staging_checks);
+    if (finished && !cb->finished_counted) {
+        cb->finished_counted = true;
+        g_cb_finished_alive.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 void cmd_buffer_dtor(objc::ObjcObject* o) {
     // Phase 2 item 4 state kept in the object itself (all empty for a command buffer that completed: commit dropped its
     // args ring references, trace_submit took its trace, the completion thread released its inline keeps).
     auto* cb = static_cast<MlrMTLCommandBuffer*>(o);
+    g_cb_alive.fetch_sub(1, std::memory_order_relaxed);
+    if (cb->finished_counted) g_cb_finished_alive.fetch_sub(1, std::memory_order_relaxed);
     // Never committed: its pools, fence and acquire semaphore (a commit hands them to a RetiredCmdBatch and clears them).
     if (cb->cmd != VK_NULL_HANDLE || cb->pool != VK_NULL_HANDLE || cb->fence != VK_NULL_HANDLE ||
         cb->acquire_sem != VK_NULL_HANDLE || cb->render_done_sem != VK_NULL_HANDLE) {
         cb_drop_unsubmitted(cb);
     }
-    delete std::exchange(cb->readback, nullptr);
+    mtl_events::drop(cb);
     cb_swapchain_use_ends(cb);  // never committed: surface_lost() does not wait for it (g_swap_direct_open)
     g_open_cbs.close(cb->open);
     if (cb->bg3) bg3fx::drop(cb);
@@ -339,13 +387,8 @@ void cmd_buffer_dtor(objc::ObjcObject* o) {
     rb_trace::post_forget(cb);
     args_release_refs(cb);
     (void)take_cb_trace(cb);
-    const uint32_t kept = std::min(cb->keep_n.exchange(0, std::memory_order_acq_rel), MlrMTLCommandBuffer::kKeepInline);
-    for (uint32_t i = 0; i < kept; ++i) {
-        if (objc::ObjcObject* k = cb->keep_inline[i]) {
-            cb->keep_inline[i] = nullptr;
-            objc::release_object(k);
-        }
-    }
+    cb_release_kept(cb);
+    cb_recording_done(cb, /*finished=*/false);
     CbSyncInfo info;
     {
         std::lock_guard lock(g_cbsync_mtx);
@@ -357,7 +400,10 @@ void cmd_buffer_dtor(objc::ObjcObject* o) {
     for (void* h : info.completed_handlers) release_guest_block(h);
     for (void* h : info.scheduled_handlers) release_guest_block(h);
     for (MlrCAMetalDrawable* d : info.presented) objc::release_object(d);
-    for (objc::ObjcObject* k : info.keep) objc::release_object(k);
+    for (objc::ObjcObject* k : info.keep) {
+        enc_let_go(k);
+        objc::release_object(k);
+    }
 }
 
 void drawable_dtor(objc::ObjcObject* o) {
@@ -423,13 +469,33 @@ struct PendingCompletion {
 };
 std::mutex g_cq_mtx;
 std::condition_variable g_cq_cv;    // new work for the completion thread
-std::condition_variable g_done_cv;  // g_completed_seq advanced
+std::condition_variable g_done_cv;  // g_completed_seq or g_handled_seq reached one that is waited for
 std::deque<PendingCompletion> g_cq;
 std::atomic<uint64_t> g_completed_seq{0};
 // ... and its signals and completed handlers have run: what -waitUntilCompleted waits for (Metal returns from it after
 // the handlers).
 std::atomic<uint64_t> g_handled_seq{0};
+// The lowest submission a thread at g_done_cv waits for, for each of the two (g_cq_mtx); ~0 = none. The completion thread
+// signals only when it is reached: up to 0.5.89 every command buffer woke every waiter twice, so the present thread, which
+// waits for the last one of a frame, ran for each of the frame's.
+uint64_t g_completed_wanted = ~0ull, g_handled_wanted = ~0ull;
+// The condition of such a wait. It runs before each time the thread sleeps, with g_cq_mtx held.
+bool seq_there(const std::atomic<uint64_t>& at, uint64_t& wanted, uint64_t seq) {
+    if (at.load(std::memory_order_acquire) >= seq) return true;
+    wanted = std::min(wanted, seq);
+    return false;
+}
+// g_cq_mtx held. True: somebody waits for this one, all are to be woken; who waits for a later one says so again.
+bool seq_reached(std::atomic<uint64_t>& at, uint64_t& wanted, uint64_t seq) {
+    at.store(seq, std::memory_order_release);
+    if (seq < wanted) return false;
+    wanted = ~0ull;
+    return true;
+}
 thread_local bool t_completion_thread = false;
+// The item the completion thread works on (used by that thread only): it is no longer in g_cq.
+uint64_t g_cq_now_seq = 0;
+VkFence g_cq_now_fence = VK_NULL_HANDLE;
 // When each of the last kDoneTimes submissions finished on the GPU (mono_now_ns on the completion thread), for
 // gpu_done_ns: the pacer reaches a frame later than that when it held the previous one.
 struct DoneTime {
@@ -550,10 +616,14 @@ int64_t game_period_ns(int64_t now) {
 //   * Disarmed after kSplitHeavyComputeIdleNs without a command buffer with heavy dispatches above
 //     kSplitHeavyComputeKeepNs (all its chunks together: the fence is on the last one). A second arming stays for
 //     the rest of the run: the load that needs the splitting has then shown that it comes back.
+//   * A command buffer that ends within kAfterFaultNs of a GPU fault does not count: the kernel's recovery holds the queue
+//     for 1.6 - 1.9 s (Assassin's Creed Shadows on 0.6.6, log 202846: armed 1.7 s after two of its four faults, and the
+//     frame went from 14 submissions to 45 - 52 for the rest of the run).
 constexpr uint32_t kHeavyDispatchGroups = 1024;
 constexpr int64_t kSplitHeavyComputeAfterNs = 1'000'000'000;
 constexpr int64_t kSplitHeavyComputeKeepNs = 250'000'000;
 constexpr int64_t kSplitHeavyComputeIdleNs = 20'000'000'000;
+constexpr int64_t kAfterFaultNs = 5'000'000'000;
 std::atomic<bool> g_split_heavy_compute{false};
 
 // Completion thread only. `ran_ns`: from the command buffer's last vkQueueSubmit (or the previous completion) to its
@@ -562,9 +632,18 @@ void split_heavy_compute_update(const MlrMTLCommandBuffer* cb, int64_t ran_ns, i
     static int64_t s_last_long_ns = 0;
     static uint32_t s_armings = 0, s_other_logs = 0;
     const bool heavy = cb->heavy_dispatches != 0;
-    if (heavy && ran_ns > kSplitHeavyComputeKeepNs) s_last_long_ns = done_ns;
+    const int64_t fault_ns = g_fault_seen_ns.load(std::memory_order_relaxed);
+    const bool after_fault = fault_ns != 0 && done_ns - fault_ns < kAfterFaultNs;
+    if (heavy && ran_ns > kSplitHeavyComputeKeepNs && !after_fault) s_last_long_ns = done_ns;
     if (!g_split_heavy_compute.load(std::memory_order_relaxed)) {
         if (ran_ns <= kSplitHeavyComputeAfterNs) return;
+        if (after_fault) {
+            if (s_other_logs++ < 8) {
+                MLR_LOGW(kTag, "Command buffer #%llu took %.0f ms right after a GPU fault: the kernel's recovery, not heavy "
+                         "compute", static_cast<unsigned long long>(cb->submit_seq), static_cast<double>(ran_ns) * 1e-6);
+            }
+            return;
+        }
         const double commit_ms = static_cast<double>(std::max<int64_t>(0, cb->queued_ns - cb->submit_ns)) * 1e-6;
         const int compiling = g_pipeline_compile_depth.load(std::memory_order_relaxed);
         if (!heavy) {
@@ -726,6 +805,50 @@ bool wait_shared_event(std::atomic<uint64_t>* value, uint64_t v, uint64_t timeou
     return ok;
 }
 
+// MACHLATOR_EVEN_PRESENTS=1 (off by default): an ordinary present under a frame rate limit (or the thermal guard's 30 fps)
+// goes out on EvenGrid's grid instead of the moment the GPU finished it. The present thread only (present_gate::hold).
+namespace even_presents {
+EvenGrid g_grid;
+bool g_was = false;  // the frame before was on the grid
+std::atomic<uint64_t> g_frames{0}, g_held_ns{0};
+
+bool on() {
+    static const bool s_on = [] {
+        const bool v = env_flag("MACHLATOR_EVEN_PRESENTS");
+        if (v) MLR_LOGW(kTag, "Even presents (MACHLATOR_EVEN_PRESENTS=1): frames under a frame rate limit are shown on its grid");
+        return v;
+    }();
+    return s_on;
+}
+
+// `spaced`: the game spaces this present itself.
+void hold(bool spaced) {
+    if (!on()) return;
+    const int64_t now = mono_now_ns(), period = g_period_ns.load(std::memory_order_relaxed);
+    constexpr int64_t kOwnNs = 250'000'000;  // our own frame generation ran until just now: it spaces its frames
+    if (spaced || period == 0 || now - fg_present::g_fed_ns.load(std::memory_order_relaxed) < kOwnNs) {
+        if (std::exchange(g_was, false)) g_grid.reset();
+        return;
+    }
+    g_was = true;
+    const int64_t at = g_grid.slot(now, period, g_refresh_ns.load(std::memory_order_relaxed));
+    g_frames.fetch_add(1, std::memory_order_relaxed);
+    if (at <= now) return;
+    g_held_ns.fetch_add(static_cast<uint64_t>(at - now), std::memory_order_relaxed);
+    std::this_thread::sleep_for(std::chrono::nanoseconds(at - now));
+}
+
+// For the "Present" log line: empty while switched off.
+std::string take_stats() {
+    const uint64_t n = g_frames.exchange(0, std::memory_order_relaxed), ns = g_held_ns.exchange(0, std::memory_order_relaxed);
+    if (n == 0) return {};
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), " | shown on the limit's grid %llu, held avg %.1f ms", static_cast<unsigned long long>(n),
+                  static_cast<double>(ns) / 1e6 / static_cast<double>(n));
+    return buf;
+}
+}  // namespace even_presents
+
 // The hold of a gated present (PresentGate above), on the present thread (fg_pacer) after the GPU finished the
 // command buffer. The game's pacing holds a real frame at most half of its 100 ms interval cap; kMaxHoldNs only keeps
 // a value that never comes (frame generation switched off with a present in flight) from stopping the display.
@@ -750,6 +873,7 @@ bool reached(const PresentGate& g) {
 // Blocks (no lock of the caller held) until every value of `g` is reached or kMaxHoldNs passed, then releases the
 // gate's events.
 void hold(const PresentGate& g) {
+    even_presents::hold(g.n != 0);
     if (g.n == 0) return;
     const int64_t t0 = mono_now_ns();
     bool ok = reached(g);
@@ -787,7 +911,8 @@ std::string take_stats() {
     const uint64_t sum = g_held_ns.exchange(0, std::memory_order_relaxed);
     const uint64_t mx = g_held_max_ns.exchange(0, std::memory_order_relaxed);
     const uint64_t tmo = g_timeouts.exchange(0, std::memory_order_relaxed);
-    if (held == 0 && not_held == 0) return {};
+    const std::string even = even_presents::take_stats();
+    if (held == 0 && not_held == 0) return even;
     char buf[256];
     std::snprintf(buf, sizeof(buf),
                   " | held for the game's event waits %llu (avg %.1f max %.1f ms, %llu gave up after %.0f ms), "
@@ -795,7 +920,7 @@ std::string take_stats() {
                   static_cast<unsigned long long>(held), held ? static_cast<double>(sum) / 1e6 / static_cast<double>(held) : 0.0,
                   static_cast<double>(mx) / 1e6, static_cast<unsigned long long>(tmo),
                   static_cast<double>(kMaxHoldNs) / 1e6, static_cast<unsigned long long>(not_held));
-    return buf;
+    return buf + even;
 }
 }  // namespace present_gate
 
@@ -832,18 +957,6 @@ uint64_t g_queued MLR_GUARDED_BY(g_mtx) = 0;
 uint64_t g_ran = 0;      // items whose handlers returned (under g_mtx)
 bool g_blocked = false;  // the handler running now waits for the GPU (under g_mtx)
 thread_local bool t_handler_thread = false;
-
-// MACHLATOR_SCHEDULED_LATE=1: as up to 0.5.16, on the completion thread (to compare).
-bool late() {
-    static const bool on = [] {
-        const char* v = std::getenv("MACHLATOR_SCHEDULED_LATE");
-        const bool l = v && *v && *v != '0';
-        MLR_LOGI(kTag, "Scheduled handlers: run %s", l ? "behind the earlier GPU work, as before (MACHLATOR_SCHEDULED_LATE=1)"
-                                                       : "right after the submit, on their own thread");
-        return l;
-    }();
-    return on;
-}
 
 // Around a wait for the GPU that a scheduled handler may make: the completion thread, which would end that wait, must not
 // wait for the handler meanwhile.
@@ -921,6 +1034,48 @@ void wait_for(uint64_t ticket, uint64_t seq) {
 }
 }  // namespace scheduled_dispatch
 
+// A drawable of a finished command buffer was shown at `at_ns`: its presented handlers run, the command buffer's reference
+// goes. No lock held.
+void drawable_was_presented(MlrCAMetalDrawable* d, int64_t at_ns) {
+    d->presented_time = static_cast<double>(at_ns) * 1e-9;
+    std::vector<void*> hs;
+    {
+        std::lock_guard lock(g_cbsync_mtx);
+        auto it = g_drawable_presented.find(d);
+        if (it != g_drawable_presented.end()) {
+            hs = std::move(it->second);
+            g_drawable_presented.erase(it);
+        }
+    }
+    g_stat_presented_handlers.fetch_add(hs.size(), std::memory_order_relaxed);
+    for (void* h : hs) {
+        auto* b = static_cast<GuestBlockLiteral*>(h);
+        if (b && b->invoke) reinterpret_cast<void (*)(void*, void*)>(b->invoke)(b, d);
+        release_guest_block(h);
+    }
+    objc::release_object(d);
+}
+
+namespace limit_at_present {
+// Completion thread: true when the picture of submission `seq` still waits for its place, and `d` with it.
+bool keep_until_shown(uint64_t seq, MlrCAMetalDrawable* d) {
+    std::lock_guard lk(g_mtx);
+    return g_held.completed(seq, d);
+}
+// The picture of submission `seq` went out at `at_ns`, or never will. No lock held: the game's handlers run here.
+void shown(uint64_t seq, int64_t at_ns) {
+    std::vector<void*> kept;
+    {
+        std::lock_guard lk(g_mtx);
+        kept = g_held.shown(seq);
+    }
+    g_cv.notify_all();
+    if (kept.empty()) return;
+    objc::AutoreleasePoolScope pool;
+    for (void* d : kept) drawable_was_presented(static_cast<MlrCAMetalDrawable*>(d), at_ns);
+}
+}  // namespace limit_at_present
+
 void completion_thread_main() {
     // Its own name: it inherited its creator's (possibly "GameThread", which ADPF's scan counts as a game thread).
     pthread_setname_np(pthread_self(), "mlr-mtl-done");
@@ -934,13 +1089,11 @@ void completion_thread_main() {
             pc = std::move(g_cq.front());
             g_cq.pop_front();
         }
+        g_cq_now_seq = pc.seq;
+        g_cq_now_fence = pc.fence;
         // Metal runs the handlers inside an autorelease pool of its own: what they autorelease dies with this
-        // iteration. Scheduled handlers are here only with MACHLATOR_SCHEDULED_LATE.
+        // iteration.
         objc::AutoreleasePoolScope handler_pool;
-        if (!pc.sync.scheduled_handlers.empty()) {
-            g_stat_sched_handlers.fetch_add(pc.sync.scheduled_handlers.size(), std::memory_order_relaxed);
-            invoke_cb_handlers(pc.sync.scheduled_handlers, pc.cb);
-        }
 
         uint32_t status = pc.failed ? 5 : 4;  // MTLCommandBufferStatusError / Completed
         if (pc.failed && g_stat_gpu_errors.fetch_add(1, std::memory_order_relaxed) < 10) {
@@ -953,7 +1106,12 @@ void completion_thread_main() {
             for (;;) {
                 const VkResult r = vkWaitForFences(g_vk->device(), 1, &pc.fence, VK_TRUE, 100000000ULL);
                 bc_sample_landings();  // forensic mode: landing times of the breadcrumbs (dump_breadcrumbs)
-                if (r == VK_SUCCESS) break;
+                if (r == VK_SUCCESS) {
+                    if (log_kept_closely() && pc.seq <= 200) {
+                        MLR_LOG_STEP(kTag, "GPU: command buffer #%llu is done", static_cast<unsigned long long>(pc.seq));
+                    }
+                    break;
+                }
                 if (r == VK_TIMEOUT) {
                     if (!warned && mono_now_ns() - wait_start > 5000000000LL) {
                         warned = true;
@@ -964,7 +1122,7 @@ void completion_thread_main() {
                         static std::atomic<bool> s_hang_dumped{false};
                         if (!s_hang_dumped.exchange(true)) {
                             dump_unfinished_submits(3);
-                            dump_breadcrumbs(true);
+                            dump_breadcrumbs(BcDump::kStuck);
                             trail::dump();
                             // A hang does not always end in DEVICE_LOST: the player closes the game, or the
                             // system kills it (Frostpunk 2, 0.1.84: command buffer #6103 hung, no device loss, no
@@ -990,6 +1148,7 @@ void completion_thread_main() {
         if (pc.cb) staging_check::on_complete(pc.cb);  // before status / handlers let the engine reuse its buffers
         if (status == 4 && pc.fence != VK_NULL_HANDLE) {
             g_finished_ok_seq.store(pc.seq, std::memory_order_release);
+            look_for_survived_faults(pc.seq);
             gpu_timing_collect(pc.seq);
         }
         if (pc.cb) {
@@ -1016,14 +1175,15 @@ void completion_thread_main() {
             dt.seq.store(pc.seq, std::memory_order_release);
         }
         std::vector<LateSignal> late_signals;
+        bool wanted = false;
         {
             std::lock_guard lock(g_cq_mtx);
-            g_completed_seq.store(pc.seq, std::memory_order_release);
+            wanted = seq_reached(g_completed_seq, g_completed_wanted, pc.seq);
             for (; !g_late_signals.empty() && g_late_signals.front().seq <= pc.seq; g_late_signals.pop_front()) {
                 late_signals.push_back(g_late_signals.front());
             }
         }
-        g_done_cv.notify_all();
+        if (wanted) g_done_cv.notify_all();
 
         for (const auto& s : pc.sync.signals) {
             // MTLSharedEvent values only move forward.
@@ -1060,41 +1220,22 @@ void completion_thread_main() {
         }
         {
             std::lock_guard lock(g_cq_mtx);
-            g_handled_seq.store(pc.seq, std::memory_order_release);
+            wanted = seq_reached(g_handled_seq, g_handled_wanted, pc.seq);
         }
-        g_done_cv.notify_all();
+        if (wanted) g_done_cv.notify_all();
         for (MlrCAMetalDrawable* d : pc.sync.presented) {
-            d->presented_time = static_cast<double>(done_ns) * 1e-9;
-            std::vector<void*> hs;
-            {
-                std::lock_guard lock(g_cbsync_mtx);
-                auto it = g_drawable_presented.find(d);
-                if (it != g_drawable_presented.end()) {
-                    hs = std::move(it->second);
-                    g_drawable_presented.erase(it);
-                }
-            }
-            g_stat_presented_handlers.fetch_add(hs.size(), std::memory_order_relaxed);
-            for (void* h : hs) {
-                auto* b = static_cast<GuestBlockLiteral*>(h);
-                if (b && b->invoke) reinterpret_cast<void (*)(void*, void*)>(b->invoke)(b, d);
-                release_guest_block(h);
-            }
-            objc::release_object(d);
+            if (!limit_at_present::keep_until_shown(pc.seq, d)) drawable_was_presented(d, done_ns);
         }
         // The GPU is done with this command buffer: its encoders (and what else it kept alive) lose the reference
         // the command buffer held (adopt_cb_transient): first those it keeps inline (created first), then the rest.
-        if (pc.cb) {
-            const uint32_t kept =
-                std::min(pc.cb->keep_n.exchange(0, std::memory_order_acq_rel), MlrMTLCommandBuffer::kKeepInline);
-            for (uint32_t i = 0; i < kept; ++i) {
-                if (objc::ObjcObject* k = pc.cb->keep_inline[i]) {
-                    pc.cb->keep_inline[i] = nullptr;
-                    objc::release_object(k);
-                }
-            }
+        if (pc.cb) cb_release_kept(pc.cb);
+        for (objc::ObjcObject* k : pc.sync.keep) {
+            enc_let_go(k);
+            objc::release_object(k);
         }
-        for (objc::ObjcObject* k : pc.sync.keep) objc::release_object(k);
+        // Nothing records into it any more and nobody reads its tables: they go now, not with the object, which a thread
+        // without an autorelease pool keeps until it ends.
+        if (pc.cb) cb_recording_done(pc.cb, /*finished=*/true);
         if (pc.cb) objc::release_object(pc.cb);
     }
 }
@@ -1120,7 +1261,7 @@ void enqueue_completion(MlrMTLCommandBuffer* cb, VkFence fence, bool failed) MLR
     // Submitted to Vulkan already (waitUntilScheduled also assumes this), so the buffer is Scheduled now; completion
     // moves it to Completed / Error once the fence signals.
     cb->status.store(3, std::memory_order_release);  // MTLCommandBufferStatusScheduled
-    if (!pc.sync.scheduled_handlers.empty() && !scheduled_dispatch::late()) {
+    if (!pc.sync.scheduled_handlers.empty()) {
         pc.scheduled = scheduled_dispatch::enqueue(cb, std::exchange(pc.sync.scheduled_handlers, {}));
     }
     {
@@ -1347,9 +1488,10 @@ void cb_queue_event_signal(MlrMTLCommandBuffer* cb, void* ev, std::atomic<uint64
 
 // The event gets the value once everything submitted so far is finished, at once when it is: what an empty command buffer
 // with that signal would do, without a submission. False = the caller needs that command buffer: a buffer committed before
-// this call may still be held for one enqueued earlier (enqueue_order), so that the submissions do not tell the order.
+// this call may still be held for one enqueued earlier (enqueue_order) or for an event (mtl_events), so that the submissions
+// do not tell the order.
 bool signal_after_submitted(void* ev, std::atomic<uint64_t>* value, uint64_t v) {
-    if (!ev || !value || enqueue_order::g_used.load(std::memory_order_acquire) != 0) return false;
+    if (!ev || !value || enqueue_order::g_used.load(std::memory_order_acquire) != 0 || mtl_events::any_held()) return false;
     {
         std::lock_guard submit(g_submit_mtx);  // no submission between its number and its place in g_cq
         const uint64_t seq = g_next_submit_seq;
@@ -1381,13 +1523,51 @@ bool host_read_wait_gpu(uint64_t seq, int64_t max_ns) {
     scheduled_dispatch::HandlerWaits waits;
     std::unique_lock lock(g_cq_mtx);
     return g_done_cv.wait_for(lock, std::chrono::nanoseconds(max_ns),
-                              [seq] { return g_completed_seq.load(std::memory_order_acquire) >= seq; });
+                              [seq] { return seq_there(g_completed_seq, g_completed_wanted, seq); });
+}
+
+// -waitUntilCompleted from a handler that runs on the completion thread, for a buffer this thread has yet to complete:
+// nobody else would complete it, so its fence is waited for here (up to 0.5.82 the game stood still for good). The fence
+// stays valid: only this thread retires the item. -status says Completed from here on (wait_left_out); the buffer's own
+// handlers and event values follow in their order.
+void wait_on_completion_thread(MlrMTLCommandBuffer* cb) {
+    const uint64_t seq = cb->submit_seq;
+    const int64_t t0 = mono_now_ns();
+    for (;;) {
+        bool found = seq == g_cq_now_seq;
+        VkFence fence = found ? g_cq_now_fence : VK_NULL_HANDLE;
+        if (!found) {
+            std::lock_guard lock(g_cq_mtx);
+            for (const PendingCompletion& p : g_cq) {
+                if (p.seq != seq) continue;
+                found = true;
+                fence = p.fence;
+                break;
+            }
+        }
+        if (found) {
+            // Not without an end: the buffer may wait for an event value that a buffer before it signals on this thread.
+            if (fence == VK_NULL_HANDLE || vkWaitForFences(g_vk->device(), 1, &fence, VK_TRUE, 5000000000ULL) != VK_TIMEOUT) break;
+            MLR_LOGW(kTag, "waitUntilCompleted in a completion handler: command buffer #%llu is not done after 5 s, not waited "
+                     "for any longer", static_cast<unsigned long long>(seq));
+            return;
+        }
+        // Another thread is in the middle of committing it.
+        if (mono_now_ns() - t0 > 2000000000LL) {
+            MLR_LOGW(kTag, "waitUntilCompleted in a completion handler: command buffer #%llu is not submitted after 2 s, not "
+                     "waited for", static_cast<unsigned long long>(seq));
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    cb->wait_left_out.store(true, std::memory_order_release);
 }
 
 // Blocks until the command buffer's GPU work finished (no-op for never-committed buffers, which Metal
 // would wait on forever).
 void cb_wait_completed(MlrMTLCommandBuffer* cb, objc::SEL) {
     enqueue_order::release_for(cb);  // a buffer held for an earlier one cannot be waited for: it goes now
+    mtl_events::wait_for(cb);        // one that waits for an event is submitted first
     if (!cb || cb->submit_seq == 0) return;
     if (g_handled_seq.load(std::memory_order_acquire) >= cb->submit_seq) return;
     if (g_skip_copy_waits.load(std::memory_order_relaxed) &&
@@ -1398,14 +1578,16 @@ void cb_wait_completed(MlrMTLCommandBuffer* cb, objc::SEL) {
         return;
     }
     const int64_t t0 = mono_now_ns();
-    {
+    if (t_completion_thread) {
+        if (g_completed_seq.load(std::memory_order_acquire) < cb->submit_seq) wait_on_completion_thread(cb);
+    } else {
         scheduled_dispatch::HandlerWaits waits;
         std::unique_lock lock(g_cq_mtx);
-        g_done_cv.wait(lock, [cb] { return g_completed_seq.load(std::memory_order_acquire) >= cb->submit_seq; });
+        g_done_cv.wait(lock, [cb] { return seq_there(g_completed_seq, g_completed_wanted, cb->submit_seq); });
         // From inside a handler: the handlers cannot be waited for. Elsewhere at most two seconds, so a handler that
         // itself waits for this thread is a hitch and a log line, not a hang.
-        if (!t_completion_thread && !scheduled_dispatch::t_handler_thread && !g_done_cv.wait_for(lock, std::chrono::seconds(2), [cb] {
-                return g_handled_seq.load(std::memory_order_acquire) >= cb->submit_seq;
+        if (!scheduled_dispatch::t_handler_thread && !g_done_cv.wait_for(lock, std::chrono::seconds(2), [cb] {
+                return seq_there(g_handled_seq, g_handled_wanted, cb->submit_seq);
             })) {
             static std::atomic<uint32_t> s_log{0};
             if (s_log.fetch_add(1, std::memory_order_relaxed) < 5) {

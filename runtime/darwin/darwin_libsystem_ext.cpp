@@ -54,6 +54,7 @@
 
 #include "../core/logger.hpp"
 #include "../core/memory_fault_hook.hpp"
+#include "cold_memory.hpp"
 #include "clone_tree.hpp"
 #include "darwin_abi.hpp"
 #include "darwin_fts.hpp"
@@ -61,6 +62,7 @@
 #include "guest_pthread.hpp"
 #include "icmp_dgram.hpp"
 #include "darwin_libarchive.hpp"
+#include "thread_policy.hpp"
 #include "../vfs/net_vfs.hpp"
 
 namespace machlator::darwin {
@@ -70,6 +72,7 @@ extern "C" int darwin_pthread_attr_set_qos_class_np(DarwinPthreadAttr* attr, int
 extern "C" int darwin_pthread_create(pthread_t* thread, const DarwinPthreadAttr* attr, void* (*start)(void*), void* arg);
 extern "C" int darwin_pthread_get_qos_class_np(pthread_t thr, int* qos, int* rel);
 extern "C" unsigned darwin_if_nametoindex(const char* name);  // darwin_sysctl_env.cpp
+extern "C" int darwin_sysctlnametomib(const char* name, int* mibp, size_t* sizep);  // darwin_sysctl_env.cpp
 extern "C" void darwin_qos_note_main_thread();
 }  // namespace machlator::darwin
 
@@ -497,8 +500,10 @@ int sem_post_impl(void* s) {
         set_err(kDarwinEINVAL);
         return -1;
     }
-    n->value.fetch_add(1, std::memory_order_release);
-    if (n->waiters.load(std::memory_order_acquire)) futex_wake(&n->value, 1);
+    // Both seq_cst: with less the load may pass the count, a waiter that counted itself in between then finds 0 and sleeps,
+    // and nobody wakes it.
+    n->value.fetch_add(1, std::memory_order_seq_cst);
+    if (n->waiters.load(std::memory_order_seq_cst)) futex_wake(&n->value, 1);
     return 0;
 }
 bool sem_try_take(NamedSem* n) {
@@ -515,8 +520,8 @@ int sem_wait_impl(void* s) {
         return -1;
     }
     while (!sem_try_take(n)) {
-        n->waiters.fetch_add(1, std::memory_order_acq_rel);
-        if (n->value.load(std::memory_order_acquire) == 0) futex_wait(&n->value, 0);
+        n->waiters.fetch_add(1, std::memory_order_seq_cst);
+        if (n->value.load(std::memory_order_seq_cst) == 0) futex_wait(&n->value, 0);
         n->waiters.fetch_sub(1, std::memory_order_acq_rel);
     }
     return 0;
@@ -1252,15 +1257,20 @@ namespace {
 std::mutex g_port_mtx;
 std::unordered_map<uint32_t, pthread_t> g_pthread_by_port;
 
-// `t` may be the game's handle (guest_pthread.hpp); the map holds host pthread_t values.
-uint32_t port_of(pthread_t t) {
-    if (t) {
-        t = guest_to_host(t);
-        if (!t) return 0;  // MACH_PORT_NULL: the thread is gone
+// `t` may be the game's handle (guest_pthread.hpp); the map holds host pthread_t values. The name is noted in the handle:
+// allocators and lock libraries ask for the calling thread's at every lock, and each time took g_port_mtx.
+uint32_t port_of(pthread_t asked) {
+    if (!asked) asked = pthread_self();
+    if (const uint32_t known = guest_port(asked)) return known;
+    pthread_t t = asked;
+    t = guest_to_host(t);
+    if (!t) return 0;  // MACH_PORT_NULL: the thread is gone
+    const pid_t tid = pthread_equal(t, pthread_self()) ? gettid() : pthread_gettid_np(t);
+    {
+        std::lock_guard lock(g_port_mtx);
+        g_pthread_by_port[static_cast<uint32_t>(tid)] = t;
     }
-    const pid_t tid = (t == 0 || pthread_equal(t, pthread_self())) ? gettid() : pthread_gettid_np(t);
-    std::lock_guard lock(g_port_mtx);
-    g_pthread_by_port[static_cast<uint32_t>(tid)] = t ? t : pthread_self();
+    if (tid > 0) guest_set_port(asked, static_cast<uint32_t>(tid));  // after the map has it
     return static_cast<uint32_t>(tid);
 }
 
@@ -1332,13 +1342,26 @@ int mach_vm_remap_impl(uint32_t, uint64_t* address, uint64_t size, uint64_t mask
     const uint64_t pg = static_cast<uint64_t>(getpagesize());
     const size_t len = static_cast<size_t>((size + (src & (pg - 1)) + pg - 1) & ~(pg - 1));
     const uintptr_t src_page = static_cast<uintptr_t>(src & ~(pg - 1));
-    MapInfo mi;
-    if (!find_mapping(src_page, mi) || src_page + len > mi.hi) return kInvalidAddress;
     void* want = (flags & kAnywhere) ? nullptr : reinterpret_cast<void*>(*address);
     if (want && reinterpret_cast<uintptr_t>(want) < (uintptr_t{1} << 32)) return kNoSpace;  // ART's heap lives there
     (void)mask;
+    // A piece of the program's memory over a range it has reserved (a console game's virtual memory pool): memory shared with
+    // the GPU can be in two places. A second address anywhere is not worth that much: those callers have another way.
+    if (const auto twice = core::g_memory_twice_hook.load(std::memory_order_acquire); twice && !copy && want && (flags & kOverwrite)) {
+        cold::Change change(want, len);
+        if (twice(reinterpret_cast<void*>(src_page), len, want)) {
+            change.unmapped();
+            *address = reinterpret_cast<uint64_t>(want) + (src & (pg - 1));
+            if (cur_prot) *cur_prot = PROT_READ | PROT_WRITE;
+            if (max_prot) *max_prot = PROT_READ | PROT_WRITE;
+            return kKernSuccess;
+        }
+    }
+    MapInfo mi;
+    if (!find_mapping(src_page, mi) || src_page + len > mi.hi) return kInvalidAddress;
     void* dst = MAP_FAILED;
     if (want && (flags & kOverwrite) && (copy || mi.shared)) core::before_unmap(want, len);
+    cold::Change change(want, want && (flags & kOverwrite) ? len : 0);
     if (copy) {
         const int fixed = want ? ((flags & kOverwrite) ? MAP_FIXED : 0x100000 /* MAP_FIXED_NOREPLACE */) : 0;
         dst = ::mmap(want, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | fixed, -1, 0);
@@ -1358,6 +1381,7 @@ int mach_vm_remap_impl(uint32_t, uint64_t* address, uint64_t size, uint64_t mask
                  caller_text(__builtin_return_address(0)).c_str());
         return kKernFailure;
     }
+    change.unmapped();
     *address = reinterpret_cast<uint64_t>(dst) + (src & (pg - 1));
     if (cur_prot) *cur_prot = mi.prot;
     if (max_prot) *max_prot = PROT_READ | PROT_WRITE | PROT_EXEC;
@@ -1382,13 +1406,6 @@ int futimes_impl(int fd, const DarwinTimeval* tv) {
         h[1] = tv_from_darwin(tv[1]);
     }
     return ::futimes(fd, tv ? h : nullptr) == 0 ? 0 : fail_host();
-}
-// Darwin UTIME_NOW -1, UTIME_OMIT -2; Linux (1 << 30) - 1 and (1 << 30) - 2.
-timespec ts_from_darwin(const DarwinTimespec& d) {
-    timespec t{static_cast<time_t>(d.tv_sec), static_cast<long>(d.tv_nsec)};
-    if (d.tv_nsec == -1) t.tv_nsec = UTIME_NOW;
-    else if (d.tv_nsec == -2) t.tv_nsec = UTIME_OMIT;
-    return t;
 }
 int futimens_impl(int fd, const DarwinTimespec* ts) {
     timespec h[2];
@@ -2064,6 +2081,7 @@ ssize_t recvmsg_impl(int fd, DarwinMsghdr* m, int flags) {
         hm.msg_control = ctl.data();
         hm.msg_controllen = ctl.size();
     }
+    const cold::KernelWrites kernel_writes(hm.msg_iov, hm.msg_iovlen);
     const ssize_t n = ::recvmsg(fd, &hm, msg_flags_to_host(flags));
     const int e = errno;
     if ((n >= 0 || !sockjournal_would_block(e)) && sockjournal_take(fd)) {
@@ -2228,6 +2246,7 @@ struct SocketWait {
 };
 
 ssize_t recv_impl(int fd, void* buf, size_t n, int flags) {
+    const cold::KernelWrite kernel_write(buf, n);
     const SocketWait wait(fd);
     sockaddr_storage from{};
     socklen_t from_len = sizeof(from);
@@ -2244,6 +2263,7 @@ ssize_t recv_impl(int fd, void* buf, size_t n, int flags) {
     return r;
 }
 ssize_t recvfrom_impl(int fd, void* buf, size_t n, int flags, void* addr, socklen_t* len) {
+    const cold::KernelWrite kernel_write(buf, n);
     sockaddr_storage h{};
     socklen_t hl = sizeof(h);
     const SocketWait wait(fd);
@@ -2267,6 +2287,9 @@ int accept_impl(int fd, void* addr, socklen_t* len) {
     const SocketWait wait(fd);
     const int c = ::accept(fd, reinterpret_cast<sockaddr*>(&h), &hl);
     if (c < 0) return fail_host();
+    // macOS hands the listening socket's O_NONBLOCK on to the new one, Linux does not: a program that counts on it would
+    // stand in its first recv.
+    if (const int fl = ::fcntl(fd, F_GETFL); fl >= 0 && (fl & O_NONBLOCK)) ::fcntl(c, F_SETFL, fl | O_NONBLOCK);
     if (addr && len) *len = sockaddr_to_darwin(h, hl, addr, *len);
     const int gc = guest_fd_adopt(c);
     if (sockjournal::take(gc, true)) {
@@ -3238,9 +3261,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
         return memmem(h, hl, n, nl);
     });
     reg(sys, "_memset_pattern8", +[](void* dst, const void* pattern, size_t len) {
-        auto* d = static_cast<uint8_t*>(dst);
-        const auto* p = static_cast<const uint8_t*>(pattern);
-        for (size_t i = 0; i < len; ++i) d[i] = p[i & 7];
+        fill_pattern(dst, pattern, 8, len);
     });
     // mincore: Darwin's vector holds one char per page like Linux's (MINCORE_INCORE = 1 is the same bit).
     reg(sys, "_mincore", +[](void* addr, size_t len, char* vec) -> int {
@@ -3248,8 +3269,14 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
         if (r != 0) set_err(linux_errno_to_darwin(errno));
         return r;
     });
-    reg(sys, "_thread_switch", +[](uint32_t, int, uint32_t) -> int {
-        sched_yield();
+    // thread_switch(thread, option, time): with SWITCH_OPTION_WAIT 2 and OSLOCK_WAIT 5 (milliseconds) or
+    // DISPATCH_CONTENTION 3 (microseconds) the thread sleeps that long, with the others it gives way, as sched_yield.
+    // Spin locks call it between their tries.
+    reg(sys, "_thread_switch", +[](uint32_t, int option, uint32_t time) -> int {
+        const uint64_t ns = option == 2 || option == 5 ? time * 1'000'000ull : option == 3 ? time * 1'000ull : 0;
+        if (ns == 0) return darwin_sched_yield();  // 0 = KERN_SUCCESS
+        const timespec ts{static_cast<time_t>(ns / 1'000'000'000), static_cast<long>(ns % 1'000'000'000)};
+        ::nanosleep(&ts, nullptr);
         return kKernSuccess;
     });
     reg(sys, "_mach_approximate_time", +[]() -> uint64_t {
@@ -3299,10 +3326,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
         return kKernFailure;
     });
     reg(sys, "_exc_server", +[](const void*, void*) -> int { return 0; });  // no Mach exception message ever comes
-    reg(sys, "_sysctlnametomib", +[](const char*, int*, size_t*) -> int {
-        set_err(2);  // ENOENT: callers fall back to sysctlbyname
-        return -1;
-    });
+    reg(sys, "_sysctlnametomib", &darwin_sysctlnametomib);
     // Vouchers (QoS / importance tracking that follows work between processes): none here.
     reg(sys, "_voucher_adopt", +[](void*) -> void* { return nullptr; });
     reg(sys, "_os_release", +[](void* obj) {
@@ -3623,6 +3647,18 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_setxattr", +[](const char* path, const char*, const void*, size_t, uint32_t, int) -> int {
         no_xattr(path);  // a file that is not there keeps its own error
         if (*darwin_errno_ptr() == kDarwinENOATTR) set_err(kDarwinENOTSUP);  // as a disk without them answers
+        return -1;
+    });
+    // getattrlistbulk(dirfd, attributes, buffer, size, options): a folder's names and attributes in one call. Not here, and
+    // said so (ENOTSUP, a volume that does not have the call): unresolved, its 0 meant "no more entries", so any folder
+    // looked empty. readdir is what a program has left. Unity's player links to it.
+    reg(sys, "_getattrlistbulk", +[](int, void*, void*, size_t, uint64_t) -> int {
+        static std::atomic<bool> s_logged{false};
+        if (!s_logged.exchange(true)) {
+            MLR_LOGW(kTag, "getattrlistbulk from %s: not available, -1 (ENOTSUP; logged once)",
+                     caller_text(__builtin_return_address(0)).c_str());
+        }
+        set_err(kDarwinENOTSUP);
         return -1;
     });
 

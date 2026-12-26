@@ -349,7 +349,7 @@ class GameHud(private val ctx: Context) {
         if (value != null && value !is Spanned && value == values[item]) return
         if (value == null && item !in values) return
         if (value == null) { values.remove(item); briefs.remove(item) } else { values[item] = value; briefs[item] = brief }
-        stale.add(HudGroup.of(item))
+        if (shows(item)) stale.add(HudGroup.of(item))  // another row's news does not lay the card out again ([apply] brings all)
     }
 
     private fun label(l: HudLabel): String = when (l) {

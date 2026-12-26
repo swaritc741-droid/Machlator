@@ -234,6 +234,8 @@ class ControlsEngine(private val sink: ControlSink) {
         var sector = -1
         /** A macro in sequence is playing. */
         var running = false
+        /** A held stick drawn in a view of its own ([ControlsView.stickViews]). */
+        var apart = false
         internal var downX = 0f
         internal var downY = 0f
         internal var lastX = 0f
@@ -312,6 +314,8 @@ class ControlsEngine(private val sink: ControlSink) {
     var lookSens = 100
     var gyroMode = GYRO_OFF
     var gyroSens = 100
+    /** Up and down, in percent of [gyroSens]. */
+    var gyroSensY = 100
     var gyroInvertX = false
     var gyroInvertY = false
     /** Maps a point of the view to the game picture (0..1); null: the view is the picture. */
@@ -413,6 +417,39 @@ class ControlsEngine(private val sink: ControlSink) {
     fun stickRadius(it: Item): Float =
         if (it.isFloating) min(min(it.hw, it.hh), FLOAT_RADIUS_UNITS * unit) else min(it.hw, it.hh)
 
+    /** How far a stick's picture reaches from its centre: the knob at the rim with its halo (ControlPainter.drawStick). */
+    fun stickReach(it: Item): Float = stickRadius(it) * 1.24f + 1.3f * unit + 2f
+
+    /** A held stick whose picture touches no other control's, wherever its knob goes: it can be drawn apart from them. */
+    fun liesClear(s: Item): Boolean {
+        if (s.pointer < 0 || !s.isStick || s.isDpad || !shown(s) || (isKbm && menuMode)) return false
+        val r = stickReach(s)
+        return items.none { it !== s && shown(it) && meets(it, s.ox, s.oy, r) }
+    }
+
+    /** Whether something of a control's picture, the halo and the marks around it included, may lie within [r] of a point. */
+    private fun meets(it: Item, x: Float, y: Float, r: Float): Boolean {
+        fun disc(cx: Float, cy: Float, own: Float) = hypot(cx - x, cy - y) < r + own
+        fun box(cx: Float, cy: Float, w: Float, h: Float) = hypot(max(abs(cx - x) - w, 0f), max(abs(cy - y) - h, 0f)) < r
+        val around = 2.5f * unit
+        return when {
+            it.isTouchpad -> {  // only its corners are drawn
+                val c = 4f * unit
+                disc(it.cx - it.hw, it.cy - it.hh, c) || disc(it.cx + it.hw, it.cy - it.hh, c) ||
+                    disc(it.cx - it.hw, it.cy + it.hh, c) || disc(it.cx + it.hw, it.cy + it.hh, c)
+            }
+            it.isDpad -> min(it.hw, it.hh).let { d ->  // a cross, with nothing around it
+                val long = d + 0.6f * unit
+                val wide = d * 0.36f + 0.6f * unit
+                box(it.cx, it.cy, long, wide) || box(it.cx, it.cy, wide, long)
+            }
+            it.isStick -> if (it.pointer >= 0) disc(it.ox, it.oy, stickReach(it)) else disc(it.cx, it.cy, stickReach(it))
+            it.isWheel && it.pressed -> disc(it.cx, it.cy, max(min(it.hw, it.hh) * 2.9f, 15f * unit) + unit)
+            it.el.shape == ControlElement.Shape.CIRCLE -> disc(it.cx, it.cy, min(it.hw, it.hh) + around)
+            else -> box(it.cx, it.cy, it.hw + around, it.hh + around)
+        }
+    }
+
     /** Whether a control is on screen now. */
     fun shown(it: Item): Boolean {
         if (it.el.isFixed) return true
@@ -443,6 +480,37 @@ class ControlsEngine(private val sink: ControlSink) {
             (it.el.bind == ControlElement.Bind.HIDE_CONTROLS && hidden) ||
             (it.el.bind == ControlElement.Bind.POINTER_MODE && pointerMouse)
 
+    /**
+     * All that [ControlsView] draws and that a touch, a tick or the game can change, as one number: the picture is made anew
+     * only when it differs. Whatever becomes a part of the picture belongs in here; what a layout, its size or the editor
+     * changes is drawn again by those. A stick in a view of its own ([Item.apart]) is no part of it.
+     */
+    fun look(): Long {
+        var h = 0L
+        fun add(v: Int) { h = (h xor v.toLong()) * -7046029254386353131L; h = h xor (h ushr 29) }
+        fun add(v: Float) = add(v.toRawBits())
+        fun flags(a: Boolean, b: Boolean, c: Boolean, d: Boolean, e: Boolean, f: Boolean, g: Boolean, i: Boolean) =
+            add((if (a) 1 else 0) or (if (b) 2 else 0) or (if (c) 4 else 0) or (if (d) 8 else 0) or
+                (if (e) 16 else 0) or (if (f) 32 else 0) or (if (g) 64 else 0) or (if (i) 128 else 0))
+        flags(enabled, hidden, menuMode, steering, rmbArmed, layerOn, mouseHeld, isKbm)
+        for (it in items) {
+            if (it.apart) {
+                add(1)
+                continue
+            }
+            flags(it.pressed, it.latched, it.running, it.engaged, active(it), shown(it), it.pointer >= 0, it.edgeHeld != null)
+            add(it.sector)
+            add(it.nx)
+            add(it.ny)
+            add(it.ox)
+            add(it.oy)
+        }
+        add(cursorX)
+        add(cursorY)
+        add(cursorShownUntil.toInt())
+        return h
+    }
+
     // ---------------------------------------------------------------- output, counted
 
     // Two controls may hold the same key (a run button and a stick's edge): it goes up when the last one lets go.
@@ -451,7 +519,9 @@ class ControlsEngine(private val sink: ControlSink) {
     private val padRefs = HashMap<Int, Int>()
     private var hasPad = false
     private var padDirty = false
-    private var lastPad: FloatArray? = null
+    private var lastPad = FloatArray(7)  // what the sink was told last, and a spare to compare with it
+    private var nextPad = FloatArray(7)
+    private var padTold = false
 
     private fun ref(map: HashMap<Int, Int>, code: Int, down: Boolean): Boolean {
         val n = map[code] ?: 0
@@ -558,16 +628,21 @@ class ControlsEngine(private val sink: ControlSink) {
         }
         rx += gyroX
         ry += gyroY
-        fun unitLen(x: Float, y: Float): Pair<Float, Float> {
-            val len = hypot(x, y)
-            return if (len > 1f) (x / len) to (y / len) else x to y
-        }
-        val (flx, fly) = unitLen(lx, ly)
-        val (frx, fry) = unitLen(rx, ry)
-        val now = floatArrayOf(mask.toFloat(), flx, fly, frx, fry, lt, rt)
-        if (lastPad?.contentEquals(now) == true) return
+        val l = hypot(lx, ly).coerceAtLeast(1f)  // no longer than 1
+        val r = hypot(rx, ry).coerceAtLeast(1f)
+        val now = nextPad
+        now[0] = mask.toFloat()
+        now[1] = lx / l
+        now[2] = ly / l
+        now[3] = rx / r
+        now[4] = ry / r
+        now[5] = lt
+        now[6] = rt
+        if (padTold && lastPad.contentEquals(now)) return
+        nextPad = lastPad
         lastPad = now
-        sink.pad(mask, flx, fly, frx, fry, lt, rt)
+        padTold = true
+        sink.pad(mask, now[1], now[2], now[3], now[4], lt, rt)
     }
 
     // ---------------------------------------------------------------- camera from a finger
@@ -1314,11 +1389,26 @@ class ControlsEngine(private val sink: ControlSink) {
 
     private var lastTick = 0L
 
-    /** Whether [tick] has work: something is held, repeating, playing or still moving. */
+    /**
+     * Whether [tick] has work: something is repeating, playing or still moving. A finger on a controller's stick, a button
+     * or the camera is none: what it does goes out with its touches. Until 0.5.89 every finger on the screen counted, and
+     * the ticks went on 125 times a second for as long as one was there.
+     */
     val busy: Boolean
-        get() = pointers.isNotEmpty() || macros.isNotEmpty() || taps.isNotEmpty() || cursorPending ||
-            swipes.any { it.x != 0f || it.y != 0f || it.accX != 0f || it.accY != 0f } ||
-            items.any { it.latched && it.el.press == ControlElement.Press.TURBO }
+        get() = macros.isNotEmpty() || taps.isNotEmpty() || cursorPending ||
+            swipes.any { it.x != 0f || it.y != 0f || it.accX != 0f || it.accY != 0f } || items.any(::goesOn)
+
+    /** A finger on this control does something as time passes: turbo, a stick that moves the mouse, a swipe through a stick. */
+    private fun goesOn(it: Item): Boolean = it.pointer >= 0 && !it.isService && when {
+        it.isStick -> it.el.bind == ControlElement.Bind.MOUSE_STICK
+        else -> repeats(it) || ((it.isTouchpad || it.el.aim) && lookTarget(it.el) != ControlElement.Look.MOUSE)
+    }
+
+    private fun repeats(it: Item): Boolean {
+        val e = it.el
+        return e.press == ControlElement.Press.TURBO && it.pressed && !it.isService && !it.isWheel && !it.isStick && !it.isTouchpad &&
+            (e.bind != ControlElement.Bind.MACRO || e.chord) && e.bind != ControlElement.Bind.LAYER
+    }
 
     /** Called every few milliseconds while [busy]: turbo, macros, taps, mouse sticks, swipes through a stick. */
     fun tick(now: Long) {
@@ -1335,9 +1425,7 @@ class ControlsEngine(private val sink: ControlSink) {
         if (cursorPending && now >= cursorPressAt) pressCursorButton()
         for (it in items) {
             val e = it.el
-            if (e.press == ControlElement.Press.TURBO && it.pressed && !it.isService && !it.isWheel && !it.isStick && !it.isTouchpad &&
-                (e.bind != ControlElement.Bind.MACRO || e.chord) && e.bind != ControlElement.Bind.LAYER
-            ) {
+            if (repeats(it)) {
                 // Half of each period down, half up, counted from the press.
                 val on = ((now - it.pressedAt) * e.turboHz / 500L) % 2L == 0L
                 if (on && !it.engaged) engage(it) else if (!on && it.engaged) disengage(it)
@@ -1432,7 +1520,7 @@ class ControlsEngine(private val sink: ControlSink) {
         }
         val k = gyroSens / 100f
         val yaw = (if (abs(yawRight) < GYRO_NOISE) 0f else yawRight) * (if (gyroInvertX) -1f else 1f)
-        val pitch = (if (abs(pitchUp) < GYRO_NOISE) 0f else pitchUp) * (if (gyroInvertY) -1f else 1f)
+        val pitch = (if (abs(pitchUp) < GYRO_NOISE) 0f else pitchUp) * (if (gyroInvertY) -1f else 1f) * gyroSensY / 100f
         if (isKbm) {
             val dx = yaw * GYRO_POINTS_PER_RAD * k * dt
             val dy = -pitch * GYRO_POINTS_PER_RAD * k * dt

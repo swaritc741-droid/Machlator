@@ -3,11 +3,13 @@
 // Control's program (read only, arm64): the places are found in it, and again after its code was moved.
 // "--print <file>" writes the hashes for the header.
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -17,6 +19,8 @@ namespace code = machlator::game::code;
 namespace control = machlator::profiles::control;
 
 namespace {
+constexpr control::Lists kLists;
+
 int g_failed = 0, g_checks = 0;
 void check(bool ok, const char* what) {
     ++g_checks;
@@ -33,10 +37,10 @@ struct Manager {
     bool repeats = false, held[2] = {};
 
     void turn(const bool (&now)[2], float dt) {
-        uint8_t* e = bytes + control::kEventsAt;
+        uint8_t* e = bytes + kLists.at;
         for (size_t k = 0; k < 2; ++k) {
-            e[control::kKeys + k] = now[k] && !held[k];
-            e[2 * control::kKeys + k] = !now[k] && held[k];
+            e[kLists.keys + k] = now[k] && !held[k];
+            e[2 * kLists.keys + k] = !now[k] && held[k];
             e[k] = held[k] = now[k];
         }
         if (!now[0] && !now[1]) {
@@ -70,10 +74,10 @@ Seen play(bool fixed, int first, int presses, int hold, int every, Picture pictu
         if (fixed) kept.updated(m.bytes);
         if (!picture(pass)) continue;
         if (fixed) kept.picture(m.bytes);
-        const uint8_t* e = m.bytes + control::kEventsAt;
+        const uint8_t* e = m.bytes + kLists.at;
         seen.pressed += e[0];
-        seen.down += e[control::kKeys];
-        seen.up += e[2 * control::kKeys];
+        seen.down += e[kLists.keys];
+        seen.up += e[2 * kLists.keys];
     }
     return seen;
 }
@@ -113,21 +117,142 @@ void lists_without_a_turn() {
     // The menu closed right after a picture took an event that was put back: the lists stay as they are, the event does not.
     uint8_t m[0x300] = {};
     control::KeptEvents kept;
-    m[control::kEventsAt + 1] = 1;
+    m[kLists.at + 1] = 1;
     kept.updated(m);
-    m[control::kEventsAt + 1] = 0;
-    m[control::kEventsAt + 3] = 1;
+    m[kLists.at + 1] = 0;
+    m[kLists.at + 3] = 1;
     kept.updated(m);
-    check(kept.picture(m) && m[control::kEventsAt + 1] == 1 && kept.added(1) && !kept.added(3), "put back for the picture");
-    check(!kept.picture(m) && m[control::kEventsAt + 1] == 0 && !kept.added(1), "and taken away when no turn follows");
-    check(m[control::kEventsAt + 3] == 1, "the game's own event stays as the game left it");
-    m[control::kEventsAt + 5] = 1;
+    check(kept.picture(m) && m[kLists.at + 1] == 1 && kept.added(1) && !kept.added(3), "put back for the picture");
+    check(!kept.picture(m) && m[kLists.at + 1] == 0 && !kept.added(1), "and taken away when no turn follows");
+    check(m[kLists.at + 3] == 1, "the game's own event stays as the game left it");
+    m[kLists.at + 5] = 1;
     kept.updated(m);
     kept.forget();
-    m[control::kEventsAt + 5] = 0;
+    m[kLists.at + 5] = 0;
     kept.updated(m);
-    check(!kept.picture(m) && m[control::kEventsAt + 5] == 0, "a new key manager starts empty");
-    check(m[control::kEventsAt - 1] == 0 && m[control::kEventsAt + control::kEventBytes] == 0 && !kept.added(9999), "nothing beside the lists");
+    check(!kept.picture(m) && m[kLists.at + 5] == 0, "a new key manager starts empty");
+    check(m[kLists.at - 1] == 0 && m[kLists.at + kLists.bytes()] == 0 && !kept.added(9999), "nothing beside the lists");
+}
+
+// Lists at another place and of another length, as another build may have them.
+void other_lists() {
+    const control::Lists lists{0x24C, 23};
+    uint8_t m[0x300] = {};
+    control::KeptEvents kept(lists);
+    m[lists.at + lists.bytes() - 1] = 1;
+    m[lists.at + lists.bytes()] = 1;
+    kept.updated(m);
+    m[lists.at + lists.bytes() - 1] = 0;
+    m[lists.at + lists.bytes()] = 0;
+    check(kept.picture(m) && m[lists.at + lists.bytes() - 1] == 1 && m[lists.at + lists.bytes()] == 0, "the last key of longer lists");
+    kept.forget();
+    check(kept.lists().at == lists.at && kept.lists().keys == lists.keys, "the lists stay where they are for a new key manager");
+}
+
+// Made-up code with the shapes that find_places() looks for when the pieces are not as they were written down.
+uint32_t bl(int64_t words) { return 0x94000000u | (static_cast<uint32_t>(words) & 0x3FFFFFFu); }
+uint32_t cbz_w0(int64_t words) { return 0x34000000u | (static_cast<uint32_t>(words) & 0x7FFFFu) << 5; }
+uint32_t tbnz_w0(int64_t words) { return 0x37000000u | (static_cast<uint32_t>(words) & 0x3FFFu) << 5; }
+uint32_t strb(uint32_t t, uint32_t n, uint32_t at) { return 0x39000000u | at << 10 | n << 5 | t; }
+uint32_t ldrb(uint32_t t, uint32_t n, uint32_t at) { return 0x39400000u | at << 10 | n << 5 | t; }
+uint32_t add(uint32_t d, uint32_t n, uint32_t v) { return 0x91000000u | v << 10 | n << 5 | d; }
+uint32_t mov(uint32_t d, uint32_t m) { return 0xAA0003E0u | m << 16 | d; }
+uint32_t adrp(uint32_t d, int64_t pages) {
+    const uint32_t v = static_cast<uint32_t>(pages) & 0x1FFFFFu;
+    return 0x90000000u | (v & 3u) << 29 | (v >> 2) << 5 | d;
+}
+
+void places_by_meaning() {
+    namespace d = control::detail;
+    constexpr uint32_t kNop = 0xD503201Fu, kOne1 = 0x52800021u, kOne2 = 0x52800022u, kRet = 0xD65F03C0u;
+    std::vector<uint32_t> t(6000, kNop);
+    const auto calls = [&](size_t turn) { return d::picture_calls(t.data(), t.size(), turn); };
+    // The loop calls at 100 (the turn) and at 260; the function at 2000 begins a picture with its call at 2020.
+    t[100] = bl(3000);
+    t[260] = bl(2000 - 260);
+    t[2015] = bl(900);
+    t[2016] = tbnz_w0(80);  // leaves to 2096
+    t[2017] = kOne2;
+    t[2018] = mov(0, 23);
+    t[2019] = kOne1;
+    t[2020] = bl(-1500);
+    t[2021] = cbz_w0(75);
+    check(calls(100) == std::set<size_t>{2020}, "the start of a picture is found");
+    check(calls(300).empty(), "only behind the key manager's turn");
+    t[2021] = cbz_w0(74);
+    check(calls(100).empty(), "both ways out lead to one place");
+    t[2021] = cbz_w0(75);
+    t[2019] = kOne2;
+    check(calls(100).empty(), "both arguments are set");
+    t[2019] = kOne1;
+    t[270] = bl(2000 - 270);
+    check(calls(100).size() == 1, "called twice is one place");
+    std::copy(t.begin() + 2015, t.begin() + 2022, t.begin() + 2115);
+    check(calls(100).size() == 2, "two of them are not one");
+    std::fill(t.begin() + 2115, t.begin() + 2122, kNop);
+    t[280] = bl(-100000);  // out of the code
+    check(calls(100).size() == 1, "a call out of the code");
+
+    // The pointer to the key manager lies at 0x100200a80; a page takes 24 keys from lists at 0x28C.
+    constexpr uint64_t kAt = 0x100000000ull, kPointer = 0x100200a80ull;
+    const auto pages = [&](size_t i) { return static_cast<int64_t>(kPointer >> 12) - static_cast<int64_t>((kAt + 4 * i) >> 12); };
+    const auto uses = [&](size_t i) { return d::uses_variable(t.data(), i, kAt + 4 * i, kPointer); };
+    t[3000] = adrp(8, pages(3000));
+    t[3001] = add(8, 8, 0xa80);
+    check(uses(3000), "the address of the pointer");
+    t[3001] = 0xF9400000u | (0xa80 / 8) << 10 | 8u << 5 | 21u;
+    check(uses(3000), "its value read at once");
+    t[3001] = 0xF9400000u | (0xa88 / 8) << 10 | 8u << 5 | 21u;
+    check(!uses(3000), "the variable after it");
+    t[3001] = add(9, 9, 0xa80);
+    check(!uses(3000), "another register");
+    t[3001] = add(8, 8, 0xa80);
+    t[3006] = ldrb(9, 9, 0x40);
+    t[3010] = ldrb(9, 9, 0x28C);
+    t[3018] = ldrb(9, 9, 0x28C + 24);
+    t[3027] = ldrb(8, 8, 0x28C + 48);
+    control::Lists lists;
+    check(d::lists_read(t.data(), t.size(), 3000, lists) && lists.at == 0x28C && lists.keys == 24, "the lists as a page reads them");
+    t[3027] = ldrb(8, 8, 0x28C + 47);
+    check(!d::lists_read(t.data(), t.size(), 3000, lists), "uneven distances are no lists");
+    t[3027] = ldrb(8, 8, 0x28C + 48);
+    t[3030] = ldrb(8, 8, 0x28C + 72);
+    check(!d::lists_read(t.data(), t.size(), 3000, lists), "nor are four loads");
+    t[3030] = kNop;
+
+    // The key manager's turn at 4000 with x20 as itself.
+    lists = {0x28C, 24};
+    const auto stored = [&](const control::Lists& l) { return d::lists_stored(t.data(), t.size(), 4000, l); };
+    t[4003] = mov(20, 0);
+    for (uint32_t key = 0; key < 24; ++key) t[4100 + 3 * key] = strb(0, 20, 0x28C + 72 + key);
+    for (uint32_t key = 15; key < 19; ++key) {
+        t[4020 + 2 * key] = strb(0, 20, 0x28C + 24 + key);
+        t[4021 + 2 * key] = strb(8, 20, 0x28C + 48 + key);
+    }
+    check(!stored(lists), "the held keys have to become the pressed ones");
+    t[4200] = add(8, 20, 0x28C);
+    check(stored(lists), "the turn stores the same lists");
+    check(!stored({0x26C, 24}) && !stored({0x28C, 21}) && !stored({0x28C, 25}), "and no others");
+    t[4100] = strb(0, 21, 0x28C + 72);
+    check(!stored(lists), "a key that is stored elsewhere");
+    t[4100] = strb(0, 20, 0x28C + 72);
+    t[4460] = kRet;
+
+    const std::vector<std::string> lines = control::looks_like_them(t.data(), t.size(), kAt, kPointer);
+    check(lines.size() == 4 && lines[0].rfind("pointer 100002ee0: ", 0) == 0, "the code of a page goes to the log");
+    t[2017] = kOne1;
+    t[2018] = mov(0, 23);
+    t[2018] = kOne1;
+    t[2019] = kOne2;
+    check(control::looks_like_them(t.data(), t.size(), kAt, 0).size() == 1, "and of a call that looks like the start of a picture");
+    for (size_t i = 0; i + 60 < t.size(); i += 60) t[i] = kOne1, t[i + 1] = kOne2, t[i + 2] = bl(1);
+    check(control::looks_like_them(t.data(), t.size(), kAt, kPointer).size() == 24, "but not without end");
+    for (size_t end = 1; end < 60; ++end) {  // nothing is read behind the code (seen by the sanitizer)
+        const std::vector<uint32_t> cut(t.begin() + 1990, t.begin() + 1990 + static_cast<std::ptrdiff_t>(end));
+        control::looks_like_them(cut.data(), cut.size(), kAt, kPointer);
+        d::picture_calls(cut.data(), cut.size(), 0);
+        d::lists_stored(cut.data(), cut.size(), 0, lists);
+    }
 }
 
 struct Program {
@@ -192,7 +317,7 @@ void real_program(const char* path) {
     check(q.missing.empty() && q.update == p.update && q.picture_call == p.picture_call && q.manager == p.manager,
           "the same places after a longer start");
 
-    Program other = f;  // the lists at another place inside the key manager: another build
+    Program other = f;  // a page that takes its events from elsewhere than the key manager puts them
     bool changed = false;
     for (uint32_t& w : other.text) {
         if ((w & 0xFFFFFC00u) != (0x39400000u | 0x281u << 10)) continue;
@@ -200,7 +325,34 @@ void real_program(const char* path) {
         changed = true;
     }
     check(changed && !control::find_places(other.text.data(), other.text.size(), other.text_at).missing.empty(),
-          "a build with other lists is refused");
+          "a build whose code does not agree about the lists is refused");
+
+    // Another build: the table of names two entries longer, so the lists lie further on; the picture's function longer.
+    const auto word = [&](uint64_t at) -> size_t { return static_cast<size_t>((at - f.text_at) / 4); };
+    Program longer = f;
+    const auto moves = [](uint32_t w) { return (w & 0xFF800000u) == 0x39000000u && (w >> 10 & 0xFFFu) >= 0x258 && (w >> 10 & 0xFFFu) < 0x2C4; };
+    size_t moved_words = 0;
+    const auto shift = [&](size_t from, size_t count) {
+        for (size_t i = from; i < from + count && i < longer.text.size(); ++i) {
+            uint32_t& w = longer.text[i];
+            const bool sum = w >> 22 == 0x91000000u >> 22 && (w >> 10 & 0xFFFu) == 0x26C;
+            if (moves(w) || sum) w += 0x40u << 10, ++moved_words;
+        }
+    };
+    shift(word(p.update), 480);
+    for (size_t i = 0; i + 45 < longer.text.size(); ++i) {
+        if (code::hash(&f.text[i], 45) == control::detail::kPieces[control::detail::kReader].hash) {
+            shift(i, 45);
+            longer.text[i + 11] += 0x40u << 10;  // the length of the table
+        }
+    }
+    longer.text[word(p.picture_call) - 4] += 6u << 5;
+    longer.text[word(p.picture_call) + 1] += 6u << 5;
+    const control::Places r = control::find_places(longer.text.data(), longer.text.size(), longer.text_at);
+    if (!r.missing.empty()) std::printf("another build: not found: %s\n", r.missing.c_str());
+    check(moved_words > 40 && r.missing.empty() && r.by_meaning && r.lists.at == kLists.at + 0x40 && r.lists.keys == kLists.keys &&
+          r.update == p.update && r.picture_call == p.picture_call && r.picture == p.picture && r.manager == p.manager,
+          "another build is found by what its code does");
 }
 }  // namespace
 
@@ -208,6 +360,8 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--print") == 0) return print(argv[2]);
     loop_model();
     lists_without_a_turn();
+    other_lists();
+    places_by_meaning();
     const std::vector<uint32_t> nothing(4096, 0xD503201Fu);
     check(!control::find_places(nothing.data(), nothing.size(), 0x100000000ull).missing.empty(), "other programs have none of it");
     if (argc > 1) real_program(argv[1]);

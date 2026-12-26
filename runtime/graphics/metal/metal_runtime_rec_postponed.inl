@@ -57,6 +57,37 @@ struct DrawState {
     }
 };
 
+// The encoder's own draw state, put back when draws with states of their own have been recorded (DrawState::put_into,
+// draw_pc). None of those is put off again.
+class OwnDrawState {
+public:
+    explicit OwnDrawState(MlrMTLRenderCommandEncoder& e)
+        : enc_(e), state_(e), pipeline_(e.bound_pipeline), pso_pending_(e.pso_pending), pso_slot_(e.pso_slot), pso_why_(e.pso_why),
+          draws_wait_(std::exchange(e.draws_wait, true)) {}
+    ~OwnDrawState() {
+        enc_.draw_pc = nullptr;
+        enc_.draws_wait = draws_wait_;
+        state_.put_into(enc_);
+        enc_.bound_pipeline = pipeline_;
+        enc_.pipe_pending = pipeline_ != VK_NULL_HANDLE;
+        enc_.vb_pipe_rebound = true;
+        enc_.pso_pending = pso_pending_;
+        enc_.pso_slot = pso_slot_;
+        enc_.pso_why = pso_why_;
+    }
+    OwnDrawState(const OwnDrawState&) = delete;
+    OwnDrawState& operator=(const OwnDrawState&) = delete;
+
+private:
+    MlrMTLRenderCommandEncoder& enc_;
+    const DrawState state_;
+    const VkPipeline pipeline_;
+    const bool pso_pending_;
+    PsoPool::Slot* const pso_slot_;
+    const uint8_t pso_why_;
+    const bool draws_wait_;
+};
+
 // The game may let go of the objects once its draw call has returned: they are held here. Of the Vulkan buffers and
 // textures behind them, none is destroyed while the command buffer is open (RetireTicket).
 struct PostponedDraw {
@@ -69,6 +100,12 @@ struct PostponedDraw {
         for (objc::ObjcObject* o : held()) {
             if (o) objc::retain_object(o);
         }
+    }
+    // The encoder draws with this one's state from here on (under an OwnDrawState).
+    void put_into(MlrMTLRenderCommandEncoder* enc) const {
+        state.put_into(*enc);
+        enc->draw_pc = &pc;
+        enc_bind_pso_pipeline(enc, state.pso);
     }
     ~PostponedDraw() {
         for (objc::ObjcObject* o : held()) {
@@ -123,14 +160,9 @@ void record_postponed(MlrMTLRenderCommandEncoder* enc) {
     g_put_off_draws.fetch_add(list->draws.size(), std::memory_order_relaxed);
     g_put_off_passes.fetch_add(1, std::memory_order_relaxed);
 
-    const DrawState own(*enc);
-    const VkPipeline own_pipeline = enc->bound_pipeline;
-    const auto own_pending = std::make_tuple(enc->pso_pending, enc->pso_slot, enc->pso_why);
-    const bool own_wait = std::exchange(enc->draws_wait, true);
+    const OwnDrawState own(*enc);
     for (const PostponedDraw& d : list->draws) {
-        d.state.put_into(*enc);
-        enc->draw_pc = &d.pc;
-        enc_bind_pso_pipeline(enc, d.state.pso);
+        d.put_into(enc);
         const DrawCall& c = d.call;
         switch (c.kind) {
             case DrawCall::kDirect:
@@ -147,13 +179,6 @@ void record_postponed(MlrMTLRenderCommandEncoder* enc) {
             case DrawCall::kPatches: break;  // never put off
         }
     }
-    enc->draw_pc = nullptr;
-    enc->draws_wait = own_wait;
-    own.put_into(*enc);
-    enc->bound_pipeline = own_pipeline;
-    enc->pipe_pending = own_pipeline != VK_NULL_HANDLE;
-    enc->vb_pipe_rebound = true;
-    std::tie(enc->pso_pending, enc->pso_slot, enc->pso_why) = own_pending;
 }
 
 // draw_order_class of a draw the encoder is about to make.
@@ -201,7 +226,7 @@ VkPipeline draw_pipeline_or_put_off(MlrMTLRenderCommandEncoder* enc, const DrawC
         enc->postponed = new PostponedDraws;
         enc->postponed->order = order;
         enc->postponed->why = static_cast<DrawWait>(enc->pso_why);
-        objc::set_object_dtor(enc, &render_encoder_dtor);  // an encoder the game never ends
+        // An encoder the game never ends: they go with its state (render_encoder_gone).
     }
     PostponedDraw& d = enc->postponed->draws.emplace_back(*enc, call);
     if (ensure_bindless_infra()) resolve_draw_push_constants(enc, d.pc);

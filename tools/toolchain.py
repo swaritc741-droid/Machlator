@@ -14,6 +14,9 @@ each archive checked against its published checksum. Missing SDK packages are in
 (`android sdk install` of command-line tools 23+, with --no-metrics, or the older sdkmanager) after you accept the
 Android SDK terms: the script asks, or --accept-licenses says yes for you.
 
+MACHLATOR_PINNED_KOTLIN=1 takes no Kotlin compiler but the pinned version, whatever else is installed (the release workflow:
+GitHub's machines bring a newer one that changes without notice).
+
 Run on its own to check (and fetch) everything without building:
     python tools/toolchain.py [--no-download] [--accept-licenses]
 """
@@ -378,15 +381,20 @@ def _kotlin_candidates() -> list[Path]:
     return c
 
 
+def _is_pinned_kotlin(home: Path) -> bool:
+    return re.match(re.escape(KOTLIN_VERSION) + r"(?![\d.])", kotlin_version(home)) is not None  # "2.3.10-release-465"
+
+
 def find_kotlin() -> Path | None:
+    pinned = os.environ.get("MACHLATOR_PINNED_KOTLIN") == "1"
     for home in _kotlin_candidates():
-        if _is_kotlin(home):
+        if _is_kotlin(home) and (not pinned or _is_pinned_kotlin(home)):
             return home
     return None
 
 
 def download_kotlin() -> Path:
-    print(f"== No Kotlin compiler found: fetching kotlin-compiler {KOTLIN_VERSION}")
+    print(f"== No Kotlin compiler to build with: fetching kotlin-compiler {KOTLIN_VERSION}")
     url = KOTLIN_URL.format(v=KOTLIN_VERSION)
     sha256 = fetch_text(url + ".sha256").split()[0]
     archive = download(url, DEPS / "downloads" / f"kotlin-compiler-{KOTLIN_VERSION}.zip", "sha256", sha256)

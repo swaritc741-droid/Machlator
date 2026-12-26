@@ -26,7 +26,9 @@ import toolchain  # noqa: E402
 
 TC = toolchain.find()
 GTEST = TC.ndk / "sources" / "third_party" / "googletest"
-SOURCES = [TEST_DIR / "commoncrypto_test.cpp", ROOT / "runtime" / "darwin" / "darwin_commoncrypto.cpp"]
+SOURCES = [TEST_DIR / "commoncrypto_test.cpp", TEST_DIR / "sha256_armv8_test.cpp",
+           ROOT / "runtime" / "darwin" / "darwin_commoncrypto.cpp"]
+MODEL = TEST_DIR / "sha256_model"  # an <arm_neon.h> for the PC
 
 
 def run(cmd: list, check: bool = True) -> subprocess.CompletedProcess:
@@ -50,8 +52,8 @@ def build_host() -> Path:
         run([zig, "c++", "-std=c++20", "-O2", "-I", GTEST / "include", "-I", GTEST, "-c",
              GTEST / "src" / "gtest_main.cc", "-o", main_obj])
     exe = out / ("commoncrypto_test.exe" if sys.platform == "win32" else "commoncrypto_test")
-    run([zig, "c++", "-std=c++20", "-O2", "-Wall", "-I", ROOT / "runtime", "-I", GTEST / "include", *SOURCES, gtest_obj,
-         main_obj, "-o", exe])
+    run([zig, "c++", "-std=c++20", "-O2", "-Wall", "-I", MODEL, "-I", ROOT / "runtime", "-I", GTEST / "include", *SOURCES,
+         gtest_obj, main_obj, "-o", exe])
     return exe
 
 

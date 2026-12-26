@@ -10,9 +10,11 @@
     <string name="a_game_from_a_pc_is">Un juego desde un PC está pensado para Wi-Fi o Ethernet. Con datos móviles, el PC suele estar fuera de alcance y los archivos del juego consumirían su plan de datos.</string>
     <string name="a_game_installed_from_a_disk">Un juego instalado desde una imagen de disco (.dmg) recibe una carpeta propia aquí: &lt;carpeta&gt;/&lt;Nombre&gt;/&lt;Nombre&gt;.app. La carpeta estándar es %1$s. También se puede elegir otra carpeta para una sola instalación, en su ventana. Los juegos que ya están en la biblioteca se quedan donde están.</string>
     <string name="a_game_is_already_running_return">Ya se está ejecutando un juego. Vuelva a él desde su notificación y ciérrelo primero.</string>
+    <string name="a_game_is_still_open">Un juego sigue abierto</string>
+    <string name="closing_it_here_loses">Si ya no se ve su imagen, se ha quedado bloqueado. Cerrarlo aquí lo termina al instante: se pierde el progreso sin guardar.</string>
+    <string name="close_the_game">Cerrar el juego</string>
     <string name="a_game_is_running_close_it">Se está ejecutando un juego. Ciérralo primero.</string>
     <string name="a_game_protected_by_steam_s">Un juego protegido por el envoltorio DRM de Steam se descargará, pero no se iniciará; el envoltorio no se elimina.</string>
-    <string name="a_game_that_shows_its_frame">Un juego que muestra su fotograma justo después de entregarlo al chip gráfico vuelve a esperar el trabajo anterior del chip, como antes de la 0.5.17. Solo para comparar (juegos Unity, Lies of P).</string>
     <string name="a_game_thread_that_waits_for">Un hilo del juego que espera el siguiente fotograma leyendo el reloj una y otra vez mantiene ocupado un núcleo, como antes; sin esto duerme en intervalos cortos. Para comparar carga y fluidez.</string>
     <string name="a_large_game_takes_a_minute">Un juego grande tarda uno o dos minutos en comenzar.</string>
     <string name="a_reset_brings_them_back_if">Un restablecimiento los trae de vuelta; si un sombreador realmente bloquea la GPU, se desactiva de nuevo después de dos fallos.\n%1$s</string>
@@ -23,9 +25,6 @@
     <string name="a_tap_puts_the_game_s">Un toque muestra el siguiente diseño del juego en la pantalla (a pie/conduciendo, gamepad/teclas).</string>
     <string name="a_tap_switches_what_a_finger">Un toque cambia lo que hace un dedo en un diseño de teclado y ratón mientras el juego muestra su cursor: el cursor está bajo el dedo (toque), o el dedo dirige un puntero, como en el panel táctil de un portátil (ratón).</string>
     <string name="a_test_for_games_that_end">Una prueba para juegos que terminan porque el chip gráfico se cuelga: el registro nombra entonces el objeto en el que se detuvo. Deje \"Marcas de GPU\" apagado. Menos fotogramas por segundo.</string>
-    <string name="a_test_for_games_that_end_2">Una prueba para juegos que terminan con un chip gráfico perdido en Turnip: las canalizaciones que el juego ya no necesita nunca se destruyen, así que el controlador no pone código de sombreadores nuevo en su lugar. Ocupa más memoria cuanto más tiempo funciona el juego.</string>
-    <string name="a_test_for_games_that_lose">Una prueba para juegos que pierden el chip gráfico en Turnip: los sombreadores de píxeles obtienen registros separados para lo que entra y lo que sale. Nuestra copia del controlador se cambia solo para esta ejecución. Ningún efecto en el controlador de Qualcomm.</string>
-    <string name="a_test_for_games_that_lose_2">Una prueba para juegos que pierden el chip gráfico en Turnip (Adreno 7xx / 8xx): el compilador de sombreadores mantiene los valores iguales para todo un grupo de píxeles en registros ordinarios, no en los compartidos del grupo. Los sombreadores se compilan nuevamente en su propia caché y pueden funcionar más lentamente. Ningún efecto en el controlador de Qualcomm.</string>
     <string name="a_test_for_games_whose_frame">Una prueba para juegos cuya velocidad de fotogramas está limitada por la geometría (Unity): la GPU lee entonces las mallas sin pasar por las cachés de la CPU. Compare la velocidad de fotogramas de un mismo lugar con esto ENCENDIDO y APAGADO y envíe los dos registros. Un juego que vuelve a leer sus búferes en la CPU puede ir más lento.</string>
     <string name="a_user_ini_from_an_old">Se encontró un user.ini de una versión antigua: se aplica en cada inicio y puede entrar en conflicto con los ajustes predefinidos.</string>
     <string name="a_windows_game_in_a_wrapper">Un juego de Windows en un contenedor %1$s (eON, Cider o Wine): Machlator no lo ejecutará.</string>
@@ -151,6 +150,43 @@
     <string name="best">Mejor</string>
     <string name="beta">Beta</string>
     <string name="blending_off_a_draw_whose_alpha">Mezcla desactivada: un dibujo con alfa 0 se sigue viendo.</string>
+    <string name="switch_movie_network">Juegos empaquetados por nxnative: los vídeos pasan por la red neuronal que retoca cada imagen, como en la consola. Lento en un teléfono (30 ms por imagen o más); sin ella se muestra el vídeo decodificado tal cual.</string>
+    <string name="switch_only_drawn">Prueba: los sombreadores y las canalizaciones se compilan solo cuando el juego dibuja con ellos, nada por adelantado. Menos carga del procesador y menos calor; los objetos pueden aparecer un poco más tarde, con breves pausas en los efectos nuevos.</string>
+    <string name="switch_pad_xinput_order">Para juegos de Unity hechos para Windows y convertidos para Mac: los botones y las palancas del mando van en el orden de un mando de Xbox en Windows, y el mando está conectado desde el inicio. El programa reconoce esos juegos por sí mismo; márquelo solo si el juego responde a los botones equivocados. En un juego hecho para Mac los botones se mezclan o cada pulsación cuenta dos veces.</string>
+    <string name="switch_pad_xinput_order_own">Activado de forma predeterminada: este juego se convirtió desde Windows, así que los botones y las palancas del mando van en el orden de un mando de Xbox en Windows, y el mando está conectado desde el inicio. Desmarque si el juego responde a los botones equivocados o cada pulsación cuenta dos veces.</string>
+    <string name="switch_shaders_ahead">Juegos empaquetados por nxnative: un sombreador se compila en cuanto el juego lo ha cargado, antes de dibujar con él. \"0\" = solo en el primer dibujo, y la imagen lo espera.</string>
+    <string name="switch_shaders_steady">Juegos empaquetados por nxnative: los sombreadores compilados por adelantado van de uno en uno o de dos en dos y no usan los núcleos más rápidos, así el teléfono se calienta menos. \"0\" = hasta cuatro a la vez en cualquier núcleo.</string>
+    <string name="switch_limit_at_present">Juegos empaquetados por nxnative: el límite de fotogramas se aplica donde se muestra la imagen, para que los fotogramas sean regulares. \"0\" = donde el juego pide la siguiente imagen, como antes.</string>
+    <string name="switch_factory_objects">Juegos empaquetados por nxnative: los archivos, textos y descripciones de sombreadores leídos para el juego se liberan tras usarlos. \"0\" = quedan en memoria hasta que termina el juego.</string>
+    <string name="switch_mesh_shaders">Activado por defecto: lo que un juego dibuja con mesh shaders (hierba, hojas, el suelo en algunos juegos) pasa por los mesh shaders del propio controlador gráfico, si ofrece VK_EXT_mesh_shader. \"0\" = lo calculan compute shaders, como en los controladores que no los tienen (véase MACHLATOR_MESH_FALLBACK).</string>
+    <string name="switch_mesh_fallback">Activado por defecto: si el controlador gráfico no tiene mesh shaders (VK_EXT_mesh_shader), o MACHLATOR_MESH_SHADERS es \"0\", lo que un juego dibuja con ellos lo calculan compute shaders antes del pase de dibujo. \"0\" = esos dibujos se omiten, como hasta la 0.6.10.</string>
+    <string name="switch_metal4_scaler">Juegos empaquetados por nxnative con MetalFX elegido en sus ajustes: MetalFX amplía la imagen. \"0\" = el juego no lo encuentra y amplía la imagen a su manera.</string>
+    <string name="switch_metal4_dlss">Juegos de Switch 2 empaquetados por nxnative que usan DLSS: la imagen la amplía el escalador elegido (FSR, SGSR). \"0\" = un estirado simple, borroso pero más barato.</string>
+    <string name="switch_memory_twice">Juegos empaquetados por nxnative: la misma memoria puede estar en dos sitios a la vez, para el juego y para el chip gráfico, sin copias. Muchos juegos con texturas cargadas sobre la marcha la necesitan. \"0\" = se rechaza esa petición.</string>
+    <string name="switch_mem_reserve">Para un juego que se cierra cuando se acaba la memoria: deja de recibir memoria gráfica en cuanto quedarían libres menos MiB de RAM que estos. Algunos juegos siguen entonces con menos texturas; la mayoría se cierra. Desactivado por defecto: Android hace sitio por sí mismo.</string>
+    <string name="switch_join_passes">Prueba de velocidad: cuando un juego sigue dibujando en la misma imagen en un paso nuevo, el chip gráfico continúa en la misma pasada en vez de escribir la imagen en la memoria y volver a leerla. Path of Exile 2 lo hace unas diez veces por fotograma. Compare los FPS en el mismo lugar con ella y sin ella, y fíjese en los bordes del humo, la niebla y el agua.</string>
+    <string name="switch_pass_overlap">Prueba de velocidad para Mali de Arm: el chip gráfico procesa las formas de una pasada mientras todavía rellena los píxeles de la anterior, allí donde nada de lo que necesitan puede venir de ella. Compare los FPS en el mismo lugar con ella y sin ella, y fíjese en si hay formas que parpadean o faltan. No tiene efecto en otros chips gráficos.</string>
+    <string name="switch_compress_mips">Prueba de velocidad para Adreno: el controlador gráfico puede guardar comprimidas en la memoria las imágenes que los shaders de cómputo del juego escriben en varios tamaños (resplandor, reflejos, profundidad para ocultar lo que no se ve), como hasta la 0.4.35. Compare los FPS en el mismo lugar con ella y sin ella, y fíjese en si hay bloques de color, un resplandor incorrecto alrededor de las luces u objetos que parpadean o faltan. No tiene efecto en Mali.</string>
+    <string name="switch_row_loads">Prueba de velocidad. Los shaders leen las matrices de huesos y los datos de instancias por filas enteras, no número a número. Compare los FPS en el mismo lugar con ella y sin ella. El primer inicio con ella vuelve a crear los shaders.</string>
+    <string name="switch_joined_reads">Prueba de velocidad para juegos hechos a partir de Direct3D (Assassin\'s Creed Shadows). Un shader de vértices que lee los números vecinos de un vértice uno a uno, cada uno con su propia comprobación, los comprueba una sola vez y los lee juntos. Compare los FPS en el mismo lugar con ella y sin ella; si los modelos se ven rotos o con agujeros, quite la marca. El primer inicio con ella vuelve a crear los shaders.</string>
+    <string name="switch_submit_thread">Prueba de velocidad para Turnip. El controlador gráfico envía el trabajo del juego al chip gráfico en un hilo propio desde el principio, y no en el hilo del juego. Compare los FPS y la carga del procesador en el mismo lugar con ella y sin ella.</string>
+    <string name="switch_checked_access">Activado por defecto: los shaders de juegos hechos a partir de Direct3D (Assassin\'s Creed Shadows) leen una sola vez, al principio, los números que son iguales para todo el dibujo, aunque cada uno esté detrás de su propia comprobación del tamaño del búfer; y las escrituras comprobadas cuestan menos. Eso quita trabajo al chip gráfico. Sin la marca los shaders se compilan como antes, de nuevo. Si los objetos, la luz o los efectos se ven mal, pruebe sin ella.</string>
+    <string name="switch_grid_constant">Prueba de velocidad. Un shader de cómputo deja de preguntar en cada hilo si está fuera de la cuadrícula de la llamada cuando la llamada no tiene cuadrícula. Compare los FPS en el mismo lugar con ella y sin ella. Con ella cada shader de cómputo se compila una vez más en su primer uso, por eso los primeros minutos van a tirones, también en los siguientes inicios; valore los FPS después.</string>
+    <string name="switch_helper_end_swap">Prueba de velocidad para Turnip en Adreno 8xx. Los shaders de terreno que además escriben en una imagen conservan los píxeles auxiliares con una operación al final, y no una detrás de cada lectura de textura. Compare los FPS en el mismo lugar con ella y sin ella. Si la imagen se rompe o el juego termina con un error gráfico, quite la marca. El primer inicio con ella compila los shaders de nuevo.</string>
+    <string name="switch_honest_nan">Prueba para cuadrados de color o negros en la imagen. Los shaders tratan los números imposibles (una división por cero, la raíz de un negativo) como manda Metal y no como le resulta más rápido al controlador. Reduce un poco la velocidad. El primer inicio con ella vuelve a crear los shaders.</string>
+    <string name="switch_honest_nan_on">Activado por sí solo en los juegos empaquetados con nxnative: los shaders tratan los números imposibles (una división por cero, la raíz de un negativo) como la consola. Desmárquelo para comparar. El primer inicio tras el cambio vuelve a crear los shaders.</string>
+    <string name="switch_volumes_direct">Prueba de velocidad. La luz en el humo y el cristal se dibuja directamente en su volumen, sin copiarlo de un lado a otro. Compare los FPS y la imagen en el mismo lugar con ella y sin ella: si el mundo se oscurece, desactívela.</string>
+    <string name="switch_vis_mark">Prueba de velocidad para juegos que preguntan al chip gráfico por muchos objetos ocultos (Unreal Engine): el propio dibujo anota que se vio algo, en vez de un contador que se inicia y se detiene para cada objeto. Si algo desaparece o parpadea en los bordes de las paredes, desactívela. Los sombreadores del juego se compilan una vez más tras el cambio.</string>
+    <string name="switch_draw_merge">Prueba de velocidad para la niebla de Unreal Engine 5: sus muchas capas pequeñas llegan al chip gráfico como unos pocos dibujos grandes, lo que ahorra tiempo de procesador. Si la niebla o la luz en ella se ven mal, desactívela. Los sombreadores del juego se compilan una vez más tras el cambio.</string>
+    <string name="switch_keep_memory">Prueba de velocidad para juegos que cargan texturas sin parar: la memoria gráfica recién liberada se guarda hasta un minuto (832 MB como máximo) y se vuelve a usar, así hay menos pausas breves. Se devuelve cuando al teléfono le queda poca memoria.</string>
+    <string name="switch_heap_ranges">Activado por defecto; solo cuenta cuando la memoria de un juego se da donde se usa (MACHLATOR_SPARSE_HEAPS, o ese ajuste del juego; Turnip): cada montón del juego conserva una sola dirección en la GPU y el núcleo del teléfono le pone la memoria debajo directamente. Sin la marca, cada búfer y textura del montón se enlaza uno por uno a través de la cola de la GPU, como hasta la 0.6.10. Para comparar los fotogramas por segundo, o si la imagen se rompe.</string>
+    <string name="switch_heap_reserve">Prueba para juegos que se detienen un momento al cargar una zona nueva: se preparan por adelantado hasta dos bloques grandes de memoria gráfica. Necesita un teléfono con mucha memoria; con menos de 1,5 GB libres, los bloques se devuelven.</string>
+    <string name="switch_clock_starved">Prueba de velocidad: el chip gráfico puede funcionar a mayor frecuencia también cuando espera al procesador. El teléfono se calienta más y la batería se gasta antes.</string>
+    <string name="switch_on_with_turnip">Activado por sí solo para este juego con el controlador Turnip (medido en un dispositivo con Adreno 830). Desmarque para comparar.</string>
+    <string name="switch_on_with_turnip_830">Activado por sí solo para este juego con el controlador Turnip en un Adreno 830, y solo ahí. Desmarque para comparar.</string>
+    <string name="switch_helper_tex_off">Desactivado por sí solo para este juego con el controlador Turnip, para ganar velocidad. Si el juego se cierra con un error del chip gráfico, márquelo.</string>
+    <string name="switch_zone_blocks">Los bloques grandes de memoria del juego se piden a Android de uno en uno, como antes. Actívelo solo si un juego empezó a cerrarse tras una actualización: en una partida larga pueden agotarse.</string>
+    <string name="switch_mali_const_hoist">Prueba de velocidad para Mali con el controlador del propio teléfono. Los shaders leen sus constantes donde se usan, no todas al principio; con PanVK siempre es así. Compare los FPS en el mismo lugar con ella y sin ella. El primer inicio con ella vuelve a crear los shaders.</string>
     <string name="blue">Azul</string>
     <string name="bottom_menu">Menú inferior</string>
     <string name="bottom_menu_note">El fijo ocupa todo el borde de la pantalla. Con el teléfono en horizontal, el menú queda a la izquierda.</string>
@@ -326,6 +362,7 @@
     <string name="cut_edges_right_proportions_but_the">Cortar bordes: proporciones correctas, pero se pierden la parte superior e inferior de la imagen, con lo que el juego muestra allí. Estirar: se ve todo, pero más ancho de lo que debería.</string>
     <string name="d_all_d" formatted="false">%d%% (todos %d%%)</string>
     <string name="d_cached_d_new_d_translated" formatted="false">%d en caché + %d nuevos, %d traducidos</string>
+    <string name="queue_d_later">" + %d para después"</string>
     <string name="d_first_d_background" formatted="false">%d primero + %d en segundo plano</string>
     <string name="d_gfx_d_compute" formatted="false">%d gfx + %d cómputo</string>
     <string name="d_pad">Cruceta</string>
@@ -473,7 +510,6 @@
     <string name="fire_and_aim_rt">Disparar y apuntar: RT</string>
     <string name="first_game_note">Descárgalo de una tienda, extrae una imagen .dmg, elige una carpeta con un juego o ejecuta uno desde un PC.</string>
     <string name="first_what_the_game_would_stand">Primero, aquello por lo que el juego se detendría. Se hace una vez.</string>
-    <string name="five_minutes_per_start_at_most">" Cinco minutos por inicio como máximo, el resto después."</string>
     <string name="floating">Flotante</string>
     <string name="floating_stick">Joystick flotante</string>
     <string name="floating_stick_with_run">Joystick flotante con carrera</string>
@@ -514,6 +550,8 @@
     <string name="fsr_3_1_frame_generation_gets">La generación de fotogramas FSR 3.1 recibe los vectores de movimiento del juego, pero no produce fotogramas: es un fallo de Machlator, envíe el registro, por favor.</string>
     <string name="fsr_3_1_frame_generation_needs">La generación de fotogramas FSR 3.1 necesita el escalador MetalFX del juego: actívelo en los ajustes gráficos del juego. Mientras tanto, LSFG genera los fotogramas.</string>
     <string name="fsr_3_1_frame_generation_needs_2">La generación de fotogramas FSR 3.1 necesita el escalador MetalFX del juego: actívelo en los ajustes gráficos del juego. Hasta entonces no se añaden fotogramas.</string>
+    <string name="fsr_3_1_mode">Modo FSR 3.1</string>
+    <string name="fsr_3_1_mode_about">Calidad toma más muestras por píxel: los detalles finos parpadean menos y la GPU trabaja un poco más. La resolución de renderizado no cambia.</string>
     <string name="fsr_3_1_sharpness">Nitidez FSR 3.1</string>
     <string name="fsr_4_lite_is_an_upscaler">FSR 4 Lite es un escalador para juegos que usan MetalFX. Con estos archivos, su red neuronal se ejecuta en la NPU del teléfono en lugar de la GPU; actívelo en la página del juego, en Imagen, o en el propio juego. Los archivos son de Qualcomm y no forman parte de la aplicación. Se pueden instalar varias versiones; se usa una. Desde un archivo: un paquete con las bibliotecas QNN (.tzst, .tar, .zip, .aar) para la versión de la NPU de su chip; tómelo solo de una fuente en la que confíe, pues su código se ejecuta dentro de la aplicación.</string>
     <string name="fsr_4_lite_on_the_npu">FSR 4 Lite en la NPU: todos los mensajes de la biblioteca de Qualcomm van al registro, no solo sus advertencias. Para cuando FSR 4 Lite no arranca en la NPU.</string>
@@ -636,6 +674,15 @@
     <string name="gog_did_not_renew_the_sign">"GOG no renovó el inicio de sesión: "</string>
     <string name="gog_has_no_mac_build_of">GOG no tiene una versión para Mac de este juego que pueda instalarse archivo por archivo (solo un paquete de instalación o ninguno).</string>
     <string name="good">Bueno</string>
+    <string name="gpu_advice_noconform">Activa la opción \"noconform\" de Turnip para el juego.</string>
+    <string name="gpu_advice_other_build">Prueba otra versión del controlador.</string>
+    <string name="gpu_advice_panvk">Un controlador PanVK puede ayudar: instálalo y elígelo para el juego.</string>
+    <string name="gpu_advice_too_old">Esta GPU es demasiado antigua para los juegos.</string>
+    <string name="gpu_advice_turnip">Instala un controlador Turnip y elígelo para el juego.</string>
+    <string name="gpu_problem_no_bindless">A este controlador gráfico le faltan funciones imprescindibles para los juegos: la imagen puede quedarse en negro.</string>
+    <string name="gpu_problem_no_device">El controlador gráfico no se inició.</string>
+    <string name="gpu_problem_no_int64">Este controlador gráfico no tiene enteros de 64 bits en los shaders: la imagen puede quedarse en negro.</string>
+    <string name="gpu_problem_old_vulkan">Este controlador gráfico es anterior a Vulkan 1.3: la imagen será incorrecta.</string>
     <string name="gpu_breadcrumbs">Marcas de GPU</string>
     <string name="gpu_diagnostics">Diagnóstico de GPU</string>
     <string name="gpu_fault_list_reset_all_shaders">Lista de fallos de la GPU restablecida: todos los sombreadores vuelven a ejecutarse de verdad desde el próximo inicio.</string>
@@ -657,6 +704,8 @@
     <string name="guard_on">protección activada</string>
     <string name="gyroscope_aiming">Apuntado con giroscopio</string>
     <string name="gyroscope_speed">Velocidad del giroscopio</string>
+    <string name="gyroscope_speed_up_down">Velocidad del giroscopio arriba/abajo</string>
+    <string name="gyroscope_speed_up_down_hint">En porcentaje de la velocidad del giroscopio. Muchos juegos giran la vista más despacio arriba y abajo que a los lados: aumenta este valor.</string>
     <string name="gyroscope_while_it_is_on">Giroscopio mientras está encendido</string>
     <string name="h_264_plays_everywhere_h_265">H.264 se reproduce en todas partes. H.265 crea un archivo más pequeño, pero los programas más antiguos no lo abren.</string>
     <string name="h_min_left">%1$s h %2$s min restantes</string>
@@ -877,7 +926,6 @@
     <string name="logs_and_diagnostics">Registros y diagnósticos</string>
     <string name="logs_every_fault_the_game_s">Registra cada fallo que capturan los manejadores del propio juego (para juegos cuyo manejador de fallos se cuelga).</string>
     <string name="logs_section_note">Registro del lanzador, limpieza</string>
-    <string name="logs_the_shaders_static_initializers_the">Registra los inicializadores estáticos de los sombreadores que el traductor evalúa.</string>
     <string name="look">Aspecto</string>
     <string name="look_before_a_game_starts">Comprobar antes de iniciar un juego</string>
     <string name="look_before_a_game_starts_note">Si Steam tiene una versión más nueva, el launcher pregunta si actualizar o jugar. No se descarga nada sin tu consentimiento.</string>
@@ -909,13 +957,15 @@
     <string name="mali_drivers_note">Este teléfono tiene una GPU Mali: por ahora los juegos funcionan en ella solo en parte. Si un juego se cierra al aparecer la escena, prueba un controlador PanVK. Son de otros autores y experimentales; descarga el paquete para adrenotools e instálalo aquí.</string>
     <string name="map">Mapa</string>
     <string name="marked_buttons">Botones marcados</string>
-    <string name="marked_buttons_only_while_a_button">\"Botones marcados\": solo mientras se mantiene pulsado un botón marcado con \"Giroscopio mientras está encendido\", por ejemplo el botón de apuntar.</string>
+    <string name="marked_buttons_only_while_a_button">\"Botones marcados\": solo mientras se mantiene pulsado un botón marcado con \"Giroscopio mientras está encendido\", por ejemplo el botón de apuntar. Con un mando conectado: mientras se mantiene pulsado su gatillo izquierdo. Se usa el giroscopio del propio mando, si lo tiene; si la vista se mueve sola, deja el mando quieto dos segundos y encontrará su reposo.</string>
     <string name="max_clock">Reloj máximo</string>
     <string name="max_clock_the_highest_clock_heat">Reloj máximo: el reloj más alto que permite el calor. Despierto: la GPU nunca se apaga. Ambos calientan más.</string>
     <string name="may_need_a_restart">puede que necesite un reinicio</string>
     <string name="memory">Memoria</string>
     <string name="memory_for_the_game">Memoria para el juego</string>
     <string name="memory_only_where_it_is_used">Memoria solo donde se utiliza</string>
+    <string name="cold_memory">Memoria sin usar al almacenamiento</string>
+    <string name="cold_memory_hint">Experimental. Lo que el juego no toca desde hace un rato pasa a un archivo en el almacenamiento del teléfono; si no, se queda comprimido en la RAM. Para juegos que se cierran solos por falta de memoria. Necesita varios GB libres y escribe más en el almacenamiento; lo que vuelve a hacer falta tarda un poco en volver. Se aplica cuando el juego se inicia.</string>
     <string name="memory_told_to_the_game">Memoria que se le indica al juego</string>
     <string name="menu">Menú</string>
     <string name="menu_fixed">Fijo</string>
@@ -936,8 +986,8 @@
     <string name="mlr_logd_many_more_lines_in">MLR_LOGD: muchas más líneas en el registro</string>
     <string name="more">Más</string>
     <string name="more_changes">Más cambios: %1$d</string>
-    <string name="more_fps_slower_controls_the_picture">Más FPS, controles más lentos: la imagen llega un fotograma más tarde (a 40 FPS, 25 ms) y la generación de fotogramas suma su propio retraso. Para controles rápidos, déjelo apagado. Mientras la NPU no está lista, la GPU hace el trabajo.</string>
-    <string name="more_fps_slower_controls_the_picture_2">Más FPS, controles más lentos: la imagen llega un fotograma más tarde. Apagado: FSR 4 Lite en la GPU, sin ese retraso.</string>
+    <string name="more_fps_slower_controls_the_picture">Más FPS: la red funciona en la NPU, junto a la GPU. Su imagen está lista un fotograma más tarde y se desplaza a donde el fotograma nuevo tiene las cosas; los efectos sin movimiento propio (humo, chispas) quedan un fotograma atrás. Mientras la NPU no está lista, la GPU hace el trabajo.</string>
+    <string name="more_fps_slower_controls_the_picture_2">Más FPS. La imagen está lista un fotograma más tarde y se desplaza a donde el fotograma nuevo tiene las cosas; el humo y las chispas quedan un fotograma atrás. Apagado: FSR 4 Lite en la GPU, sin eso.</string>
     <string name="more_n">%1$d más</string>
     <string name="more_waiting">" · %1$s más en cola"</string>
     <string name="motion_field_resolution">Resolución del campo de movimiento</string>
@@ -1061,9 +1111,7 @@
     <string name="on_by_default_no_man_s_3">Activado de forma predeterminada. No Man\'s Sky con límite de tamaño de textura: el juego pinta y comprime sus texturas en la GPU, y los tamaños por encima del límite se omiten, así que los mundos se cargan con parones más cortos. Desmarque si las naves, criaturas o edificios tienen texturas incorrectas y compare.</string>
     <string name="on_by_default_opengl_errors_go">Activado de forma predeterminada: los errores de OpenGL van al registro. Desmarque para ver si recolectarlos cuesta velocidad.</string>
     <string name="on_by_default_our_fast_allocator">Activado de forma predeterminada: nuestro asignador rápido para los pequeños bloques de memoria de Turnip, que crea sombreadores y canalizaciones más rápido. Desmárquelo si el juego se cierra solo, para comparar. Ningún efecto en el controlador de Qualcomm: siempre usa el propio de Android.</string>
-    <string name="on_by_default_the_game_s">Activado de forma predeterminada: antes de iniciar con Steam, las partidas del juego se comparan con Steam Cloud y se toman las más nuevas; lo que el juego cambió se sube a la nube al terminar. Desmarca para no tocarlas.</string>
     <string name="on_by_default_the_graphics_chip">Activado de forma predeterminada: el chip gráfico le dice al juego qué objetos están ocultos detrás de otros, para que no los dibuje. Desmarque para comparar si el chip gráfico se cuelga; el juego dibuja entonces más y puede ir más lento.</string>
-    <string name="on_by_default_the_upload">Activado de forma predeterminada: las partidas cambiadas se suben a Steam Cloud. La copia de la nube se guarda en el teléfono antes de reemplazarla. Desmarca para solo descargar.</string>
     <string name="on_by_default_turnip_adreno_8xx">Activado de forma predeterminada (Turnip, Adreno 8xx): los sombreadores de píxeles mantienen sus píxeles auxiliares hasta después de la última lectura de textura. El Turnip original los termina antes y el chip gráfico se pierde en las lecturas siguientes (partida nueva en Resident Evil Village). Desmarque para comparar. Los sombreadores se compilan de nuevo una vez. Ningún efecto en el controlador de Qualcomm.</string>
     <string name="on_by_default_unreal_engine_4">Activado de forma predeterminada. Unreal Engine 4 y 5: los objetos gráficos propios del motor se liberan como en un Mac, por lo que sabe cuánta memoria ocupan sus texturas y las mantiene nítidas. Los juegos empaquetados con nxnative liberan sus texturas antiguas del mismo modo. Desmarca si un juego comenzó a fallar y compara.</string>
     <string name="on_screen_controls">Controles en pantalla</string>
@@ -1364,6 +1412,8 @@
     <string name="steam_client_installed">Cliente Steam %1$s instalado</string>
     <string name="steam_client_not_downloaded">Cliente Steam no descargado</string>
     <string name="steam_client_offer">Ha salido la versión %1$s, %2$s. Tienes la %3$s. Los juegos iniciados con Steam funcionan a través de este cliente.</string>
+    <string name="steam_cloud_sync">Sincronizar partidas guardadas</string>
+    <string name="steam_cloud_sync_note">Antes de iniciar con Steam se toman las partidas más nuevas de Steam Cloud; lo que el juego cambió vuelve a la nube al terminar. Si cambiaron las dos, Machlator pregunta cuáles conservar. La copia reemplazada queda en el teléfono. Desactivado: las partidas no se tocan.</string>
     <string name="steam_cloud_which_saves_to_keep">Steam Cloud: ¿qué partidas guardadas conservar?</string>
     <string name="steam_did_not_answer_in_time">Steam no respondió a tiempo. Inténtalo de nuevo en un minuto.</string>
     <string name="steam_did_not_let_in">"Steam no dejó entrar: "</string>
@@ -1408,7 +1458,25 @@
     <string name="supported_the_game_was_checked_and">Compatible: el juego se comprobó y funciona en un teléfono</string>
     <string name="sure">¿Seguro?</string>
     <string name="switch_ao_tile">Cyberpunk 2077, prueba de velocidad: las sombras suaves en las esquinas (ambient occlusion) se calculan en bloques más pequeños. La imagen debería quedar igual.</string>
+    <string name="switch_apple8">Prueba para este juego: se le dice que el chip gráfico es de la 8.ª generación de Apple (M2), para que pueda dibujar la geometría pequeña en una pasada en vez de dos. Compara los fps y la imagen con y sin ella. Necesita un controlador con operaciones atómicas de 64 bits; si faltan, el registro lo dice.</string>
+    <string name="switch_pack_maps">Activado por defecto: los bloques pequeños de memoria del juego se colocan uno junto a otro, así Linux cuenta menos (permite 65530; después el juego se cierra). \"0\" = el sistema coloca cada uno, como hasta la 0.5.93.</string>
+    <string name="switch_lazy_code">Prueba: el código del juego se lee de su archivo cuando se ejecuta por primera vez, en trozos de 16 KB, y no todo al inicio. El código que el juego nunca ejecuta no ocupa entonces memoria (un juego grande tiene 150-400 MB de código). El primer uso de cada trozo cuesta unos microsegundos.</string>
+    <string name="switch_args_ring_lean">Prueba: las tablas de argumentos de dibujo (args ring) conservan dos trozos de 16 MB; uno de más se libera tras 600 fotogramas sin uso, y el siguiente se prepara por adelantado en un hilo propio, no en el que graba. 16-32 MB menos de memoria de GPU en la mayoría de los juegos. La línea Args ring del registro muestra los trozos creados y liberados.</string>
+    <string name="switch_bg3_slices">Activado por defecto. Baldur\'s Gate 3: cada hilo toma las constantes de sus dibujos de una porción propia. Desmárcalo si el suelo o un objeto muestra por un momento la textura de otro.</string>
+    <string name="switch_bg3_patches">Activado por defecto. Baldur\'s Gate 3: todos los cambios en el código del propio juego que lo aceleran. Sin la marca el juego funciona tal como se hizo, más lento.</string>
+    <string name="switch_nopreamble">El compilador de Turnip no crea el preámbulo (lo que un shader calcula una sola vez por dibujo). Pruébelo si parpadean las texturas o el suelo; puede funcionar más lento y el primer inicio compila los shaders de nuevo. Ningún efecto en el controlador de Qualcomm.</string>
+    <string name="switch_nopreamble_on">Activado de forma predeterminada para este juego en este teléfono: el compilador de Turnip no crea el preámbulo, porque con él parpadea el suelo. Desmarque para comparar con otra versión de Turnip. Ningún efecto en el controlador de Qualcomm.</string>
+    <string name="switch_prerotate">Activado por defecto: la imagen se dibuja ya girada para la pantalla. Desactivado, Android gira cada fotograma. Para teléfonos que se reinician o no muestran nada con la primera imagen.</string>
+    <string name="switch_fast_display">Activado por defecto: el juego pide la frecuencia más alta de la pantalla. Desactivado, la pantalla conserva la que tiene.</string>
+    <string name="switch_event_order">Activado por defecto: si un juego usa dos colas de comandos, su trabajo se ejecuta en el orden que pide con sus eventos (MTLEvent). \"0\" = en el orden de entrega, como hasta la 0.5.90, para comparar la imagen.</string>
+    <string name="switch_join_submits">Activado por defecto: cuando un juego usa dos colas de comandos, sus búferes de comandos se cortan solo donde la otra cola puede necesitar antes una parte, y esa parte se entrega a la GPU junto con lo que viene detrás. Sin la marca se corta en cada espera y cada parte se entrega por separado, como hasta la 0.6.5. Para comparar los fotogramas por segundo, o si la imagen se rompe.</string>
+    <string name="switch_even_presents">Prueba de fluidez para juegos con límite de FPS (también los 30 de la protección térmica): cada fotograma permanece en pantalla el mismo tiempo, en vez de mostrarse en cuanto está listo. La imagen llega unos milisegundos más tarde. Gire la cámara despacio con ella y sin ella y compare. No tiene efecto con generación de fotogramas ni sin límite.</string>
+    <string name="switch_gpu_fault_go_on">Activado por defecto, Turnip: tras un único fallo del chip gráfico el juego sigue; la imagen puede verse mal un instante. \"0\" = el primer fallo cierra el juego como antes, y el registro muestra la dirección de memoria.</string>
     <string name="switch_host_prologue">Activado por defecto: el cómputo espera lo que escribió el procesador. Sin la marca no hay espera, lo que puede ahorrar algo de tiempo en Adreno. Si la imagen se rompe, vuelve a marcarlo.</string>
+    <string name="switch_msaa">Activado por defecto: un juego que pide suavizado MSAA lo recibe, con bordes suaves. Cuesta memoria y tiempo de la GPU. Sin la marca hay una sola muestra por píxel, como hasta la 0.5.95. Si la imagen se rompe o el juego va más lento, prueba sin ella. También puedes desactivar el MSAA en los ajustes del propio juego.</string>
+    <string name="switch_field_checks">Activado por defecto: los shaders de juegos hechos a partir de Direct3D comprueban una sola vez que un registro entero está dentro de su búfer, y no una vez por cada número que leen. Así son más cortos. Sin la marca cada número tiene su propia comprobación, como hasta la 0.6.3; los shaders se vuelven a crear. Si los objetos o la luz se ven mal, prueba sin ella.</string>
+    <string name="switch_empty_fragment">Prueba de velocidad, solo con Turnip: en las sombras y la profundidad el controlador no calcula los colores, las normales ni las coordenadas de textura que nadie lee allí. Activada por sí sola solo en la 0.6.7: con ella Assassin\'s Creed Shadows tenía más fallos del chip gráfico (destellos blancos, cierres).</string>
+    <string name="switch_a8_format">Activado por defecto: las imágenes que solo guardan transparencia (A8) reciben la transparencia que escribe el shader. Sin la marca reciben el color rojo, como hasta la 0.5.95. Si las sombras, el texto o el humo se ven mal, prueba sin ella.</string>
     <string name="switch_over">Cambiar</string>
     <string name="switch_probe_skip">Cyberpunk 2077, prueba de velocidad: no se dibujan vistas ocultas adicionales de las neurodanzas. Comprueba si faltan reflejos o iluminación.</string>
     <string name="switch_sg_fence_drop">Prueba de velocidad para Turnip: los shaders omiten esperas de memoria dentro de un grupo de hilos que el controlador ya mantiene en orden. La mejora es pequeña. Los shaders se compilan de nuevo.</string>
@@ -1585,6 +1653,7 @@
     <string name="the_screen_s_pass_is_cleared">La pasada de la pantalla se rellena de magenta: lo que el juego nunca cubre al dibujar sigue magenta.</string>
     <string name="the_shader_translator_s_warnings_in">Las advertencias del traductor de sombreadores en el registro, y el AIR y el SPIR-V de cada uno de esos sombreadores en la carpeta de volcados.</string>
     <string name="the_sign_in_was_not_confirmed">El inicio de sesión no fue confirmado</string>
+    <string name="the_start_waits_only_for_a">" El inicio solo espera una parte, el resto se prepara mientras juegas."</string>
     <string name="the_steam_account_of_the_stores">La cuenta de Steam de la pestaña Tiendas. Los logros, los amigos y el juego en línea funcionan a través de ella.</string>
     <string name="the_steam_client_is_not_downloaded">El cliente Steam no está descargado.</string>
     <string name="the_steam_client_is_not_downloaded_2">El cliente Steam aún no se ha descargado (Configuración, Steam): hasta entonces, el juego comienza sin conexión.</string>
@@ -1592,7 +1661,6 @@
     <string name="the_steam_host_did_not_get">El host Steam no estuvo listo a tiempo (último estado: %1$s).</string>
     <string name="the_steam_host_stopped">El host Steam se detuvo.</string>
     <string name="the_store_has_no_files_of">La tienda no tiene archivos de este juego para Mac.</string>
-    <string name="the_stricter_form_of_the_test">La forma más estricta de la prueba de arriba, si el juego sigue cayendo con ella: cada núcleo del chip gráfico trabaja en un grupo de píxeles a la vez. Puede ser mucho más lento.</string>
     <string name="the_swipe_turns_the_camera_with">El deslizamiento gira la cámara con</string>
     <string name="the_system_refused_some_requests_threads">%1$s: el sistema rechazó algunas solicitudes (%2$s hilos, vea el registro)</string>
     <string name="the_tail_of_the_log_appears">El final del registro aparece aquí después de iniciar el juego.</string>
@@ -1622,7 +1690,7 @@
     <string name="this_game_carries_no_publisher_s">Este juego no lleva la firma del editor. Antes de consumir la imagen, se verifica solo con su propia suma de verificación: no se puede comprobar de antemano que los archivos queden bien colocados. Si la imagen es difícil de volver a conseguir, consérvela.</string>
     <string name="this_game_has_one_layout_add">Este juego tiene un diseño: agrega otro en la configuración</string>
     <string name="this_game_lives_on_a_pc">Este juego está en un PC con el que este teléfono ya no está emparejado. Elimine el juego y añádalo de nuevo desde el PC.</string>
-    <string name="this_game_needs_a_lot_of">Este juego necesita mucha memoria. En teléfonos con 12 GB de RAM o menos, el ahorro de memoria se activa solo; ambos ajustes se pueden cambiar aquí.</string>
+    <string name="this_game_needs_a_lot_of">Este juego necesita mucha memoria. En este teléfono el ahorro de memoria se activa solo; los ajustes se pueden cambiar aquí.</string>
     <string name="this_game_needs_a_lot_of_2">Este juego necesita mucha memoria. Este teléfono tiene suficiente para iniciarlo sin el ahorro; si aun así el juego se cierra solo, active el ahorro aquí.</string>
     <string name="this_game_s_mac_build_is">La versión para Mac de este juego se describe en un formato antiguo que esta versión aún no puede leer.</string>
     <string name="this_game_will_not_run">Este juego no se ejecutará</string>
@@ -1708,9 +1776,7 @@
     <string name="turbo_button">Botón turbo</string>
     <string name="turbo_repeats_while_held">Turbo: se repite mientras se mantiene presionado</string>
     <string name="turned_on_in_the_game_graphics">Activado en el juego: Gráficos → Generación de fotogramas → MetalFX. No activo ahora.</string>
-    <string name="turnip_draws_whose_size_the_graphics">Turnip: los dibujos cuyo tamaño determina el propio chip gráfico se entregan tal cual, también los vacíos. Todos los juegos lo hacen desde 0.5.29 excepto Assassin\'s Creed Shadows; solo para comparar en ese juego.</string>
     <string name="turnip_shaders_check_the_range_of">Turnip: los sombreadores verifican ellos mismos el rango de cada lectura desde una textura del búfer, como antes, aunque el controlador también lo hace. Más lento; si los modelos están rotos o estirados, actívelo para comparar. Los sombreadores se traducen nuevamente una vez.</string>
-    <string name="turnip_the_graphics_chip_leaves_out">Turnip: el chip gráfico omite los vacíos entre los dibujos cuyo tamaño calcula él mismo, como de la 0.4.95 a la 0.5.28. Una prueba para juegos que terminan con el chip gráfico colgado.</string>
     <string name="turns_off_turnip_s_lrz_an">Desactiva el LRZ de Turnip (una prueba de profundidad temprana). Pruébelo si un juego se cierra porque el chip gráfico se bloquea; puede funcionar más lento. Ningún efecto en el controlador de Qualcomm.</string>
     <string name="type_this_code_in_the_machlator">Escriba este código en la ventana de Machlator Host en %1$s. El código es la prueba de que este teléfono habla con ese PC y con nadie más de por medio.</string>
     <string name="unavailable_in_this_run_the_shader">No disponible en esta ejecución: el calentamiento de sombreadores no muestra ningún juego.</string>

@@ -22,6 +22,7 @@
 #include "../../core/logger.hpp"
 #include "../../darwin/darwin_abi.hpp"
 #include "../../graphics/metal/metal_api.hpp"
+#include "../../loader/lazy_code.hpp"
 #include "../../loader/macho_mapper.hpp"
 #include "../../objc/objc_runtime.hpp"
 #include "cp2077_build.hpp"
@@ -226,6 +227,7 @@ void apply_audio_output_mode(const loader::LoadedImage& main_img) {
     uint32_t* insn = first + kBranchIdx;
     const auto page_sz = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
     void* page = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(insn) & ~(page_sz - 1));
+    loader::lazy_code::make_present(page, page_sz);
     if (mprotect(page, page_sz, PROT_READ | PROT_WRITE) != 0) {
         audio::note_output_mode("Wwise spatial gate NOT patched: unexpected code, see the load-time warning");
         MLR_LOGE(kTag, "Audio output mode: stereo requested, but mprotect(%p, RW) failed (errno %d); nothing patched",

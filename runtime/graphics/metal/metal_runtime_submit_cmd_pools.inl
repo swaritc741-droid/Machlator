@@ -37,6 +37,7 @@ struct CmdOwnedHandles {
     std::vector<VkFramebuffer> fbs;
     VkCommandPool pool = VK_NULL_HANDLE;   // the primary's pool: cmd and prior_cmds
     std::vector<VkCommandBuffer> prior_cmds;
+    std::vector<uint8_t> prior_alone;  // for each: nothing goes into the same vkQueueSubmit behind it (it ends in heavy compute)
     std::vector<SecondaryCmd> secondaries;  // parallel sub-encoders, executed by cmd / prior_cmds
 };
 struct RetiredCmdBatch {
@@ -221,13 +222,17 @@ struct InitImageOp {
     std::vector<uint32_t> copies;                    // indices into g_init_copies
 };
 struct InitCopy {
-    VkBuffer src = VK_NULL_HANDLE;
+    VkBuffer src = VK_NULL_HANDLE;  // null: a later upload covers this one (init_image_upload_locked)
     VkImage image = VK_NULL_HANDLE;
     VkBufferImageCopy region{};
+    bool sole = false;  // nothing recorded uses `src`: free again as soon as this copy is dropped
 };
 std::vector<InitImageOp> g_init_images MLR_GUARDED_BY(g_init_mtx);
 std::unordered_map<VkImage, size_t> g_init_image_index MLR_GUARDED_BY(g_init_mtx);  // image -> g_init_images index
 std::vector<InitCopy> g_init_copies MLR_GUARDED_BY(g_init_mtx);
+submit_note::InitBatchNote g_init_note MLR_GUARDED_BY(g_init_mtx);
+std::array<submit_note::InitBatchNote, 8> g_init_notes MLR_GUARDED_BY(g_init_mtx);  // the newest submitted ones, a ring
+uint64_t g_init_note_n MLR_GUARDED_BY(g_init_mtx) = 0;
 
 // Staging buffer pool for replaceRegion uploads (each upload used to vkAllocateMemory + map + free its
 // own buffer). Sizes are rounded up to a power of two (>= 64 KiB) so buffers get reused; buffers come
@@ -236,24 +241,17 @@ constexpr VkDeviceSize kStagingMinBytes = 64ULL * 1024;
 constexpr VkDeviceSize kStagingMaxPooledBytes = 16ULL * 1024 * 1024;  // larger ones are freed after use
 constexpr VkDeviceSize kStagingPoolBytes = 64ULL * 1024 * 1024;
 std::mutex g_staging_mtx;
-std::vector<vk::VkAllocatedBuffer> g_staging_free;  // guarded by g_staging_mtx
-VkDeviceSize g_staging_free_bytes = 0;              // guarded by g_staging_mtx
-std::atomic<uint64_t> g_stat_staging_new{0}, g_stat_staging_reuse{0};
+// Guarded by g_staging_mtx (metal_runtime_staging_pool.hpp).
+StagingPool<vk::VkAllocatedBuffer> g_staging_free{kStagingMinBytes, kStagingMaxPooledBytes, kStagingPoolBytes};
+std::atomic<uint64_t> g_stat_staging_new{0}, g_stat_staging_reuse{0}, g_stat_staging_gone{0};
+// replaceRegion into pictures: calls, their bytes, the time inside them (all threads together), and the uploads a later one
+// covered before the GPU saw them.
+std::atomic<uint64_t> g_stat_upload_n{0}, g_stat_upload_bytes{0}, g_stat_upload_ns{0}, g_stat_upload_covered{0};
 
 bool staging_acquire(VkDeviceSize need, vk::VkAllocatedBuffer& out) {
     {
         std::lock_guard lock(g_staging_mtx);
-        size_t best = SIZE_MAX;
-        for (size_t i = 0; i < g_staging_free.size(); ++i) {
-            if (g_staging_free[i].size >= need && (best == SIZE_MAX || g_staging_free[i].size < g_staging_free[best].size)) {
-                best = i;
-            }
-        }
-        if (best != SIZE_MAX && g_staging_free[best].size <= std::max<VkDeviceSize>(need * 4, kStagingMinBytes)) {
-            out = g_staging_free[best];
-            g_staging_free_bytes -= out.size;
-            g_staging_free[best] = g_staging_free.back();
-            g_staging_free.pop_back();
+        if (g_staging_free.take(need, out)) {
             g_stat_staging_reuse.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
@@ -274,15 +272,29 @@ bool staging_acquire(VkDeviceSize need, vk::VkAllocatedBuffer& out) {
 
 void staging_recycle(vk::VkAllocatedBuffer& b) {
     if (b.buffer == VK_NULL_HANDLE) return;
+    std::vector<vk::VkAllocatedBuffer> gone;
     {
         std::lock_guard lock(g_staging_mtx);
-        if (b.size <= kStagingMaxPooledBytes && g_staging_free_bytes + b.size <= kStagingPoolBytes) {
-            g_staging_free.push_back(b);
-            g_staging_free_bytes += b.size;
-            b = {};
-            return;
-        }
+        g_staging_free.put(b, mono_now_ns(), gone);
     }
+    b = {};
+    g_stat_staging_gone.fetch_add(gone.size(), std::memory_order_relaxed);
+    for (auto& g : gone) g_vk->destroy_buffer(g);
+}
+
+// Frees a staging buffer no upload has wanted for half a minute, one per call and at most ten a second (called by every
+// commit): what a loading screen left is up to kStagingPoolBytes of host memory.
+void staging_free_idle_locked() MLR_REQUIRES(g_init_mtx) {
+    static int64_t s_next = 0;  // under g_init_mtx
+    const int64_t now = mono_now_ns();
+    if (now < s_next) return;
+    s_next = now + 100'000'000;
+    vk::VkAllocatedBuffer b{};
+    {
+        std::lock_guard lock(g_staging_mtx);
+        if (!g_staging_free.take_idle(now, 30'000'000'000, b)) return;
+    }
+    g_stat_staging_gone.fetch_add(1, std::memory_order_relaxed);
     g_vk->destroy_buffer(b);
 }
 std::vector<InflightInitBatch> g_init_inflight MLR_GUARDED_BY(g_init_mtx);
@@ -399,6 +411,7 @@ void reap_init_batches_locked(bool wait_all) MLR_REQUIRES(g_init_mtx) {
     }
     g_init_inflight.resize(write);
     recycle_fences(dev, done_fences);
+    staging_free_idle_locked();
 }
 
 // A new, begun command buffer of the init batch, from its own pool (created on first use). VK_NULL_HANDLE when Vulkan
@@ -452,6 +465,13 @@ VkCommandBuffer init_cmd_locked() MLR_REQUIRES(g_init_mtx) {
     return g_init_cmd;
 }
 
+void init_zero_locked(VkBuffer buf, VkDeviceSize off, VkDeviceSize size, VkDeviceSize bytes) MLR_REQUIRES(g_init_mtx) {
+    const VkCommandBuffer cmd = init_cmd_locked();
+    if (cmd == VK_NULL_HANDLE) return;  // logged by init_begin_locked
+    vkCmdFillBuffer(cmd, buf, off, size, 0);
+    g_init_note.zeroed.buffer(bytes);
+}
+
 // Caller holds g_init_mtx. Records the queued image work of the init batch (see InitImageOp). `closing`: also the
 // batch's closing full barrier, which then carries the barrier back into the home layouts.
 void record_init_images_locked(bool closing) MLR_REQUIRES(g_init_mtx) {
@@ -469,6 +489,8 @@ void record_init_images_locked(bool closing) MLR_REQUIRES(g_init_mtx) {
     for (const InitImageOp& op : g_init_images) {
         const bool xfer = op.upload || op.clear;  // passes through TRANSFER_DST
         clears = clears || op.clear;
+        if (op.from == VK_IMAGE_LAYOUT_UNDEFINED || op.from == VK_IMAGE_LAYOUT_PREINITIALIZED) ++g_init_note.new_images;
+        if (op.clear) ++g_init_note.cleared;
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -514,7 +536,9 @@ void record_init_images_locked(bool closing) MLR_REQUIRES(g_init_mtx) {
         count_barrier(kBarInitBatch);
     }
     for (const InitCopy& c : g_init_copies) {
+        if (c.src == VK_NULL_HANDLE) continue;
         vkCmdCopyBufferToImage(g_init_cmd, c.src, c.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c.region);
+        g_init_note.uploads.picture(c.region.imageExtent.width, c.region.imageExtent.height);
     }
     if (closing || !post.empty()) {
         mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
@@ -553,36 +577,36 @@ void init_image_create_locked(VkImage img, VkImageAspectFlags aspect, uint32_t m
     }
 }
 
-bool init_copy_overlaps(const VkBufferImageCopy& a, const VkBufferImageCopy& b) {
-    if (a.imageSubresource.mipLevel != b.imageSubresource.mipLevel) return false;
-    const uint32_t a0 = a.imageSubresource.baseArrayLayer, a1 = a0 + std::max(1u, a.imageSubresource.layerCount);
-    const uint32_t b0 = b.imageSubresource.baseArrayLayer, b1 = b0 + std::max(1u, b.imageSubresource.layerCount);
-    if (a1 <= b0 || b1 <= a0) return false;
-    auto axis = [](int32_t ao, uint32_t ae, int32_t bo, uint32_t be) {
-        return ao < bo + static_cast<int32_t>(be) && bo < ao + static_cast<int32_t>(ae);
-    };
-    return axis(a.imageOffset.x, a.imageExtent.width, b.imageOffset.x, b.imageExtent.width) &&
-           axis(a.imageOffset.y, a.imageExtent.height, b.imageOffset.y, b.imageExtent.height) &&
-           axis(a.imageOffset.z, a.imageExtent.depth, b.imageOffset.z, b.imageExtent.depth);
-}
-
 // replaceRegion upload into the init batch (queued): `cur` is the image's layout before it, `home` after it.
-// Copies of one batch run without barriers between them, so a copy overlapping an already queued one of the same
-// image first records the queue (Metal applies replaceRegion calls in order). Caller holds g_init_mtx.
+// Copies of one batch run without barriers between them, so a copy over a part of an already queued one of the same
+// image first records the queue (Metal applies replaceRegion calls in order). A queued one it covers whole is dropped
+// instead: the GPU gets the batch in one piece, so nothing can read what that one wrote. Its staging buffer goes into
+// `done`, for the caller to give back (staging_recycle) after g_init_mtx: an upload that comes again and again goes round
+// two buffers. `sole`: nothing recorded uses `src`. Caller holds g_init_mtx.
 void init_image_upload_locked(VkImage img, VkImageAspectFlags aspect, uint32_t mips, uint32_t layers, VkImageLayout cur,
-                              VkImageLayout home, VkBuffer src, const VkBufferImageCopy& region)
-    MLR_REQUIRES(g_init_mtx) {
+                              VkImageLayout home, VkBuffer src, const VkBufferImageCopy& region, bool sole,
+                              std::vector<vk::VkAllocatedBuffer>& done) MLR_REQUIRES(g_init_mtx) {
     if (img == VK_NULL_HANDLE || src == VK_NULL_HANDLE) return;
     g_stat_init_ops.fetch_add(1, std::memory_order_relaxed);
     auto it = g_init_image_index.find(img);
     if (it != g_init_image_index.end()) {
-        for (uint32_t ci : g_init_images[it->second].copies) {
-            if (init_copy_overlaps(g_init_copies[ci].region, region)) {
-                record_init_images_locked(false);
-                it = g_init_image_index.end();
+        std::vector<uint32_t> covered;
+        if (!queued_uploads::replace(g_init_images[it->second].copies, g_init_copies, region, covered)) {
+            record_init_images_locked(false);
+            it = g_init_image_index.end();
+        }
+        for (uint32_t ci : covered) {
+            InitCopy& old = g_init_copies[ci];
+            for (size_t i = old.sole ? g_init_staging.size() : 0; i-- > 0;) {  // from the end: mostly the newest one
+                if (g_init_staging[i].buffer != old.src) continue;
+                done.push_back(g_init_staging[i]);
+                g_init_staging[i] = g_init_staging.back();
+                g_init_staging.pop_back();
                 break;
             }
+            old.src = VK_NULL_HANDLE;
         }
+        g_stat_upload_covered.fetch_add(covered.size(), std::memory_order_relaxed);
     }
     if (it == g_init_image_index.end()) {
         InitImageOp op;
@@ -598,7 +622,7 @@ void init_image_upload_locked(VkImage img, VkImageAspectFlags aspect, uint32_t m
     op.upload = true;
     op.home = home;
     op.copies.push_back(static_cast<uint32_t>(g_init_copies.size()));
-    g_init_copies.push_back({src, img, region});
+    g_init_copies.push_back({src, img, region, sole});
 }
 
 // Caller (a commit) holds g_submit_mtx and g_init_mtx. Submits pending init work ahead of the caller's next
@@ -624,6 +648,10 @@ void flush_init_locked(uint64_t seq) MLR_REQUIRES(g_submit_mtx, g_init_mtx) {
     b.seq = seq;
     b.staging = std::move(g_init_staging);
     g_init_staging.clear();
+    submit_note::InitBatchNote note = g_init_note;
+    g_init_note = {};
+    note.seq = seq;
+    for (const vk::VkAllocatedBuffer& up : b.staging) note.staging_bytes += up.size;
     g_init_cmd = VK_NULL_HANDLE;
     b.fence = acquire_fence(g_vk->device());
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -642,8 +670,27 @@ void flush_init_locked(uint64_t seq) MLR_REQUIRES(g_submit_mtx, g_init_mtx) {
         if (b.fence != VK_NULL_HANDLE) vkDestroyFence(g_vk->device(), b.fence, nullptr);
         b.fence = VK_NULL_HANDLE;  // reaped (and its staging freed) on the next pass
     }
+    note.result = static_cast<int>(r);
+    g_init_notes[g_init_note_n++ % g_init_notes.size()] = note;
     g_init_inflight.push_back(std::move(b));
     g_stat_init_batches.fetch_add(1, std::memory_order_relaxed);
+}
+
+// After a lost device: what the newest init batches held. No command buffer's trace names them.
+void dump_init_batches() MLR_EXCLUDES(g_init_mtx) {
+    const uint64_t done = g_finished_ok_seq.load(std::memory_order_acquire);
+    std::lock_guard lock(g_init_mtx);
+    const uint64_t n = std::min<uint64_t>(g_init_note_n, g_init_notes.size());
+    if (n == 0) return;
+    MLR_LOGE(kTag, "Work for new resources, submitted in front of a command buffer (%llu batches in this run, the last %llu, oldest "
+             "first):", static_cast<unsigned long long>(g_init_note_n), static_cast<unsigned long long>(n));
+    for (uint64_t i = g_init_note_n - n; i < g_init_note_n; ++i) {
+        const submit_note::InitBatchNote& b = g_init_notes[i % g_init_notes.size()];
+        char state[48];
+        if (b.result != 0) std::snprintf(state, sizeof(state), "REFUSED by the driver (VkResult %d)", b.result);
+        else std::snprintf(state, sizeof(state), "%s", b.seq <= done ? "finished" : "not known to be finished");
+        MLR_LOGE(kTag, "  before #%llu: %s; %s", static_cast<unsigned long long>(b.seq), submit_note::batch_text(b).c_str(), state);
+    }
 }
 
 // Frees what retired command buffers held once the GPU is done with them. No recording lock since 2026-11-30 (until

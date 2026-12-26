@@ -110,6 +110,24 @@ struct PatchRequest {
     int changed;
 };
 
+// What the linker made read-only after binding (PT_GNU_RELRO), as whole pages; false: that page was left writable. A
+// library without that header: every page counts as covered.
+// Bionic protects up to the end of the last page, glibc only the pages that are covered in full.
+struct Relro {
+    uintptr_t start = 0, end = 0;
+    bool known = false;
+    void set(uintptr_t address, size_t size, uintptr_t page) {
+        known = true;
+        start = address & ~(page - 1);
+#ifdef __ANDROID__
+        end = (address + size + page - 1) & ~(page - 1);
+#else
+        end = (address + size) & ~(page - 1);
+#endif
+    }
+    bool covers(uintptr_t page_start) const { return !known || (page_start >= start && page_start < end); }
+};
+
 inline int patch_callback(struct dl_phdr_info* info, size_t, void* data) {
     auto* req = static_cast<PatchRequest*>(data);
     const char* path = info->dlpi_name;
@@ -117,7 +135,12 @@ inline int patch_callback(struct dl_phdr_info* info, size_t, void* data) {
     const char* slash = std::strrchr(path, '/');
     if (std::strcmp(slash ? slash + 1 : path, req->basename) != 0) return 0;
     const ElfW(Dyn)* dyn = nullptr;
+    const long page = sysconf(_SC_PAGESIZE);
+    Relro relro;
     for (int i = 0; i < info->dlpi_phnum; ++i) {
+        if (info->dlpi_phdr[i].p_type == PT_GNU_RELRO) {
+            relro.set(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr, info->dlpi_phdr[i].p_memsz, static_cast<uintptr_t>(page));
+        }
         if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) dyn = reinterpret_cast<const ElfW(Dyn)*>(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
     }
     req->changed = 0;
@@ -134,7 +157,6 @@ inline int patch_callback(struct dl_phdr_info* info, size_t, void* data) {
         else if (d->d_tag == DT_STRTAB) strs = reinterpret_cast<const char*>(info->dlpi_addr + d->d_un.d_ptr);
     }
     if (!rela || !syms || !strs) return 1;
-    const long page = sysconf(_SC_PAGESIZE);
     for (size_t i = 0; i < rela_bytes / sizeof(ElfW(Rela)); ++i) {
         if (ELF64_R_TYPE(rela[i].r_info) != R_AARCH64_JUMP_SLOT) continue;
         const char* name = strs + syms[ELF64_R_SYM(rela[i].r_info)].st_name;
@@ -144,10 +166,11 @@ inline int patch_callback(struct dl_phdr_info* info, size_t, void* data) {
         if (!to) continue;
         auto* slot = reinterpret_cast<void**>(info->dlpi_addr + rela[i].r_offset);
         void* start = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(slot) & ~static_cast<uintptr_t>(page - 1));
-        // The slots are bound at load and read-only since (BIND_NOW + RELRO): writable for the one store.
+        // The slots are bound at load and read-only since (BIND_NOW + RELRO): writable for the one store. Bound lazily they
+        // lie outside RELRO, beside variables, on a page that has to stay writable.
         if (mprotect(start, static_cast<size_t>(page), PROT_READ | PROT_WRITE) != 0) continue;
         *slot = to;
-        mprotect(start, static_cast<size_t>(page), PROT_READ);
+        if (relro.covers(reinterpret_cast<uintptr_t>(start))) mprotect(start, static_cast<size_t>(page), PROT_READ);
         ++req->changed;
     }
     return 1;

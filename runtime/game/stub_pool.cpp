@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 #ifndef MAP_FIXED_NOREPLACE
@@ -13,6 +14,22 @@
 #endif
 
 namespace machlator::game {
+namespace {
+
+struct Room {
+    uintptr_t begin, end;  // what is left of it
+    bool grows_up;
+};
+std::mutex g_rooms_mtx;
+auto& g_rooms = *new std::vector<Room>;  // never destroyed: code may still be made while the process ends
+
+}  // namespace
+
+void add_stub_room(void* start, size_t bytes, bool grows_up) {
+    const auto at = reinterpret_cast<uintptr_t>(start);
+    std::lock_guard lock(g_rooms_mtx);
+    g_rooms.push_back({at, at + bytes, grows_up});
+}
 
 uint32_t* map_stub_pool(uintptr_t lo, uintptr_t hi, size_t bytes) {
     constexpr intptr_t kRange = (128ll << 20) - (1 << 20);  // B reach, with a margin
@@ -20,6 +37,20 @@ uint32_t* map_stub_pool(uintptr_t lo, uintptr_t hi, size_t bytes) {
     auto in_range = [&](uintptr_t p) {
         return static_cast<intptr_t>(hi - p) < kRange && static_cast<intptr_t>(p + bytes - lo) < kRange;
     };
+    {
+        std::lock_guard lock(g_rooms_mtx);
+        const size_t whole = (bytes + page_sz - 1) & ~(page_sz - 1);
+        for (Room& r : g_rooms) {
+            if (r.end - r.begin < whole) continue;
+            const uintptr_t at = r.grows_up ? r.begin : r.end - whole;
+            if (!in_range(at)) continue;
+            void* p = mmap(reinterpret_cast<void*>(at), whole, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            if (p == MAP_FAILED) continue;
+            (r.grows_up ? r.begin : r.end) = r.grows_up ? at + whole : at;
+            return static_cast<uint32_t*>(p);
+        }
+    }
     std::vector<uintptr_t> want;
     if (FILE* maps = std::fopen("/proc/self/maps", "re")) {
         char line[4096];

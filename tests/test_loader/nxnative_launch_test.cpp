@@ -117,6 +117,35 @@ TEST(NxLaunch, OrderOfTheSources) {
     EXPECT_EQ(p.from_defaults, 3u);  // DM_RES, DM_VSYNC, DM_EMPTY
 }
 
+TEST(NxLaunch, MetalFxOnlyWhenChosen) {
+    App a("metalfx");
+    const std::string file = a.home + "/Library/Application Support/nxnative/0100000000001000/env.txt";
+    EXPECT_FALSE(a.plan().metalfx);
+    EXPECT_EQ(as_map(a, a.plan()).count("DM_PSO_MTL4"), 0u);
+    put(file, "DM_PRESENT_UPSCALE=off\nDM_UPSCALER=game\n");
+    EXPECT_FALSE(a.plan().metalfx);
+    for (const char* text : {"DM_PRESENT_UPSCALE=metalfx\n", "DM_PRESENT_UPSCALE=1\n", "DM_UPSCALER=metalfx\n",
+                             "DM_UPSCALER=metalfx\nDM_PSO_MTL4=1\n"}) {
+        put(file, text);
+        EXPECT_TRUE(a.plan().metalfx) << text;
+        EXPECT_EQ(as_map(a, a.plan())["DM_PSO_MTL4"], "0") << text;  // the compiler is the scaler's alone
+    }
+    a.env = {{"DM_UPSCALER", "game"}};  // the launcher's own variables go first
+    EXPECT_FALSE(a.plan().metalfx);
+    a.env = {{"MACHLATOR_METAL4_SCALER", "0"}};  // the switch
+    const LaunchPlan off = a.plan();
+    EXPECT_FALSE(off.metalfx);
+    EXPECT_EQ(as_map(a, off)["DM_PSO_MTL4"], "1");  // as the player's file has it
+}
+
+TEST(NxLaunch, DlssThroughMetalFx) {
+    App a("dlss");
+    EXPECT_TRUE(a.plan().dlss);
+    EXPECT_EQ(as_map(a, a.plan()).count("DM_PSO_MTL4"), 0u);  // the program's way to its pipelines is left alone
+    a.env = {{"MACHLATOR_METAL4_DLSS", "0"}};
+    EXPECT_FALSE(a.plan().dlss);
+}
+
 TEST(NxLaunch, FoldersAndProgram) {
     App a("folders");
     put(a.contents + "/PlugIns/ShaderLibraries.bundle/Contents/Resources/msl/a.metallib");

@@ -230,8 +230,11 @@ VKAPI_ATTR VkResult VKAPI_CALL create_swapchain(VkDevice, const VkSwapchainCreat
     if (!ci || !out || !ci->surface) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
     if (Swapchain* old = swapchain_of(ci->oldSwapchain)) {
-        std::lock_guard lock(old->mtx);
-        old->retired = true;
+        {
+            std::lock_guard lock(old->mtx);
+            old->retired = true;
+        }
+        old->cv.notify_all();  // a thread waiting for one of its images gets none any more
     }
     auto* sc = new Swapchain;
     sc->layer = surface_of(ci->surface)->layer;
@@ -330,6 +333,8 @@ VkResult swapchain_state(const Swapchain* sc) {
     return (w == sc->layer_w && h == sc->layer_h) || w == 0 || h == 0 ? VK_SUCCESS : VK_SUBOPTIMAL_KHR;
 }
 
+constexpr std::chrono::seconds kAcquireLogEvery{10}, kAcquireAtMost{30};
+
 VkResult acquire(Swapchain* sc, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t* index, const void* caller) {
     if (!sc || !index) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t idx = UINT32_MAX;
@@ -348,8 +353,25 @@ VkResult acquire(Swapchain* sc, uint64_t timeout, VkSemaphore sem, VkFence fence
         };
         if (!free_slot()) {
             if (timeout == 0) return VK_NOT_READY;
-            const auto wait = std::chrono::nanoseconds(std::min<uint64_t>(timeout, 10'000'000'000ULL));
-            if (!sc->cv.wait_for(lock, wait, free_slot)) return VK_TIMEOUT;
+            // An image comes back only when the game presents one. A game that waits without an end does not expect
+            // VK_TIMEOUT: after kAcquireAtMost it is told to make a new swapchain instead.
+            using clock = std::chrono::steady_clock;
+            const auto t0 = clock::now();
+            const bool no_end = timeout > static_cast<uint64_t>(std::chrono::nanoseconds(kAcquireAtMost).count());
+            const auto until = t0 + (no_end ? std::chrono::nanoseconds(kAcquireAtMost)
+                                            : std::chrono::nanoseconds(static_cast<int64_t>(timeout)));
+            const auto ready = [&] { return sc->retired || free_slot(); };
+            for (auto slice = t0 + kAcquireLogEvery; !sc->cv.wait_until(lock, std::min<clock::time_point>(slice, until), ready);
+                 slice += kAcquireLogEvery) {
+                const bool over = until <= slice;
+                if (slice <= until) {
+                    MLR_LOGW(kTag, "vkAcquireNextImageKHR has waited %lld s: the game holds all %u images of its swapchain%s",
+                             static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(slice - t0).count()),
+                             sc->count, over && no_end ? "; it is told to make a new one" : "");
+                }
+                if (over) return no_end ? VK_ERROR_OUT_OF_DATE_KHR : VK_TIMEOUT;
+            }
+            if (sc->retired) return VK_ERROR_OUT_OF_DATE_KHR;
         }
         sc->slots[idx].taken = true;
         sc->next = (idx + 1) % sc->count;
@@ -702,7 +724,7 @@ PipelineWarmupResult build_before_start(StartupBuild how, bool game_follows) {
              res.skipped, now.size(), res.seconds, g_skip_compiling ? "; cut short by the player" : "");
     if (!now.empty()) compile_gov::log_summary("the PSO warm-up");
 
-    if (game_follows && !later.empty() && (how == StartupBuild::kRestInGame || g_skip_compiling)) {
+    if (game_follows && !only_drawn() && !later.empty() && (how == StartupBuild::kRestInGame || g_skip_compiling)) {
         const auto work = std::make_shared<RestOfTheBook>();
         work->rebuild = mvk::rebuild_from_book(later);
         work->begun = begun;

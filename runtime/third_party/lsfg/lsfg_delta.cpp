@@ -272,16 +272,11 @@ void LsfgDelta::DispatchStep(VkCommandBuffer cmdbuf, uint64_t frame_count, size_
     const VkExtent2D extent = temp1[0].Extent();
     const size_t history = frame_count % LSFG_HISTORY_SLOTS;
 
-    if (step == 0) {
-        passes[0].Bind(cmdbuf, pass.first_descriptor_sets[history]);
-    } else if (step == 5) {
-        passes[5].Bind(cmdbuf, pass.sixth_descriptor_sets[history]);
-    } else if (step < 5) {
-        passes[step].Bind(cmdbuf, pass.descriptor_sets[step - 1]);
-    } else {
-        passes[step].Bind(cmdbuf, pass.descriptor_sets[step - 2]);
-    }
-    vkd.CmdDispatch(cmdbuf, GroupCount(extent.width), GroupCount(extent.height), 1);
+    const VkDescriptorSet set = step == 0   ? pass.first_descriptor_sets[history]
+                                : step == 5 ? pass.sixth_descriptor_sets[history]
+                                : step < 5  ? pass.descriptor_sets[step - 1]
+                                            : pass.descriptor_sets[step - 2];
+    passes[step].Dispatch(cmdbuf, set, GroupCount(extent.width), GroupCount(extent.height));
 }
 
 void LsfgDelta::Dispatch(VkCommandBuffer cmdbuf, uint64_t frame_count, size_t slot) {

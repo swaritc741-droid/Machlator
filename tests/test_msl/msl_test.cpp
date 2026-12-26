@@ -14,7 +14,9 @@
 #include <string>
 #include <vector>
 
+#include "graphics/metal/metal_runtime_source_text.hpp"
 #include "core/logger.hpp"
+#include "engines/nxnative/nxnative_movies.hpp"
 #include "graphics/metal/constexpr_sampler.hpp"
 #include "graphics/metal/metal_shaders.hpp"
 #include "graphics/metal/msl_lexer.hpp"
@@ -103,12 +105,39 @@ TEST(MslPreprocess, ErrorHasLineAndColumn) {
     EXPECT_FALSE(preprocess("#if 1\nA\n", {}, out, err));  // unterminated
 }
 
+TEST(MslPreprocess, ExpansionIsNotJoinedWithItsNeighbours) {
+    const std::string out = pp("#define LOW -1\n#define SUB(a,b) a-b\n#define T float\n#define CAT(a,b) a##b\n"
+                               "int a = x-LOW;\nint b = SUB(x,-2);\nCAT(T, 2) c; x <<= 1; CAT(<,<) d;\n");
+    EXPECT_NE(out.find("x- -1;"), std::string::npos) << out;
+    EXPECT_NE(out.find("x- -2;"), std::string::npos) << out;
+    EXPECT_NE(out.find("T2 c; x <<= 1; << d;"), std::string::npos) << out;
+}
+
+TEST(MslPreprocess, ConditionsClangAccepts) {
+    EXPECT_NE(pp("#if __has_include(<nothing>)\nA\n#else\nB\n#endif\n").find('B'), std::string::npos);
+    EXPECT_NE(pp("#if defined(__has_feature) && __has_feature(x)\nA\n#else\nB\n#endif\n").find('B'), std::string::npos);
+    EXPECT_NE(pp("#define N 0\n#if N != 0 && 10 / N > 2\nA\n#else\nB\n#endif\n").find('B'), std::string::npos);
+    EXPECT_NE(pp("\xEF\xBB\xBF#define Q 7\nQ\n").find('7'), std::string::npos);
+}
+
+TEST(MslLexer, BinaryHexFloatAndSeparators) {
+    std::vector<Token> t;
+    std::string err;
+    const std::string text = pp("0b101 0x1.8p-2f 1'000 0x1p4");  // the tokens point into it
+    ASSERT_TRUE(tokenize(text, t, err)) << err;
+    EXPECT_EQ(t[0].int_value, 5u);
+    EXPECT_DOUBLE_EQ(t[1].float_value, 0.375);
+    EXPECT_EQ(t[2].int_value, 1000u);
+    EXPECT_DOUBLE_EQ(t[3].float_value, 16.0);
+}
+
 // ---- lexer / parser ----
 
 TEST(MslLexer, Literals) {
     std::vector<Token> t;
     std::string err;
-    ASSERT_TRUE(tokenize("0x80000000 12u 1.5h 2.0f 3e2 a[b[c]]", t, err)) << err;
+    const std::string text = "0x80000000 12u 1.5h 2.0f 3e2 a[b[c]]";
+    ASSERT_TRUE(tokenize(text, t, err)) << err;
     EXPECT_TRUE(t[0].is_unsigned);
     EXPECT_EQ(t[0].int_value, 0x80000000u);
     EXPECT_TRUE(t[1].is_unsigned);
@@ -119,16 +148,18 @@ TEST(MslLexer, Literals) {
 TEST(MslLexer, BadCharacterReportsPosition) {
     std::vector<Token> t;
     std::string err;
-    EXPECT_FALSE(tokenize("int a;\n  @", t, err));
+    const std::string text = "int a;\n  @";
+    EXPECT_FALSE(tokenize(text, t, err));
     EXPECT_EQ(err.rfind("2:3:", 0), 0u) << err;
 }
 
 TEST(MslParser, SyntaxErrorReportsPosition) {
     std::vector<Token> t;
     std::string err;
-    ASSERT_TRUE(tokenize("fragment float4 f() { return float4(1; }", t, err));
+    const std::string text = "fragment float4 f() { return float4(1; }";
+    ASSERT_TRUE(tokenize(text, t, err));
     Program p;
-    EXPECT_FALSE(parse_program(t, p, err));
+    EXPECT_FALSE(parse_program(std::move(t), p, err));
     EXPECT_EQ(err.rfind("1:", 0), 0u) << err;
 }
 
@@ -233,8 +264,7 @@ kernel void cs_main_ns(
     EXPECT_EQ(spirv("cs_main_ns", src), "");
 }
 
-// Civilization VI 1.4.6's text / menu vertex shaders read `device packed_float4 *`; a packed vector in a struct is
-// refused (its offset would differ).
+// Civilization VI 1.4.6's text / menu vertex shaders read `device packed_float4 *`.
 TEST(MslCompile, PackedVectorPointers) {
     const std::string src = std::string(kPrelude) + R"(
 kernel void cs_main_packed(
@@ -272,12 +302,134 @@ kernel void cs_main_ptrs(
     air::AirModule m3;
     ASSERT_EQ(compile_air(ptrs, m3), "");
     EXPECT_EQ(spirv("cs_main_ptrs", ptrs), "");
-    const std::string bad = std::string(kPrelude) + R"(
-struct S { float a; packed_float4 b; };
-kernel void cs_main_bad(device S* s [[ buffer(0) ]], uint tid [[ thread_position_in_grid ]]) { s[tid].a = 1.0; }
+}
+
+// A packed vector in a struct has its scalar's alignment and no padding: { float, packed_float3, packed_float2, packed_half3,
+// packed_uchar4 } lies at 0, 4, 16, 24, 30 and takes 36 bytes; as plain vectors it would be 0, 16, 32, 40, 48.
+TEST(MslCompile, PackedVectorsInAStruct) {
+    const std::string src = std::string(kPrelude) + R"(
+struct Packed { float a; packed_float3 b; packed_float2 c; packed_half3 d; packed_uchar4 e; };
+struct Outer { packed_float3 rows[3]; Packed one; packed_float3 last; };
+kernel void cs_packed_layout(device Outer* o [[ buffer(0) ]], constant Packed& p [[ buffer(1) ]],
+                             device packed_float3* tight [[ buffer(2) ]], uint tid [[ thread_position_in_grid ]])
+{
+    o[tid].last = p.b * 2.0;
+    tight[tid] = float3(p.d) + p.b;
+}
 )";
-    air::AirModule m2;
-    EXPECT_NE(compile_air(bad, m2).find("packed_float4"), std::string::npos);
+    air::AirModule m;
+    ASSERT_EQ(compile_air(src, m), "");
+    std::vector<air::AirParamMeta> params;
+    std::string err;
+    MetallibFunction fn;
+    make_msl_function(src, MslOptions{}, {"cs_packed_layout", ShaderStage::Compute}, fn);
+    ASSERT_TRUE(msl_function_params(fn, params, err)) << err;
+    ASSERT_EQ(params.size(), 3u);
+    ASSERT_EQ(params[1].struct_members.size(), 5u);
+    const uint32_t offsets[] = {0, 4, 16, 24, 30}, sizes[] = {4, 12, 8, 6, 4};
+    const char* types[] = {"float", "packed_float3", "packed_float2", "packed_half3", "packed_uchar4"};
+    for (size_t i = 0; i < 5; ++i) {
+        EXPECT_EQ(params[1].struct_members[i].offset, offsets[i]) << i;
+        EXPECT_EQ(params[1].struct_members[i].size, sizes[i]) << i;
+        EXPECT_EQ(params[1].struct_members[i].type, types[i]) << i;
+        EXPECT_EQ(params[1].struct_members[i].count, 0u) << i;
+    }
+    EXPECT_EQ(params[1].arg_size, 36u);
+    ASSERT_EQ(params[0].struct_members.size(), 3u);
+    EXPECT_EQ(params[0].struct_members[0].count, 3u);
+    EXPECT_EQ(params[0].struct_members[1].offset, 36u);
+    EXPECT_EQ(params[0].struct_members[2].offset, 72u);
+    EXPECT_EQ(params[0].arg_size, 84u);
+    EXPECT_EQ(params[2].arg_size, 12u);
+    EXPECT_EQ(params[2].arg_align, 4u);
+    EXPECT_EQ(spirv("cs_packed_layout", src), "");
+}
+
+// Everything a plain vector takes: arithmetic, comparisons, swizzles on both sides, single lanes, initializers, helpers by
+// value and by reference, pointers to members, choices.
+TEST(MslCompile, PackedVectorsAreValues) {
+    const std::string src = std::string(kPrelude) + R"(
+struct P { packed_float3 pos; packed_float2 uv; packed_int3 id; packed_float3 list[2]; };
+constant P kP = { { 1.0, 2.0, 3.0 }, float2(0.5), { 1, 2, 3 }, { { 1.0, 0.0, 0.0 }, { 0.0, 1.0, 0.0 } } };
+template<typename T> struct Box { T v; T twice() const { return v + v; } };
+static float3 lift(packed_float3 v, float by) { return v + float3(0.0, by, 0.0); }
+static void push(thread packed_float3& v) { v.y += 1.0; v += float3(1.0); }
+static float sum(constant packed_float3* v, int n) { float s = 0.0; for (int i = 0; i < n; ++i) s += v[i].x + v[i].z; return s; }
+static float2 first(constant packed_float2& v) { return v; }
+template<typename T> static T same(T v) { return v; }
+kernel void cs_packed_values(device P* out [[ buffer(0) ]], constant P& in [[ buffer(1) ]], constant packed_float3* tight [[ buffer(2) ]],
+                             device Box<packed_float3>* box [[ buffer(3) ]], uint tid [[ thread_position_in_grid ]])
+{
+    P p = { in.pos, in.uv };
+    P q = in;
+    p.pos = lift(in.pos, 2.0);
+    p.pos.x = in.pos.z;
+    p.pos.zy = in.uv * float2(2.0, 3.0);
+    p.pos[2] -= 1.0;
+    push(p.pos);
+    packed_float3 local = packed_float3(1.0, in.uv);
+    push(local);
+    local *= 2.0;
+    p.list[tid & 1u] = local;
+    p.id = int3(in.pos) + in.id;
+    p.id.x++;
+    q.pos = all(in.pos == p.pos) ? in.pos : p.pos;
+    q.pos = tid > 3u ? q.pos : same(in.pos);
+    constant packed_float2* uv = &in.uv;
+    q.uv = *uv + first(in.uv) + kP.uv + uv[0].yx;
+    device packed_float3* to = &out[tid].pos;
+    *to = p.pos;
+    to->z = 4.0;
+    out[tid] = q;
+    out[tid].list[1].yz = p.pos.xx;
+    out[tid].pos += float3(sum(tight, 4), sum(in.list, 2), kP.list[tid & 1u].y);
+    box[tid].v = box[tid].twice() + dot(in.pos, tight[tid]) + length(p.pos);
+}
+)";
+    air::AirModule m;
+    ASSERT_EQ(compile_air(src, m), "");
+    EXPECT_EQ(spirv("cs_packed_values", src), "");
+}
+
+// In threadgroup memory: an array of packed_float3 and pointers into it.
+TEST(MslCompile, PackedVectorsInThreadgroupMemory) {
+    const std::string src = std::string(kPrelude) + R"(
+struct T { float w; packed_float3 v; };
+kernel void cs_packed_shared(device packed_float3* out [[ buffer(0) ]], uint tid [[ thread_position_in_threadgroup ]])
+{
+    threadgroup packed_float3 g[16];
+    threadgroup T t[16];
+    g[tid & 15u] = float3(float(tid));
+    t[tid & 15u].v = g[tid & 15u] + 1.0;
+    t[tid & 15u].v.x = 5.0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup packed_float3& r = g[(tid + 1u) & 15u];
+    out[tid] = r + t[(tid + 2u) & 15u].v;
+}
+)";
+    air::AirModule m;
+    ASSERT_EQ(compile_air(src, m), "");
+    EXPECT_EQ(spirv("cs_packed_shared", src), "");
+}
+
+// SPIRV-Cross: helpers with a constraint as a defaulted template parameter, resource arrays by reference.
+TEST(MslCompile, ConstrainedTemplatesAndArrayReferences) {
+    const std::string src = std::string(kPrelude) + R"(
+template<typename T, typename E = typename enable_if<is_integral<T>::value>::type>
+inline T bits_of(T v) { return v & T(7); }
+template<typename T, typename = enable_if_t<(sizeof(T) > 2)>>
+inline T grow(T v) { return v + v; }
+struct L { float4 color; };
+static float4 pick(constant array<L, 4>& lights, uint i) { return lights[i & 3u].color; }
+kernel void cs_constrained(device float4* out [[ buffer(0) ]], constant array<L, 4>& lights [[ buffer(1) ]],
+                           uint tid [[ thread_position_in_grid ]])
+{
+    out[tid] = pick(lights, bits_of(tid)) + grow(1.5);
+}
+)";
+    air::AirModule m;
+    ASSERT_EQ(compile_air(src, m), "");
+    EXPECT_EQ(spirv("cs_constrained", src), "");
 }
 
 // Civilization VI 1.4.6's texture-buffer emulation: a struct template holding one texture, with methods.
@@ -482,6 +634,24 @@ fragment O f(V v [[stage_in]]) {
     EXPECT_EQ(spirv("less_common_math", src), "");
 }
 
+// The precise and fast forms of a function by their full names, as Unity's shaders write them (Risk of Rain 2).
+TEST(MslCompile, PreciseAndFastFunctionsByTheirFullNames) {
+    const std::string src = std::string(kPrelude) + R"(
+struct V { float4 pos [[position]]; float4 c [[user(c)]]; };
+struct O { float4 c [[color(0)]]; };
+fragment O f(V v [[stage_in]]) {
+    O o;
+    float4 a = metal::precise::min(v.c, float4(0.5));
+    a = precise::max(a, v.c.wzyx);
+    a.xy = fast::clamp(a.xy, 0.0, 1.0) + metal::fast::normalize(v.c.zw);
+    a.z = precise::clamp(precise::min(a.z, a.w), metal::max(0.1, v.c.x), 1.0) * precise::sqrt(fast::abs(v.c.y));
+    o.c = a;
+    return o;
+}
+)";
+    EXPECT_EQ(spirv("precise_and_fast", src), "");
+}
+
 TEST(MslCompile, HelperWhoseSwitchReturnsOnEveryLabel) {
     const std::string src = std::string(kPrelude) + R"(
 static inline float4 cfr(constant float4 *cf, int i) {
@@ -512,6 +682,22 @@ fragment O f(V v [[stage_in]]) { O o; o.c = a4(a4(v.c)); return o; }
     for (int k = 0; k < 20; ++k) EXPECT_EQ(spirv("helper_chain", src), "");
 }
 
+// A side of ?: that asks the other lanes (simd_sum) is run only where it is chosen: also for a matrix, a pointer, nullptr.
+TEST(MslCompile, GuardedChoiceOfMatricesAndPointers) {
+    const std::string src = std::string(kPrelude) + R"(
+constant uint* moved(constant uint* p) { return p + simd_sum(1u); }
+kernel void cs_main_choice(constant uint* in [[ buffer(0) ]], device float* o [[ buffer(1) ]], uint z [[ thread_position_in_grid ]]) {
+    float3x3 m = float3x3(float3(1.0), float3(2.0), float3(float(z)));
+    m = z == 1u ? float3x3(simd_sum(m[0]), m[1], m[2]) : m;
+    half2x2 h = z == 2u ? half2x2(half2(1.0h), half2(half(simd_sum(1.0f)))) : half2x2(1.0h);
+    constant uint* a = z == 3u ? moved(in) : in + 2;
+    constant uint* b = z == 4u ? nullptr : moved(in);
+    o[z] = m[0].x + float(h[1].y) + float(a[0]) + (b ? float(b[0]) : 0.0);
+}
+)";
+    EXPECT_EQ(spirv("cs_choice", src), "");
+}
+
 TEST(MslCompile, RemapDefineFromOptions) {
     air::AirModule m;
     MetallibFunction fn;
@@ -525,7 +711,7 @@ TEST(MslCompile, RemapDefineFromOptions) {
 TEST(MslCompile, UnsupportedConstructFailsWithPosition) {
     const std::string src = std::string(kPrelude) +
                             "struct O { float4 c [[ color(0) ]]; };\n"
-                            "fragment O f(texture2d<float, access::read_write> t [[ texture(0) ]]) { O o; o.c = 0; return o; }\n";
+                            "fragment O f(texture2d<float, access::sideways> t [[ texture(0) ]]) { O o; o.c = 0; return o; }\n";
     air::AirModule m;
     const std::string err = compile_air(src, m);
     ASSERT_FALSE(err.empty());
@@ -1142,9 +1328,9 @@ fragment float4 f(float4 p [[ position ]]) {
 }
 )";
     EXPECT_EQ(spirv("typedefs", src), "");
-    const std::string wide = std::string(kPrelude) + "fragment float4 f() { uint64_t z = 0; return float4(0.0); }\n";
-    air::AirModule m;
-    EXPECT_NE(compile_air(wide, m), "");  // 64-bit integers stay unsupported, with a message
+    const std::string wide = std::string(kPrelude) + "fragment float4 f(float4 p [[ position ]]) {\n"
+                                                      "    uint64_t z = uint64_t(p.x) << 33; return float4(float(z)); }\n";
+    EXPECT_EQ(spirv("typedefs_wide", wide), "");
 }
 
 TEST(MslFunctionConstants, SpecialisedPackedFunction) {
@@ -1304,12 +1490,15 @@ kernel void k(
                                  "memory_order_relaxed); b[0] = x; }\n", m).find("another address space"),
               std::string::npos);
     EXPECT_NE(compile_air(head + "uint x = 1u; atomic_fetch_add_explicit(&x, 1u, memory_order_relaxed); b[0] = x; }\n", m)
-                  .find("device or threadgroup memory"),
+                  .find("device, constant or threadgroup memory"),
               std::string::npos);
     EXPECT_NE(compile_air(head + "b[0] = uint(reinterpret_cast<float>(b[1])); }\n", m).find("pointer types only"),
               std::string::npos);
-    EXPECT_NE(compile_air(head + "atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint *>(&f[0].value[0]), 1u, "
-                                 "memory_order_relaxed); }\n", m), "");
+    // The bits of a float in device memory under another name are the program's business.
+    EXPECT_EQ(spirv("atomic_on_float_word",
+                    head + "atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint *>(&f[0].value[0]), 1u, "
+                           "memory_order_relaxed); }\n"),
+              "");
 }
 
 TEST(MslUnity6, ShortsPopcountAtomicsAndFragmentWrites) {
@@ -1349,6 +1538,25 @@ fragment float4 f(float4 p [[ position ]], device uint* hist [[ buffer(0) ]],
     }
 }
 
+// SPIRV-Cross's form of a size query of a multisampled texture (nxnative, Elden Ring).
+TEST(MslTextures, SizesOfMultisampledTextures) {
+    const std::string src = std::string(kPrelude) + R"(
+struct Set { texture2d_ms<float> a [[ id(0) ]]; texture2d_ms_array<float> b [[ id(1) ]]; };
+kernel void k(constant Set& s [[ buffer(0) ]], device int* out [[ buffer(1) ]], texture2d_ms<uint> c [[ texture(0) ]])
+{
+    out[0] = int2(s.a.get_width(), s.a.get_height()).x;
+    out[1] = int3(s.b.get_width(), s.b.get_height(), s.b.get_array_size()).z;
+    out[2] = int(s.a.get_num_samples() + c.get_height());
+    out[3] = int(s.a.read(uint2(1u, 2u), 0u).x);
+}
+)";
+    EXPECT_EQ(spirv("ms_sizes", src), "");
+    air::AirModule m;
+    const std::string head = std::string(kPrelude) + "kernel void k(device uint* b [[ buffer(0) ]], texture2d_ms<float> t [[ texture(0) ]]) { ";
+    EXPECT_NE(compile_air(head + "b[0] = t.get_width(1u); }\n", m).find("takes no arguments"), std::string::npos);
+    EXPECT_NE(compile_air(head + "b[0] = t.get_array_size(); }\n", m).find("not supported"), std::string::npos);
+}
+
 TEST(MslUnity6, VrrDecoderIsTheIdentity) {
     const std::string src = std::string(kPrelude) + R"(
 constant bool has_vrr_api [[ function_constant(3) ]];
@@ -1369,6 +1577,127 @@ fragment float4 f(float4 p [[ position ]], constant Mtl_VrrData& mtl_VrrBuffer [
     MslOptions off;
     off.constants = {fcv<uint8_t>(3, 53, 0)};
     EXPECT_EQ(spirv("unity_vrr_off", src, nullptr, off), "");
+}
+
+// Pipeline reflection of a function made from source: what a compiled library's metadata would list.
+TEST(MslReflection, ParametersOfASourceFunction) {
+    const std::string src = std::string(kPrelude) + R"(
+constant bool has_extra [[function_constant(0)]];
+struct Light { float3 position; float radius; };
+struct Globals {
+    float4x4 view;
+    float3 eye;
+    float time;
+    Light lights[3];
+    uint2 size;
+    half4 tint;
+};
+struct Varyings { float4 position [[position]]; float2 uv; };
+fragment float4 shade(Varyings in [[stage_in]],
+                      constant Globals& globals [[buffer(2)]],
+                      const device float4* table [[buffer(5)]],
+                      device uint* counters [[buffer(6)]],
+                      constant float4& unread [[buffer(7)]],
+                      constant float4& extra [[buffer(8), function_constant(has_extra)]],
+                      texture2d<float, access::sample> albedo [[texture(3)]],
+                      texture2d<half, access::write> target [[texture(4)]],
+                      depth2d<float> shadow [[texture(5)]],
+                      sampler smp [[sampler(1)]]) {
+    counters[0] = globals.size.x;
+    target.write(half4(globals.tint), uint2(0, 0));
+    float4 c = albedo.sample(smp, in.uv) * table[1] + shadow.sample(smp, in.uv);
+    if (has_extra) { c += extra; }
+    return c + float4(globals.eye * globals.time, globals.lights[1].radius) + globals.view[0];
+}
+)";
+    MetallibFunction fn, with_extra;
+    make_msl_function(src, MslOptions{}, {"shade", ShaderStage::Fragment}, fn);
+    make_specialized_function(fn, {{0, "", 53 /* MTLDataTypeBool */, {1}}}, with_extra);
+    std::vector<air::AirParamMeta> ps, more;
+    std::string err;
+    ASSERT_TRUE(msl_function_params(fn, ps, err)) << err;
+    ASSERT_TRUE(msl_function_params(with_extra, more, err)) << err;
+    EXPECT_EQ(more.size(), ps.size() + 1);
+    std::map<std::string, air::AirParamMeta> by;
+    for (const auto& p : ps) by[p.arg_name] = p;
+    EXPECT_EQ(by.size(), 8u);
+    EXPECT_EQ(by.count("extra"), 0u);
+    const auto is = [&](const char* name, const char* semantic, uint32_t index, const char* access, const char* type) {
+        const air::AirParamMeta& p = by[name];
+        EXPECT_EQ(p.semantic, semantic) << name;
+        EXPECT_EQ(p.location_idx, index) << name;
+        EXPECT_EQ(p.access, access) << name;
+        EXPECT_EQ(p.type_name, type) << name;
+        EXPECT_EQ(p.unused, std::string(name) == "unread") << name;
+    };
+    is("globals", "air.buffer", 2, "air.read", "Globals");
+    is("table", "air.buffer", 5, "air.read", "float4");
+    is("counters", "air.buffer", 6, "air.read_write", "uint");
+    is("unread", "air.buffer", 7, "air.read", "float4");
+    is("albedo", "air.texture", 3, "air.read", "texture2d<float, sample>");
+    is("target", "air.texture", 4, "air.write", "texture2d<half, write>");
+    is("shadow", "air.texture", 5, "air.read", "depth2d<float, sample>");
+    is("smp", "air.sampler", 1, "", "sampler");
+    EXPECT_EQ(by["table"].arg_size, 16u);
+    EXPECT_EQ(by["counters"].arg_align, 4u);
+
+    const air::AirParamMeta& g = by["globals"];
+    EXPECT_EQ(g.arg_align, 16u);
+    ASSERT_EQ(g.struct_members.size(), 6u);
+    struct Want { const char* name; uint32_t offset, size, count; const char* type; };
+    const Want want[] = {{"view", 0, 64, 0, "float4x4"}, {"eye", 64, 16, 0, "float3"}, {"time", 80, 4, 0, "float"},
+                         {"lights", 96, 32, 3, "Light"}, {"size", 192, 8, 0, "uint2"}, {"tint", 200, 8, 0, "half4"}};
+    for (size_t i = 0; i < 6; ++i) {
+        const auto& m = g.struct_members[i];
+        EXPECT_EQ(m.name, want[i].name);
+        EXPECT_EQ(m.offset, want[i].offset) << m.name;
+        EXPECT_EQ(m.size, want[i].size) << m.name;
+        EXPECT_EQ(m.count, want[i].count) << m.name;
+        EXPECT_EQ(m.type, want[i].type) << m.name;
+    }
+    EXPECT_EQ(g.arg_size, 208u);
+    ASSERT_EQ(g.struct_members[3].members.size(), 2u);
+    EXPECT_EQ(g.struct_members[3].members[1].name, "radius");
+    EXPECT_EQ(g.struct_members[3].members[1].offset, 16u);
+
+    MetallibFunction broken;
+    make_msl_function("fragment float4 shade(", MslOptions{}, {"shade", ShaderStage::Fragment}, broken);
+    EXPECT_FALSE(msl_function_params(broken, ps, err));
+    EXPECT_FALSE(err.empty());
+}
+
+TEST(MslReflection, ArgumentBufferOfASourceFunction) {
+    const std::string src = std::string(kPrelude) + R"(
+struct Material {
+    texture2d<float> maps [[id(0)]][2];
+    sampler smp [[id(2)]];
+    device float4* rows [[id(3)]];
+    float scale [[id(4)]];
+};
+kernel void k(constant Material& m [[buffer(1)]], device float4* out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    out[i] = m.maps[1].sample(m.smp, float2(0.5), level(0)) * m.rows[i] * m.scale;
+}
+)";
+    MetallibFunction fn;
+    make_msl_function(src, MslOptions{}, {"k", ShaderStage::Compute}, fn);
+    std::vector<air::AirParamMeta> ps;
+    std::string err;
+    ASSERT_TRUE(msl_function_params(fn, ps, err)) << err;
+    ASSERT_EQ(ps.size(), 2u);
+    EXPECT_EQ(ps[0].semantic, "air.indirect_buffer");
+    EXPECT_EQ(ps[1].semantic, "air.buffer");
+    ASSERT_EQ(ps[0].struct_members.size(), 4u);
+    struct Want { const char *name, *kind, *type; uint32_t id, count; };
+    const Want want[] = {{"maps", "air.texture", "texture2d<float, sample>", 0, 2}, {"smp", "air.sampler", "sampler", 2, 0},
+                         {"rows", "air.buffer", "float4*", 3, 0}, {"scale", "air.indirect_constant", "float", 4, 0}};
+    for (size_t i = 0; i < 4; ++i) {
+        const auto& m = ps[0].struct_members[i];
+        EXPECT_EQ(m.name, want[i].name);
+        EXPECT_EQ(m.kind, want[i].kind) << m.name;
+        EXPECT_EQ(m.type, want[i].type) << m.name;
+        EXPECT_EQ(m.id, want[i].id) << m.name;
+        EXPECT_EQ(m.count, want[i].count) << m.name;
+    }
 }
 
 TEST(MslEntryPoints, ListsAll) {
@@ -1485,6 +1814,29 @@ kernel void patchKernel(
                               "fragment float4 f() { threadgroup float x[4]; return float4(0.0); }\n", m)
                   .find("threadgroup variable outside a kernel"),
               std::string::npos);
+}
+
+// [[patch(triangle, 0)]] and [[patch(quad)]]: the number of control points is not given.
+TEST(MslTessellation, PatchWithoutCount) {
+    const auto source = [](const char* patch, const char* tc) {
+        return std::string(kPrelude) + "struct CP { float4 p [[attribute(0)]]; float4 c [[attribute(1)]]; };\n"
+               "struct In { patch_control_point<CP> gl_in; };\n"
+               "struct Out { float4 c [[user(locn0)]]; float4 p [[position]]; };\n"
+               "[[ " + patch + " ]] vertex Out main0(In patchIn [[stage_in]], " + tc + " t [[position_in_patch]]) {\n"
+               "    Out o;\n    uint n = patchIn.gl_in.size();\n    int last = int(n) - 1;\n"
+               "    o.c = patchIn.gl_in[last].c;\n    o.p = mix(patchIn.gl_in[0].p, patchIn.gl_in[last].p, t.x);\n    return o;\n}\n";
+    };
+    air::AirModule m;
+    for (const auto& [name, patch, tc, type, cps] :
+         {std::tuple{"patch_zero", "patch(triangle, 0)", "float3", 1u, 32u}, std::tuple{"patch_none", "patch(quad)", "float2", 2u, 32u},
+          std::tuple{"patch_four", "patch(quad, 4)", "float2", 2u, 4u}}) {
+        EXPECT_EQ(spirv(name, source(patch, tc)), "") << name;
+        ASSERT_EQ(compile_air(source(patch, tc), m), "") << name;
+        EXPECT_EQ(m.patch_type, type) << name;
+        EXPECT_EQ(m.patch_cps, cps) << name;
+    }
+    EXPECT_NE(compile_air(source("patch(triangle, 33)", "float3"), m).find("out of range"), std::string::npos);
+    EXPECT_NE(compile_air(source("patch(triangle, -1)", "float3"), m).find("out of range"), std::string::npos);
 }
 
 TEST(MslTessellation, PostTessellationVertexFunction) {
@@ -1989,9 +2341,10 @@ fragment float4 f(depthcube<float> t [[texture(0)]], sampler s [[sampler(0)]], f
 }
 
 // Constant buffers read as uniform blocks (set_ubo_cbuffers): the same kernel by address, through blocks bound at an address
-// rounded down to 256 (Qualcomm) and through blocks bound at the address itself (Mali). tests/test_shaders/run_ubo_exec_test.py
-// runs the three modules on the PC's software Vulkan driver and compares what they write.
-TEST(UniformBlocks, ThreeWaysOfOneKernel) {
+// rounded down to 256 (Qualcomm) and through blocks bound at the address itself (Mali); the first and the last also with the
+// constant loads left where they are used (set_const_hoist, PanVK). tests/test_shaders/run_ubo_exec_test.py runs the modules on
+// the PC's software Vulkan driver and compares what they write.
+TEST(UniformBlocks, FiveWaysOfOneKernel) {
     const std::string src = std::string(kPrelude) + R"(
 struct U {
     float4 a;
@@ -2039,9 +2392,12 @@ kernel void ubo_three_ways(constant U& u [[buffer(0)]], constant Tight& t [[buff
         const char* name;
         bool blocks, exact;
         int variables;
+        bool hoist = true;
     };
+    std::map<std::string, std::vector<uint32_t>> modules;
     // By address: none. Rounded down: every constant buffer. At the address: not Small, which needs only 8 bytes.
-    for (const Way& w : {Way{"ubo_exec_base", false, false, 0}, Way{"ubo_exec_rounded", true, false, 4}, Way{"ubo_exec_exact", true, true, 3}}) {
+    for (const Way& w : {Way{"ubo_exec_base", false, false, 0}, Way{"ubo_exec_rounded", true, false, 4}, Way{"ubo_exec_exact", true, true, 3},
+                         Way{"ubo_exec_base_placed", false, false, 0, false}, Way{"ubo_exec_exact_placed", true, true, 3, false}}) {
         air::AirModule mod;
         MetallibFunction fn;
         std::string err;
@@ -2058,11 +2414,14 @@ kernel void ubo_three_ways(constant U& u [[buffer(0)]], constant Tight& t [[buff
         }
         set_ubo_cbuffers(w.blocks);
         set_ubo_cbuffers_exact(w.exact);
+        set_const_hoist(w.hoist);
         std::vector<uint32_t> spv;
         const std::string why = lower_and_write(w.name, fn, mod, spv);
         set_ubo_cbuffers(false);
         set_ubo_cbuffers_exact(false);
+        set_const_hoist(true);
         ASSERT_EQ(why, "") << w.name;
+        modules[w.name] = spv;
         int variables = 0, by_address = 0;
         std::map<uint32_t, uint32_t> pointer_class;
         for (size_t i = 5; i < spv.size(); i += std::max<uint32_t>(1, spv[i] >> 16)) {
@@ -2074,4 +2433,1034 @@ kernel void ubo_three_ways(constant U& u [[buffer(0)]], constant Tight& t [[buff
         EXPECT_EQ(variables, w.variables) << w.name;
         std::printf("%s: %zu words, %d uniform blocks, %d reads by address\n", w.name, spv.size(), variables, by_address);
     }
+    EXPECT_NE(modules["ubo_exec_base"], modules["ubo_exec_base_placed"]);
 }
+
+// ---- the shape SPIRV-Cross gives its Metal source ----
+
+namespace {
+
+int count_op(const std::vector<uint32_t>& spv, uint32_t op) {
+    int n = 0;
+    for (size_t i = 5; i < spv.size(); i += std::max<uint32_t>(1, spv[i] >> 16)) n += (spv[i] & 0xFFFFu) == op;
+    return n;
+}
+
+}  // namespace
+
+// Vectors at computed addresses word by word and whole (kTranslatorAbRowLoads). tests/test_shaders/run_ubo_exec_test.py runs
+// both modules and compares what they write: unsigned, negative and byte indices, rows of structs, two, three and four
+// components, a buffer the kernel writes itself, no buffer at all.
+TEST(MslToAir, RowsReadWholeGiveTheSame) {
+    const std::string src = R"(#include <metal_stdlib>
+using namespace metal;
+struct Bone { float4 r[3]; };
+struct Inst {
+    float4 pos;
+    float3 n;
+    float w;
+    float2 uv;
+    uint2 ids;
+};
+kernel void row_reads(constant Bone* bones [[buffer(0)]], constant Inst* inst [[buffer(1)]],
+                      device const float4* list [[buffer(2)]], device float4* out [[buffer(3)]],
+                      constant uint* idx [[buffer(4)]], constant float4* nothing [[buffer(5)]],
+                      uint id [[thread_index_in_threadgroup]]) {
+    uint a = idx[0] & 31u;
+    int b = int(idx[1] & 15u) - 8;
+    uint k = (idx[2] & 63u) * 3u;
+    out[0] = bones[a].r[0];
+    out[1] = bones[a].r[1];
+    out[2] = bones[a].r[2];
+    out[3] = list[k] + list[k + 1u] * 2.0f;
+    out[4] = (list + 64)[b];
+    out[5] = float4(inst[a].n, inst[a].w);
+    out[6] = float4(inst[a & 7u].uv, float2(inst[a].ids & 1023u));
+    out[7] = nothing[a] + nothing[k];
+    device const uchar* bytes = (device const uchar*)list;
+    out[8] = float4(*(device const packed_float4*)(bytes + (idx[3] & 0xFFCu)));
+    out[9] = float4(*(device const packed_float4*)(bytes + ((idx[3] & 63u) * 16u + 16u)));
+    device const float2* pairs = (device const float2*)list;
+    out[10] = float4(pairs[idx[2] & 127u], pairs[(idx[2] & 63u) * 2u + 1u]);
+    out[11] = out[a & 7u] + 1.0f;
+    float4 sum = float4(0.0f);
+    for (uint i = 0; i < 9u; ++i) sum += bones[(a + i) & 31u].r[i % 3u];
+    out[12] = sum;
+}
+)";
+    int loads[2] = {0, 0};
+    for (int whole = 0; whole < 2; ++whole) {
+        air::AirModule mod;
+        MetallibFunction fn;
+        std::string err;
+        ASSERT_TRUE(compile_msl_to_air(src, "", MslOptions{}, mod, fn, err)) << err;
+        set_translator_ab(whole ? kTranslatorAbRowLoads : 0);
+        std::vector<uint32_t> spv;
+        const std::string why = lower_and_write(whole ? "rows_exec_whole" : "rows_exec_base", fn, mod, spv);
+        set_translator_ab(0);
+        ASSERT_EQ(why, "");
+        loads[whole] = count_op(spv, 61 /* OpLoad */);
+    }
+    std::printf("rows_exec: %d loads word by word, %d with rows read whole\n", loads[0], loads[1]);
+    EXPECT_LT(loads[1] + 25, loads[0]);
+}
+
+// Shaders that say NaN and the infinities count: the module asks for the widths the device vouches for, and is what it was otherwise
+TEST(MslToAir, HonestNanIsAskedOfTheDriver) {
+    const std::string src = R"(#include <metal_stdlib>
+using namespace metal;
+kernel void honest_nan(device float4* v [[buffer(0)]], device half4* h [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    float4 a = v[i];
+    v[i] = select(a - a, a * 0.0f, isnan(a)) + min(a, v[i + 1u]);
+    h[i] = h[i] * h[i + 1u] - h[i];
+}
+)";
+    const auto widths = [](const std::vector<uint32_t>& spv) {
+        uint32_t asked = 0;
+        for (size_t at = 5; at < spv.size(); at += spv[at] >> 16) {
+            if ((spv[at] & 0xFFFFu) == 16u /* OpExecutionMode */ && spv[at + 2] == 4461u) asked |= spv[at + 3];
+        }
+        return asked;
+    };
+    std::vector<uint32_t> plain;
+    // {asked for, vouched for, expected}
+    const uint32_t cases[][3] = {{0, 48, 0}, {1, 0, 0}, {1, 16, 0}, {1, 32, 32}, {1, 48, 48}};
+    for (const auto& c : cases) {
+        air::AirModule mod;
+        MetallibFunction fn;
+        std::string err;
+        ASSERT_TRUE(compile_msl_to_air(src, "", MslOptions{}, mod, fn, err)) << err;
+        set_translator_ab(c[0] ? kTranslatorAbHonestNan : 0);
+        set_float_controls_preserve(c[1]);
+        std::vector<uint32_t> spv;
+        const std::string why = lower_and_write("honest_nan_" + std::to_string(c[2]), fn, mod, spv);
+        set_translator_ab(0);
+        set_float_controls_preserve(0);
+        ASSERT_EQ(why, "");
+        EXPECT_EQ(widths(spv), c[2]);
+        if (plain.empty()) plain = spv;
+        EXPECT_EQ(spv == plain, c[2] == 0);
+    }
+}
+
+// The form a refused shader is built in: valid, and without the word that keeps its helper pixels to the end
+TEST(MslToAir, OtherShaderFormIsValid) {
+    std::string src = R"(#include <metal_stdlib>
+using namespace metal;
+struct In { float4 p [[position]]; float2 uv; };
+fragment float4 other_form(In in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]],
+                           constant float4* c [[buffer(0)]]) {
+    float4 sum = t.sample(s, in.uv);
+)";
+    for (int i = 0; i < 24; ++i) src += "    sum = sum * c[" + std::to_string(i) + "] + t.read(uint2(in.p.xy) + " + std::to_string(i) + "u);\n";
+    src += "    return sum;\n}\n";
+    std::vector<uint32_t> forms[2];
+    set_helper_texel_reads(true);
+    for (int other = 0; other < 2; ++other) {
+        air::AirModule mod;
+        MetallibFunction fn;
+        std::string err;
+        ASSERT_TRUE(compile_msl_to_air(src, "", MslOptions{}, mod, fn, err)) << err;
+        std::string why;
+        if (other) {
+            const OtherShaderForm form;
+            EXPECT_TRUE(other_shader_form());
+            EXPECT_FALSE(const_hoist());
+            why = lower_and_write("other_form_1", fn, mod, forms[1]);
+        } else {
+            why = lower_and_write("other_form_0", fn, mod, forms[0]);
+        }
+        EXPECT_FALSE(other_shader_form());
+        if (!why.empty()) set_helper_texel_reads(false);
+        ASSERT_EQ(why, "");
+    }
+    set_helper_texel_reads(false);
+    EXPECT_NE(forms[0], forms[1]);
+}
+// Buffers in the upper half of the address space (AMD's RADV, issues 37 and 76): the pointer guard lets exactly those
+// through, and with the switch off again the words are the ones from before.
+TEST(AddressGuard, HighBufferAddresses) {
+    const std::string src = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct Args { device const float4* a; device float4* b; };
+kernel void f(device const Args& args [[buffer(0)]], device const uint* idx [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    args.b[idx[i]] = args.a[i] * 2.0f;
+}
+)";
+    std::vector<uint32_t> low, high, again;
+    std::string suffix[3];
+    int k = 0;
+    for (std::vector<uint32_t>* out : {&low, &high, &again}) {
+        air::AirModule mod;
+        MetallibFunction fn;
+        std::string err;
+        ASSERT_TRUE(compile_msl_to_air(src, "", MslOptions{}, mod, fn, err)) << err;
+        set_high_buffer_addresses(k == 1);
+        suffix[k++] = shader_variant_suffix();
+        const std::string why = lower_and_write(k == 2 ? "address_guard_high" : "address_guard_low", fn, mod, *out);
+        set_high_buffer_addresses(false);
+        ASSERT_EQ(why, "");
+    }
+    EXPECT_EQ(low, again);
+    EXPECT_NE(low, high);
+    EXPECT_EQ(suffix[0], suffix[2]);
+    EXPECT_NE(suffix[0], suffix[1]);
+    const auto compares = [](const std::vector<uint32_t>& w, uint32_t value) {  // OpUGreaterThanEqual x, constant `value`
+        uint32_t constant = 0;
+        int n = 0;
+        for (size_t at = 5; at < w.size() && (w[at] >> 16) != 0; at += w[at] >> 16) {
+            const uint32_t op = w[at] & 0xFFFFu;
+            if (op == 43 /* OpConstant */ && (w[at] >> 16) == 4 && w[at + 3] == value) constant = w[at + 2];
+            if (op == 174 && constant != 0 && w[at + 4] == constant) ++n;
+        }
+        return n;
+    };
+    EXPECT_EQ(compares(low, kHighAddressWord), 0);
+    EXPECT_GE(compares(high, kHighAddressWord), 3);  // args, args.a or idx, and the store through args.b
+}
+// as_type in the value of a program-scope constant: how Unity writes a Direct3D shader's table of integers (issue 120)
+TEST(MslConstants, AsTypeInAConstantTable) {
+    const std::string head = "#include <metal_stdlib>\nusing namespace metal;\n";
+    const std::string body = R"(
+constant float4 ImmCB_0[4] = {
+    float4(as_type<float>(0xFFFFFFFCu), 0.0, 0.0, 0.0), float4(as_type<float>(0x00000003u), 1.0, 0.0, 0.0),
+    float4(as_type<float>(0x3F800000u), 0.0, 2.0, 0.0), float4(0.0, as_type<float>(0x40490FDBu), 0.0, 0.0) };
+constant uint kBits[2] = { as_type<uint>(1.0f), as_type<uint>(-2.5f) };
+constant uint2 kPair = as_type<uint2>(half4(1.0h, 2.0h, -3.0h, 0.0h));
+struct Out { float4 c [[color(0)]]; };
+fragment Out f(float4 pos [[position]]) {
+    Out o;
+    int i = int(pos.x) & 3;
+    o.c = float4(float(as_type<int>(ImmCB_0[i].x)), ImmCB_0[i].y, float(kBits[i & 1]), float(kPair[i & 1]));
+    return o;
+}
+)";
+    air::AirModule mod;
+    MetallibFunction fn;
+    std::string err;
+    ASSERT_TRUE(compile_msl_to_air(head + body, "", MslOptions{}, mod, fn, err)) << err;
+    std::vector<uint32_t> words;
+    ASSERT_EQ(lower_and_write("const_as_type", fn, mod, words), "");
+    const auto has = [&](uint32_t w) {  // OpConstant <type> <id> <value>
+        for (size_t i = 5; i < words.size(); i += std::max<uint32_t>(1, words[i] >> 16)) {
+            if ((words[i] & 0xFFFFu) == 43 && (words[i] >> 16) == 4 && words[i + 3] == w) return true;
+        }
+        return false;
+    };
+    for (const uint32_t w : {0xFFFFFFFCu, 0x00000003u, 0x3F800000u, 0x40490FDBu, 0xC0200000u, 0x40003C00u, 0x0000C200u}) {
+        EXPECT_TRUE(has(w)) << std::hex << w;
+    }
+    // A signalling NaN would lose its bits on the way: refused, not drawn wrong.
+    air::AirModule mod2;
+    MetallibFunction fn2;
+    EXPECT_FALSE(compile_msl_to_air(head + "constant float kS = as_type<float>(0x7F800001u);\nfragment float4 f() { return kS; }\n", "",
+                                    MslOptions{}, mod2, fn2, err));
+}
+// A source as deep as they come compiles on whatever thread asks, and one past every measure is an error, not an overflow
+TEST(MslNesting, DeepSourcesCompileOrAreRefused) {
+    const auto times = [](const std::string& s, int n) { std::string r; for (int i = 0; i < n; ++i) r += s; return r; };
+    const auto kernel = [](const std::string& body) {
+        return "#include <metal_stdlib>\nusing namespace metal;\nkernel void f(device float* o [[buffer(0)]], constant float* a [[buffer(1)]], "
+               "uint i [[thread_position_in_grid]]) {\n float x = a[i]; int k = int(i);\n" + body + "\n o[i] = x + float(k);\n}\n";
+    };
+    for (const int n : {900, 20000}) {
+        const std::string sources[] = {kernel(" x = x" + times(" + a[1]", n) + ";"), kernel(" x = " + times("max(a[1], ", n / 2) + "x" + times(")", n / 2) + ";"),
+                                       kernel(times(" if (k == 7) { x += a[2]; } else", n) + " x += 1.0;"), kernel(" x = " + times("-(", n / 2) + "x" + times(")", n / 2) + ";")};
+        for (const std::string& src : sources) {
+            machlator::gfx::metal::air::AirModule mod;
+            machlator::gfx::metal::MetallibFunction fn;
+            std::string err;
+            const bool ok = machlator::gfx::metal::msl::compile_msl_to_air(src, "f", {}, mod, fn, err);
+            EXPECT_EQ(ok, n == 900) << err;
+            if (!ok) EXPECT_NE(err.find("nested too deeply"), std::string::npos) << err;
+        }
+    }
+}
+
+// Resources in an argument buffer, templates with parameter packs, texture options as arguments, a texture cast.
+TEST(MslSpirvCross, ArgumentBufferAndPacks) {
+    const std::string src = std::string(kPrelude) + R"(
+template<typename T, uint Num> struct spvUnsafeArray {
+    T elements[Num ? Num : 1];
+    thread T& operator [] (size_t pos) thread { return elements[pos]; }
+    constexpr const thread T& operator [] (size_t pos) const thread { return elements[pos]; }
+};
+template <typename T> static inline depth2d<T> spvDepthCast(texture2d<T> t) { return reinterpret_cast<thread const depth2d<T> &>(t); }
+constant bool edge_off [[function_constant(9)]];
+constant bool edge_live = !is_function_constant_defined(edge_off) || !edge_off;
+struct Block { float4 _m0[4]; };
+struct Bytes { uint _m0[1]; };
+struct Edge { uint mask; float4 k[4]; };
+struct Set0 {
+    constant Block* cb [[id(0)]];
+    device Bytes* data [[id(1)]];
+    texture2d<float> t [[id(2)]];
+    sampler tSmplr [[id(3)]];
+    texturecube<float> c [[id(4)]];
+    texture_buffer<float> tb [[id(5)]];
+    constant Edge* edge [[id(6)]];
+};
+struct In { float2 uv [[user(locn0)]]; uint n [[user(locn1)]] [[flat]]; };
+struct Out { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; };
+float4 mix_edge(float4 a, float4 s, float4 k) { return a + s * k; }
+float mix_edge(float a, float s, float4 k) { return a + s * k.x; }
+template<typename V, typename T, typename... A> V edge_sample(V r, constant Edge* b, uint i, T t, sampler w, A... a) {
+    if (edge_live && (b->mask >> i & 1u)) r = mix_edge(r, t.sample(w, a...), b->k[i]);
+    return r;
+}
+fragment Out f(In in [[stage_in]], constant Set0& set0 [[buffer(0)]]) {
+    Out out = {};
+    spvUnsafeArray<float, 3> _x;
+    for (int i = 0; i < 3; ++i) _x[i] = (*set0.cb)._m0[i][0];
+    float4 r = set0.t.sample(set0.tSmplr, in.uv, level(1.0), int2(1, 0));
+    r = edge_sample(r, set0.edge, 0u, set0.t, set0.tSmplr, in.uv, level(1.0));
+    r = edge_sample(r, set0.edge, 1u, set0.c, set0.tSmplr, float3(in.uv, 1.0), bias(0.5));
+    r.x += spvDepthCast(set0.t).sample_compare(set0.tSmplr, in.uv, _x[in.n % 3u]);
+    r += set0.tb.read(in.n) + set0.t.calculate_unclamped_lod(set0.tSmplr, in.uv);
+    out.c0 = r * _x[1] + float4(as_type<float>((*set0.data)._m0[in.n]));
+    return out;
+}
+)";
+    std::vector<uint32_t> live, off;
+    ASSERT_EQ(spirv("spirv_cross_argument_buffer", src, &live), "");
+    MslOptions opts;
+    FunctionConstantValue c;
+    c.index = 9;
+    c.type = 53;  // MTLDataTypeBool
+    c.bytes = {1};
+    opts.constants = {c};
+    ASSERT_EQ(spirv("spirv_cross_argument_buffer_off", src, &off, opts), "");
+    // Switched off by its constant, the edge handling is not in the module at all.
+    EXPECT_EQ(count_op(live, 87) - count_op(off, 87), 1);  // OpImageSampleImplicitLod: bias()
+    EXPECT_EQ(count_op(live, 88) - count_op(off, 88), 1);  // OpImageSampleExplicitLod: level()
+    EXPECT_EQ(count_op(live, 250) - count_op(off, 250), 2);  // OpBranchConditional: the two mask tests
+
+    // What the argument encoder is told (MTLArgumentEncoder.encodedLength, setBuffer:atIndex:, ...).
+    std::vector<MslEntryPoint> eps;
+    std::string err;
+    ASSERT_TRUE(list_msl_entry_points(src, MslOptions{}, eps, err)) << err;
+    ASSERT_EQ(eps.size(), 1u);
+    MetallibFunction fn;
+    make_msl_function(src, MslOptions{}, eps[0], fn);
+    air::AirParamMeta layout;
+    ASSERT_TRUE(msl_argument_buffer_layout(fn, 0, layout, err)) << err;
+    EXPECT_EQ(layout.arg_size, 56u);
+    ASSERT_EQ(layout.arg_members.size(), 7u);
+    const char* kinds[] = {"air.buffer", "air.buffer", "air.texture", "air.sampler", "air.texture", "air.texture", "air.buffer"};
+    for (uint32_t i = 0; i < 7; ++i) {
+        EXPECT_EQ(layout.arg_members[i].offset, 8 * i);
+        EXPECT_EQ(layout.arg_members[i].size, 8u);
+        EXPECT_EQ(layout.arg_members[i].id, i);
+        EXPECT_EQ(layout.arg_members[i].kind, kinds[i]);
+    }
+    EXPECT_FALSE(msl_argument_buffer_layout(fn, 1, layout, err));
+}
+
+// Vertices read by hand from addresses: byte pointers, packed vectors, small integers, a table of bytes.
+TEST(MslSpirvCross, VertexPullingThroughBytePointers) {
+    const std::string src = std::string(kPrelude) + R"(
+struct Stream { device const uchar *base; uint stride; uint divisor; };
+struct Layout { Stream s[4]; uint attr[8]; device const uchar *ib; };
+constant uchar kSizes[4] = {4, 8, 12, 16};
+struct Out { float4 p [[position, invariant]]; float4 a [[user(locn0)]]; };
+static float4 fetch(constant Layout& L, uint at, uint vid, thread bool& cut) {
+    const uint a = L.attr[at], st = a & 3u;
+    if (L.s[st].base == nullptr) { cut = true; return float4(0.0); }
+    device const uchar *p = L.s[st].base + ulong(vid) * L.s[st].stride + kSizes[a >> 8 & 3u];
+    switch (a >> 4 & 7u) {
+        case 0u: return as_type<float4>(uint4(*(device const packed_uint4 *)p));
+        case 1u: return float4(as_type<float3>(uint3(*(device const packed_uint3 *)p)), 1.0);
+        case 2u: { device const ushort *q = (device const ushort *)p; return float4(as_type<half4>(ushort4(q[0], q[1], q[2], q[3]))); }
+        case 3u: return unpack_unorm10a2_to_float(*(device const uint *)p);
+        case 4u: return float4(unpack_snorm2x16_to_float(*(device const uint *)p), 0.0, 1.0);
+        default: { short s = short(*(device const ushort *)p); return s >= 0 ? float4(float(s)) : float4(float(*p)); }
+    }
+}
+vertex Out v(uint vid [[vertex_id]], constant Layout& L [[buffer(3)]]) {
+    bool cut = false;
+    uint idx = L.ib != nullptr ? uint(((device const ushort*)L.ib)[vid]) : vid;
+    Out out = {};
+    out.p = fetch(L, 0u, idx, cut);
+    out.a = fetch(L, 1u, idx, cut);
+    if (cut) return Out{};
+    return out;
+}
+)";
+    EXPECT_EQ(spirv("spirv_cross_vertex_pulling", src), "");
+}
+
+// 64-bit addresses, fences and SIMD-group votes in a kernel.
+TEST(MslSpirvCross, AddressesAndVotes) {
+    const std::string src = std::string(kPrelude) + R"(
+struct Pages { uint2 at[4]; };
+static uint4 ballot(bool value) {
+    simd_vote vote = simd_ballot(value);
+    return uint4(as_type<uint2>((simd_vote::vote_t)vote), 0u, 0u);
+}
+kernel void k(constant Pages& pages [[buffer(0)]], device uint* out [[buffer(1)]], uint3 id [[thread_position_in_grid]]) {
+    threadgroup short slot[8];
+    slot[id.x & 7u] = short(id.y);
+    uint2 v = pages.at[id.x & 3u];
+    ulong a = *(reinterpret_cast<device ulong*>(as_type<ulong>(uint2(v.xy)) + (ulong(id.x >> 10u) << ulong(3u))));
+    if (a != 0ul) {
+        *(reinterpret_cast<device uint*>(a + ulong(id.x & 1023u))) = ballot(id.x > 3u).x;
+    }
+    atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_simdgroup);
+    out[id.x] = uint(slot[id.y & 7u]) + uint(a >> 32) + (a > 0x100000000ul ? 1u : 2u);
+}
+)";
+    EXPECT_EQ(spirv("spirv_cross_addresses", src), "");
+    air::AirModule m;
+    EXPECT_NE(compile_air(std::string(kPrelude) + "kernel void k(device uint* o [[buffer(0)]]) { threadgroup uint x;\n"
+                                                  "o[0] = *(reinterpret_cast<threadgroup uint*>(4ul)); }\n", m)
+                  .find("threadgroup memory"),
+              std::string::npos);
+}
+
+// Values the compiler folds itself: 64-bit arithmetic, conversions between widths, as_type.
+TEST(MslSpirvCross, WideAndSmallIntegersFold) {
+    const struct {
+        const char* expr;
+        uint32_t want;
+    } kCases[] = {
+        {"uint((0xFFFFFFFFul + 2ul) >> 32)", 1},
+        {"uint(ulong(0x80000000u) >> 31)", 1},
+        {"uint(long(int(-1)) >> 40)", 0xFFFFFFFFu},
+        {"uint(ulong(int(-1)) >> 40)", 0xFFFFFFu},
+        {"uint(uchar(511))", 255},
+        {"uint(int(char(200)))", 0xFFFFFFC8u},
+        {"uint(-7l / 2l)", 0xFFFFFFFDu},
+        {"uint(0xFFFFFFFFFFFFFFFFul % 10ul)", 5},
+        {"uint(ulong(1) - ulong(2) > ulong(3))", 1},
+        {"uint(1l - 2l < 3l)", 1},
+        {"uint(~0ul >> 63)", 1},
+        {"uint(uchar(200) + uchar(100))", 300},
+        {"uint(ulong(3.99f))", 3},
+        {"uint(long(-3.99f))", 0xFFFFFFFDu},
+    };
+    std::string src = std::string(kPrelude) + "kernel void k(device uint* o [[buffer(0)]]) {\n";
+    for (size_t i = 0; i < std::size(kCases); ++i) src += "o[" + std::to_string(i) + "] = " + kCases[i].expr + ";\n";
+    air::AirModule m;
+    ASSERT_EQ(compile_air(src + "}\n", m), "");
+    std::vector<uint32_t> got;
+    for (const auto& in : m.insts) {
+        if (in.rec_code != 44 /* STORE */) continue;
+        ASSERT_EQ(m.values[in.args[1]].kind, air::AirValue::Const);
+        got.push_back(static_cast<uint32_t>(m.values[in.args[1]].u_val));
+    }
+    ASSERT_EQ(got.size(), std::size(kCases));
+    for (size_t i = 0; i < got.size(); ++i) EXPECT_EQ(got[i], kCases[i].want) << kCases[i].expr;
+}
+
+// What C++ does not evaluate must not run: the read behind a null check, the write of the side not taken.
+TEST(MslSpirvCross, GuardedOperands) {
+    const std::string src = std::string(kPrelude) + R"(
+struct P { device uint* p; };
+kernel void k(constant P& a [[buffer(0)]], device uint* o [[buffer(1)]], uint id [[thread_position_in_grid]]) {
+    uint n = 0u;
+    if (a.p != nullptr && *a.p > 3u) o[0] = 1u;
+    o[1] = a.p ? *(a.p + id) : 7u;
+    o[2] = (id > 2u ? n++ : 5u) + n;
+}
+)";
+    std::vector<uint32_t> spv;
+    ASSERT_EQ(spirv("spirv_cross_guarded", src, &spv), "");
+    EXPECT_EQ(count_op(spv, 250), 5);  // OpBranchConditional: the grid's size, &&, if, two ?:
+}
+
+// The kernels that take the place of nxnative's movie network: only for a library of exactly these functions, and every one
+// of them compiles.
+TEST(MslOwnKernels, PlainMovies) {
+    std::vector<std::string> names = {"pack_input", "conv3s_16_16", "conv3s_32_32", "conv3s_64_64", "down_16_32", "down_32_64",
+                                      "up_64_32",   "up_32_16",     "out_16",       "rs_luma",      "resample",   "cmp_img"};
+    const char* src = machlator::engines::nxnative::plain_movie_kernels(names);
+    ASSERT_NE(src, nullptr);
+    std::vector<msl::MslEntryPoint> entries;
+    std::string err;
+    ASSERT_TRUE(msl::list_msl_entry_points(src, {}, entries, err)) << err;
+    ASSERT_EQ(entries.size(), names.size());
+    for (const auto& e : entries) {
+        EXPECT_NE(std::find(names.begin(), names.end(), e.name), names.end()) << e.name;
+        air::AirModule mod;
+        MetallibFunction fn;
+        EXPECT_TRUE(msl::compile_msl_to_air(src, e.name, {}, mod, fn, err)) << e.name << ": " << err;
+    }
+    names.pop_back();
+    EXPECT_EQ(machlator::engines::nxnative::plain_movie_kernels(names), nullptr);
+    EXPECT_EQ(machlator::engines::nxnative::plain_movie_kernels({}), nullptr);
+}
+
+// A library's check compiles every function; the one the game then makes takes that, unless it got values for function
+// constants the code depends on (directly, through another constant, in an attribute).
+TEST(MslLibrary, FunctionTakesWhatTheCheckGave) {
+    const std::string src = std::string(kPrelude) + R"(
+constant bool used [[function_constant(0)]];
+constant uint through [[function_constant(1)]];
+constant bool asked [[function_constant(2)]];
+constant bool present [[function_constant(3)]];
+constant uint idle [[function_constant(4)]];
+constant uint twice = through * 2u;
+constant uint idle_twice = idle * 2u;
+kernel void k(device uint* o [[buffer(0)]], device uint* p [[buffer(1), function_constant(present)]]) {
+    o[0] = used ? 1u : 2u;
+    o[1] = twice;
+    o[2] = is_function_constant_defined(asked) ? 3u : 4u;
+}
+kernel void plain(device uint* o [[buffer(0)]]) { o[0] = 5u; }
+)";
+    MslOptions opts;
+    std::vector<MslEntryPoint> entries;
+    std::string err;
+    ASSERT_TRUE(list_msl_entry_points(src, opts, entries, err)) << err;
+    ASSERT_EQ(entries.size(), 2u);
+    const auto check = [&](size_t i, MetallibFunction& fn) {
+        air::AirModule mod;
+        MetallibFunction tmp;
+        std::vector<FunctionConstantName> read;
+        EXPECT_TRUE(compile_msl_to_air(src, entries[i].name, opts, mod, tmp, err, &read)) << err;
+        make_msl_function(src, opts, entries[i], fn);
+        std::string names;
+        for (const auto& c : read) names += c.name + std::to_string(c.index) + " ";
+        keep_checked_function(fn, std::move(mod), read);
+        return names;
+    };
+    const auto value = [](uint32_t index, uint32_t type, uint8_t v) {
+        FunctionConstantValue c;
+        c.index = index;
+        c.type = type;
+        c.bytes = {v, 0, 0, 0};
+        return c;
+    };
+    const auto make = [&](const MetallibFunction& fn, std::vector<FunctionConstantValue> values, bool& taken) {
+        MetallibFunction f = fn;
+        if (!values.empty()) make_specialized_function(fn, values, f);
+        const uint64_t before = checked_functions_used();
+        std::vector<uint32_t> words;
+        EXPECT_TRUE(compile_msl_function_to_spirv(f, words, err)) << err;
+        taken = checked_functions_used() != before;
+        return words;
+    };
+    MetallibFunction k, plain;
+    bool taken = false;
+    EXPECT_EQ(check(1, plain), "");
+    const auto plain_words = make(plain, {value(0, 53, 1), value(4, 33, 9)}, taken);
+    EXPECT_TRUE(taken);
+    EXPECT_EQ(make(plain, {value(0, 53, 1), value(4, 33, 9)}, taken), plain_words);
+    EXPECT_FALSE(taken);  // each is taken once
+
+    EXPECT_EQ(check(0, k), "used0 through1 asked2 present3 ");
+    for (uint32_t c = 0; c < 4; ++c) {
+        make(k, {value(c, c == 1 ? 33 : 53, 1)}, taken);
+        EXPECT_FALSE(taken) << c;
+    }
+    const auto words = make(k, {value(4, 33, 9)}, taken);  // still there, and constant 4 changes nothing
+    EXPECT_TRUE(taken);
+    EXPECT_EQ(make(k, {value(4, 33, 9)}, taken), words);
+    EXPECT_FALSE(taken);
+    EXPECT_EQ(make(k, {}, taken), words);
+    EXPECT_NE(make(k, {value(1, 33, 9)}, taken), words);
+}
+
+// ---- shapes of SPIRV-Cross output after a rewrite for argument buffers ----
+
+TEST(MslSpirvCross, TablesOfTexturesAndTexelAtomics) {
+    const std::string src = std::string(kPrelude) + R"(
+struct Pool { uint n; ulong seen; array<texture2d<float>, 1> e; };
+struct Samplers { uint n; ulong seen; array<sampler, 1> e; };
+struct Set {
+    const device Pool* tex [[id(0)]];
+    const device Samplers* smp [[id(1)]];
+    texture_buffer<uint, access::read_write> list [[id(2)]];
+    texture2d<uint, access::read_write> image [[id(3)]];
+    texture2d_array<uint, access::read_write> layers [[id(4)]];
+};
+[[max_total_threads_per_threadgroup(64)]] kernel void k(constant Set& s [[buffer(0)]], device float4* o [[buffer(1)]],
+                                                        uint i [[thread_position_in_grid]]) {
+    o[0] = (&s.tex->e[0])[min(i, s.tex->n)].sample((&s.smp->e[0])[min(i, s.smp->n)], float2(0.5), level(0.0));
+    uint a = s.list.atomic_fetch_add(i, 3u).x + s.list.atomic_fetch_min(i, 7u).x;
+    uint b = s.image.atomic_fetch_max(uint2(i, 1u), 5u).x + s.image.atomic_load(uint2(i, 2u)).x;
+    uint c = s.layers.atomic_exchange(uint2(i, 1u), 2u, 5u).x;
+    s.image.write(uint4(a), uint2(0u, i));
+    o[1] = float4(a, b, c, s.image.read(uint2(0u, i)).x);
+}
+)";
+    EXPECT_EQ(spirv("tables_and_texel_atomics", src), "");
+}
+
+TEST(MslSpirvCross, LanesOfTheGroup) {
+    const std::string src = std::string(kPrelude) + R"(
+template<typename T> inline T shuffle(T v, ushort lane) { return simd_shuffle(v, lane); }
+template<> inline bool shuffle(bool v, ushort lane) { return !!simd_shuffle((ushort)v, lane); }
+template<uint N> inline vec<bool, N> shuffle(vec<bool, N> v, ushort lane) { return (vec<bool, N>)simd_shuffle((vec<ushort, N>)v, lane); }
+struct In { float4 p [[position]]; float4 v [[user(locn0)]]; };
+fragment float4 f(In in [[stage_in]], uint lane [[thread_index_in_simdgroup]]) {
+    float4 r = shuffle(in.v, ushort(lane ^ 1u)) + simd_shuffle_xor(in.v, ushort(2));
+    if (shuffle(in.v.x > 0.5, ushort(0))) r += quad_broadcast(in.v, 3u);
+    if (all(shuffle(in.v.xyz > 0.5, ushort(0)))) r.x += float(simd_sum(uint(in.v.y)) + simd_max(lane));
+    if (quad_any(in.v.z > 0.0) && (ulong)simd_active_threads_mask() != 0ul) r.y += simd_broadcast_first(in.v.w);
+    return r;
+}
+)";
+    EXPECT_EQ(spirv("lanes_of_the_group", src), "");
+}
+
+// What Hogwarts Legacy's shaders were still refused for (nxnative, 2026-12-23): a helper over the struct a pointer points
+// to, fence() of a texture, a quad lane that is a helper's parameter.
+TEST(MslSpirvCross, PoolMarksFencesAndQuadLanes) {
+    const std::string pool = std::string(kPrelude) + R"(
+struct Pool { uint n; ulong seen; array<texturecube<float>, 1> e; };
+struct Smps { uint n; ulong seen; array<sampler, 1> e; };
+struct Set { constant Pool* cubes [[id(0)]]; constant Smps* smps [[id(1)]]; };
+constant bool off [[function_constant(218)]];
+template<typename P> static inline __attribute__((always_inline)) uint mark(constant P* p, uint i) {
+    if (!is_function_constant_defined(off) || !off) {
+        device uint* w = reinterpret_cast<device uint*>(p->seen) + (i >> 5);
+        uint b = 1u << (i & 31u);
+        if (!(*w & b)) atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(w), b, memory_order_relaxed);
+    }
+    return i;
+}
+template<typename T> inline T lane_of(T value, uint lane) { return quad_broadcast(value, lane); }
+template<uint N> inline vec<bool, N> lane_of(vec<bool, N> value, uint lane) { return (vec<bool, N>)quad_broadcast((vec<ushort, N>)value, lane); }
+struct In { float4 p [[position]]; float4 v [[user(locn0)]]; };
+fragment float4 f(In in [[stage_in]], constant Set& s [[buffer(0)]]) {
+    uint i = uint(in.v.w);
+    float4 c = (&s.cubes->e[0])[mark(s.cubes, min(i, s.cubes->n))].sample((&s.smps->e[0])[min(i, s.smps->n)], in.v.xyz, level(0.0));
+    float dx = lane_of(in.v.x, 1u) - lane_of(in.v.x, 0u);
+    if (any(lane_of(in.v.xyz > 0.5, 2u))) c.x += dx;
+    return c + lane_of(in.v, i);
+}
+)";
+    std::vector<uint32_t> words;
+    EXPECT_EQ(spirv("pool_marks_and_quad_lanes", pool, &words), "");
+    EXPECT_GE(count_op(words, 365 /* OpGroupNonUniformQuadBroadcast */), 16);
+    EXPECT_EQ(count_op(words, 241 /* OpAtomicOr */), 1);
+
+    const std::string fence = std::string(kPrelude) + R"(
+template <typename ImageT> void image_fence(ImageT img) { img.fence(); }
+kernel void k(texture_buffer<uint, access::read_write> b [[texture(0)]], texture2d<float, access::read_write> t [[texture(1)]],
+              texture2d_array<uint, access::read_write> a [[texture(2)]], uint3 id [[thread_position_in_grid]]) {
+    b.write(uint4(id.x), id.x);
+    image_fence(b);
+    t.write(float4(b.read(id.y).x), id.xy);
+    image_fence(t);
+    a.write(uint4(t.read(id.yx)), id.xy, id.z);
+    a.fence();
+    b.write(a.read(id.yx, id.z), id.z);
+}
+)";
+    EXPECT_EQ(spirv("texture_fences", fence, &words), "");
+    EXPECT_EQ(count_op(words, 225 /* OpMemoryBarrier */), 3);
+    EXPECT_NE(spirv("refused", std::string(kPrelude) + "kernel void k(depth2d<float> d [[texture(0)]]) { d.fence(); }\n"), "");
+}
+
+TEST(MslSpirvCross, LayerOfAVertex) {
+    const std::string src = std::string(kPrelude) + R"(
+struct Out { float4 p [[position]]; uint layer [[render_target_array_index]]; };
+vertex Out v(uint id [[vertex_id]]) {
+    Out o;
+    o.p = float4(id);
+    o.layer = id & 3u;
+    return o;
+}
+)";
+    std::vector<uint32_t> words;
+    EXPECT_EQ(spirv("layer_of_a_vertex", src, &words), "");
+    bool layer = false;  // OpDecorate %x BuiltIn Layer
+    for (size_t i = 5; i < words.size() && (words[i] >> 16) != 0; i += words[i] >> 16) {
+        layer |= words[i] == (4u << 16 | 71u) && words[i + 2] == 11u && words[i + 3] == 9u;
+    }
+    EXPECT_TRUE(layer);
+}
+
+// ---- constructs of shaders translated while a game runs ----
+
+namespace {
+std::vector<std::string> calls_of(const air::AirModule& m) {
+    std::vector<std::string> out;
+    for (const air::AirInst& i : m.insts) {
+        if (i.rec_code == 34 /* CALL */ && i.callee_val_idx < m.values.size()) out.push_back(m.values[i.callee_val_idx].name);
+    }
+    return out;
+}
+size_t count_calls(const air::AirModule& m, const std::string& name) {
+    const std::vector<std::string> all = calls_of(m);
+    return static_cast<size_t>(std::count(all.begin(), all.end(), name));
+}
+std::string md_text(const air::AirModule& m, uint32_t id) {
+    if (id == 0 || id > m.md_nodes.size()) return "null";
+    const air::AirMdNode& n = m.md_nodes[id - 1];
+    if (n.is_str) return n.str;
+    if (n.is_val) return std::to_string(m.values[n.val_idx].u_val);
+    std::string s = "{";
+    for (uint32_t e : n.elems) s += (s.size() > 1 ? "," : "") + md_text(m, e);
+    return s + "}";
+}
+}  // namespace
+
+// The form Apple's compiler gives a mesh function: calls with the mesh parameter, and !air.mesh_type_info.
+TEST(MslTranslated, MeshFunction) {
+    const std::string src = std::string(kPrelude) + R"(
+struct V { float4 p [[position, invariant]]; float size [[point_size]]; float3 a [[user(first)]]; uint2 b [[user(locn3), flat]]; };
+struct P { uint layer [[render_target_array_index]]; bool gone [[primitive_culled]]; float4 c [[user(locn5)]]; };
+using M = metal::mesh<V, P, 64, 126, metal::topology::triangle>;
+[[mesh]] void m(M o, uint i [[thread_index_in_threadgroup]], device const float4* in [[buffer(1)]]) {
+    o.set_primitive_count(2u);
+    V v;
+    v.p = in[i];
+    v.size = 1.0;
+    v.a = in[i].xyz;
+    v.b = uint2(i);
+    o.set_vertex(i, v);
+    o.set_index(i, uchar(i));
+    o.set_indices(i * 4u, uchar4(0, 1, 2, 3));
+    P p;
+    p.layer = i;
+    p.gone = i > 7u;
+    p.c = in[0];
+    o.set_primitive(i, p);
+}
+)";
+    air::AirModule m;
+    ASSERT_EQ(compile_air(src, m), "");
+    EXPECT_EQ(m.stage, ShaderStage::Mesh);
+    ASSERT_EQ(m.param_meta.size(), 3u);
+    EXPECT_EQ(m.param_meta[0].semantic, "air.mesh");
+    for (const char* name : {"air.set_primitive_count_mesh", "air.set_position_mesh", "air.set_point_size_mesh", "air.set_index_mesh",
+                             "air.set_indices_mesh.v4i8", "air.set_vertex_data_mesh.v3f32", "air.set_vertex_data_mesh.v2i32",
+                             "air.set_render_target_array_index_mesh", "air.set_primitive_culled_mesh", "air.set_primitive_data_mesh.v4f32"}) {
+        EXPECT_EQ(count_calls(m, name), 1u) << name;
+    }
+    std::string info;
+    for (uint32_t i = 1; i <= m.md_nodes.size(); ++i) {
+        const std::string s = md_text(m, i);
+        if (s.rfind("{air.mesh_type_info,", 0) == 0) info = s;
+    }
+    EXPECT_EQ(info, "{air.mesh_type_info,{{air.position,air.invariant,air.arg_type_name,float4,air.arg_name,p},"
+                    "{air.point_size,air.arg_type_name,float,air.arg_name,size},"
+                    "{air.mesh_vertex_data,0,user(first),air.arg_type_name,float3,air.arg_name,a},"
+                    "{air.mesh_vertex_data,1,user(locn3),air.arg_type_name,uint2,air.arg_name,b}},"
+                    "{{air.render_target_array_index,air.arg_type_name,uint,air.arg_name,layer},"
+                    "{air.primitive_culled,air.arg_type_name,bool,air.arg_name,gone},"
+                    "{air.mesh_primitive_data,0,user(locn5),air.arg_type_name,float4,air.arg_name,c}},64,126,air.triangle}");
+}
+
+// drawMeshThreads with a grid that is no multiple of the threadgroup: the runtime makes a variant of the function with a
+// constant of its own, and that one leaves out the writes of threads outside the grid, for functions from source too.
+TEST(MslTranslated, MeshThreadsVariant) {
+    const std::string src = std::string(kPrelude) + R"(
+struct V { float4 p [[position]]; float4 a [[user(locn0)]]; };
+using M = metal::mesh<V, void, 3, 1, metal::topology::triangle>;
+struct D { uint w[4]; };
+[[mesh]] void m(M o, uint i [[thread_index_in_threadgroup]], device const float4* in [[buffer(1)]]) {
+    if (i == 0u) o.set_primitive_count(1u);
+    V v;
+    v.p = in[i];
+    v.a = in[i + 3u];
+    o.set_vertex(i, v);
+    o.set_index(i, i);
+}
+[[object]] void o(object_data D& d [[payload]], mesh_grid_properties g, uint i [[thread_index_in_threadgroup]]) {
+    d.w[i] = i;
+    if (i == 0u) g.set_threadgroups_per_grid(uint3(1, 1, 1));
+}
+)";
+    for (const auto& [entry, stage] : {std::pair{"m", ShaderStage::Mesh}, std::pair{"o", ShaderStage::Object}}) {
+        MetallibFunction base, cut;
+        make_msl_function(src, MslOptions{}, {entry, stage}, base);
+        make_specialized_function(base, {{UINT32_MAX, kMeshThreadsConstant, 53 /* MTLDataTypeBool */, {1}}}, cut);
+        std::vector<uint32_t> whole_words, cut_words;
+        std::string err;
+        ASSERT_TRUE(compile_msl_function_to_spirv(base, whole_words, err)) << entry << ": " << err;
+        ASSERT_TRUE(compile_msl_function_to_spirv(cut, cut_words, err)) << entry << ": " << err;
+        const auto compares = [](const std::vector<uint32_t>& w) {  // OpUGreaterThanEqual of a thread's place and the grid
+            size_t n = 0;
+            for (size_t i = 5; i < w.size() && (w[i] >> 16) != 0; i += w[i] >> 16) n += (w[i] & 0xFFFF) == 174;
+            return n;
+        };
+        EXPECT_GT(compares(cut_words), compares(whole_words)) << entry;
+        if (const char* dir = std::getenv("MLR_MSL_TEST_OUT")) {
+            for (const auto* w : {&whole_words, &cut_words}) {
+                std::ofstream out(std::string(dir) + "/mesh_threads_" + entry + (w == &cut_words ? "_cut" : "") + ".spv", std::ios::binary);
+                out.write(reinterpret_cast<const char*>(w->data()), static_cast<std::streamsize>(w->size() * 4));
+            }
+        }
+    }
+}
+
+TEST(MslTranslated, ObjectFunction) {
+    const std::string src = std::string(kPrelude) + R"(
+struct D { uint w[6]; float s; };
+[[object]] void o(object_data D& d [[payload]], mesh_grid_properties g, uint i [[thread_index_in_threadgroup]],
+                  threadgroup uint* t [[threadgroup(2)]]) {
+    t[i] = i;
+    d.w[i] = t[i];
+    d.s = 1.0;
+    g.set_threadgroups_per_grid(uint3(i, 1, 1));
+}
+)";
+    air::AirModule m;
+    ASSERT_EQ(compile_air(src, m), "");
+    EXPECT_EQ(m.stage, ShaderStage::Object);
+    ASSERT_EQ(m.param_meta.size(), 4u);
+    EXPECT_EQ(m.param_meta[0].semantic, "air.payload");
+    EXPECT_EQ(m.param_meta[0].arg_size, 28u);
+    EXPECT_EQ(m.param_meta[1].semantic, "air.mesh_grid_properties");
+    EXPECT_EQ(m.param_meta[3].semantic, "air.buffer");
+    EXPECT_EQ(m.param_meta[3].location_idx, 2u);
+    const uint32_t first = m.first_local_value;
+    EXPECT_EQ(m.types[m.values[first].type_id].addrspace, 6u);
+    EXPECT_EQ(m.types[m.values[first + 3].type_id].addrspace, 3u);
+    EXPECT_EQ(count_calls(m, "air.set_threadgroups_per_grid_mesh_properties"), 1u);
+}
+
+// The length of [[threadgroup(n)]] memory is the specialization constant 40 + n; nothing is read from a buffer slot for it.
+TEST(MslTranslated, ThreadgroupParameter) {
+    const std::string src = std::string(kPrelude) + R"(
+kernel void k(threadgroup float4* a [[threadgroup(0)]], threadgroup uint* b [[threadgroup(3)]], uint i [[thread_index_in_threadgroup]]) {
+    a[i] = float4(i);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    b[i] = uint(a[i ^ 1u].x);
+}
+)";
+    std::vector<uint32_t> words;
+    ASSERT_EQ(spirv("threadgroup_parameter", src, &words), "");
+    uint32_t ids = 0;
+    for (size_t i = 5; i < words.size() && (words[i] >> 16) != 0; i += words[i] >> 16) {
+        if (words[i] == (4u << 16 | 71u) && words[i + 2] == 1u && words[i + 3] >= 40u && words[i + 3] < 56u) ids |= 1u << (words[i + 3] - 40u);
+    }
+    EXPECT_EQ(ids, 9u);
+}
+
+// The parameter's number is also a block's number in a function with enough blocks: the branches to that block stay as
+// they are. 100 conditions give the function more blocks than it has values before its body; the switch makes the
+// translator check every target (without one a wrong target gave SPIR-V that is not valid).
+// One copy of a library's source serves all its functions: each gets the bytes it would have been given with its own copy.
+TEST(MslTranslated, OneSourceForAllFunctions) {
+    // A packing of runs of equal bytes stands in for zlib: the class only needs one that gives the text back.
+    msl::TextPacking runs;
+    runs.pack = [](const void* from, size_t size, void* to, size_t room) -> size_t {
+        const auto* in = static_cast<const uint8_t*>(from);
+        auto* out = static_cast<uint8_t*>(to);
+        size_t n = 0;
+        for (size_t i = 0; i < size;) {
+            size_t k = 1;
+            while (i + k < size && k < 255 && in[i + k] == in[i]) ++k;
+            if (n + 2 > room) return 0;
+            out[n++] = static_cast<uint8_t>(k);
+            out[n++] = in[i];
+            i += k;
+        }
+        return n;
+    };
+    runs.unpack = [](const void* from, size_t size, void* to, size_t result) {
+        const auto* in = static_cast<const uint8_t*>(from);
+        auto* out = static_cast<uint8_t*>(to);
+        size_t n = 0;
+        for (size_t i = 0; i + 1 < size; i += 2) {
+            if (n + in[i] > result) return false;
+            std::memset(out + n, in[i + 1], in[i]);
+            n += in[i];
+        }
+        return n == result;
+    };
+    msl::MslOptions opts;
+    opts.defines = {{"WIDE", "1"}, {"NAME", "x"}};
+    const std::string body = "kernel void first() {}\nkernel void second() {}\n";
+    const std::string repeating = body + std::string(20000, ' ');  // gets smaller
+    std::string uneven = body;                                     // does not
+    for (int i = 0; i < 1000; ++i) uneven += "//" + std::to_string(i) + "\n";
+    MetallibFunction attrs;
+    attrs.name = "second";
+    attrs.stage = ShaderStage::Compute;
+    attrs.stage_in_attrs.push_back({3, 6, 1});
+    for (const std::string& source : {repeating, uneven, body}) {
+        for (const msl::TextPacking& packing : {runs, msl::TextPacking{}}) {
+            const msl::SourceText text(source, opts, packing);
+            EXPECT_EQ(text.text_bytes(), source.size());
+            if (packing.pack && source == repeating) EXPECT_LT(text.kept_bytes(), source.size() / 10);
+            else EXPECT_EQ(text.kept_bytes(), source.size());
+            MetallibFunction own, shared;
+            msl::make_msl_function(source, opts, {"second", ShaderStage::Compute}, own);
+            ASSERT_TRUE(text.function(attrs, shared));
+            EXPECT_EQ(shared.bitcode, own.bitcode);
+            EXPECT_EQ(shared.hash, own.hash);
+            EXPECT_EQ(shared.name, own.name);
+            EXPECT_EQ(shared.stage, own.stage);
+            ASSERT_EQ(shared.stage_in_attrs.size(), 1u);
+            EXPECT_EQ(shared.stage_in_attrs[0].location, 3);
+        }
+    }
+}
+
+TEST(MslTranslated, ThreadgroupParameterAndBranches) {
+    for (const bool with_switch : {true, false}) {
+        std::string body = "    float4 v = a[i ^ 1u];\n";
+        if (with_switch) body += "    switch (o[0]) { case 1u: v.x = 2.0; break; case 5u: v.y = 3.0; break; default: v.z = 1.0; }\n";
+        for (int k = 0; k < 100; ++k) body += "    if (v.x > float(o[" + std::to_string(k) + "])) { v.y += v.x; o[" + std::to_string(k) + "] = i; }\n";
+        const std::string src = std::string(kPrelude) +
+                                "kernel void k(threadgroup float4* a [[threadgroup(0)]], device uint* o [[buffer(1)]], "
+                                "uint i [[thread_index_in_threadgroup]]) {\n    a[i] = float4(i);\n"
+                                "    threadgroup_barrier(mem_flags::mem_threadgroup);\n" + body +
+                                "    o[i] = uint(v.y + (*a).x);\n}\n";
+        EXPECT_EQ(spirv(with_switch ? "threadgroup_parameter_switch" : "threadgroup_parameter_ifs", src), "");
+    }
+}
+
+TEST(MslTranslated, MethodsAndOptnone) {
+    const std::string src = std::string(kPrelude) + R"(
+template <typename T> struct S { T e[4]; uint n; T operator[](uint i) const thread { return i < n ? e[i] : T{}; } };
+template <typename T> [[clang::optnone]] T high(T a, T b) { return mulhi(a, b); }
+kernel void k(device float4* a [[buffer(0)]], device uint* o [[buffer(1)]]) {
+    S<float4> s;
+    s.n = 3u;
+    for (uint i = 0u; i < 4u; i++) s.e[i] = a[i];
+    a[0] = s[o[2]];
+    o[0] = high(o[0], o[1]);
+}
+)";
+    EXPECT_EQ(spirv("methods_and_optnone", src), "");
+}
+
+TEST(MslTranslated, HalfMatricesAndFloatAtomics) {
+    const std::string src = std::string(kPrelude) + R"(
+kernel void k(device half* a [[buffer(0)]], device atomic_float* s [[buffer(1)]]) {
+    simdgroup_half8x8 m;
+    simdgroup_load(m, a, 8);
+    m = m * m;
+    simdgroup_store(m, a, 8);
+    atomic_fetch_add_explicit(s, 1.0f, memory_order_relaxed);
+}
+)";
+    EXPECT_EQ(spirv("half_matrices", src), "");
+    const std::string wide = std::string(kPrelude) + R"(
+kernel void k(texture2d<ulong, access::read_write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { t.atomic_max(p, ulong4(7ul)); }
+)";
+    EXPECT_EQ(spirv("wide_texture_atomics", wide), "");
+}
+
+TEST(MslTranslated, BarycentricAndSamplePosition) {
+    const std::string src = std::string(kPrelude) + R"(
+struct I { float4 p [[position]]; float3 b [[barycentric_coord, center_perspective]]; float3 c [[barycentric_coord, center_no_perspective]]; };
+fragment float4 f(I in [[stage_in]], uint s [[sample_id]]) { return float4(in.b + in.c, get_sample_position(s).x); }
+)";
+    std::vector<uint32_t> words;
+    ASSERT_EQ(spirv("barycentric", src, &words), "");
+    uint32_t found = 0;  // OpDecorate %x BuiltIn BaryCoordKHR / BaryCoordNoPerspKHR
+    for (size_t i = 5; i < words.size() && (words[i] >> 16) != 0; i += words[i] >> 16) {
+        if (words[i] == (4u << 16 | 71u) && words[i + 2] == 11u && (words[i + 3] == 5286u || words[i + 3] == 5287u)) ++found;
+    }
+    EXPECT_EQ(found, 2u);
+}
+
+TEST(MslTranslated, RayTracingIsRefused) {
+    const std::string src = std::string(kPrelude) + R"(
+#include <metal_raytracing>
+using namespace metal::raytracing;
+kernel void k(device float* o [[buffer(0)]]) { raytracing::intersection_query<raytracing::instancing, raytracing::triangle_data> q; o[0] = 1.0; }
+)";
+    EXPECT_NE(spirv("refused", src).find("ray tracing is not supported in Metal source"), std::string::npos);
+    // The namespace alone asks for nothing.
+    EXPECT_EQ(spirv("raytracing_namespace", std::string(kPrelude) + "using namespace metal::raytracing;\nkernel void k(device float* o [[buffer(0)]]) { o[0] = 1.0; }\n"), "");
+}
+
+TEST(MslSpirvCross, WhatStaysRefused) {
+    const auto k = [](const std::string& body) {
+        return spirv("refused", std::string(kPrelude) + "kernel void k(device uint* o [[buffer(0)]]) {\n" + body + "\n}\n");
+    };
+    EXPECT_NE(k("float x = 1.0; o[0] = uint((&x.x)[1]);"), "");
+    EXPECT_EQ(k("threadgroup uint t[2]; t[0] = 1u; threadgroup uchar* p = (threadgroup uchar*)&t[0]; o[0] = p[1];"), "");
+    EXPECT_NE(k("o[0] = simd_sum(true);"), "");
+    EXPECT_NE(spirv("refused", std::string(kPrelude) + "typedef uint pair[2];\nkernel void k(device uint* o [[buffer(0)]]) { pair p; o[0] = p[0]; }\n"), "");
+}
+
+// `template<typename T, size_t Num> struct spvUnsafeArray` with `T elements[Num ? Num : 1]` and member operator[]
+// overloads: what SPIRV-Cross emits for arrays passed by reference to helper functions (Factorio's compress, shimmer
+// and territory shaders). The size_t template parameter was refused before this (msl_parser.cpp).
+TEST(MslCompile, SizeTTemplateParameterArrayWrapper) {
+    const std::string src = std::string(kPrelude) + R"(
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    thread T& operator [] (size_t pos) thread { return elements[pos]; }
+    constexpr const thread T& operator [] (size_t pos) const thread { return elements[pos]; }
+    device T& operator [] (size_t pos) device { return elements[pos]; }
+    constexpr const device T& operator [] (size_t pos) const device { return elements[pos]; }
+    constexpr const constant T& operator [] (size_t pos) const constant { return elements[pos]; }
+    threadgroup T& operator [] (size_t pos) threadgroup { return elements[pos]; }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup { return elements[pos]; }
+    constexpr constant T& operator [] (size_t pos) constant { return elements[pos]; }
+};
+struct params { int offset; };
+static inline void fetchBlock(thread float4& coord, constant params& _43, constant float* tex,
+                              thread spvUnsafeArray<float, 16>& blockAlpha) {
+    int2 baseCoord = (int2(4) * int2(coord.xy)) + _43.offset;
+    for (int by = 0; by < 4; by++) {
+        for (int bx = 0; bx < 4; bx++) {
+            int2 p = baseCoord + int2(bx, by);
+            blockAlpha[by * 4 + bx] = tex[(p.y & 15) * 16 + (p.x & 15)];
+        }
+    }
+}
+static inline uint packAlpha(thread const float& minAlpha, thread const float& maxAlpha,
+                             thread spvUnsafeArray<float, 16>& blockAlpha) {
+    float mid = (maxAlpha - minAlpha) / 14.0;
+    uint bits = 0u;
+    for (int i = 0; i < 16; i++) bits |= (blockAlpha[i] > mid ? 1u : 0u) << uint(i);
+    return bits;
+}
+struct main0_out { float4 fragColor [[color(0)]]; };
+fragment main0_out main0(constant params& _43 [[buffer(0)]], constant float* tex [[buffer(1)]],
+                         float4 gl_FragCoord [[position]]) {
+    main0_out out = {};
+    spvUnsafeArray<float, 16> blockAlpha;
+    fetchBlock(gl_FragCoord, _43, tex, blockAlpha);
+    float minAlpha = blockAlpha[0];
+    float maxAlpha = blockAlpha[0];
+    for (int i = 1; i < 16; i++) {
+        minAlpha = fast::min(minAlpha, blockAlpha[i]);
+        maxAlpha = fast::max(maxAlpha, blockAlpha[i]);
+    }
+    uint packed = packAlpha(minAlpha, maxAlpha, blockAlpha);
+    out.fragColor = float4(minAlpha, maxAlpha, float(packed & 15u), 1.0);
+    return out;
+}
+)";
+    EXPECT_EQ(spirv("size_t_template", src), "");
+}
+
+// A helper that returns a matrix (saturationMatrix in Factorio's post-processing shaders), used straight in a
+// multiplication. A matrix comes back in memory like a struct (MType::Array with mat, msl_to_air.cpp).
+TEST(MslCompile, HelperReturningMatrix) {
+    const std::string src = std::string(kPrelude) + R"(
+static inline float3x3 saturationMatrix(thread const float& saturation) {
+    float oneMinusSat = 1.0 - saturation;
+    float3 red = float3(0.3086 * oneMinusSat);
+    red.x += saturation;
+    float3 green = float3(0.6094 * oneMinusSat);
+    green.y += saturation;
+    float3 blue = float3(0.0820 * oneMinusSat);
+    blue.z += saturation;
+    return float3x3(float3(red), float3(green), float3(blue));
+}
+struct main0_out { float4 fragColor [[color(0)]]; };
+struct main0_in { float2 vUV [[user(locn0)]]; };
+fragment main0_out main0(main0_in in [[stage_in]], constant float& amount [[buffer(0)]]) {
+    main0_out out = {};
+    float3 color = float3(in.vUV, 1.0);
+    if (amount != 1.0) {
+        float param = amount;
+        float3 adjusted = saturationMatrix(param) * color;
+        color.x = adjusted.x;
+        color.y = adjusted.y;
+        color.z = adjusted.z;
+    }
+    out.fragColor = float4(color, 1.0);
+    return out;
+}
+)";
+    EXPECT_EQ(spirv("matrix_helper_return", src), "");
+}
+

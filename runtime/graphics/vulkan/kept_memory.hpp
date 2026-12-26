@@ -29,12 +29,14 @@ public:
         int64_t since_ns = 0;   // when it was released
     };
 
-    // `cap`: the most bytes kept, a quarter of it being the largest piece. `most`: how far the cap may grow (0 = not at
-    // all). It grows when a request finds nothing although a piece was given away for the cap just before, so a game
-    // whose frames come back from the GPU two or three at a time gets the room it needs and no other game pays for it.
-    void set_cap(uint64_t cap, uint64_t most = 0) {
+    // `cap`: the most bytes kept, a quarter of it being the largest piece unless `piece_most` says another size. `most`:
+    // how far the cap may grow (0 = not at all). It grows when a request finds nothing although a piece was given away
+    // for the cap just before, so a game whose frames come back from the GPU two or three at a time gets the room it
+    // needs and no other game pays for it.
+    void set_cap(uint64_t cap, uint64_t most = 0, uint64_t piece_most = 0) {
         base_ = cap_ = cap;
         most_ = std::max(cap, most);
+        piece_most_ = piece_most ? piece_most : cap / 4;
     }
     uint64_t cap() const { return cap_; }
     uint64_t bytes() const { return bytes_; }
@@ -60,7 +62,7 @@ public:
 
     // Keeps `p`. What has to go for it (or `p` itself, when it is too large) is added to `gone`, the oldest first.
     void keep(const Piece& p, std::vector<Piece>& gone) {
-        if (p.bytes > base_ / 4) {
+        if (p.bytes > piece_most_) {
             gone.push_back(p);
             return;
         }
@@ -100,7 +102,7 @@ private:
         return pieces_.erase(it);
     }
     Map pieces_;
-    uint64_t cap_ = 0, base_ = 0, most_ = 0, bytes_ = 0;
+    uint64_t cap_ = 0, base_ = 0, most_ = 0, bytes_ = 0, piece_most_ = 0;
     uint64_t regret_ = 0;    // bytes given away for the cap lately
     int64_t regret_ns_ = 0;  // the last time
 };

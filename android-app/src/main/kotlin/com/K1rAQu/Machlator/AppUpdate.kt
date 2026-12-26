@@ -13,7 +13,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
-import java.net.URL
 
 /**
  * The launcher's own update (Settings, "Version and updates"): asks GitHub for the newest release of the chosen channel
@@ -182,7 +181,7 @@ object AppUpdate {
     }
 
     private fun open(url: String): HttpURLConnection {
-        val c = URL(url).openConnection() as HttpURLConnection
+        val c = Https.open(url)
         c.connectTimeout = 15000
         c.readTimeout = 30000
         c.setRequestProperty("User-Agent", "Machlator")

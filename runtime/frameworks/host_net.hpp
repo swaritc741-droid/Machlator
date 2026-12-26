@@ -57,6 +57,40 @@ struct HostTrustQuery {
     bool anchors_only = false;
 };
 
+// A client's TLS session of the host for a program that owns its socket (Secure Transport, secure_transport.cpp). It has
+// no socket: the caller carries the bytes both ways.
+struct HostTlsOptions {
+    std::string host;               // the name asked for and the name on the certificate; "" = neither
+    std::vector<std::string> alpn;  // protocols offered, the preferred first
+    uint16_t min_version = 0x0301, max_version = 0x0303;  // as on the wire
+    bool check_trust = true;        // false: the caller looks at the chain (HostTlsPeer) before it sends anything
+    std::vector<std::vector<uint8_t>> anchors;  // as in HostTrustQuery
+    bool anchors_only = false;
+};
+enum class HostTlsOp { kHandshake = 0, kReceived = 1 /* one record */, kSend = 2 /* plain data */, kClose = 3 };
+enum class HostTlsStatus { kOk = 0, kPeerClosed = 1, kNotTrusted = 2, kFailed = 3 };
+struct HostTlsStep {
+    HostTlsStatus status = HostTlsStatus::kFailed;
+    bool connected = false;       // the handshake is complete
+    std::vector<uint8_t> to_net;  // to be sent now, also after a failure (an alert)
+    std::vector<uint8_t> plain;   // decrypted
+    std::string message;          // what the certificate check said, or why the step failed
+};
+struct HostTlsPeer {
+    uint16_t version = 0, cipher = 0;  // as on the wire
+    std::string alpn;                  // "" = none agreed
+    std::vector<std::vector<uint8_t>> chain;  // DER, the server's certificate first
+};
+struct HostTlsFns {
+    uint64_t (*open)(const HostTlsOptions& options, std::string& why);  // 0 = no session, `why` says why
+    void (*step)(uint64_t id, HostTlsOp op, const uint8_t* data, size_t n, HostTlsStep& result);
+    void (*peer)(uint64_t id, HostTlsPeer& peer);
+    void (*close)(uint64_t id);
+};
+// Set by the launcher before the game starts (nullptr = no TLS: every Secure Transport handshake fails).
+void set_host_tls(const HostTlsFns* fns);
+const HostTlsFns* host_tls();
+
 using HostHttpFn = void (*)(const HostHttpRequest& req, HostHttpResponse& resp);
 using HostTrustFn = bool (*)(const HostTrustQuery& q, std::string& why);
 

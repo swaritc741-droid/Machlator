@@ -9,6 +9,8 @@
 // output). Stray's MetalFX4UE does not ask: its range is a fixed 50..100 % (see the "MTLFX resolutions" line).
 constexpr float kFxSupportedMinScale = 1.0f;
 constexpr float kFxSupportedMaxScale = 3.0f;
+// +supportsMetal4FX: of the spatial (offer_metal4_scaler) and of the temporal scaler (offer_metal4_temporal_scaler).
+std::atomic<bool> g_fx_metal4_spatial{false}, g_fx_metal4_temporal{false};
 
 void register_metalfx_classes(objc::ObjcClass* nsobj) {
     using D = MlrMTLFXScalerDescriptor;
@@ -17,6 +19,10 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
     g_cls_fx_spatial_desc = objc::register_class("MTLFXSpatialScalerDescriptor", nsobj, sizeof(D));
     g_cls_fx_temporal = objc::register_class("MlrMTLFXTemporalScaler", nsobj, sizeof(S));
     g_cls_fx_spatial = objc::register_class("MlrMTLFXSpatialScaler", nsobj, sizeof(S));
+    // MTLFXSpatialScaler / MTLFXTemporalScaler declare -device, as the classes in setup_register do.
+    for (objc::ObjcClass* c : {g_cls_fx_temporal, g_cls_fx_spatial}) {
+        objc::register_method(c, "device", reinterpret_cast<objc::IMP>(+[](S*, objc::SEL) -> void* { return g_default_device; }));
+    }
 
 #define MLR_FX_U64(cls, T, getter, setter, field)                                                                    \
     objc::register_method(cls, setter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL, uint64_t v) { if (d) d->field = v; })); \
@@ -30,6 +36,9 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
     objc::register_method(cls, getter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL) -> float { return d ? d->field : 0.0f; }))
 #define MLR_FX_OBJ(cls, T, FT, getter, setter, field)                                                                \
     objc::register_method(cls, setter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL, FT* v) { if (d) d->field = v; })); \
+    objc::register_method(cls, getter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL) -> void* { return d ? d->field : nullptr; }))
+#define MLR_FX_TEX(cls, T, getter, setter, field)  /* a texture the object holds */                                    \
+    objc::register_method(cls, setter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL, MlrMTLTexture* v) { if (d) hold(d->field, v); })); \
     objc::register_method(cls, getter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL) -> void* { return d ? d->field : nullptr; }))
 
     for (objc::ObjcClass* cls : {g_cls_fx_temporal_desc, g_cls_fx_spatial_desc}) {
@@ -55,6 +64,11 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
         MLR_FX_F32(cls, D, "inputContentMaxScale", "setInputContentMaxScale:", max_scale);
         objc::register_class_method(cls, "supportsDevice:",
             reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void*) -> bool { return true; }));
+        objc::register_class_method(cls, "supportsMetal4FX:",
+            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, void*) -> bool {
+                return (c == g_cls_fx_spatial_desc && g_fx_metal4_spatial.load(std::memory_order_relaxed)) ||
+                       (c == g_cls_fx_temporal_desc && g_fx_metal4_temporal.load(std::memory_order_relaxed));
+            }));
         objc::register_class_method(cls, "supportedInputContentMinScaleForDevice:",
             reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void*) -> float { return kFxSupportedMinScale; }));
         objc::register_class_method(cls, "supportedInputContentMaxScaleForDevice:",
@@ -69,9 +83,9 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
             }));
     }
 
-    // A scaler holds its exposure texture and reactive mask (MetalFX's properties are strong): a game may set them once
-    // and drop its own reference, and FSR 3.1 reads them at every encode.
-    static auto hold = [](MlrMTLTexture*& slot, MlrMTLTexture* t) {
+    // A scaler and an interpolator hold their textures (MetalFX's properties are strong): a game may set one once and drop
+    // its own reference, and every encode reads them.
+    static auto hold = [](auto*& slot, std::remove_reference_t<decltype(slot)> t) {
         if (slot == t) return;
         if (t) objc::retain_object(t);
         if (slot) objc::release_object(slot);
@@ -90,10 +104,10 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
         s->reset = true;
         objc::set_object_dtor(s, +[](objc::ObjcObject* o) {
             auto* sc = static_cast<S*>(o);
-            hold(sc->exposure, nullptr);
-            hold(sc->reactive, nullptr);
-            mtlfx::fsr3::retire_state(sc->fsr3);  // until 0.4.16 FSR 3.1's images stayed behind with every scaler released
-            sc->fsr3 = nullptr;
+            for (MlrMTLTexture** t : {&sc->color, &sc->depth, &sc->motion, &sc->output, &sc->exposure, &sc->reactive}) {
+                hold(*t, nullptr);
+            }
+            mtlfx::release_images(sc);
         });
         MLR_LOGI(kTag,
                  "MTLFX: new %s scaler in=%llux%llu out=%llux%llu fmt color=%llu depth=%llu motion=%llu out=%llu "
@@ -137,16 +151,12 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
         reinterpret_cast<objc::IMP>(+[](D* d, objc::SEL, void*, void*) -> void* { return make_scaler(d, false); }));
 
     for (objc::ObjcClass* cls : {g_cls_fx_temporal, g_cls_fx_spatial}) {
-        MLR_FX_OBJ(cls, S, MlrMTLTexture, "colorTexture", "setColorTexture:", color);
-        MLR_FX_OBJ(cls, S, MlrMTLTexture, "depthTexture", "setDepthTexture:", depth);
-        MLR_FX_OBJ(cls, S, MlrMTLTexture, "motionTexture", "setMotionTexture:", motion);
-        MLR_FX_OBJ(cls, S, MlrMTLTexture, "outputTexture", "setOutputTexture:", output);
-        MLR_FX_OBJ(cls, S, MlrMTLTexture, "exposureTexture", "setExposureTexture:", exposure);
-        MLR_FX_OBJ(cls, S, MlrMTLTexture, "reactiveMaskTexture", "setReactiveMaskTexture:", reactive);
-        objc::register_method(cls, "setExposureTexture:",
-            reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL, MlrMTLTexture* t) { if (s) hold(s->exposure, t); }));
-        objc::register_method(cls, "setReactiveMaskTexture:",
-            reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL, MlrMTLTexture* t) { if (s) hold(s->reactive, t); }));
+        MLR_FX_TEX(cls, S, "colorTexture", "setColorTexture:", color);
+        MLR_FX_TEX(cls, S, "depthTexture", "setDepthTexture:", depth);
+        MLR_FX_TEX(cls, S, "motionTexture", "setMotionTexture:", motion);
+        MLR_FX_TEX(cls, S, "outputTexture", "setOutputTexture:", output);
+        MLR_FX_TEX(cls, S, "exposureTexture", "setExposureTexture:", exposure);
+        MLR_FX_TEX(cls, S, "reactiveMaskTexture", "setReactiveMaskTexture:", reactive);
         MLR_FX_OBJ(cls, S, void, "fence", "setFence:", fence);
         MLR_FX_F32(cls, S, "preExposure", "setPreExposure:", pre_exposure);
         MLR_FX_F32(cls, S, "jitterOffsetX", "setJitterOffsetX:", jitter_x);
@@ -183,6 +193,7 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
     using FI = MlrMTLFXFrameInterpolator;
     g_cls_fx_interp_desc = objc::register_class("MTLFXFrameInterpolatorDescriptor", nsobj, sizeof(FD));
     g_cls_fx_interp = objc::register_class("MlrMTLFXFrameInterpolator", nsobj, sizeof(FI));
+    objc::register_method(g_cls_fx_interp, "device", reinterpret_cast<objc::IMP>(+[](FI*, objc::SEL) -> void* { return g_default_device; }));
     objc::register_method(g_cls_fx_interp_desc, "init", default_init_imp<FD>());
     MLR_FX_U64(g_cls_fx_interp_desc, FD, "colorTextureFormat", "setColorTextureFormat:", color_fmt);
     MLR_FX_U64(g_cls_fx_interp_desc, FD, "depthTextureFormat", "setDepthTextureFormat:", depth_fmt);
@@ -205,6 +216,13 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
         const objc::ObjcObject hdr = *static_cast<objc::ObjcObject*>(&f->desc);
         f->desc = *d;
         *static_cast<objc::ObjcObject*>(&f->desc) = hdr;
+        // Its sizes are the scaler's at every encode: a game that makes a new scaler first may drop this one before that.
+        if (f->desc.scaler) objc::retain_object(f->desc.scaler);
+        objc::set_object_dtor(f, +[](objc::ObjcObject* o) {
+            auto* fi = static_cast<FI*>(o);
+            for (MlrMTLTexture** t : {&fi->color, &fi->prev_color, &fi->depth, &fi->motion, &fi->output, &fi->ui}) hold(*t, nullptr);
+            hold(fi->desc.scaler, nullptr);
+        });
         f->reset = true;
         f->id = g_stat_mtlfx_interp_created.fetch_add(1, std::memory_order_relaxed) + 1;
         mtlfx::fg_snap::note_created();
@@ -229,12 +247,12 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
     objc::register_method(g_cls_fx_interp_desc, "newFrameInterpolatorWithDevice:compiler:",
         reinterpret_cast<objc::IMP>(+[](FD* d, objc::SEL, void*, void*) -> void* { return make_interpolator(d); }));
 
-    MLR_FX_OBJ(g_cls_fx_interp, FI, MlrMTLTexture, "colorTexture", "setColorTexture:", color);
-    MLR_FX_OBJ(g_cls_fx_interp, FI, MlrMTLTexture, "prevColorTexture", "setPrevColorTexture:", prev_color);
-    MLR_FX_OBJ(g_cls_fx_interp, FI, MlrMTLTexture, "depthTexture", "setDepthTexture:", depth);
-    MLR_FX_OBJ(g_cls_fx_interp, FI, MlrMTLTexture, "motionTexture", "setMotionTexture:", motion);
-    MLR_FX_OBJ(g_cls_fx_interp, FI, MlrMTLTexture, "outputTexture", "setOutputTexture:", output);
-    MLR_FX_OBJ(g_cls_fx_interp, FI, MlrMTLTexture, "uiTexture", "setUITexture:", ui);
+    MLR_FX_TEX(g_cls_fx_interp, FI, "colorTexture", "setColorTexture:", color);
+    MLR_FX_TEX(g_cls_fx_interp, FI, "prevColorTexture", "setPrevColorTexture:", prev_color);
+    MLR_FX_TEX(g_cls_fx_interp, FI, "depthTexture", "setDepthTexture:", depth);
+    MLR_FX_TEX(g_cls_fx_interp, FI, "motionTexture", "setMotionTexture:", motion);
+    MLR_FX_TEX(g_cls_fx_interp, FI, "outputTexture", "setOutputTexture:", output);
+    MLR_FX_TEX(g_cls_fx_interp, FI, "uiTexture", "setUITexture:", ui);
     MLR_FX_OBJ(g_cls_fx_interp, FI, void, "fence", "setFence:", fence);
     MLR_FX_F32(g_cls_fx_interp, FI, "deltaTime", "setDeltaTime:", delta_time);
     MLR_FX_F32(g_cls_fx_interp, FI, "nearPlane", "setNearPlane:", near_plane);
@@ -286,6 +304,7 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
 #undef MLR_FX_BOOL
 #undef MLR_FX_F32
 #undef MLR_FX_OBJ
+#undef MLR_FX_TEX
 }
 
 void storage_write_selftest() {
@@ -606,7 +625,7 @@ void key_pipeline_cache_by_driver() {
     }
 
     constexpr size_t kKeepOtherDrivers = 2;
-    std::vector<std::pair<fs::file_time_type, fs::path>> others;
+    std::vector<std::pair<fs::file_time_type, fs::path>> others;  // one entry a driver: its .bin and its list have one name
     std::error_code ec;
     for (const auto& ent : fs::directory_iterator(dir, ec)) {
         // A driver that keeps its pipelines itself has no .bin, only its list (psolib_list_path) and the particle kernels.
@@ -618,16 +637,22 @@ void key_pipeline_cache_by_driver() {
         const fs::path bin = ent.path().parent_path() / n;
         if (bin.extension() != ".bin" || n.rfind("vk_pipeline_cache", 0) != 0 || bin == fs::path(p)) continue;
         std::error_code tec;
-        others.emplace_back(fs::last_write_time(ent.path(), tec), bin);
+        const fs::file_time_type at = fs::last_write_time(ent.path(), tec);
+        const auto same = std::find_if(others.begin(), others.end(), [&](const auto& o) { return o.second == bin; });
+        if (same == others.end()) {
+            others.emplace_back(at, bin);
+        } else {
+            same->first = std::max(same->first, at);
+        }
     }
     std::sort(others.begin(), others.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
     for (size_t i = kKeepOtherDrivers; i < others.size(); ++i) {
         std::error_code rec;
         const auto sz = fs::file_size(others[i].second, rec);
         fs::remove(others[i].second, rec);
-        // Its PSO warm-up lists (the variant is part of the stem; .warmed.txt = 0.1.60 and earlier) and the particle
-        // kernels built ahead.
-        for (const char* ext : {".warmed.v2.txt", ".ondisk.txt", ".warmed.txt", ".particles.pack"}) {
+        // Its PSO warm-up lists (the variant is part of the stem; .warmed.txt = 0.1.60 and earlier), the particle
+        // kernels built ahead and the pipelines it did not come back from.
+        for (const char* ext : {".warmed.v2.txt", ".ondisk.txt", ".warmed.txt", ".particles.pack", ".particles.ondisk.pack", ".begun.txt"}) {
             fs::path with_it = others[i].second;
             fs::remove(with_it.replace_extension(ext), rec);
         }

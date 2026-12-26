@@ -43,6 +43,10 @@ void set_frame_tick_ns(int64_t ns);
 void note_commit() noexcept;
 void note_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period_ns) noexcept;
 
+// From the completion thread: the GPU stood idle for `ns` because the game's next command buffer was not there yet (the
+// runtime's own pacing waits left out).
+void note_gpu_starved(int64_t ns) noexcept;
+
 // After each pipeline the driver compiled on a thread of the game itself, with the time it took. Notes which threads
 // do that all the time; on such a thread it may sleep for a while when a frame limit holds and the phone is hot.
 void compiled(int64_t ns) noexcept;

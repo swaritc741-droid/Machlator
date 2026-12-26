@@ -158,6 +158,7 @@ std::string attr_text(const void* a) {
 
 // What is known of `o` (a view or a window) goes with it: called just before its memory is freed.
 void ui_forget(const void* o) {
+    if (void* event_view = const_cast<void*>(o)) g_event_view.compare_exchange_strong(event_view, nullptr, std::memory_order_acq_rel);
     std::vector<void*> drop;
     bool was_shown = false;
     {
@@ -723,7 +724,7 @@ void json_text(std::string& out, const std::string& s) {
             ++i;
             continue;
         }
-        const int len = c >= 0xF0 && c < 0xF5 ? 4 : c >= 0xE0 ? 3 : c >= 0xC2 && c < 0xE0 ? 2 : 0;
+        const int len = c >= 0xF0 && c < 0xF5 ? 4 : c >= 0xE0 && c < 0xF0 ? 3 : c >= 0xC2 && c < 0xE0 ? 2 : 0;
         bool good = len > 0 && i + static_cast<size_t>(len) <= s.size();
         uint32_t cp = len == 4 ? c & 0x07u : len == 3 ? c & 0x0Fu : c & 0x1Fu;
         for (int k = 1; good && k < len; ++k) {

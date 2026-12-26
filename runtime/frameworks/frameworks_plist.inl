@@ -684,6 +684,24 @@ void register_property_lists(loader::SymbolResolver& resolver) {
         BinaryPlistWriter w;
         return (format == kPlistXml || format == kPlistBinary) && plist_visit(list, w, 0, why);
     });
+    // CFPropertyListCreateFromXMLData(allocator, data, mutability, errorString): CoreFoundation's older way to the same
+    // reader; in spite of its name it takes a binary list too, as on macOS. The mutability values are the options above.
+    // The caller releases the list and, when there is none, the reason in *errorString.
+    resolver.register_host_library_symbol("CoreFoundation", "_CFPropertyListCreateFromXMLData",
+        reinterpret_cast<void*>(+[](void*, void* data, uint64_t options, void** error) -> void* {
+        if (error) *error = nullptr;
+        std::string bytes, why;
+        if (data && cf_kind_of(data) == CfKind::kData) {
+            const auto& b = static_cast<const CFDataObj*>(data)->bytes;
+            bytes.assign(b.begin(), b.end());
+        }
+        void* const v = bytes.empty() ? nullptr : read_property_list(bytes, PlistObjects(options), &why);
+        if (v) return v;
+        if (bytes.empty()) why = "Cannot parse a NULL or zero-length data";
+        MLR_LOGW(kTag, "CFPropertyListCreateFromXMLData: %zu bytes are not a property list: %s", bytes.size(), why.c_str());
+        if (error) *error = make_nsstring(why);
+        return nullptr;
+    }));
 #undef CM
 }
 }  // namespace

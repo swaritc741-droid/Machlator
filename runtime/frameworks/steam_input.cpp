@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <mutex>
@@ -25,6 +26,13 @@
 #include "frameworks_core.hpp"
 #include "steam_input.hpp"
 #include "steam_input_layout.hpp"
+
+// The game's own file calls (darwin_errno_fs.cpp); absent in the PC tests.
+extern "C" {
+__attribute__((weak)) int darwin_open(const char* path, int oflag, ...);
+__attribute__((weak)) ssize_t darwin_read(int fd, void* buf, size_t n);
+__attribute__((weak)) int darwin_close(int fd);
+}
 
 namespace machlator::frameworks {
 namespace {
@@ -76,9 +84,17 @@ int64_t now_ns() {
 }
 
 bool read_file(const std::string& path, std::string& out) {
-    std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) return false;
     out.clear();
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        // A path as the game knows it: another spelling of its letters, a Mac's folder.
+        const int fd = darwin_open && darwin_read && darwin_close ? darwin_open(path.c_str(), 0 /* O_RDONLY */) : -1;
+        if (fd < 0) return false;
+        char part[16384];
+        for (ssize_t n; (n = darwin_read(fd, part, sizeof(part))) > 0 && out.size() < (8u << 20);) out.append(part, static_cast<size_t>(n));
+        darwin_close(fd);
+        return !out.empty();
+    }
     char buf[16384];
     for (size_t n; (n = std::fread(buf, 1, sizeof(buf), f)) > 0 && out.size() < (8u << 20);) out.append(buf, n);
     std::fclose(f);
@@ -602,6 +618,9 @@ void steam_input_run_callbacks() {
             std::memcpy(data, &kController, 8);  // SteamInputDeviceConnected_t
         } else {  // SteamInputConfigurationLoaded_t (pack 4): app id, the pad, the layout's author, its revision, two flags
             const uint32_t major = 1;
+            const char* id = std::getenv("SteamAppId");
+            const uint32_t app = id ? static_cast<uint32_t>(std::strtoul(id, nullptr, 10)) : 0;
+            std::memcpy(data, &app, 4);
             std::memcpy(data + 4, &kController, 8);
             std::memcpy(data + 20, &major, 4);
             data[28] = 1;  // m_bUsesSteamInputAPI

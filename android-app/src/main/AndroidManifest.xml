@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.K1rAQu.Machlator"
-    android:versionCode="478"
-    android:versionName="0.5.77">
+    android:versionCode="520"
+    android:versionName="0.6.19">
 
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
@@ -79,6 +79,14 @@
             android:screenOrientation="behind"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|touchscreen"
             android:windowSoftInputMode="stateHidden" />
+
+        <!-- Starts a game by its id for other apps (frontends such as Beacon); shows nothing itself. singleTask: it always
+             comes up in the launcher's own task, above whatever is open there, never in the task of the app that asked. -->
+        <activity
+            android:name=".LaunchGameActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:theme="@android:style/Theme.NoDisplay" />
 
         <!-- The editor of a game's on-screen layout, without the game: always on its side, as the layout is used. -->
         <activity

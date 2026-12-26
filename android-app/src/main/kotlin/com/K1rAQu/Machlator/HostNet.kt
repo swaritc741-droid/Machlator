@@ -53,24 +53,40 @@ object HostNet {
      * has come every 100 ms, so that a game sees its download move while it runs (libcurl's progress calls).
      */
     private fun readAll(input: InputStream, progress: Long, expected: Long): ByteArray {
-        val out = ByteArrayOutputStream(if (expected in 1..(64L shl 20)) expected.toInt() else 32)
-        val buf = ByteArray(64 * 1024)
+        if (expected > MAX_BODY) throw IOException("the response is larger than ${MAX_BODY shr 20} MiB")
         var told = 0L
+        fun tell(have: Int, last: Boolean = false) {
+            if (progress == 0L) return
+            val now = SystemClock.elapsedRealtime()
+            if (!last && now - told < 100) return
+            told = now
+            MachlatorJni.nativeHttpProgress(progress, have.toLong(), expected)
+        }
         if (progress != 0L) MachlatorJni.nativeHttpProgress(progress, 0, expected)
-        while (true) {
-            val n = input.read(buf)
+        // A length the server gave: one array of that size, without the copies of one that grows.
+        val whole = ByteArray(if (expected > 0) expected.toInt() else 0)
+        var have = 0
+        while (have < whole.size) {
+            val n = input.read(whole, have, minOf(whole.size - have, 64 * 1024))
             if (n < 0) break
+            have += n
+            tell(have)
+        }
+        val buf = ByteArray(64 * 1024)
+        var n = input.read(buf)
+        if (n < 0) {
+            tell(have, last = true)
+            return if (have == whole.size) whole else whole.copyOf(have)
+        }
+        val out = ByteArrayOutputStream(maxOf(have + n, 32))
+        out.write(whole, 0, have)
+        while (n >= 0) {
             out.write(buf, 0, n)
             if (out.size() > MAX_BODY) throw IOException("the response is larger than ${MAX_BODY shr 20} MiB")
-            if (progress != 0L) {
-                val now = SystemClock.elapsedRealtime()
-                if (now - told >= 100) {
-                    told = now
-                    MachlatorJni.nativeHttpProgress(progress, out.size().toLong(), expected)
-                }
-            }
+            tell(out.size())
+            n = input.read(buf)
         }
-        if (progress != 0L) MachlatorJni.nativeHttpProgress(progress, out.size().toLong(), expected)
+        tell(out.size(), last = true)
         return out.toByteArray()
     }
 
@@ -97,39 +113,77 @@ object HostNet {
         val m = String(method, Charsets.UTF_8).uppercase()
         val u = String(url, Charsets.UTF_8)
         if (!u.startsWith("https://", true) && !u.startsWith("http://", true)) return fail(-1002, "not an http(s) URL")
+        val headers = ArrayList<Pair<String, String>>()
+        for (i in names.indices) {
+            val n = String(names[i], Charsets.UTF_8)
+            if (n.isEmpty() || n.lowercase() in CLIENT_HEADERS) continue
+            headers += n to String(values.getOrNull(i) ?: ByteArray(0), Charsets.UTF_8)
+        }
         return try {
-            val conn = URL(u).openConnection() as HttpURLConnection
-            val timeout = timeoutMs.coerceIn(1000, 600_000)
-            conn.connectTimeout = timeout
-            conn.readTimeout = timeout
-            conn.instanceFollowRedirects = followRedirects
-            conn.useCaches = false
-            conn.requestMethod = m
-            for (i in names.indices) {
-                val n = String(names[i], Charsets.UTF_8)
-                if (n.isEmpty() || n.lowercase() in CLIENT_HEADERS) continue
-                conn.addRequestProperty(n, String(values.getOrNull(i) ?: ByteArray(0), Charsets.UTF_8))
-            }
-            if (m !in NO_BODY && (body != null && body.isNotEmpty() || m == "POST" || m == "PUT" || m == "PATCH")) {
-                val b = body ?: ByteArray(0)
-                conn.doOutput = true
-                conn.setFixedLengthStreamingMode(b.size)
-                conn.outputStream.use { it.write(b) }
-            }
-            val code = conn.responseCode
-            if (code < 0) return fail(-1011, "not an HTTP response")
-            val stream = if (code >= 400) conn.errorStream else runCatching { conn.inputStream }.getOrNull()
-            val bytes = if (m == "HEAD") ByteArray(0) else stream?.use { readAll(it, progress, conn.contentLengthLong) } ?: ByteArray(0)
-            val hn = ArrayList<String>()
-            val hv = ArrayList<String>()
-            for ((k, vs) in conn.headerFields) {
-                if (k == null || k.startsWith("X-Android-", true)) continue  // the status line, the client's own notes
-                for (v in vs) { hn += k; hv += v }
-            }
-            Result(code, conn.url.toString(), hn.toTypedArray(), hv.toTypedArray(), bytes, 0, "")
+            request(m, u, headers, body, timeoutMs, followRedirects, progress)
         } catch (e: Throwable) {
             errorOf(e)
         }
+    }
+
+    /** Sends the request, and the ones its answers point to ([HttpRedirect]). */
+    private fun request(method: String, url: String, headers: ArrayList<Pair<String, String>>, body: ByteArray?, timeoutMs: Int,
+                        followRedirects: Boolean, progress: Long): Result {
+        var m = method
+        var u = url
+        var send = body
+        var hops = 0
+        while (true) {
+            val conn = open(m, u, headers, send, timeoutMs)
+            val code = conn.responseCode
+            if (code < 0) return fail(-1011, "not an HTTP response")
+            val next = if (followRedirects) HttpRedirect.next(code, m, u, conn.getHeaderField("Location")) else null
+            if (next == HttpRedirect.Refused.TO_PLAIN_HTTP && !toldPlainHttp) {
+                toldPlainHttp = true
+                android.util.Log.w("MLR_NET", "${URL(u).host} sends an https request to plain http: not followed (said once)")
+            }
+            if (next !is HttpRedirect.Next) return answer(conn, code, m, progress)
+            if (++hops > HttpRedirect.MOST) return fail(-1007, "too many redirects")
+            runCatching { conn.inputStream?.use { it.skip(64L * 1024) } }  // read to its end, the connection serves again
+            headers.removeAll { !HttpRedirect.keeps(it.first, next) }
+            if (!next.withBody) send = null
+            m = next.method
+            u = next.url
+        }
+    }
+
+    @Volatile private var toldPlainHttp = false
+
+    /** One request, sent. */
+    private fun open(m: String, u: String, headers: List<Pair<String, String>>, body: ByteArray?, timeoutMs: Int): HttpURLConnection {
+        val conn = Https.open(u)
+        val timeout = timeoutMs.coerceIn(1000, 600_000)
+        conn.connectTimeout = timeout
+        conn.readTimeout = timeout
+        conn.instanceFollowRedirects = false
+        conn.useCaches = false
+        conn.requestMethod = m
+        for ((n, v) in headers) conn.addRequestProperty(n, v)
+        if (m !in NO_BODY && (body != null && body.isNotEmpty() || m == "POST" || m == "PUT" || m == "PATCH")) {
+            val b = body ?: ByteArray(0)
+            conn.doOutput = true
+            conn.setFixedLengthStreamingMode(b.size)
+            conn.outputStream.use { it.write(b) }
+        }
+        return conn
+    }
+
+    /** The answer with its body. */
+    private fun answer(conn: HttpURLConnection, code: Int, m: String, progress: Long): Result {
+        val stream = if (code >= 400) conn.errorStream else runCatching { conn.inputStream }.getOrNull()
+        val bytes = if (m == "HEAD") ByteArray(0) else stream?.use { readAll(it, progress, conn.contentLengthLong) } ?: ByteArray(0)
+        val hn = ArrayList<String>()
+        val hv = ArrayList<String>()
+        for ((k, vs) in conn.headerFields) {
+            if (k == null || k.startsWith("X-Android-", true)) continue  // the status line, the client's own notes
+            for (v in vs) { hn += k; hv += v }
+        }
+        return Result(code, conn.url.toString(), hn.toTypedArray(), hv.toTypedArray(), bytes, 0, "")
     }
 
     private val systemTrust: X509TrustManager by lazy { trustManager(null) }
@@ -155,22 +209,28 @@ object HostNet {
         return chain.toList()
     }
 
-    /**
-     * Checks a server's chain (DER, the server's certificate first) for [host] ("" = no name check): against the
-     * phone's trusted authorities, or against the game's own [anchors] (only them when [anchorsOnly]). Trusted: "+"
-     * followed by the leaf's subject, its issuer and the root (for the log); else why not.
-     */
+    /** [verify] for a chain and anchors in DER. */
     @JvmStatic
     fun verifyChain(chain: Array<ByteArray>, host: ByteArray, anchors: Array<ByteArray>, anchorsOnly: Boolean): String? {
         return try {
             val cf = CertificateFactory.getInstance("X.509")
             fun parse(b: ByteArray) = cf.generateCertificate(ByteArrayInputStream(b)) as X509Certificate
-            if (chain.isEmpty()) return "no certificates"
-            val certs = chain.map(::parse).toTypedArray()
-            val own = anchors.map(::parse)
-            val h = String(host, Charsets.UTF_8)
+            verify(chain.map(::parse).toTypedArray(), String(host, Charsets.UTF_8), anchors.map(::parse), anchorsOnly)
+        } catch (e: Throwable) {
+            e.message ?: e.javaClass.simpleName
+        }
+    }
+
+    /**
+     * Checks a server's chain (the server's certificate first) for [h] ("" = no name check): against the phone's trusted
+     * authorities, or against the game's own anchors [own] (only them when [anchorsOnly]). Trusted: "+" followed by the
+     * leaf's subject, its issuer and the root (for the log); else why not.
+     */
+    fun verify(certs: Array<X509Certificate>, h: String, own: List<X509Certificate>, anchorsOnly: Boolean): String {
+        return try {
+            if (certs.isEmpty()) return "no certificates"
             if (certs.size == 1 && h.isEmpty() && !anchorsOnly) {
-                TlsNames.appleRootTrustName(chain[0])?.let { rootName ->
+                TlsNames.appleRootTrustName(certs[0].encoded)?.let { rootName ->
                     certs[0].checkValidity()
                     return "+" + certs[0].subjectX500Principal.name + " | issued by " +
                         certs[0].issuerX500Principal.name + " | " + rootName

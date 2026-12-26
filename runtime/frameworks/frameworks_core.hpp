@@ -1,7 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <iterator>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -178,6 +182,20 @@ using FilePanelSink = bool (*)(const FilePanelRequest& request);
 void set_file_panel_sink(FilePanelSink sink);
 // What the player chose, as paths the game can open; none = cancelled. `note` goes to the log. Any thread.
 void file_panel_answer(int id, std::vector<std::string> paths, const std::string& note);
+// An NSAlert with a text field in it, a program's "type a name": the Android side shows a dialog with a field and answers
+// with text_prompt_answer(id, ...), once.
+struct TextPromptRequest {
+    int id = 0;
+    std::string title, message;        // -messageText, -informativeText
+    std::string text, hint;            // what the field holds, and shows while it is empty
+    bool secure = false;               // NSSecureTextField
+    std::vector<std::string> buttons;  // in the order added, at least one
+};
+// true = the dialog is shown and an answer will come. Set before the game starts; nullptr (the default) = no alert is shown.
+using TextPromptSink = bool (*)(const TextPromptRequest& request);
+void set_text_prompt_sink(TextPromptSink sink);
+// The button the player chose (its index) and the field's text. Any thread.
+void text_prompt_answer(int id, int button, const std::string& text);
 // The game's .app folder (set_app_paths).
 const std::string& app_bundle_dir();
 // GCDeviceHaptics, CHHapticEngine, CHHapticPattern, CHHapticEvent, the parameters and pattern players, played on the
@@ -201,6 +219,11 @@ bool gamepad_present();
 // at `caller` opens a HID manager that looks for controllers; true = a controller that is present is shown at once, not
 // with the player's first press. `values_taken(cb)`: the game's queue callback `cb` has just run, on this thread.
 void set_hid_game_hooks(bool (*pad_from_start)(const void* caller), void (*values_taken)(const void* cb));
+// The HID pad for a Windows game converted to a Mac build. Its buttons and axes are listed in the order of an XInput pad on
+// Windows, not in that of the 360Controller driver (a game numbers them by their place in the list; hid_pad_layout.hpp has
+// both). And it is shown whether or not GameController has been asked for the pad: such a game does not know GameController,
+// what asks is something the converter added. Before the pad is first shown; later it changes nothing.
+void set_hid_pad_as_on_windows();
 // Whether the game has read the virtual controller through GameController (-extendedGamepad, -physicalInputProfile,
 // -capture): the HID pad is then not shown, or every press would reach the game twice.
 bool gc_gamepad_read_by_game();
@@ -224,10 +247,21 @@ uint64_t registered_cf_type_id(const void* obj);
 // game's __cfstring literals and the runtime's own constants). CFString counts lengths and ranges in UTF-16 units.
 std::u16string utf8_to_utf16(std::string_view utf8);       // invalid bytes become U+FFFD
 std::string utf16_to_utf8(const char16_t* units, size_t n);  // unpaired surrogates become U+FFFD
+// kCFStringEncodingMacRoman (0), the encoding CFStringGetSystemEncoding names. One exception to it, both ways: an absolute
+// path stays UTF-8. Programs hand a path to open() in the system's encoding; on a Mac that works because a game's folder
+// has an ASCII name, here the player's folder may have any, and Android's file names are UTF-8 bytes.
+std::string mac_roman_to_utf8(std::string_view bytes);
+int mac_roman_byte(char16_t unit);  // -1: MacRoman has no such character
+bool mac_roman_keeps_utf8(std::string_view utf8);  // the exception above
 bool cf_is_string(const void* obj);
 // Contents of a string object; "" for nil and for any other object (logged once per class).
 std::string cf_string_utf8(const void* s);
 std::u16string cf_string_utf16(const void* s);
+// cf_string_utf8 without the copy where the object holds the bytes itself; `made` keeps them where it does not (a UTF-16
+// literal). For a call that only looks: the bytes are the string's own.
+std::string_view cf_string_view(const void* s, std::string& made);
+// The unit at `i` of cf_string_utf16, 0 past the end.
+uint16_t cf_string_unit(const void* s, uint64_t i);
 // An NSDate (NSDateObj in the .cpp files: the object header, then one double) holds seconds since 2001-01-01 UTC. Until
 // 0.3.8 it held seconds from the moment it was made, and a date kept for a while meant another moment.
 inline constexpr double kReferenceDateUnix = 978307200.0;
@@ -281,7 +315,7 @@ public:
         return *this;
     }
     DictStore& operator=(const Map& m) {
-        replace(m.empty() ? nullptr : new Body{m, {}});
+        replace(m.empty() ? nullptr : new Body{m, {}, {}, 0});
         return *this;
     }
     iterator begin() { return seen().begin(); }
@@ -293,24 +327,62 @@ public:
     size_t count(const std::string& k) const { return seen().count(k); }
     size_t size() const { return body_ ? body_->map.size() : 0; }
     bool empty() const { return size() == 0; }
-    void*& operator[](const std::string& k) { return own().map[k]; }
+    void*& operator[](const std::string& k) {
+        Body& b = own();
+        ++b.edits;
+        return b.map[k];
+    }
     template <typename K>
-    auto emplace(K&& k, void* v) { return own().map.emplace(std::forward<K>(k), v); }
+    auto emplace(K&& k, void* v) {
+        Body& b = own();
+        ++b.edits;
+        return b.map.emplace(std::forward<K>(k), v);
+    }
     void erase(iterator it) {
-        void* key = nullptr;
-        if (const auto h = body_->held.find(it->first); h != body_->held.end()) {
-            key = h->second;
-            body_->held.erase(h);
-        }
+        void* const key = taken(body_->held, it->first);
+        void* const walked = taken(body_->walked, it->first);
+        ++body_->edits;
         body_->map.erase(it);
+        if (walked) dict_key_release(walked);
         if (key) dict_key_release(key);  // last: its -dealloc may look at the dictionary
     }
     void clear() {
         if (!body_) return;
-        Map held;
+        Map held, walked;
         held.swap(body_->held);
+        walked.swap(body_->walked);
+        ++body_->edits;
         body_->map.clear();
+        for (const auto& kv : walked) dict_key_release(kv.second);
         for (const auto& kv : held) dict_key_release(kv.second);
+    }
+    // The next keys of a for-in loop, at most `room`; `at` (three words, zero at first) is where the loop is.
+    // `key_of` gives the object of a stored key, *made: a new one, +1. Such a one stays with its entry, so every loop gets
+    // the same object, as in Foundation. Several threads may walk one dictionary at the same time.
+    size_t walk(uint64_t* at, void** out, size_t room, void* (*key_of)(const DictStore&, const std::string&, bool* made)) const {
+        if (!body_) return 0;
+        static std::mutex* const s_mtx = new std::mutex;
+        std::lock_guard<std::mutex> lock(*s_mtx);
+        static_assert(sizeof(iterator) == sizeof(at[1]) && std::is_trivially_copyable_v<iterator>);
+        Map& map = body_->map;
+        iterator it = map.begin();
+        if (at[0] != 0 && at[2] == body_->edits) std::memcpy(&it, &at[1], sizeof(it));
+        else std::advance(it, static_cast<ptrdiff_t>(std::min<size_t>(at[0], map.size())));
+        size_t n = 0;
+        for (; n < room && it != map.end(); ++it) {
+            const auto w = body_->walked.find(it->first);
+            void* key = w != body_->walked.end() ? w->second : nullptr;
+            if (!key) {
+                bool made = false;
+                key = key_of(*this, it->first, &made);
+                if (made) body_->walked.emplace(it->first, key);
+            }
+            out[n++] = key;
+        }
+        at[0] += n;
+        std::memcpy(&at[1], &it, sizeof(it));
+        at[2] = body_->edits;
+        return n;
     }
     // `key`, the object behind the stored key `k`, stays alive while `k` is in here. Nothing to do for strings, numbers
     // and data. The first one stays when a key is put again, as in Foundation.
@@ -328,8 +400,17 @@ public:
 private:
     struct Body {
         Map map;
-        Map held;  // stored key -> its object, +1
+        Map held;    // stored key -> its object, +1
+        Map walked;  // stored key -> the object made for a for-in loop (walk), +1
+        unsigned long edits = 0;  // counts the changes of `map`
     };
+    static void* taken(Map& from, const std::string& k) {
+        const auto it = from.find(k);
+        if (it == from.end()) return nullptr;
+        void* const key = it->second;
+        from.erase(it);
+        return key;
+    }
     // Nothing is ever put into this one: what adds goes through own().
     static Map& none() {
         static Map* const m = new Map;
@@ -343,10 +424,11 @@ private:
     static Body* copy_of(const Body* b) {
         if (!b || b->map.empty()) return nullptr;
         for (const auto& kv : b->held) dict_key_retain(kv.second);
-        return new Body(*b);
+        return new Body{b->map, b->held, {}, 0};
     }
     static void drop(Body* b) {
         if (!b) return;
+        for (const auto& kv : b->walked) dict_key_release(kv.second);
         for (const auto& kv : b->held) dict_key_release(kv.second);
         delete b;
     }

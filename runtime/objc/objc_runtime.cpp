@@ -89,6 +89,7 @@ constexpr uint32_t kHdrAssoc = 1;    // objc_setAssociatedObject was used on it
 constexpr uint32_t kHdrOwed = 2;     // autorelease_owed: its creating pool holds an entry for it
 constexpr uint32_t kHdrVouched = 4;  // vouch_unkept: that pool may release it
 constexpr uint32_t kHdrFactory = 8;  // mark_factory_ref: one of its references belongs to nobody
+constexpr uint32_t kHdrWeak = 16;    // a __weak variable pointed at it once: g_weak_table may have an entry
 
 std::mutex g_objc_mtx;  // classes, selectors, method tables, associated objects
 std::unordered_map<std::string, ObjcClass*, SelNameHash, std::equal_to<>> g_classes;
@@ -378,6 +379,7 @@ enum StatId : unsigned {
     kStOwedReleased,  // released when the creating pool closed (vouched for)
     kStOwedLeft,      // the creating pool closed with nobody vouching: the object stays, as before 0.3.65
     kStOwedAutoreleased,  // of kStOwedMade: owed because the game autoreleased it (ObjcClass::owed_on_autorelease)
+    kStFresh,         // autorelease_fresh: objects our factories made for an ARC program, given to its pools
     kStOwedKept,      // keep_owed took an owed object out of its pool's reach: never released by it (issue 28)
     kStCount
 };
@@ -402,7 +404,15 @@ std::atomic<ThreadStats*> g_stats_all{nullptr};
 std::mutex g_stats_mtx;               // the free list below
 ThreadStats* g_stats_free = nullptr;  // blocks of exited threads
 std::atomic<uint32_t> g_next_stats_index{1};  // next ObjcClass::stats_index (0 = none)
-thread_local ThreadStats* t_stats = nullptr;  // trivially destructible: still valid during thread-exit destructors
+struct PoolTls;
+// The thread's own pointers, in one variable: a function that needs both looks the thread up once. Trivially
+// destructible, so still valid during thread-exit destructors.
+struct ThreadSlots {
+    ThreadStats* stats = nullptr;
+    PoolTls* pool = nullptr;
+    bool pool_ended = false;  // the thread's first PoolTls went at thread exit
+};
+thread_local ThreadSlots t_slots;
 
 void note_thread_stats_attached();  // defined with PoolTls: its destructor gives the block back at thread exit
 
@@ -423,14 +433,14 @@ ThreadStats* attach_thread_stats() {
             s->next_all = head;
         } while (!g_stats_all.compare_exchange_weak(head, s, std::memory_order_release, std::memory_order_relaxed));
     }
-    t_stats = s;
+    t_slots.stats = s;
     note_thread_stats_attached();
     return s;
 }
 
-// Thread exit: the block goes to the free list. t_stats keeps pointing at it (see above: late adds stay exact).
+// Thread exit: the block goes to the free list. t_slots keeps pointing at it (see above: late adds stay exact).
 void detach_thread_stats() {
-    ThreadStats* s = t_stats;
+    ThreadStats* s = t_slots.stats;
     if (!s) return;
     std::lock_guard lock(g_stats_mtx);
     s->next_free = g_stats_free;
@@ -438,7 +448,7 @@ void detach_thread_stats() {
 }
 
 inline ThreadStats* thread_stats() {
-    ThreadStats* s = t_stats;
+    ThreadStats* s = t_slots.stats;
     return s ? s : attach_thread_stats();
 }
 inline void stat_add(StatId id, uint64_t v = 1) { thread_stats()->n[id].fetch_add(v, std::memory_order_relaxed); }
@@ -747,7 +757,7 @@ namespace {
 struct GameObjTrailer {
     uint64_t magic;
     std::atomic<int32_t> refcount;
-    std::atomic<uint32_t> flags;  // kHdrAssoc
+    std::atomic<uint32_t> flags;  // kHdrAssoc, kHdrWeak
 };
 static_assert(sizeof(GameObjTrailer) == 16);
 constexpr uint64_t kGameObjMagic = 0x4D4C5247414D454FULL;
@@ -879,13 +889,15 @@ void set_object_lifecycle(bool on) { g_lifecycle.store(on, std::memory_order_rel
 bool object_lifecycle() { return g_lifecycle.load(std::memory_order_relaxed); }
 
 namespace {
-std::atomic<bool> g_arc_program{false};
+std::atomic<bool> g_arc_program{false}, g_free_fresh{true};
 }  // namespace
 void set_arc_program(bool on) {
     g_arc_program.store(on, std::memory_order_relaxed);
     set_object_lifecycle(on);
 }
 bool arc_program() { return g_arc_program.load(std::memory_order_relaxed); }
+void set_fresh_objects_freed(bool on) { g_free_fresh.store(on, std::memory_order_relaxed); }
+bool fresh_objects_freed() { return arc_program() && g_free_fresh.load(std::memory_order_relaxed); }
 
 ObjcObject* alloc_object(ObjcClass* cls, size_t size_bytes) {
     cls = normalize_class(cls);  // raw guest class -> host class (lock-free on the new paths)
@@ -991,7 +1003,7 @@ const ObjcClass* object_class(const void* obj) {
 }
 
 namespace {
-void weak_clear_for(ObjcObject* obj);
+void weak_clear_for(ObjcObject* obj, const std::atomic<uint32_t>& flags);
 
 // Blocks are not host objects (no header in front): a heap block keeps its count in its flags. Until 0.3.8 objc_retain and
 // objc_release did nothing on one, so every block ARC code copied (objc_retainBlock ... objc_release) stayed for ever.
@@ -1016,8 +1028,8 @@ void drop_associations(ObjcObject* obj) {
 // The last reference of an object in the game's memory went: its -dealloc, which ends in objc_destructInstance and gives
 // the memory back. Nothing of the object may be read once that has run.
 void release_game_object(ObjcObject* obj, GameObjTrailer* t) {
-    if (t->refcount.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
-    weak_clear_for(obj);
+    if (t->refcount.fetch_sub(1, std::memory_order_seq_cst) != 1) return;
+    weak_clear_for(obj, t->flags);
     t->refcount.store(kDeallocatingCount, std::memory_order_relaxed);
     count_object_freed(static_cast<ObjcClass*>(obj->isa));
     g_lc_deallocs.fetch_add(1, std::memory_order_relaxed);
@@ -1078,7 +1090,6 @@ int64_t retain_count(const ObjcObject* obj) {
 namespace {
 std::mutex g_weak_mtx;
 std::unordered_map<ObjcObject*, std::vector<void**>> g_weak_table;
-std::atomic<uint32_t> g_weak_objects{0};  // fast path: no lock in release_object while no object has weak refs
 
 bool host_object(ObjcObject* obj) {
     return is_valid_heap_objc_ptr(obj) && header_of(obj)->magic == kHostObjMagic;
@@ -1126,19 +1137,14 @@ void weak_unregister_locked(ObjcObject* obj, void** slot) {
     if (it == g_weak_table.end()) return;
     auto& v = it->second;
     v.erase(std::remove(v.begin(), v.end(), slot), v.end());
-    if (v.empty()) {
-        g_weak_table.erase(it);
-        g_weak_objects.fetch_sub(1, std::memory_order_relaxed);
-    }
+    if (v.empty()) g_weak_table.erase(it);
 }
-void weak_register_locked(ObjcObject* obj, void** slot) {
-    auto& v = g_weak_table[obj];
-    if (v.empty()) g_weak_objects.fetch_add(1, std::memory_order_relaxed);
-    v.push_back(slot);
-}
-// The object is being freed: its weak variables become nil.
-void weak_clear_for(ObjcObject* obj) {
-    if (g_weak_objects.load(std::memory_order_acquire) == 0) return;
+void weak_register_locked(ObjcObject* obj, void** slot) { g_weak_table[obj].push_back(slot); }
+// The object is being freed: its weak variables become nil. No lock for an object that never had one (kHdrWeak).
+// The flag is read after the count went to zero, and weak_store reads the count after it set the flag (all seq_cst): one
+// of the two sees the other, so either this waits for the entry or the variable becomes nil there.
+void weak_clear_for(ObjcObject* obj, const std::atomic<uint32_t>& flags) {
+    if (!(flags.load(std::memory_order_seq_cst) & kHdrWeak)) return;
     std::lock_guard lock(g_weak_mtx);
     auto it = g_weak_table.find(obj);
     if (it == g_weak_table.end()) return;
@@ -1146,7 +1152,6 @@ void weak_clear_for(ObjcObject* obj) {
         if (*slot == obj) *slot = nullptr;
     }
     g_weak_table.erase(it);
-    g_weak_objects.fetch_sub(1, std::memory_order_relaxed);
 }
 }  // namespace
 
@@ -1159,7 +1164,9 @@ void* weak_store(void** slot, void* value) {
     // An object already on its way out is stored as nil, as objc4 does for a deallocating object.
     const std::atomic<int32_t>* const count = nv ? count_of(nv) : nullptr;
     if (count) {
-        const int32_t n = count->load(std::memory_order_acquire);
+        GameObjTrailer* const t = game_obj(nv);
+        (t ? t->flags : header_of(nv)->flags).fetch_or(kHdrWeak, std::memory_order_seq_cst);  // before the table has it
+        const int32_t n = count->load(std::memory_order_seq_cst);
         if (n <= 0 || n >= kDeallocatingCount / 2) nv = nullptr;
     }
     *slot = nv;
@@ -1215,10 +1222,10 @@ void release_object(ObjcObject* obj) {
     }
     auto* hdr = reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
     if (hdr->magic == kHostObjMagic) {
-        const int32_t before = hdr->refcount.fetch_sub(1, std::memory_order_acq_rel);
+        const int32_t before = hdr->refcount.fetch_sub(1, std::memory_order_seq_cst);  // seq_cst: weak_clear_for
         if (before == kImmortalCount) note_released_too_often(obj, hdr, __builtin_return_address(0));
         if (before == 1) {
-            weak_clear_for(obj);
+            weak_clear_for(obj, hdr->flags);
             if (hdr->cls && hdr->cls->lifecycle_in_chain && g_lifecycle.load(std::memory_order_relaxed)) {
                 // The class's own -dealloc took the object over (no [super dealloc]): its memory is not ours to free.
                 if (!run_dealloc(obj, hdr)) return;
@@ -1381,7 +1388,8 @@ struct PoolTls {
         stat_add(kStRvStale);
         autorelease_made(h);
     }
-    ~PoolTls() {  // thread exit: objc4 also releases what is left
+    // Thread exit: objc4 also releases what is left. Not a destructor: what is released here may use the pool again.
+    void finish() {
         if (rv_handoff) flush_handoff();
         drain_to(0);
         for (uint32_t i = 0; i < n_free_pool_objs; ++i) std::free(header_of(free_pool_objs[i]));
@@ -1389,9 +1397,40 @@ struct PoolTls {
         if (owns_stats) detach_thread_stats();
     }
 };
-PoolTls& pool_tls() {
-    thread_local PoolTls t;
-    return t;
+// The end of the thread's PoolTls. The game's pthread-key destructors run after the destructors of thread_local objects
+// and may autorelease too: while the PoolTls was such an object itself, they wrote into its freed vector. They get a new
+// one, which ends with a key of our own (its destructor is called again as long as somebody makes one, up to the
+// system's four rounds).
+void end_pool_tls(PoolTls* p) {
+    if (!p) return;
+    t_slots.pool = p;  // emulated thread_locals may be gone, and made anew, by the time a key's destructor runs
+    p->finish();
+    t_slots.pool = nullptr;
+    t_slots.pool_ended = true;
+    delete p;
+}
+[[gnu::noinline]] PoolTls& make_pool_tls() {
+    auto* p = new PoolTls;
+    t_slots.pool = p;
+    if (!t_slots.pool_ended) {
+        struct AtExit {
+            ~AtExit() { end_pool_tls(t_slots.pool); }
+        };
+        static thread_local AtExit t_at_exit;
+        (void)&t_at_exit;
+    } else {
+        static const pthread_key_t s_key = [] {
+            pthread_key_t k{};
+            pthread_key_create(&k, +[](void* last) { end_pool_tls(static_cast<PoolTls*>(last)); });
+            return k;
+        }();
+        pthread_setspecific(s_key, p);
+    }
+    return *p;
+}
+inline PoolTls& pool_tls() {
+    PoolTls* const p = t_slots.pool;
+    return p ? *p : make_pool_tls();
 }
 
 void note_thread_stats_attached() { pool_tls().owns_stats = true; }
@@ -1646,9 +1685,16 @@ ObjcObject* autorelease_made(ObjcObject* obj) {
     return obj;
 }
 
+ObjcObject* autorelease_fresh(ObjcObject* obj) {
+    if (!fresh_objects_freed()) return autorelease_object(obj);
+    if (obj) stat_add(kStFresh);
+    return autorelease_made(obj);
+}
+
 ObjcObject* retain_autorelease(ObjcObject* obj, const void* ra) {
     if (!is_valid_heap_objc_ptr(obj)) return obj;
     retain_object(obj);
+    if (fresh_objects_freed()) return autorelease_made(obj);  // the reference is this call's own, whatever the class
     HostObjHeader* hdr = header_of(obj);
     if (hdr->magic == kHostObjMagic && hdr->cls && hdr->cls->owed_on_autorelease.load(std::memory_order_relaxed) &&
         !legacy() && autorelease_enabled()) {
@@ -1929,6 +1975,12 @@ void log_object_stats(double secs, uint64_t frames) {
         s_st[i] = now;
     }
     auto pf = [&](StatId id) { return static_cast<double>(d[id]) / f; };
+    if (arc_program()) {
+        MLR_LOGI(kTag, "Objects made for an ARC program (data, texts and lists of files, JSON trees counted once each) %.1fs: "
+                 "%.1f/frame given to its pools, %llu in the whole run%s", secs, pf(kStFresh),
+                 static_cast<unsigned long long>(s_st[kStFresh]),
+                 fresh_objects_freed() ? "" : " (OFF: MACHLATOR_FACTORY_OBJECTS=0, they stay for good)");
+    }
     MLR_LOGI(kTag, "ObjC paths %.1fs: new | NSAutoreleasePool objects %.1f/frame reused from the thread's free list, "
              "%.1f/frame allocated | super sends %.1f/frame from the cache, %.1f/frame looked up under the mutex | "
              "isKindOfClass %.1f/frame without the mutex | return-value handshake: %.1f/frame elided, pooled "
@@ -1952,7 +2004,15 @@ void log_object_stats(double secs, uint64_t frames) {
 // always misses the method cache, so the slow path is the place. Never sent before 0.3.8.
 namespace {
 std::recursive_mutex g_initialize_mtx;  // another thread's first message waits for the method to return, as in objc4
-void run_initialize(ObjcClass* cls) {
+bool initialize_pending(ObjcClass* cls) {
+    for (ObjcClass* c = cls; c && is_host_class(c); c = normalize_class(c->superclass)) {
+        if (c->needs_initialize.load(std::memory_order_acquire)) return true;
+    }
+    return false;
+}
+// false: a +initialize of the chain has not returned yet (this call comes from inside it). What is looked up then must not
+// be cached, or another thread's message would find it there and not wait.
+bool run_initialize(ObjcClass* cls) {
     ObjcClass* chain[64];
     int n = 0;
     for (ObjcClass* c = cls; c && n < 64; c = normalize_class(c->superclass)) {
@@ -1962,7 +2022,7 @@ void run_initialize(ObjcClass* cls) {
         }
         if (c->needs_initialize.load(std::memory_order_acquire)) chain[n++] = c;
     }
-    if (n == 0) return;
+    if (n == 0) return true;
     std::lock_guard lock(g_initialize_mtx);
     while (n-- > 0) {
         ObjcClass* c = chain[n];
@@ -1975,6 +2035,7 @@ void run_initialize(ObjcClass* cls) {
         }
         c->needs_initialize.store(false, std::memory_order_release);
     }
+    return !initialize_pending(cls);
 }
 std::atomic<bool> g_any_initialize{false};
 }  // namespace
@@ -2016,9 +2077,9 @@ extern "C" IMP mlr_objc_lookup_imp(ObjcObject* self, SEL op) {
     if (g_any_initialize.load(std::memory_order_acquire)) {
         if (cls->is_metaclass) {  // a class method: the class is the receiver itself
             ObjcClass* raw_self_cls = normalize_class(self);
-            if (is_host_class(raw_self_cls)) run_initialize(raw_self_cls);
-        } else {
-            run_initialize(cls);
+            if (is_host_class(raw_self_cls) && !run_initialize(raw_self_cls)) cacheable = false;
+        } else if (!run_initialize(cls)) {
+            cacheable = false;
         }
     }
     IMP found = unimplemented_imp();
@@ -2117,6 +2178,11 @@ extern "C" IMP mlr_objc_lookup_super1_imp(ObjcSuper* sup, SEL op) {
 }
 
 #if defined(__aarch64__)
+#if defined(__ARM_FEATURE_RCPC)
+#define MLR_LOAD_ACQUIRE "ldapr"
+#else  // the device tests are built for plain armv8
+#define MLR_LOAD_ACQUIRE "ldar"
+#endif
 // mlr_objc_msgSend fast path: probe mlr_objc_imp_cache for (isa, SEL) and tail-jump to the IMP. Only x9-x17 are
 // touched, so the argument registers (x0-x8, q0-q7) reach the IMP unchanged. A null table, an empty slot (miss) or
 // a receiver that fails the heap-pointer check (misaligned / below 64 KiB, the C++ is_valid_heap_objc_ptr test)
@@ -2145,7 +2211,10 @@ __asm__(
     "  add x15, x10, #32\n"                  /* entries */
     "4:\n"
     "  add x16, x15, x13, lsl #5\n"
-    "  ldar x17, [x16]\n"                    /* entry isa (acquire: sel / imp are published before it) */
+    /* The entry's isa: acquire, for sel / imp are published before it with a release store and must be read after it.
+       ldapr is enough: nothing here depends on the order against an earlier store-release of this thread, which is what
+       ldar would wait for. */
+    "  " MLR_LOAD_ACQUIRE " x17, [x16]\n"
     "  cbz x17, 3f\n"
     "  cmp x17, x9\n"
     "  b.ne 5f\n"
@@ -2514,12 +2583,39 @@ bool ns_is_kind_of(ObjcObject* self, SEL, ObjcClass* cls) {
 }
 bool ns_responds_to(ObjcObject* self, SEL, SEL target) {
     if (!self || !target) return false;
-    std::lock_guard lock(g_objc_mtx);
-    for (ObjcClass* c = dispatch_class_of(self); c; c = normalize_class(c->superclass)) {
-        if (!is_host_class(c)) break;
-        if (c->methods.count(target)) return true;
+    // From the method cache when the selector was sent or asked for before: a game asks its delegates every frame.
+    const bool cached = !legacy() && is_valid_heap_objc_ptr(self);
+    if (cached) {
+        if (const ImpCache* cache = mlr_objc_imp_cache.load(std::memory_order_acquire)) {
+            if (const uintptr_t imp = imp_cache_probe(cache, reinterpret_cast<uintptr_t>(self->isa), reinterpret_cast<uintptr_t>(target))) {
+                return imp != reinterpret_cast<uintptr_t>(unimplemented_imp());
+            }
+        }
     }
-    return false;
+    const uint64_t epoch = g_imp_epoch.load(std::memory_order_acquire);
+    ObjcClass* const cls = dispatch_class_of(self);
+    IMP found = nullptr;
+    bool whole = true;  // the chain was walked to its end
+    {
+        std::lock_guard lock(g_objc_mtx);
+        int depth = 0;
+        for (ObjcClass* c = cls; c; c = normalize_class(c->superclass), ++depth) {
+            if (!is_host_class(c) || depth >= 64) {
+                whole = false;
+                break;
+            }
+            if (auto it = c->methods.find(std::string_view(target)); it != c->methods.end()) {
+                found = it->second;
+                break;
+            }
+        }
+    }
+    // Asking does not send +initialize, so nothing is kept while one is due: the first message has to miss the cache.
+    if (cached && cls && whole && !cls->is_metaclass && !initialize_pending(cls)) {
+        imp_cache_insert(reinterpret_cast<uintptr_t>(self->isa), reinterpret_cast<uintptr_t>(target),
+                         reinterpret_cast<uintptr_t>(found ? found : unimplemented_imp()), epoch);
+    }
+    return found != nullptr;
 }
 // -[NSObject methodSignatureForSelector:]: nil, which is Foundation's answer for a selector the receiver does not
 // implement (callers probe optional API with it before building an NSInvocation). Host methods carry no type
@@ -2655,13 +2751,19 @@ ObjcClass* rt_objc_allocateClassPair(ObjcClass* superclass, const char* name, si
     ObjcClass* super = superclass ? normalize_class(superclass) : nullptr;
     const size_t size = (super ? super->instance_size : sizeof(ObjcObject)) + extra_bytes;
     ObjcClass* cls = register_class(name, super, size);
+    if (cls) cls->dynamic_unregistered = true;
     MLR_LOGI(kTag, "objc_allocateClassPair(%s, \"%s\", extra %zu) -> %p (instance size %zu), caller=%p",
              super && super->name ? super->name : "nil", name, extra_bytes, static_cast<void*>(cls), size,
              __builtin_return_address(0));
     return cls;
 }
 void rt_objc_registerClassPair(ObjcClass* cls) {
-    MLR_LOGI(kTag, "objc_registerClassPair(%s)", cls && cls->name ? cls->name : "nil");
+    ObjcClass* c = cls && is_host_class(cls) ? normalize_class(cls) : nullptr;
+    if (c) {
+        std::lock_guard lock(g_objc_mtx);
+        c->dynamic_unregistered = false;
+    }
+    MLR_LOGI(kTag, "objc_registerClassPair(%s)", c && c->name ? c->name : "nil");
 }
 // class_addMethod: NO when the class itself already implements the selector (a superclass's method is overridden).
 bool rt_class_addMethod(ObjcClass* cls, SEL sel, IMP imp, const char* types) {
@@ -3022,6 +3124,8 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
                              cname, ro->instance_size, existing->instance_size);
                 } else {
                     registered = register_class(cname, g_ns_object_class, inst_size);
+                    // The runtime has a class of that name: the game's variables need their room in it all the same.
+                    registered->instance_size = std::max(registered->instance_size, inst_size);
                 }
                 {
                     // Both views of the map change together (normalize_class reads the lock-free one on the new
@@ -3170,7 +3274,9 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
                 if (!cat) continue;
                 const char* cat_name = cat->name ? reinterpret_cast<const char*>(cat->name) : "?";
                 ObjcClass* target = cat->cls ? normalize_class(reinterpret_cast<void*>(cat->cls)) : nullptr;
-                if (!target) {
+                // normalize_class hands back what it does not know: a Swift class that was never registered is not one of
+                // ours to add methods to (Crimson Desert ended here, issues 87 and 95).
+                if (!target || !is_host_class(target)) {
                     ++categories_without_class;
                     MLR_LOGW(kTag, "ObjC category (%s) on a class that is not loaded (cls %p): its methods are not "
                              "attached", cat_name, reinterpret_cast<void*>(cat->cls));
@@ -3455,6 +3561,104 @@ void* refl_class_createInstance(ObjcClass* cls, size_t extra_bytes) {
     if (!c) return nullptr;
     return alloc_object(c, std::max(c->instance_size, sizeof(ObjcObject)) + extra_bytes);
 }
+// --- Instance variables added at run time (class_addIvar) --------------------------------------------------------
+// A class made with objc_allocateClassPair may take ivars until objc_registerClassPair. Each is placed after the
+// superclass's ivars and the ivars already added, aligned as the caller asks (log2, as objc/runtime.h defines), and
+// the instance size is rounded up to a pointer boundary as in objc4. Names and type encodings are copied: the caller's
+// strings (Rust CString in objc2's ClassBuilder) do not outlive the call.
+ObjcIvar* refl_ivar_find_own(ObjcClass* c, const char* name) {
+    if (!c || !name) return nullptr;
+    for (ObjcIvar& iv : c->ivars) {
+        if (iv.name && std::strcmp(iv.name, name) == 0) return &iv;
+    }
+    return nullptr;
+}
+bool refl_class_addIvar(ObjcClass* cls, const char* name, size_t size, uint8_t alignment, const char* types) {
+    if (!cls || !is_host_class(cls) || !name || !*name) return false;
+    ObjcClass* c = normalize_class(cls);
+    if (!c || c->is_metaclass || c->from_game) return false;
+    ObjcClass* const inside = c;
+    std::lock_guard lock(g_objc_mtx);
+    if (!c->dynamic_unregistered) return false;  // as objc4: only before objc_registerClassPair
+    if (c->live.load(std::memory_order_relaxed) != 0) return false;
+    if (refl_ivar_find_own(c, name)) return false;
+    for (const auto& entry : g_classes) {
+        ObjcClass* other = entry.second;
+        if (other == c) continue;
+        for (ObjcClass* s = other->superclass; s; s = s->superclass) {
+            if (s == c) return false;  // a subclass already has the old size
+        }
+    }
+    const uint8_t log2_align = std::min<uint8_t>(alignment, 20);
+    const size_t align = size_t{1} << log2_align;
+    const size_t offset = (c->instance_size + align - 1) & ~(align - 1);
+    ObjcIvar iv;
+    iv.name = strdup(name);
+    iv.type = types ? strdup(types) : nullptr;
+    iv.offset = static_cast<ptrdiff_t>(offset);
+    iv.size = size;
+    iv.alignment = log2_align;
+    c->ivars.push_back(iv);
+    c->instance_size = (offset + size + sizeof(void*) - 1) & ~(sizeof(void*) - 1);
+    const size_t new_size = c->instance_size;
+    MLR_LOGI(kTag, "class_addIvar(%s, %s, size %zu, align 2^%u, \"%s\") -> %p offset %zu (instance size %zu), caller=%p",
+             c->name ? c->name : "?", name, size, log2_align, types ? types : "", static_cast<void*>(inside), offset,
+             new_size, __builtin_return_address(0));
+    return true;
+}
+ObjcIvar* refl_class_getInstanceVariable(ObjcClass* cls, const char* name) {
+    if (!cls || !is_host_class(cls) || !name) return nullptr;
+    ObjcClass* c = normalize_class(cls);
+    std::lock_guard lock(g_objc_mtx);
+    for (int depth = 0; c && is_host_class(c) && depth < 64; c = normalize_class(c->superclass), ++depth) {
+        if (ObjcIvar* iv = refl_ivar_find_own(c, name)) return iv;
+    }
+    return nullptr;
+}
+void* refl_class_copyIvarList(ObjcClass* cls, unsigned int* out_count) {
+    ObjcClass* c = cls && is_host_class(cls) ? normalize_class(cls) : nullptr;
+    if (!c) {
+        if (out_count) *out_count = 0;
+        return nullptr;
+    }
+    std::lock_guard lock(g_objc_mtx);
+    const size_t n = c->ivars.size();
+    if (out_count) *out_count = static_cast<unsigned int>(n);
+    if (n == 0) return nullptr;
+    auto** list = static_cast<ObjcIvar**>(std::calloc(n + 1, sizeof(ObjcIvar*)));
+    for (size_t i = 0; i < n; ++i) list[i] = &c->ivars[i];
+    return list;
+}
+const char* refl_ivar_getName(ObjcIvar* iv) { return iv ? iv->name : nullptr; }
+const char* refl_ivar_getTypeEncoding(ObjcIvar* iv) { return iv ? iv->type : nullptr; }
+ptrdiff_t refl_ivar_getOffset(ObjcIvar* iv) { return iv ? iv->offset : 0; }
+void* refl_object_getIvar(void* obj, ObjcIvar* iv) {
+    if (!obj || !iv || iv->offset < 0 || !is_valid_heap_objc_ptr(obj)) return nullptr;
+    void* value = nullptr;
+    std::memcpy(&value, static_cast<uint8_t*>(obj) + iv->offset, sizeof(value));
+    return value;
+}
+void refl_object_setIvar(void* obj, ObjcIvar* iv, void* value) {
+    if (!obj || !iv || iv->offset < 0 || !is_valid_heap_objc_ptr(obj)) return;
+    std::memcpy(static_cast<uint8_t*>(obj) + iv->offset, &value, sizeof(value));
+}
+ObjcIvar* refl_object_getInstanceVariable(void* obj, const char* name, void** out) {
+    if (out) *out = nullptr;
+    if (!obj || !name || !is_valid_heap_objc_ptr(obj)) return nullptr;
+    ObjcClass* c = rt_object_getClass(obj);
+    ObjcIvar* iv = refl_class_getInstanceVariable(c, name);
+    if (iv && out) *out = refl_object_getIvar(obj, iv);
+    return iv;
+}
+void* refl_object_setInstanceVariable(void* obj, const char* name, void* value) {
+    if (!obj || !name || !is_valid_heap_objc_ptr(obj)) return nullptr;
+    ObjcClass* c = rt_object_getClass(obj);
+    ObjcIvar* iv = refl_class_getInstanceVariable(c, name);
+    if (!iv) return nullptr;
+    void* old = refl_object_getIvar(obj, iv);
+    refl_object_setIvar(obj, iv, value);
+    return old;
+}
 void refl_objc_removeAssociatedObjects(void* obj) {
     if (obj) drop_associations(static_cast<ObjcObject*>(obj));
 }
@@ -3610,10 +3814,10 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     reg("_class_getClassMethod", &refl_class_getClassMethod);
     reg("_class_copyMethodList", &refl_class_copyMethodList);
     reg("_class_createInstance", &refl_class_createInstance);
-    reg("_class_addIvar", +[](ObjcClass*, const char*, size_t, uint8_t, const char*) -> bool { return false; });  // none is added
-    reg("_class_getInstanceVariable", +[](ObjcClass*, const char*) -> void* { return nullptr; });
+    reg("_class_addIvar", &refl_class_addIvar);
+    reg("_class_getInstanceVariable", &refl_class_getInstanceVariable);
     reg("_class_getClassVariable", +[](ObjcClass*, const char*) -> void* { return nullptr; });
-    reg("_class_copyIvarList", +[](ObjcClass*, unsigned int* out) -> void* { return refl_empty_list(out); });
+    reg("_class_copyIvarList", &refl_class_copyIvarList);
     reg("_class_getIvarLayout", +[](ObjcClass*) -> const uint8_t* { return nullptr; });
     reg("_class_setIvarLayout", +[](ObjcClass*, const uint8_t*) {});
     reg("_class_getWeakIvarLayout", +[](ObjcClass*) -> const uint8_t* { return nullptr; });
@@ -3642,9 +3846,9 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     });
     reg("_class_copyProtocolList", +[](ObjcClass*, unsigned int* out) -> void* { return refl_empty_list(out); });
     reg("_class_getImageName", +[](ObjcClass*) -> const char* { return nullptr; });
-    reg("_ivar_getName", +[](void*) -> const char* { return nullptr; });
-    reg("_ivar_getOffset", +[](void*) -> ptrdiff_t { return 0; });
-    reg("_ivar_getTypeEncoding", +[](void*) -> const char* { return nullptr; });
+    reg("_ivar_getName", &refl_ivar_getName);
+    reg("_ivar_getOffset", &refl_ivar_getOffset);
+    reg("_ivar_getTypeEncoding", &refl_ivar_getTypeEncoding);
     reg("_method_getName", &refl_method_getName);
     reg("_method_getImplementation", &refl_method_getImplementation);
     reg("_method_setImplementation", &refl_method_setImplementation);
@@ -3675,13 +3879,10 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
         c = c ? normalize_class(c) : nullptr;
         return static_cast<uint8_t*>(obj) + (c ? c->instance_size : sizeof(ObjcObject));
     });
-    reg("_object_getIvar", +[](void*, void*) -> void* { return nullptr; });
-    reg("_object_setIvar", +[](void*, void*, void*) {});
-    reg("_object_getInstanceVariable", +[](void*, const char*, void** out) -> void* {
-        if (out) *out = nullptr;
-        return nullptr;
-    });
-    reg("_object_setInstanceVariable", +[](void*, const char*, void*) -> void* { return nullptr; });
+    reg("_object_getIvar", &refl_object_getIvar);
+    reg("_object_setIvar", &refl_object_setIvar);
+    reg("_object_getInstanceVariable", &refl_object_getInstanceVariable);
+    reg("_object_setInstanceVariable", &refl_object_setInstanceVariable);
     reg("_property_getName", +[](void*) -> const char* { return nullptr; });
     reg("_property_getAttributes", +[](void*) -> const char* { return nullptr; });
     reg("_property_copyAttributeList", +[](void*, unsigned int* out) -> void* { return refl_empty_list(out); });

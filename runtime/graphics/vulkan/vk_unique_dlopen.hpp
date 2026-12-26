@@ -134,12 +134,11 @@ inline char* find_soname(unsigned char* buf, size_t size, char* err, size_t err_
 
 // Loads `path` as a private copy into `ns`. expected_soname: when non-null, the DT_SONAME must read
 // exactly this before it is patched (binary patches verify the bytes they replace). `tag` is a
-// short prefix for the unique load name. `patch` may change the bytes of the copy before it is loaded.
+// short prefix for the unique load name.
 // On success returns the handle; err gets a description of what happened either way.
 inline void* load_private_copy(const char* path, const char* expected_soname, const char* tag,
                                android_namespace_t* ns, int flags, DlopenExtFn dlopen_ext,
-                               char* err, size_t err_len,
-                               void (*patch)(unsigned char* buf, size_t size) = nullptr) {
+                               char* err, size_t err_len) {
     static unsigned counter = 0;
     size_t size = 0;
     unsigned char* buf = read_file(path, &size, err, err_len);
@@ -165,7 +164,6 @@ inline void* load_private_copy(const char* path, const char* expected_soname, co
     char digits[8];
     snprintf(digits, sizeof(digits), "%03u", id);
     memcpy(soname, digits, 3);  // no NUL: the rest of the original name stays
-    if (patch) patch(buf, size);
 
     char load_name[96];
     snprintf(load_name, sizeof(load_name), "mlr_%s_%03u.so", tag, id);

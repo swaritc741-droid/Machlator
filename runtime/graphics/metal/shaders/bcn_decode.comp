@@ -6,18 +6,22 @@
 // copied into the image with vkCmdCopyBufferToImage.
 //   BC1 / BC2 / BC3 / BC7 -> RGBA8 (sRGB stays sRGB: the image is the _SRGB format, the values are not converted)
 //   BC4 -> R8 (UNORM / SNORM), BC5 -> RG8 (UNORM / SNORM), BC6H -> RGBA16F (alpha 1)
-//   with kEtcOut (driver has ETC2): BC1 -> ETC2 RGB8A1 (etc2_encode.glsl), the size of BC1
-//   with kEacOut (driver has ETC2/EAC): BC4 / BC5 UNORM -> EAC R11 / RG11 (eac_encode.glsl), the size of the BC data
 //   with kAstcOut (driver samples ASTC): BC1 / BC2 / BC3 / BC7 -> ASTC 4x4 (re-encoded, astc_encode.glsl)
 // Both buffers are reached by device address; the layout is the runtime's shared pipeline layout, of whose push
 // range only the first 48 bytes are used.
 // Compiled offline to SPIR-V and embedded as bcn_decode.spv.inc:
-//   glslc --target-env=vulkan1.1 -O -mfmt=num bcn_decode.comp -o bcn_decode.spv.inc
+//   glslc --target-env=vulkan1.1 -O0 -mfmt=num bcn_decode.comp -o bcn_decode.spv.inc
+// (-O0: with -O the loops come out unrolled, five times the size; Mesa's compiler makes the same code of both.)
+// Private arrays indexed by anything but a constant live in memory on Mali (load / store) and on Adreno (scratch), so
+// there are none: endpoints and palettes are vectors, the loops over the 16 texels are unrolled, index bits are shifted
+// out of a pair of words. Until 2026-12-23 one BC7 block took about 3300 load / store cycles on a Mali-G720 (Mesa's
+// compiler).
 // The BC6H / BC7 tables (bcn_decode_tables.glsl) come from Mesa (MIT, THIRD_PARTY_NOTICES.md); the decoding below is
 // written for this runtime from the format descriptions (Khronos Data Format Specification, BPTC / RGTC / S3TC).
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -31,7 +35,7 @@ layout(push_constant) uniform PC {
     uint blocks_x;
     uint blocks_y;
     uint mode;           // kMode* below
-    uint pad;
+    uint pad;            // always 0 (hide_texels in astc_encode.glsl)
 } pc;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
@@ -41,198 +45,208 @@ const uint kModeBC1 = 1u, kModeBC2 = 2u, kModeBC3 = 3u, kModeBC4U = 4u, kModeBC4
            kModeBC5S = 7u, kModeBC6U = 8u, kModeBC6S = 9u, kModeBC7 = 10u;
 // Added to an RGBA8 mode (BC1 / BC2 / BC3 / BC7): write ASTC 4x4 blocks instead of texels (astc_encode.glsl).
 const uint kAstcOut = 0x100u;
-// Added to kModeBC1: write ETC2 RGB8A1 blocks (8 bytes, as BC1) instead of texels (etc2_encode.glsl).
-const uint kEtcOut = 0x200u;
-// Added to kModeBC4U / kModeBC5U: write EAC R11 / RG11 blocks (8 / 16 bytes, as the BC data) instead of texels.
-const uint kEacOut = 0x400u;
-const uint kE5Out = 0x800u;   // BC6H unsigned only: texels packed as RGB9E5 (4 bytes) instead of RGBA16F (8)
 
 #include "bcn_decode_tables.glsl"
 
 // --- bit access on a 128-bit block -------------------------------------------------------------------------------
 uvec4 g_blk;
 
+uint block_word(uint i) { return i < 4u ? g_blk[i] : 0u; }
+
+// `n` bits (0..31) from bit `off`.
 uint bits(uint off, uint n) {
-    if (n == 0u) return 0u;
     uint w = off >> 5u, s = off & 31u;
-    uint v = g_blk[w] >> s;
-    if (s + n > 32u) v |= g_blk[w + 1u] << (32u - s);
-    return n >= 32u ? v : (v & ((1u << n) - 1u));
+    uint v = (block_word(w) >> s) | ((block_word(w + 1u) << 1u) << (31u - s));
+    return v & ((1u << n) - 1u);
 }
 
-int sext(uint v, uint n) {
-    return n >= 32u ? int(v) : (int(v << (32u - n)) >> int(32u - n));
+// The 64 bits from bit `off` (zeros behind the block): the index stream, taken from its low end by next_index().
+uvec2 stream_at(uint off) {
+    uint w = off >> 5u, s = off & 31u;
+    uint a = block_word(w), b = block_word(w + 1u), c = block_word(w + 2u);
+    return uvec2((a >> s) | ((b << 1u) << (31u - s)), (b >> s) | ((c << 1u) << (31u - s)));
 }
+uint next_index(inout uvec2 st, uint n) {  // n: 1..4
+    uint v = st.x & ((1u << n) - 1u);
+    st = uvec2((st.x >> n) | (st.y << (32u - n)), st.y >> n);
+    return v;
+}
+
+int sext(uint v, uint n) { return int(v << (32u - n)) >> int(32u - n); }        // n: 1..32
+ivec3 sext(uvec3 v, uint n) { return ivec3(v << (32u - n)) >> int(32u - n); }
+ivec4 sext(uvec4 v, uint n) { return ivec4(v << (32u - n)) >> int(32u - n); }
+
+// Entry `i` of a constant table, found by selects: Mesa's Mali compiler writes a table indexed at run time to memory
+// word by word in every invocation, and 63 selects cost it less than one of those stores. Macros, so that every index is
+// a constant for glslang (it copies the whole table for any other).
+uint pick8(uint i, uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7) {
+    const uvec4 a = (i & 4u) != 0u ? uvec4(a4, a5, a6, a7) : uvec4(a0, a1, a2, a3);
+    const uvec2 b = (i & 2u) != 0u ? a.zw : a.xy;
+    return (i & 1u) != 0u ? b.y : b.x;
+}
+#define PICK8(i, t, k) pick8(i, t[k], t[(k) + 1], t[(k) + 2], t[(k) + 3], t[(k) + 4], t[(k) + 5], t[(k) + 6], t[(k) + 7])
+#define PICK64(i, t) pick8((i) >> 3u, PICK8(i, t, 0), PICK8(i, t, 8), PICK8(i, t, 16), PICK8(i, t, 24), \
+                           PICK8(i, t, 32), PICK8(i, t, 40), PICK8(i, t, 48), PICK8(i, t, 56))
 
 uint nibble(uint table_word, uint i) { return (table_word >> (4u * i)) & 0xFu; }
-uint anchor2(uint p) { return nibble(kAnchor2[p >> 3u], p & 7u); }
-uint anchor3a(uint p) { return nibble(kAnchor3a[p >> 3u], p & 7u); }
-uint anchor3b(uint p) { return nibble(kAnchor3b[p >> 3u], p & 7u); }
 
-bool is_anchor(uint subsets, uint part, uint t) {
-    if (t == 0u) return true;
-    if (subsets == 2u) return t == anchor2(part);
-    if (subsets == 3u) return t == anchor3a(part) || t == anchor3b(part);
-    return false;
+// Subset of each texel, 2 bits a texel, and one bit for each texel whose index is one bit shorter (the anchors).
+void partition_of(uint subsets, uint part, out uint subset_bits, out uint anchors) {
+    subset_bits = 0u;
+    anchors = 1u;
+    if (subsets == 1u) return;
+    const uint w = part >> 3u, i = part & 7u;
+    if (subsets == 3u) {
+        subset_bits = PICK64(part, kPart3);
+        anchors |= (1u << nibble(PICK8(w, kAnchor3a, 0), i)) | (1u << nibble(PICK8(w, kAnchor3b, 0), i));
+    } else {
+        subset_bits = PICK64(part, kPart2);
+        anchors |= 1u << nibble(PICK8(w, kAnchor2, 0), i);
+    }
 }
 
-uint subset_of(uint subsets, uint part, uint t) {
-    if (subsets == 2u) return (kPart2[part] >> (2u * t)) & 3u;
-    if (subsets == 3u) return (kPart3[part] >> (2u * t)) & 3u;
-    return 0u;
+// Interpolation weights of BPTC (of 64) for 2, 3 and 4 index bits: 0, 21, 43, 64 / 0, 9, 18, 27, 37, 46, 55, 64 / 0, 4,
+// 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64, which is 64 i / (levels - 1) rounded: (i * x + y) >> 16.
+uvec2 weight_scale(uint index_bits) {
+    return index_bits == 2u ? uvec2(64u * 21846u, 21846u) : index_bits == 3u ? uvec2(64u * 9363u, 3u * 9363u)
+                                                                             : uvec2(64u * 4370u, 7u * 4370u);
 }
+uint weight_of(uvec2 scale, uint i) { return (i * scale.x + scale.y) >> 16u; }
 
-int bptc_weight(uint index_bits, uint i) {
-    // 2, 3 and 4-bit interpolation weights (of 64) of BPTC.
-    const int w2[4] = int[](0, 21, 43, 64);
-    const int w3[8] = int[](0, 9, 18, 27, 37, 46, 55, 64);
-    const int w4[16] = int[](0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64);
-    return index_bits == 2u ? w2[i] : index_bits == 3u ? w3[i] : w4[i];
-}
-
-int bptc_lerp(int a, int b, uint index_bits, uint i) {
-    int w = bptc_weight(index_bits, i);
-    return ((64 - w) * a + w * b + 32) >> 6;
-}
-
-// Decoded texels of the block: x = RGBA8 / RG8 / R8 packed little-endian, or for RGBA16F x = R | G << 16,
-// y = B | A << 16.
-uvec2 g_tex[16];
+// Decoded texels of the block: RGBA8 / RG8 / R8 packed little-endian, or for RGBA16F R | G << 16 here and B | A << 16 in
+// g_tex_ba.
+uint g_tex[16];
+uint g_tex_ba[16];
 
 // --- BC1 / BC2 / BC3 colour ----------------------------------------------------------------------------------------
 uvec3 rgb565(uint c) {
     uint r = (c >> 11u) & 31u, g = (c >> 5u) & 63u, b = c & 31u;
     return uvec3((r << 3u) | (r >> 2u), (g << 2u) | (g >> 4u), (b << 3u) | (b >> 2u));
 }
+uint pack_rgb(uvec3 c) { return c.r | (c.g << 8u) | (c.b << 16u); }
 
 // `w` = the 64 colour bits; `four`: BC2 / BC3 always use four colours. Alpha 255 except BC1's transparent entry.
 void decode_color(uvec2 w, bool four) {
     uint c0 = w.x & 0xFFFFu, c1 = w.x >> 16u;
     uvec3 p0 = rgb565(c0), p1 = rgb565(c1);
-    uvec4 pal[4];
-    pal[0] = uvec4(p0, 255u);
-    pal[1] = uvec4(p1, 255u);
+    uvec4 pal = uvec4(pack_rgb(p0) | 0xFF000000u, pack_rgb(p1) | 0xFF000000u, 0u, 0u);
     if (four || c0 > c1) {
-        pal[2] = uvec4((2u * p0 + p1 + 1u) / 3u, 255u);
-        pal[3] = uvec4((p0 + 2u * p1 + 1u) / 3u, 255u);
+        pal.z = pack_rgb((2u * p0 + p1 + 1u) / 3u) | 0xFF000000u;
+        pal.w = pack_rgb((p0 + 2u * p1 + 1u) / 3u) | 0xFF000000u;
     } else {
-        pal[2] = uvec4((p0 + p1 + 1u) / 2u, 255u);
-        pal[3] = uvec4(0u);
+        pal.z = pack_rgb((p0 + p1 + 1u) / 2u) | 0xFF000000u;
     }
-    for (uint t = 0u; t < 16u; ++t) {
-        uvec4 c = pal[(w.y >> (2u * t)) & 3u];
-        g_tex[t] = uvec2(c.r | (c.g << 8u) | (c.b << 16u) | (c.a << 24u), 0u);
-    }
+    [[unroll]] for (uint t = 0u; t < 16u; ++t) g_tex[t] = pal[(w.y >> (2u * t)) & 3u];
 }
 
 // --- BC4 channel (also BC3 alpha, BC5) -----------------------------------------------------------------------------
-// Returns the 16 channel bytes in `out` (signed values as two's complement bytes).
-void decode_channel(uvec2 w, bool is_signed, out uint ch[16]) {
-    int pal[8];
-    int a0, a1;
+// The 16 channel bytes, four to a word (signed values as two's complement bytes).
+uvec4 decode_channel(uvec2 w, bool is_signed) {
+    int a0 = int(w.x & 0xFFu), a1 = int((w.x >> 8u) & 0xFFu);
+    int bias = 0;
     if (is_signed) {
-        a0 = max(sext(w.x & 0xFFu, 8u), -127);
-        a1 = max(sext((w.x >> 8u) & 0xFFu, 8u), -127);
-    } else {
-        a0 = int(w.x & 0xFFu);
-        a1 = int((w.x >> 8u) & 0xFFu);
+        a0 = max(sext(uint(a0), 8u), -127);
+        a1 = max(sext(uint(a1), 8u), -127);
+        bias = 128;  // keeps the sums below positive
     }
-    pal[0] = a0;
-    pal[1] = a1;
+    // Palette entries 2..7, rounded to the nearest (sevenths and fifths are never half way between two integers).
+    uvec4 lo;
+    uvec2 hi;
     if (a0 > a1) {
-        for (int k = 1; k < 7; ++k) pal[k + 1] = int(round(float((7 - k) * a0 + k * a1) / 7.0));
+        const uvec4 s = uvec4(ivec4(6, 5, 4, 3) * a0 + ivec4(1, 2, 3, 4) * a1 + 7 * bias);
+        const uvec2 r = uvec2(ivec2(2, 1) * a0 + ivec2(5, 6) * a1 + 7 * bias);
+        lo = ((2u * s + 7u) * 4682u >> 16u) - uint(bias);  // / 14
+        hi = ((2u * r + 7u) * 4682u >> 16u) - uint(bias);
     } else {
-        for (int k = 1; k < 5; ++k) pal[k + 1] = int(round(float((5 - k) * a0 + k * a1) / 5.0));
-        pal[6] = is_signed ? -127 : 0;
-        pal[7] = is_signed ? 127 : 255;
+        const uvec4 s = uvec4(ivec4(4, 3, 2, 1) * a0 + ivec4(1, 2, 3, 4) * a1 + 5 * bias);
+        lo = ((2u * s + 5u) * 6554u >> 16u) - uint(bias);  // / 10
+        hi = is_signed ? uvec2(uint(-127), 127u) : uvec2(0u, 255u);
     }
-    // 48 index bits from bit 16 of the 64-bit word pair.
-    uint64_t idx = (uint64_t(w.y) << 16) | uint64_t(w.x >> 16u);
-    for (uint t = 0u; t < 16u; ++t) {
-        ch[t] = uint(pal[uint(idx >> (3u * t)) & 7u]) & 0xFFu;
+    lo &= 0xFFu;
+    hi &= 0xFFu;
+    const uvec2 pal = uvec2((uint(a0) & 0xFFu) | ((uint(a1) & 0xFFu) << 8u) | (lo.x << 16u) | (lo.y << 24u),
+                            lo.z | (lo.w << 8u) | (hi.x << 16u) | (hi.y << 24u));
+    // 48 index bits from bit 16: 24 for the first eight texels, 24 for the others.
+    const uint i0 = (w.x >> 16u) | (w.y << 16u), i1 = w.y >> 8u;
+    uvec4 ch = uvec4(0u);
+    [[unroll]] for (uint t = 0u; t < 16u; ++t) {
+        const uint i = ((t < 8u ? i0 : i1) >> (3u * (t & 7u))) & 7u;
+        ch[t >> 2u] |= (((i < 4u ? pal.x : pal.y) >> (8u * (i & 3u))) & 0xFFu) << (8u * (t & 3u));
     }
+    return ch;
 }
+uint channel_texel(uvec4 ch, uint t) { return (ch[t >> 2u] >> (8u * (t & 3u))) & 0xFFu; }
 
 // --- BC7 ------------------------------------------------------------------------------------------------------------
 void decode_bc7() {
     uint lead = g_blk.x & 0xFFu;
     if (lead == 0u) {  // reserved mode: transparent black
-        for (uint t = 0u; t < 16u; ++t) g_tex[t] = uvec2(0u);
+        [[unroll]] for (uint t = 0u; t < 16u; ++t) g_tex[t] = 0u;
         return;
     }
     uint mode = uint(findLSB(lead));
-    uint m = kBc7Mode[mode];
+    uint m = PICK8(mode, kBc7Mode, 0);
     uint subsets = m & 3u, part_bits = (m >> 2u) & 7u, has_rot = (m >> 5u) & 1u, has_isel = (m >> 6u) & 1u;
     uint cbits = (m >> 7u) & 15u, abits = (m >> 11u) & 15u, ep_pbits = (m >> 15u) & 1u, sh_pbits = (m >> 16u) & 1u;
     uint ib = (m >> 17u) & 7u, ib2 = (m >> 20u) & 7u;
     uint off = mode + 1u;
     uint part = bits(off, part_bits);
     off += part_bits;
-    uint rot = 0u, isel = 0u;
-    if (has_rot != 0u) { rot = bits(off, 2u); off += 2u; }
-    if (has_isel != 0u) { isel = bits(off, 1u); off += 1u; }
+    uint rot = bits(off, 2u * has_rot);
+    off += 2u * has_rot;
+    uint isel = bits(off, has_isel);
+    off += has_isel;
 
-    uvec4 ep[6];
-    for (uint c = 0u; c < 3u; ++c) {
-        for (uint e = 0u; e < subsets * 2u; ++e) { ep[e][c] = bits(off, cbits); off += cbits; }
-    }
-    for (uint e = 0u; e < subsets * 2u; ++e) {
-        if (abits != 0u) { ep[e].a = bits(off, abits); off += abits; }
-        else ep[e].a = 255u;
-    }
-    uint comps = abits != 0u ? 4u : 3u;
-    if (ep_pbits != 0u) {
-        for (uint e = 0u; e < subsets * 2u; ++e) {
-            uint p = bits(off, 1u);
-            off += 1u;
-            for (uint c = 0u; c < comps; ++c) ep[e][c] = (ep[e][c] << 1u) | p;
+    // Endpoints as RGBA8, lo / hi[subset]. The fields of subsets the mode does not have are read as well (they lie
+    // inside the block) and never used.
+    const uint eps = subsets * 2u;
+    const uint off_a = off + 3u * eps * cbits, off_p = off_a + eps * abits;
+    const uint pb = ep_pbits + sh_pbits;
+    const uint nc = cbits + pb, na = abits + pb;
+    const uint low_bits = ((1u << (8u - nc)) - 1u) * 0x010101u;
+    uvec3 lo, hi;
+    [[unroll]] for (uint e = 0u; e < 6u; ++e) {
+        const uint p = bits(off_p + (sh_pbits != 0u ? e >> 1u : e), pb);
+        uint rgb = bits(off + e * cbits, cbits) | (bits(off + (eps + e) * cbits, cbits) << 8u) |
+                   (bits(off + (2u * eps + e) * cbits, cbits) << 16u);
+        rgb = (rgb << pb) | (p * 0x010101u);
+        rgb = (rgb << (8u - nc)) | ((rgb >> (2u * nc - 8u)) & low_bits);
+        uint a = 255u;
+        if (abits != 0u) {
+            a = (bits(off_a + e * abits, abits) << pb) | p;
+            a = (a << (8u - na)) | (a >> (2u * na - 8u));
         }
-    } else if (sh_pbits != 0u) {
-        for (uint s = 0u; s < subsets; ++s) {
-            uint p = bits(off, 1u);
-            off += 1u;
-            for (uint e = s * 2u; e < s * 2u + 2u; ++e) {
-                for (uint c = 0u; c < comps; ++c) ep[e][c] = (ep[e][c] << 1u) | p;
-            }
-        }
-    }
-    uint pb = ep_pbits + sh_pbits;
-    uint nc = cbits + pb, na = abits + pb;
-    for (uint e = 0u; e < subsets * 2u; ++e) {
-        for (uint c = 0u; c < 3u; ++c) ep[e][c] = ((ep[e][c] << (8u - nc)) | (ep[e][c] >> (2u * nc - 8u))) & 0xFFu;
-        if (abits != 0u) ep[e].a = ((ep[e].a << (8u - na)) | (ep[e].a >> (2u * na - 8u))) & 0xFFu;
+        if ((e & 1u) == 0u) lo[e >> 1u] = rgb | (a << 24u);
+        else hi[e >> 1u] = rgb | (a << 24u);
     }
 
-    uint off1 = off;                              // primary indices
-    uint off2 = off + 16u * ib - subsets;         // secondary indices (modes 4 and 5)
-    for (uint t = 0u; t < 16u; ++t) {
-        uint s = subset_of(subsets, part, t);
-        bool anchor = is_anchor(subsets, part, t);
-        uint n1 = ib - (anchor ? 1u : 0u);
-        uint i1 = bits(off1, n1);
-        off1 += n1;
-        uint i2 = 0u;
-        if (ib2 != 0u) {
-            uint n2 = ib2 - (anchor ? 1u : 0u);
-            i2 = bits(off2, n2);
-            off2 += n2;
+    uint subset_bits, anchors;
+    partition_of(subsets, part, subset_bits, anchors);
+    const uint off1 = off_p + (ep_pbits != 0u ? eps : sh_pbits != 0u ? subsets : 0u);
+    uvec2 st1 = stream_at(off1);                        // primary indices
+    uvec2 st2 = stream_at(off1 + 16u * ib - subsets);   // secondary indices (modes 4 and 5)
+    const bool two = ib2 != 0u;
+    const uint ib2n = two ? ib2 : 2u;
+    // Which of the two streams the colour and the alpha weights come from.
+    const bool c2 = two && isel != 0u, a2 = two && isel == 0u;
+    const uvec2 sc = weight_scale(c2 ? ib2 : ib), sa = weight_scale(a2 ? ib2 : ib);
+    const uint rot_shift = (rot - 1u) * 8u;
+    [[unroll]] for (uint t = 0u; t < 16u; ++t) {
+        const uint anchor = (anchors >> t) & 1u;
+        const uint i1 = next_index(st1, ib - anchor), i2 = next_index(st2, ib2n - anchor);
+        const uint wc = weight_of(sc, c2 ? i2 : i1), wa = weight_of(sa, a2 ? i2 : i1);
+        const uint s = (subset_bits >> (2u * t)) & 3u;
+        const uint a = lo[s], b = hi[s];
+        // ((64 - w) * a + w * b + 32) >> 6 of each channel; red and blue in one word.
+        const uint rb = (((a & 0xFF00FFu) * (64u - wc) + (b & 0xFF00FFu) * wc + 0x200020u) >> 6u) & 0xFF00FFu;
+        const uint g = (((a >> 8u) & 0xFFu) * (64u - wc) + ((b >> 8u) & 0xFFu) * wc + 32u) >> 6u;
+        const uint al = ((a >> 24u) * (64u - wa) + (b >> 24u) * wa + 32u) >> 6u;
+        uint u = rb | (g << 8u) | (al << 24u);
+        if (rot != 0u) {  // alpha changes places with red, green or blue
+            const uint x = (al ^ (u >> rot_shift)) & 0xFFu;
+            u ^= (x << 24u) | (x << rot_shift);
         }
-        uint ci = i1, cb = ib, ai = i1, ab = ib;
-        if (ib2 != 0u) {
-            if (isel != 0u) { ci = i2; cb = ib2; }
-            else { ai = i2; ab = ib2; }
-        }
-        uvec4 a = ep[s * 2u], b = ep[s * 2u + 1u];
-        ivec4 r;
-        r.r = bptc_lerp(int(a.r), int(b.r), cb, ci);
-        r.g = bptc_lerp(int(a.g), int(b.g), cb, ci);
-        r.b = bptc_lerp(int(a.b), int(b.b), cb, ci);
-        r.a = bptc_lerp(int(a.a), int(b.a), ab, ai);
-        if (rot == 1u) r = r.agbr;
-        else if (rot == 2u) r = r.rabg;
-        else if (rot == 3u) r = r.rgab;
-        uvec4 u = uvec4(clamp(r, 0, 255));
-        g_tex[t] = uvec2(u.r | (u.g << 8u) | (u.b << 16u) | (u.a << 24u), 0u);
+        g_tex[t] = u;
     }
 }
 
@@ -251,8 +265,45 @@ int bc6_unquantize(int v, uint n, bool is_signed) {
 }
 
 uint bc6_finish(int v, bool is_signed) {
-    if (is_signed) return v < 0 ? ((uint((-v) * 31 / 32)) | 0x8000u) : uint(v * 31 / 32);
-    return uint(v * 31 / 64);
+    if (is_signed) return v < 0 ? ((uint(-v) * 31u >> 5u) | 0x8000u) : uint(v) * 31u >> 5u;
+    return uint(v) * 31u >> 6u;
+}
+
+// One colour component of the four endpoints: the deltas added to the first, then widened to 16 bits.
+ivec4 bc6_endpoints(uvec4 v, bool transformed, uint delta_bits, uint epb, uint count, bool is_signed) {
+    if (transformed) v.yzw = uvec3(int(v.x) + sext(v.yzw, delta_bits)) & ((1u << epb) - 1u);
+    ivec4 q = is_signed ? sext(v, epb) : ivec4(v);
+    q.x = bc6_unquantize(q.x, epb, is_signed);
+    q.y = bc6_unquantize(q.y, epb, is_signed);
+    if (count > 2u) {
+        q.z = bc6_unquantize(q.z, epb, is_signed);
+        q.w = bc6_unquantize(q.w, epb, is_signed);
+    }
+    return q;
+}
+
+// The entry of `mode` (0..10, 12, 14, 16); the reserved modes 11, 13, 15 and 17 get a neighbour's
+// (decode_bc6 returns before it is used).
+uint pick18(uint mode, uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7, uint a8, uint a9, uint a10,
+            uint a12, uint a14, uint a16) {
+    if (mode < 8u) return pick8(mode, a0, a1, a2, a3, a4, a5, a6, a7);
+    return mode < 10u ? (mode == 8u ? a8 : a9) : mode < 14u ? (mode == 10u ? a10 : a12) : mode == 14u ? a14 : a16;
+}
+
+struct Bc6Fields {
+    uint off;       // the next field's first bit
+    uvec4 r, g, b;  // endpoints 0..3 of each component
+};
+void bc6_field(inout Bc6Fields e, uint f) {
+    const uint n = (f >> 8u) & 31u;  // 0 behind the mode's last field: adds nothing
+    uint v = bits(e.off, n);
+    e.off += n;
+    if (((f >> 13u) & 1u) != 0u) v = bitfieldReverse(v) >> (32u - n);
+    const uint c = (f >> 2u) & 3u;
+    const uvec4 at = mix(uvec4(0u), uvec4(v << ((f >> 4u) & 15u)), equal(uvec4(f & 3u), uvec4(0u, 1u, 2u, 3u)));
+    e.r |= c == 0u ? at : uvec4(0u);
+    e.g |= c == 1u ? at : uvec4(0u);
+    e.b |= c == 2u ? at : uvec4(0u);
 }
 
 void decode_bc6(bool is_signed) {
@@ -260,54 +311,47 @@ void decode_bc6(bool is_signed) {
     uint mode, off;
     if ((b0 & 2u) != 0u) { mode = (((b0 >> 1u) & 0xEu) | (b0 & 1u)) + 2u; off = 5u; }
     else { mode = b0 & 3u; off = 2u; }
-    uint h = kBc6Mode[mode];
-    if ((h >> 31u) != 0u) {  // reserved mode: black, alpha 1
-        for (uint t = 0u; t < 16u; ++t) g_tex[t] = uvec2(0u, 0x3C000000u);
+    const uint h = pick18(mode, kBc6Mode[0], kBc6Mode[1], kBc6Mode[2], kBc6Mode[3], kBc6Mode[4], kBc6Mode[5], kBc6Mode[6],
+                          kBc6Mode[7], kBc6Mode[8], kBc6Mode[9], kBc6Mode[10], kBc6Mode[12], kBc6Mode[14], kBc6Mode[16]);
+    if (mode == 11u || mode == 13u || mode == 15u || mode == 17u) {  // reserved mode: black, alpha 1
+        [[unroll]] for (uint t = 0u; t < 16u; ++t) { g_tex[t] = 0u; g_tex_ba[t] = 0x3C000000u; }
         return;
     }
     bool transformed = (h & 1u) != 0u;
     uint part_bits = (h >> 1u) & 7u, epb = (h >> 4u) & 31u, ib = (h >> 9u) & 15u;
-    uint dbits[3] = uint[](( h >> 13u) & 31u, (h >> 18u) & 31u, (h >> 23u) & 31u);
     uint neps = part_bits != 0u ? 4u : 2u;
-    uvec3 e[4] = uvec3[](uvec3(0u), uvec3(0u), uvec3(0u), uvec3(0u));
-    for (uint i = 0u; i < 24u; ++i) {
-        uint f = kBc6Field[mode * 24u + i];
-        uint n = (f >> 8u) & 31u;
-        if (n == 0u) break;
-        uint v = bits(off, n);
-        off += n;
-        if (((f >> 13u) & 1u) != 0u) v = bitfieldReverse(v) >> (32u - n);
-        e[f & 3u][(f >> 2u) & 3u] |= v << ((f >> 4u) & 15u);
-    }
-    ivec3 q[4];
-    uint emask = (1u << epb) - 1u;
-    for (uint k = 0u; k < neps; ++k) {
-        for (uint c = 0u; c < 3u; ++c) {
-            uint v = e[k][c];
-            if (transformed && k > 0u) v = uint(int(e[0][c]) + sext(v, dbits[c])) & emask;
-            int sv = is_signed ? sext(v, epb) : int(v);
-            q[k][c] = bc6_unquantize(sv, epb, is_signed);
-        }
-    }
-    uint subsets = 1u, part = 0u;
-    if (part_bits != 0u) { part = bits(off, part_bits); off += part_bits; subsets = 2u; }
-    for (uint t = 0u; t < 16u; ++t) {
-        uint s = subset_of(subsets, part, t);
-        uint n = ib - (is_anchor(subsets, part, t) ? 1u : 0u);
-        uint idx = bits(off, n);
-        off += n;
-        uint hr = bc6_finish(bptc_lerp(q[s * 2u].r, q[s * 2u + 1u].r, ib, idx), is_signed) & 0xFFFFu;
-        uint hg = bc6_finish(bptc_lerp(q[s * 2u].g, q[s * 2u + 1u].g, ib, idx), is_signed) & 0xFFFFu;
-        uint hb = bc6_finish(bptc_lerp(q[s * 2u].b, q[s * 2u + 1u].b, ib, idx), is_signed) & 0xFFFFu;
-        g_tex[t] = uvec2(hr | (hg << 16u), hb | 0x3C000000u);
+    Bc6Fields e = Bc6Fields(off, uvec4(0u), uvec4(0u), uvec4(0u));
+#define FIELD(i) bc6_field(e, pick18(mode, kBc6Field[i], kBc6Field[24 + i], kBc6Field[48 + i], kBc6Field[72 + i], \
+                                     kBc6Field[96 + i], kBc6Field[120 + i], kBc6Field[144 + i], kBc6Field[168 + i], \
+                                     kBc6Field[192 + i], kBc6Field[216 + i], kBc6Field[240 + i], kBc6Field[288 + i], \
+                                     kBc6Field[336 + i], kBc6Field[384 + i]))
+    FIELD(0); FIELD(1); FIELD(2); FIELD(3); FIELD(4); FIELD(5); FIELD(6); FIELD(7);
+    FIELD(8); FIELD(9); FIELD(10); FIELD(11); FIELD(12); FIELD(13); FIELD(14); FIELD(15);
+    FIELD(16); FIELD(17); FIELD(18); FIELD(19); FIELD(20); FIELD(21); FIELD(22); FIELD(23);
+#undef FIELD
+    off = e.off;
+    const ivec4 qr = bc6_endpoints(e.r, transformed, (h >> 13u) & 31u, epb, neps, is_signed);
+    const ivec4 qg = bc6_endpoints(e.g, transformed, (h >> 18u) & 31u, epb, neps, is_signed);
+    const ivec4 qb = bc6_endpoints(e.b, transformed, (h >> 23u) & 31u, epb, neps, is_signed);
+    const uint part = bits(off, part_bits);
+    off += part_bits;
+    uint subset_bits, anchors;
+    partition_of(part_bits != 0u ? 2u : 1u, part, subset_bits, anchors);
+    uvec2 st = stream_at(off);
+    const uvec2 scale = weight_scale(ib);
+    [[unroll]] for (uint t = 0u; t < 16u; ++t) {
+        const bool second = ((subset_bits >> (2u * t)) & 1u) != 0u;
+        const int w = int(weight_of(scale, next_index(st, ib - ((anchors >> t) & 1u))));
+        const ivec3 a = second ? ivec3(qr.z, qg.z, qb.z) : ivec3(qr.x, qg.x, qb.x);
+        const ivec3 b = second ? ivec3(qr.w, qg.w, qb.w) : ivec3(qr.y, qg.y, qb.y);
+        const ivec3 v = ((64 - w) * a + w * b + 32) >> 6;
+        g_tex[t] = (bc6_finish(v.r, is_signed) & 0xFFFFu) | (bc6_finish(v.g, is_signed) << 16u);
+        g_tex_ba[t] = (bc6_finish(v.b, is_signed) & 0xFFFFu) | 0x3C000000u;
     }
 }
 
 // --- ASTC output (kAstcOut) -----------------------------------------------------------------------------------------
 #include "astc_encode.glsl"
-#include "etc2_encode.glsl"
-#include "eac_encode.glsl"
-#include "rgb9e5.glsl"
 
 // --- main -----------------------------------------------------------------------------------------------------------
 void main() {
@@ -325,88 +369,57 @@ void main() {
         decode_color(g_blk.xy, false);
     } else if (mode == kModeBC2) {
         decode_color(g_blk.zw, true);
-        for (uint t = 0u; t < 16u; ++t) {
+        [[unroll]] for (uint t = 0u; t < 16u; ++t) {
             uint a = ((t < 8u ? g_blk.x : g_blk.y) >> (4u * (t & 7u))) & 15u;
-            g_tex[t].x = (g_tex[t].x & 0x00FFFFFFu) | ((a * 17u) << 24u);
+            g_tex[t] = (g_tex[t] & 0x00FFFFFFu) | ((a * 17u) << 24u);
         }
     } else if (mode == kModeBC3) {
         decode_color(g_blk.zw, true);
-        uint a[16];
-        decode_channel(g_blk.xy, false, a);
-        for (uint t = 0u; t < 16u; ++t) g_tex[t].x = (g_tex[t].x & 0x00FFFFFFu) | (a[t] << 24u);
+        const uvec4 a = decode_channel(g_blk.xy, false);
+        [[unroll]] for (uint t = 0u; t < 16u; ++t) g_tex[t] = (g_tex[t] & 0x00FFFFFFu) | (channel_texel(a, t) << 24u);
     } else if (mode == kModeBC4U || mode == kModeBC4S) {
-        uint r[16];
-        decode_channel(g_blk.xy, mode == kModeBC4S, r);
-        for (uint t = 0u; t < 16u; ++t) g_tex[t] = uvec2(r[t], 0u);
+        const uvec4 r = decode_channel(g_blk.xy, mode == kModeBC4S);
+        [[unroll]] for (uint t = 0u; t < 16u; ++t) g_tex[t] = channel_texel(r, t);
         texel_bytes = 1u;
     } else if (mode == kModeBC5U || mode == kModeBC5S) {
-        uint r[16], g[16];
-        decode_channel(g_blk.xy, mode == kModeBC5S, r);
-        decode_channel(g_blk.zw, mode == kModeBC5S, g);
-        for (uint t = 0u; t < 16u; ++t) g_tex[t] = uvec2(r[t] | (g[t] << 8u), 0u);
+        const uvec4 r = decode_channel(g_blk.xy, mode == kModeBC5S), g = decode_channel(g_blk.zw, mode == kModeBC5S);
+        [[unroll]] for (uint t = 0u; t < 16u; ++t) g_tex[t] = channel_texel(r, t) | (channel_texel(g, t) << 8u);
         texel_bytes = 2u;
     } else if (mode == kModeBC6U || mode == kModeBC6S) {
         decode_bc6(mode == kModeBC6S);
         texel_bytes = 8u;
-        if ((pc.mode & kE5Out) != 0u) {
-            for (uint t = 0u; t < 16u; ++t) g_tex[t] = uvec2(rgb9e5(g_tex[t]), 0u);
-            texel_bytes = 4u;
-        }
     } else {
         decode_bc7();
     }
 
-    OutWords dst = OutWords(pc.dst);
-    // ETC2 output (BC1 only): one 8-byte block per BC1 block, dst_row = bytes between block rows.
-    if ((pc.mode & kEtcOut) != 0u) {
-        uvec2 blk = etc2_encode_block();
-        uint at2 = uint((uint64_t(id.z) * pc.dst_slice + uint64_t(id.y) * pc.dst_row + uint64_t(id.x) * 8u) >> 2);
-        dst.w[at2] = blk.x;
-        dst.w[at2 + 1u] = blk.y;
-        return;
-    }
-    // EAC output (BC4 / BC5 UNORM): one 8-byte block per channel, dst_row = bytes between block rows.
-    if ((pc.mode & kEacOut) != 0u) {
-        uint at3 = uint((uint64_t(id.z) * pc.dst_slice + uint64_t(id.y) * pc.dst_row +
-                         uint64_t(id.x) * (mode == kModeBC5U ? 16u : 8u)) >> 2);
-        for (uint t = 0u; t < 16u; ++t) e_v[t] = g_tex[t].x & 255u;
-        uvec2 blk = eac_encode_block();
-        dst.w[at3] = blk.x;
-        dst.w[at3 + 1u] = blk.y;
-        if (mode == kModeBC5U) {
-            for (uint t = 0u; t < 16u; ++t) e_v[t] = (g_tex[t].x >> 8u) & 255u;
-            blk = eac_encode_block();
-            dst.w[at3 + 2u] = blk.x;
-            dst.w[at3 + 3u] = blk.y;
-        }
-        return;
-    }
     // ASTC output (RGBA8 modes only): one 16-byte block per BC block, dst_row = bytes between block rows.
     if ((pc.mode & kAstcOut) != 0u) {
-        uvec4 blk = astc_encode_block();
-        uint at4 = uint((uint64_t(id.z) * pc.dst_slice + uint64_t(id.y) * pc.dst_row + uint64_t(id.x) * 16u) >> 2);
-        dst.w[at4] = blk.x;
-        dst.w[at4 + 1u] = blk.y;
-        dst.w[at4 + 2u] = blk.z;
-        dst.w[at4 + 3u] = blk.w;
+        const uvec4 blk = astc_encode_block();
+        OutWords dst = OutWords(pc.dst + uint64_t(id.z) * pc.dst_slice + uint64_t(id.y) * pc.dst_row +
+                                uint64_t(id.x) * 16u);
+        dst.w[0] = blk.x;
+        dst.w[1] = blk.y;
+        dst.w[2] = blk.z;
+        dst.w[3] = blk.w;
         return;
     }
     // Four texel rows of the block, each written as whole 32-bit words (dst_row is a multiple of 4).
-    uint64_t base = uint64_t(id.z) * pc.dst_slice + uint64_t(id.x) * 4u * texel_bytes;
-    for (uint y = 0u; y < 4u; ++y) {
-        uint row = uint((base + uint64_t(id.y * 4u + y) * pc.dst_row) >> 2);  // word index (< 16 GiB of output)
-        uint t = y * 4u;
+    const uint64_t base = pc.dst + uint64_t(id.z) * pc.dst_slice + uint64_t(id.y * 4u) * pc.dst_row +
+                          uint64_t(id.x) * 4u * texel_bytes;
+    [[unroll]] for (uint y = 0u; y < 4u; ++y) {
+        OutWords row = OutWords(base + uint64_t(y) * pc.dst_row);
+        const uint t = y * 4u;
         if (texel_bytes == 1u) {
-            dst.w[row] = g_tex[t].x | (g_tex[t + 1u].x << 8u) | (g_tex[t + 2u].x << 16u) | (g_tex[t + 3u].x << 24u);
+            row.w[0] = g_tex[t] | (g_tex[t + 1u] << 8u) | (g_tex[t + 2u] << 16u) | (g_tex[t + 3u] << 24u);
         } else if (texel_bytes == 2u) {
-            dst.w[row] = g_tex[t].x | (g_tex[t + 1u].x << 16u);
-            dst.w[row + 1u] = g_tex[t + 2u].x | (g_tex[t + 3u].x << 16u);
+            row.w[0] = g_tex[t] | (g_tex[t + 1u] << 16u);
+            row.w[1] = g_tex[t + 2u] | (g_tex[t + 3u] << 16u);
         } else if (texel_bytes == 4u) {
-            for (uint x = 0u; x < 4u; ++x) dst.w[row + x] = g_tex[t + x].x;
+            [[unroll]] for (uint x = 0u; x < 4u; ++x) row.w[x] = g_tex[t + x];
         } else {
-            for (uint x = 0u; x < 4u; ++x) {
-                dst.w[row + 2u * x] = g_tex[t + x].x;
-                dst.w[row + 2u * x + 1u] = g_tex[t + x].y;
+            [[unroll]] for (uint x = 0u; x < 4u; ++x) {
+                row.w[2u * x] = g_tex[t + x];
+                row.w[2u * x + 1u] = g_tex_ba[t + x];
             }
         }
     }

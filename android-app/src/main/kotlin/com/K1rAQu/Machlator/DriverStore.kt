@@ -83,7 +83,7 @@ object DriverStore {
                 if (e.isDirectory) continue
                 names += e.name
                 if (e.name == "meta.json" || e.name.endsWith("/meta.json")) {
-                    metas[e.name] = zin.readBytes().toString(Charsets.UTF_8)
+                    SaveArchive.readUpTo(zin, 1 shl 20)?.let { metas[e.name] = it.toString(Charsets.UTF_8) }
                 }
             }
         }

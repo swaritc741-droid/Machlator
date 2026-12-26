@@ -179,6 +179,29 @@ EGLConfig config_of(const Egl& e, bool alpha) {
     return cfg;
 }
 
+// Sizes no config has: a Mac gives the closest there is, so a game gets its context all the same.
+void check_wishes(const Egl& e) {
+    struct Wish {
+        EGLint depth, stencil, samples;       // asked for
+        EGLint got_depth, got_stencil, most;  // at least, at least, at most this many samples
+        const char* what;
+    };
+    for (const Wish& w : {Wish{24, 8, 0, 24, 8, 0, "24 bits of depth, 8 of stencil"},
+                          Wish{32, 0, 0, 24, 0, 0, "32 bits of depth: 24"},
+                          Wish{32, 8, 4, 24, 8, 4, "32 bits of depth, stencil and 4 samples"},
+                          Wish{24, 16, 0, 24, 8, 0, "16 bits of stencil: 8"},
+                          Wish{24, 8, 64, 24, 8, 32, "64 samples: as many as there are"}}) {
+        EGLint d = 0, s = 0, m = 0;
+        const EGLConfig cfg = choose_config(&e, false, w.depth, w.stencil, w.samples);
+        if (cfg) {
+            e.GetConfigAttrib(e.dpy, cfg, EGL_DEPTH_SIZE, &d);
+            e.GetConfigAttrib(e.dpy, cfg, EGL_STENCIL_SIZE, &s);
+            e.GetConfigAttrib(e.dpy, cfg, EGL_SAMPLES, &m);
+        }
+        check(cfg && d >= w.got_depth && s >= w.got_stencil && m <= w.most && (m > 0) == (w.samples > 0), w.what);
+    }
+}
+
 // The frame: red, with a green block in the top left corner (GL counts rows from the bottom).
 void draw_frame(const Egl& e, uint32_t w, uint32_t h) {
     e.Disable(GL_SCISSOR_TEST);
@@ -365,6 +388,10 @@ int main() {
     run(e, with_alpha, false, 1920, 1080);
     run(e, with_alpha, true, 1366, 771);  // rows that are no round number of bytes
     run(e, opaque, true, 1280, 720);
+    check_wishes(e);
+    std::printf("--- framebuffer 0 with 4 samples a pixel\n");
+    run(e, choose_config(&e, false, 24, 8, 4), false, 1280, 720);
+    run(e, choose_config(&e, true, 24, 0, 4), true, 1366, 771);
     check_sources(e, opaque);
     const SelfTest self = run_self_test(&e);
     std::printf("--- self-test: %s\n", self.text.c_str());

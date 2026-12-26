@@ -2,7 +2,8 @@
 // commit 6d102e3386093368311ae5a1592a44b04d535591, app/src/main/cpp/fsr4npu/fsr412_lite.c), GPL-3.0 (LICENSE in this folder).
 // Changed for Machlator on 2026-12-19: any output size instead of 1920x1080 only (the sizes are patched into AMD's shaders and the network), reversed
 // depth, shaders and weights out of the library itself, the hand-over to the NPU without a way to wait for ever, no view cache, no
-// mode that stops the frame for the NPU; names, log.
+// mode that stops the frame for the NPU; names, log. 2026-12-23: the NPU's picture, a frame late, is moved to the current frame
+// (late_picture.comp).
 //
 // AMD FSR 4.1.2 Lite INT8 pipeline (GPU integer dot products + Hexagon NPU)
 //
@@ -79,6 +80,21 @@ typedef struct {
     float pad;
 } L4SpdConsts;
 
+// late_picture.comp
+typedef struct {
+    float size[2];
+    float render_size[2];
+    float late_render_size[2];
+    float jitter[2];
+    float late_jitter[2];
+    float mv_scale[2];
+    float late_gain;
+    uint32_t flags;  // L4_LATE_*
+    float pad[2];
+} L4LateConsts;
+enum { L4_LATE_SCENE_KNOWN = 1u, L4_LATE_REVERSED = 2u, L4_LATE_DROP = 4u, L4_LATE_BINDINGS = 9u };
+
+_Static_assert(sizeof(L4LateConsts) == 64, "L4LateConsts size");
 _Static_assert(sizeof(L4OptConsts) == 104, "L4OptConsts size");
 _Static_assert(sizeof(L4SpdConsts) == 32, "L4SpdConsts size");
 
@@ -406,6 +422,16 @@ struct WlFsr412Lite {
     L4OptConsts npu_prev_c[2];
     int npu_slot_meta_valid[2];
     uint32_t npu_slot_rw[2], npu_slot_rh[2];
+
+    // The NPU's picture comes a frame late and is moved to the current one (late_picture.comp)
+    VkDescriptorSetLayout late_dsl;
+    VkPipelineLayout late_pl;
+    VkPipeline late_pipe;  // null: the picture is shown where it was
+    VkDescriptorSet late_sets[L4_SLOTS];
+    L4Img npu_late;        // the picture, before it is moved
+    L4Img npu_scene[2];    // of each slot's frame, in render size: its depth (1 near, 0 far) and its vectors
+    int npu_scene_valid[2];
+    int late_said;
 
     // One event for each frame, in a ring: the worker sets it, the next frame waits for it on the GPU, and it is reset here
     // when its turn comes again, long after. (The original had one for each of the two slots, reset by the GPU in the frame
@@ -948,6 +974,33 @@ static int l4_bind_npu_vk(WlFsr412Lite *c) {
     return 1;
 }
 
+// The pass that moves the NPU's late picture. Without it (a driver that refuses it) the picture is shown as it comes.
+static void l4_make_late(WlFsr412Lite *c) {
+    const WlVkDispatch *vk = &c->vk;
+    VkDescriptorSetLayoutBinding bs[L4_LATE_BINDINGS];
+    memset(bs, 0, sizeof bs);
+    for (uint32_t k = 0; k < L4_LATE_BINDINGS; k++) {
+        bs[k].binding = k;
+        bs[k].descriptorType = k == 0u ? VK_DESCRIPTOR_TYPE_SAMPLER : k < 6u ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                               : k < 8u ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        bs[k].descriptorCount = 1u;
+        bs[k].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        if (k == 0u) bs[k].pImmutableSamplers = &c->sampler;
+    }
+    VkDescriptorSetLayoutCreateInfo dlci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = L4_LATE_BINDINGS, .pBindings = bs,
+    };
+    if (vk->CreateDescriptorSetLayout(vk->device, &dlci, NULL, &c->late_dsl) == VK_SUCCESS) {
+        VkPipelineLayoutCreateInfo plci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1u, .pSetLayouts = &c->late_dsl,
+        };
+        if (vk->CreatePipelineLayout(vk->device, &plci, NULL, &c->late_pl) == VK_SUCCESS) {
+            c->late_pipe = l4_load_pipe(vk, "late_picture.spv", "main", c->late_pl, 0u, &c->z, 0);
+        }
+    }
+    if (!c->late_pipe) L4_LOGW("no pass to move the NPU's picture: it is shown a frame late");
+}
+
 WlFsr412Lite *wl_fsr412_lite_create(const WlVkDispatch *vk, uint32_t out_w, uint32_t out_h, int depth_inverted,
                                     const char *npu_dir, const char *power_mode) {
     if (!vk || !vk->device || out_w < 320u || out_h < 180u) return NULL;
@@ -1038,6 +1091,8 @@ WlFsr412Lite *wl_fsr412_lite_create(const WlVkDispatch *vk, uint32_t out_w, uint
         snprintf(c->fail_reason, sizeof c->fail_reason, "lite_pipe_k2"); return c;
     }
 
+    l4_make_late(c);
+
     // Internal GPU images
     const VkImageUsageFlags iu = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (!l4_make_img(vk, &c->imgs[L4_IMG_HISTORY],   c->z.w, c->z.h, VK_FORMAT_R16G16B16A16_SFLOAT, iu) ||
@@ -1080,7 +1135,7 @@ WlFsr412Lite *wl_fsr412_lite_create(const WlVkDispatch *vk, uint32_t out_w, uint
     };
     VkDescriptorPoolCreateInfo dpci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = L4_PASSES * L4_SLOTS, .poolSizeCount = 5u, .pPoolSizes = ps,
+        .maxSets = (L4_PASSES + 1u) * L4_SLOTS, .poolSizeCount = 5u, .pPoolSizes = ps,
     };
     if (vk->CreateDescriptorPool(vk->device, &dpci, NULL, &c->dpool) != VK_SUCCESS) {
         snprintf(c->fail_reason, sizeof c->fail_reason, "lite_dpool"); return c;
@@ -1091,6 +1146,11 @@ WlFsr412Lite *wl_fsr412_lite_create(const WlVkDispatch *vk, uint32_t out_w, uint
             .descriptorPool = c->dpool, .descriptorSetCount = L4_PASSES, .pSetLayouts = c->dsl,
         };
         if (vk->AllocateDescriptorSets(vk->device, &dsai, c->sets[s]) != VK_SUCCESS) {
+            snprintf(c->fail_reason, sizeof c->fail_reason, "lite_dsets"); return c;
+        }
+        dsai.descriptorSetCount = 1u;
+        dsai.pSetLayouts = &c->late_dsl;
+        if (c->late_pipe && vk->AllocateDescriptorSets(vk->device, &dsai, &c->late_sets[s]) != VK_SUCCESS) {
             snprintf(c->fail_reason, sizeof c->fail_reason, "lite_dsets"); return c;
         }
     }
@@ -1107,6 +1167,8 @@ void wl_fsr412_lite_reset(WlFsr412Lite *c) {
     c->have_prev_j = 0;
     c->npu_slot_meta_valid[0] = 0;
     c->npu_slot_meta_valid[1] = 0;
+    c->npu_scene_valid[0] = 0;
+    c->npu_scene_valid[1] = 0;
 }
 
 void wl_fsr412_lite_release_sync_events(WlFsr412Lite *c) {
@@ -1254,6 +1316,141 @@ static void l4_ensure_color_copy(WlFsr412Lite *c, VkCommandBuffer cb, int s, VkF
                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                        0, VK_ACCESS_TRANSFER_WRITE_BIT);
+    }
+}
+
+// The images of the pass that moves the late picture. 0 = it cannot run in this frame.
+static int l4_ensure_late(WlFsr412Lite *c, VkCommandBuffer cb, uint32_t rw, uint32_t rh) {
+    if (!c->late_pipe) return 0;
+    const VkImageUsageFlags iu = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    L4Img *want[3] = {&c->npu_late, &c->npu_scene[0], &c->npu_scene[1]};
+    int ok = 1;
+    for (int i = 0; i < 3; i++) {
+        L4Img *im = want[i];
+        if (im->view && (i == 0 || (im->w >= rw && im->h >= rh))) continue;
+        l4_bury(c, im);
+        if (i > 0) c->npu_scene_valid[i - 1] = 0;
+        // A game with a changing resolution: not a new one for every step.
+        if (!l4_make_img(&c->vk, im, i ? (rw + 63u) & ~63u : c->z.w, i ? (rh + 63u) & ~63u : c->z.h,
+                         VK_FORMAT_R16G16B16A16_SFLOAT, iu)) {
+            l4_free_img(&c->vk, im);
+            ok = 0;
+            continue;
+        }
+        l4_img_bar_asp(&c->vk, cb, im->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                       VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       0, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    }
+    return ok;
+}
+
+// c->npu_late, the picture of slot `prev`, moved by the current frame's vectors into vout; `ub` and `slot` are the constants and
+// the descriptor sets that K2 used (their first part is free there).
+static void l4_run_late(WlFsr412Lite *c, VkCommandBuffer cb, uint32_t slot, uint8_t *ub, int cur, const L4OptConsts *k,
+                        VkImageView vcol, VkImageView vdep, VkImageView vmv, VkImageView vout) {
+    const int prev = cur ^ 1;
+    if (!c->late_said) {
+        c->late_said = 1;
+        L4_LOGI("the NPU's picture, a frame late, is moved to the current frame");
+    }
+    const L4OptConsts *late = &c->npu_prev_c[prev];
+    L4LateConsts lc;
+    memset(&lc, 0, sizeof lc);
+    lc.size[0] = (float)c->z.w; lc.size[1] = (float)c->z.h;
+    memcpy(lc.render_size, k->max_render_size, sizeof lc.render_size);
+    memcpy(lc.late_render_size, late->max_render_size, sizeof lc.late_render_size);
+    memcpy(lc.jitter, k->jitter, sizeof lc.jitter);
+    memcpy(lc.late_jitter, late->jitter, sizeof lc.late_jitter);
+    memcpy(lc.mv_scale, k->mv_scale, sizeof lc.mv_scale);
+    lc.late_gain = late->pre_exposure > 0.0f ? k->pre_exposure / late->pre_exposure : 1.0f;
+    lc.flags = (c->npu_scene_valid[prev] ? L4_LATE_SCENE_KNOWN : 0u) | (c->depth_inverted ? L4_LATE_REVERSED : 0u) |
+               (k->reset ? L4_LATE_DROP : 0u);
+    memcpy(ub, &lc, sizeof lc);
+
+    const VkImageLayout ro = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, gen = VK_IMAGE_LAYOUT_GENERAL;
+    const VkDescriptorImageInfo ii[7] = {
+        {VK_NULL_HANDLE, c->npu_late.view, gen}, {VK_NULL_HANDLE, vcol, ro}, {VK_NULL_HANDLE, vdep, ro}, {VK_NULL_HANDLE, vmv, ro},
+        {VK_NULL_HANDLE, c->npu_scene[prev].view, gen}, {VK_NULL_HANDLE, vout, gen}, {VK_NULL_HANDLE, c->npu_scene[cur].view, gen},
+    };
+    const VkDescriptorBufferInfo bi = {c->ubo.buf, (VkDeviceSize)(slot * L4_PASSES) * c->ubo_stride, sizeof lc};
+    VkWriteDescriptorSet ws[L4_LATE_BINDINGS - 1u];
+    memset(ws, 0, sizeof ws);
+    for (uint32_t i = 0; i < L4_LATE_BINDINGS - 1u; i++) {
+        ws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        ws[i].dstSet = c->late_sets[slot];
+        ws[i].dstBinding = i + 1u;
+        ws[i].descriptorCount = 1u;
+        ws[i].descriptorType = i < 5u ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : i < 7u ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        if (i < 7u) ws[i].pImageInfo = &ii[i];
+        else ws[i].pBufferInfo = &bi;
+    }
+    c->vk.UpdateDescriptorSets(c->vk.device, L4_LATE_BINDINGS - 1u, ws, 0u, NULL);
+    l4_mem_bar(&c->vk, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+               VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    c->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->late_pipe);
+    c->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->late_pl, 0u, 1u, &c->late_sets[slot], 0u, NULL);
+    c->vk.CmdDispatch(cb, (c->z.w + 7u) / 8u, (c->z.h + 7u) / 8u, 1u);
+}
+
+// The exposure of the frame that is prepared next. With the network on the NPU this comes after the last frame's picture is made:
+// that one is weighed with its own exposure. (The original did it before: a change of the exposure was in the late picture and in
+// the history it leaves.)
+static void l4_update_exposure(WlFsr412Lite *c, VkCommandBuffer cb, VkImage exp_img, VkImageLayout e_old, int run_spd, float pe,
+                               int do_reset) {
+    const WlVkDispatch *vk = &c->vk;
+    if (exp_img) {
+        l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                   VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        // Shift previous exposure (0,0)->(1,0) and copy current game ExposureTexture -> (0,0)
+        l4_img_bar_asp(vk, cb, exp_img, VK_IMAGE_ASPECT_COLOR_BIT, e_old, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        if (!do_reset) {
+            l4_img_bar_asp(vk, cb, c->imgs[L4_IMG_EXPOSURE].img, VK_IMAGE_ASPECT_COLOR_BIT,
+                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+            VkImageCopy shift = {
+                .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                .srcOffset = { 0, 0, 0 },
+                .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                .dstOffset = { 1, 0, 0 },
+                .extent = { 1, 1, 1 },
+            };
+            vk->CmdCopyImage(cb, c->imgs[L4_IMG_EXPOSURE].img, VK_IMAGE_LAYOUT_GENERAL,
+                             c->imgs[L4_IMG_EXPOSURE].img, VK_IMAGE_LAYOUT_GENERAL, 1, &shift);
+        }
+        VkImageBlit eblit = {
+            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .srcOffsets = { {0, 0, 0}, {1, 1, 1} },
+            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .dstOffsets = { {0, 0, 0}, { do_reset ? 2 : 1, 1, 1 } },
+        };
+        vk->CmdBlitImage(cb, exp_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         c->imgs[L4_IMG_EXPOSURE].img, VK_IMAGE_LAYOUT_GENERAL, 1, &eblit, VK_FILTER_NEAREST);
+        l4_img_bar_asp(vk, cb, exp_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, e_old,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                       VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        l4_img_bar_asp(vk, cb, c->imgs[L4_IMG_EXPOSURE].img, VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        c->exposure_fill = -1.0f;
+    } else if (!run_spd) {
+        if (c->exposure_fill != pe) {
+            VkClearColorValue fill = { .float32 = { pe, pe, pe, pe } };
+            VkImageSubresourceRange rng = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            vk->CmdClearColorImage(cb, c->imgs[L4_IMG_EXPOSURE].img, VK_IMAGE_LAYOUT_GENERAL, &fill, 1, &rng);
+            l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+            c->exposure_fill = pe;
+        }
+    } else {
+        c->exposure_fill = -1.0f;
     }
 }
 
@@ -1413,58 +1610,7 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
     const int run_spd = (frame->flags & WLFSR4_FLAG_AUTO_EXPOSURE) != 0u;
     const int have_ext_exp = !run_spd && exp_img != VK_NULL_HANDLE && exp_fmt != VK_FORMAT_UNDEFINED;
 
-    if (have_ext_exp) {
-        // Shift previous exposure (0,0)->(1,0) and copy current game ExposureTexture -> (0,0)
-        l4_img_bar_asp(vk, cb, exp_img, VK_IMAGE_ASPECT_COLOR_BIT, e_old, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        if (!do_reset) {
-            l4_img_bar_asp(vk, cb, c->imgs[L4_IMG_EXPOSURE].img, VK_IMAGE_ASPECT_COLOR_BIT,
-                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                           VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-            VkImageCopy shift = {
-                .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-                .srcOffset = { 0, 0, 0 },
-                .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-                .dstOffset = { 1, 0, 0 },
-                .extent = { 1, 1, 1 },
-            };
-            vk->CmdCopyImage(cb, c->imgs[L4_IMG_EXPOSURE].img, VK_IMAGE_LAYOUT_GENERAL,
-                             c->imgs[L4_IMG_EXPOSURE].img, VK_IMAGE_LAYOUT_GENERAL, 1, &shift);
-        }
-        VkImageBlit eblit = {
-            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-            .srcOffsets = { {0, 0, 0}, {1, 1, 1} },
-            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-            .dstOffsets = { {0, 0, 0}, { do_reset ? 2 : 1, 1, 1 } },
-        };
-        vk->CmdBlitImage(cb, exp_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                         c->imgs[L4_IMG_EXPOSURE].img, VK_IMAGE_LAYOUT_GENERAL, 1, &eblit, VK_FILTER_NEAREST);
-        l4_img_bar_asp(vk, cb, exp_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, e_old,
-                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                       VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-        l4_img_bar_asp(vk, cb, c->imgs[L4_IMG_EXPOSURE].img, VK_IMAGE_ASPECT_COLOR_BIT,
-                       VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
-                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-        c->exposure_fill = -1.0f;
-    } else if (!run_spd) {
-        if (c->exposure_fill != pe) {
-            VkClearColorValue fill = { .float32 = { pe, pe, pe, pe } };
-            VkImageSubresourceRange rng = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-            l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-            vk->CmdClearColorImage(cb, c->imgs[L4_IMG_EXPOSURE].img, VK_IMAGE_LAYOUT_GENERAL, &fill, 1, &rng);
-            l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-            c->exposure_fill = pe;
-        }
-    } else {
-        c->exposure_fill = -1.0f;
-    }
+    if (!active_npu) l4_update_exposure(c, cb, have_ext_exp ? exp_img : VK_NULL_HANDLE, e_old, run_spd, pe, do_reset);
 
     L4OptConsts k;
     memset(&k, 0, sizeof k);
@@ -1517,13 +1663,15 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
         l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
 
-        // 1. K1/K2 on what the NPU made of the last frame
+        // 1. K1/K2 on what the NPU made of the last frame, and that picture moved to this one
+        c->npu_scene_valid[cur] = 0;
         if (c->npu_slot_meta_valid[prev] && c->npu_color_copy[prev].view) {
             uint32_t pslot = c->slot_idx;
             c->slot_idx = (c->slot_idx + 1u) % L4_SLOTS;
             uint8_t *pub = c->ubo.mapped + (VkDeviceSize)(pslot * L4_PASSES) * c->ubo_stride;
             memcpy(pub + 10u * c->ubo_stride, &c->npu_prev_c[prev], sizeof(L4OptConsts));
-            l4_write_sets(c, pslot, c->npu_scratch_buf[prev], vcol, vdep, vmv, vout_target,
+            const int move = l4_ensure_late(c, cb, rw, rh);
+            l4_write_sets(c, pslot, c->npu_scratch_buf[prev], vcol, vdep, vmv, move ? c->npu_late.view : vout_target,
                           c->npu_color_copy[prev].view, VK_IMAGE_LAYOUT_GENERAL, (1u << 10));
 
             wl_gpu_timer_pause(&c->timer, vk, cb, tslot);
@@ -1537,8 +1685,13 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
             wl_gpu_timer_resume(&c->timer, vk, cb, tslot);
             l4_run_pass(c, cb, c->pipe[10], 10u, pslot, c->npu_slot_rw[prev], c->npu_slot_rh[prev], 0);
             l4_run_pass(c, cb, c->pipe_k2,  10u, pslot, c->npu_slot_rw[prev], c->npu_slot_rh[prev], 1);
+            if (move) {
+                l4_run_late(c, cb, pslot, pub, cur, &k, vcol, vdep, vmv, vout_target);
+                c->npu_scene_valid[cur] = 1;
+            }
             wrote_out = 1;
         }
+        l4_update_exposure(c, cb, have_ext_exp ? exp_img : VK_NULL_HANDLE, e_old, run_spd, pe, do_reset);
 
         // 2. Run prepass(N) directly into npu_scratch_buf[cur]+0 (NO 0001.spv, NO pack!) + save color_copy[cur]
         uint32_t pre_mask = (run_spd ? (1u << 0) : 0u) | (1u << 1);
@@ -1608,6 +1761,8 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
         // ---- FSR 4.1.2 Lite INT8 GPU (PURE ADRENO DP4a — Tier 1.1 direct-out + Tier 1.2 SPD skip + wave64/128!) ----
         c->npu_slot_meta_valid[0] = 0;
         c->npu_slot_meta_valid[1] = 0;
+        c->npu_scene_valid[0] = 0;
+        c->npu_scene_valid[1] = 0;
         uint32_t gpu_mask = run_spd ? ~0u : (~0u & ~1u);
         l4_write_sets(c, slot, c->scratch.buf, vcol, vdep, vmv, vout_target,
                       vcol, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, gpu_mask);
@@ -1708,6 +1863,9 @@ void wl_fsr412_lite_destroy(WlFsr412Lite *c) {
     l4_free_buf(vk, &c->npu_retire_buf);
     l4_free_img(vk, &c->npu_color_copy[0]);
     l4_free_img(vk, &c->npu_color_copy[1]);
+    l4_free_img(vk, &c->npu_late);
+    l4_free_img(vk, &c->npu_scene[0]);
+    l4_free_img(vk, &c->npu_scene[1]);
 
     wl_gpu_timer_destroy(&c->timer, vk);
     for (uint32_t i = 0; i < L4_GRAVES; i++) l4_free_img(vk, &c->graves[i].img);
@@ -1723,6 +1881,9 @@ void wl_fsr412_lite_destroy(WlFsr412Lite *c) {
         if (c->pl[i]) vk->DestroyPipelineLayout(vk->device, c->pl[i], NULL);
         if (c->dsl[i]) vk->DestroyDescriptorSetLayout(vk->device, c->dsl[i], NULL);
     }
+    if (c->late_pipe) vk->DestroyPipeline(vk->device, c->late_pipe, NULL);
+    if (c->late_pl) vk->DestroyPipelineLayout(vk->device, c->late_pl, NULL);
+    if (c->late_dsl) vk->DestroyDescriptorSetLayout(vk->device, c->late_dsl, NULL);
     if (c->sampler) vk->DestroySampler(vk->device, c->sampler, NULL);
     pthread_mutex_destroy(&c->npu_mu);
     pthread_cond_destroy(&c->npu_cv);

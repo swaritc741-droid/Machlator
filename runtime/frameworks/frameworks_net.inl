@@ -13,6 +13,7 @@
 //    -performDefaultHandlingForAuthenticationChallenge: would.
 //  - SecCertificate / SecPolicy / SecTrust / SecKey: a chain is checked by the host against the system's authorities
 //    (or the game's own anchors) and the host name; the keys are read out of the certificates (host_net_util.cpp).
+//  - Secure Transport (SSLHandshake, SSLRead, SSLWrite): frameworks_tls.inl.
 //  - The keychain: generic passwords (service + account -> data), kept in the game's home folder in one file
 //    (Library/Keychains/machlator-keychain.bin, mode 0600). Nothing leaves the app's private storage.
 //
@@ -98,6 +99,11 @@ struct HttpResponseObj : objc::ObjcObject {
     int status = 0;
     std::string url;
     HttpHeaders headers;  // canonical names
+    std::mutex fields_mtx;
+    void* fields = nullptr;  // -allHeaderFields, made once: its values live as long as the response, as on a Mac
+    ~HttpResponseObj() {
+        if (fields) objc::release_object(static_cast<objc::ObjcObject*>(fields));
+    }
 };
 objc::ObjcClass* g_cls_http_response = nullptr;
 
@@ -127,12 +133,19 @@ void* make_http_response(const HostHttpResponse& resp, const std::string& reques
     return r;
 }
 
+void* make_url(const std::string& text) {
+    void* s = make_nsstring(text);
+    void* u = fw_msg(g_cls_nsurl, "URLWithString:", s);  // copies the text
+    objc::release_object(static_cast<objc::ObjcObject*>(s));
+    return u;
+}
+
 void* make_url_error(int code, const std::string& message, const std::string& url) {
     static void* const s_domain = make_nsstring("NSURLErrorDomain");
     auto* info = new_dict();
     info->kv["NSLocalizedDescription"] = make_nsstring(message.empty() ? url_error_text(code) : message);
     info->kv["NSErrorFailingURLStringKey"] = make_nsstring(url);
-    info->kv["NSErrorFailingURLKey"] = fw_msg(g_cls_nsurl, "URLWithString:", make_nsstring(url));
+    info->kv["NSErrorFailingURLKey"] = make_url(url);
     return make_error(s_domain, code, info);
 }
 
@@ -193,7 +206,7 @@ struct UrlConnection {
     void* request = nullptr;   // retained
     void* delegate = nullptr;  // retained while the connection runs (as Foundation does)
     bool started = false;
-    std::atomic<bool> cancelled{false};
+    CallbackGate gate;  // the delegate is called through it; -cancel closes it
 };
 std::mutex g_conn_mtx;
 std::unordered_map<const void*, std::shared_ptr<UrlConnection>> g_conns;
@@ -215,37 +228,43 @@ void run_connection(objc::ObjcObject* self, std::shared_ptr<UrlConnection> c) {
     void* d = c->delegate;
     {
         objc::AutoreleasePoolScope pool;
-        if (!c->cancelled.load() && !req.body.empty() &&
-            delegate_responds(d, "connection:didSendBodyData:totalBytesWritten:totalBytesExpectedToWrite:")) {
-            const int64_t n = static_cast<int64_t>(req.body.size());
-            fw_msg<void>(d, "connection:didSendBodyData:totalBytesWritten:totalBytesExpectedToWrite:", self, n, n, n);
+        if (!req.body.empty()) {
+            c->gate.call([&] {
+                if (!delegate_responds(d, "connection:didSendBodyData:totalBytesWritten:totalBytesExpectedToWrite:")) return;
+                const int64_t n = static_cast<int64_t>(req.body.size());
+                fw_msg<void>(d, "connection:didSendBodyData:totalBytesWritten:totalBytesExpectedToWrite:", self, n, n, n);
+            });
         }
     }
     if (resp.error != 0) {
         objc::AutoreleasePoolScope pool;
-        if (!c->cancelled.load() && delegate_responds(d, "connection:didFailWithError:")) {
-            fw_msg<void>(d, "connection:didFailWithError:", self, make_url_error(resp.error, resp.message, req.url));
-        }
+        c->gate.call([&] {
+            if (!delegate_responds(d, "connection:didFailWithError:")) return;
+            fw_msg<void>(d, "connection:didFailWithError:", self,
+                         objc::autorelease_object(static_cast<objc::ObjcObject*>(make_url_error(resp.error, resp.message, req.url))));
+        });
     } else {
         {
             objc::AutoreleasePoolScope pool;
             void* r = make_http_response(resp, req.url);
-            if (!c->cancelled.load() && delegate_responds(d, "connection:didReceiveResponse:")) {
-                fw_msg<void>(d, "connection:didReceiveResponse:", self, r);
-            }
+            c->gate.call([&] {
+                if (delegate_responds(d, "connection:didReceiveResponse:")) fw_msg<void>(d, "connection:didReceiveResponse:", self, r);
+            });
             objc::autorelease_object(static_cast<objc::ObjcObject*>(r));
         }
         constexpr size_t kChunk = 1u << 20;
-        for (size_t at = 0; at < resp.body.size() && !c->cancelled.load(); at += kChunk) {
+        for (size_t at = 0; at < resp.body.size() && !c->gate.cancelled(); at += kChunk) {
             objc::AutoreleasePoolScope pool;
             const size_t n = std::min(kChunk, resp.body.size() - at);
             void* data = objc::autorelease_object(new_data(resp.body.data() + at, n));
-            if (delegate_responds(d, "connection:didReceiveData:")) fw_msg<void>(d, "connection:didReceiveData:", self, data);
+            c->gate.call([&] {
+                if (delegate_responds(d, "connection:didReceiveData:")) fw_msg<void>(d, "connection:didReceiveData:", self, data);
+            });
         }
         objc::AutoreleasePoolScope pool;
-        if (!c->cancelled.load() && delegate_responds(d, "connectionDidFinishLoading:")) {
-            fw_msg<void>(d, "connectionDidFinishLoading:", self);
-        }
+        c->gate.call([&] {
+            if (delegate_responds(d, "connectionDidFinishLoading:")) fw_msg<void>(d, "connectionDidFinishLoading:", self);
+        });
     }
     {
         std::lock_guard lock(g_conn_mtx);
@@ -696,7 +715,7 @@ int32_t sec_item_copy_matching(const void* query, void** result) {
     if (!q.all) found.resize(1);
     auto make_one = [&](const net::KeychainItem* it) -> void* {
         if (q.return_attributes) {
-            auto* d = new_dict();
+            auto* d = static_cast<CFDictObj*>(make_owning_dict(new_dict()));  // its values are its own
             d->kv["class"] = make_nsstring("genp");
             d->kv["svce"] = make_nsstring(it->service);
             d->kv["acct"] = make_nsstring(it->account);
@@ -727,9 +746,24 @@ int32_t sec_item_update(const void* query, const void* changes) {
     const auto* cd = static_cast<const CFDictObj*>(changes);
     std::lock_guard lock(g_kc_mtx);
     keychain_load_locked();
+    kc_parse(changes, c);
+    if (c.has_service || c.has_account) {  // renamed onto an item that is there already?
+        std::vector<std::pair<std::string, std::string>> names;
+        for (const auto& it : g_kc_items) {
+            const bool hit = kc_matches(it, q);
+            names.emplace_back(hit && c.has_service ? c.service : it.service, hit && c.has_account ? c.account : it.account);
+        }
+        std::sort(names.begin(), names.end());
+        if (std::adjacent_find(names.begin(), names.end()) != names.end()) {
+            kc_log("update: the new name is taken", q, -25299);
+            return -25299;  // errSecDuplicateItem
+        }
+    }
     int n = 0;
     for (auto& it : g_kc_items) {
         if (!kc_matches(it, q)) continue;
+        if (c.has_service) it.service = c.service;
+        if (c.has_account) it.account = c.account;
         if (auto f = cd->kv.find("v_Data"); f != cd->kv.end()) it.data = kc_bytes(f->second);
         if (auto f = cd->kv.find("labl"); f != cd->kv.end() && f->second) it.label = cf_string_utf8(f->second);
         ++n;
@@ -738,8 +772,8 @@ int32_t sec_item_update(const void* query, const void* changes) {
         kc_log("update: none", q, -25300);
         return -25300;
     }
-    keychain_save_locked();
-    kc_log("update", q, 0);
+    const bool saved = keychain_save_locked();
+    kc_log(saved ? "update" : "update (kept for this run only: the file could not be written)", q, 0);
     return 0;
 }
 int32_t sec_item_delete(const void* query) {
@@ -756,8 +790,8 @@ int32_t sec_item_delete(const void* query) {
         kc_log("delete: none", q, -25300);
         return -25300;
     }
-    keychain_save_locked();
-    kc_log("delete", q, 0);
+    const bool saved = keychain_save_locked();
+    kc_log(saved ? "delete" : "delete (for this run only: the file could not be written)", q, 0);
     return 0;
 }
 
@@ -879,18 +913,22 @@ void* sec_certificate_copy_values(const void* cert, const void* keys, void** err
     const bool have_dates = net::certificate_validity(c->der.data(), c->der.size(), nb, na);
     net::NameAttrs issuer, subject;
     const bool have_names = net::certificate_names(c->der.data(), c->der.size(), issuer, subject);
-    auto* out = new_dict();
+    // Everything made below belongs to the container it is put into and goes with the result: this runs for each of the
+    // store's roots.
+    const auto own_dict = [] { return static_cast<CFDictObj*>(make_owning_dict(new_dict())); };
+    auto* out = own_dict();
     auto add_name = [&](const char* oid, const char* label, const net::NameAttrs& attrs) {
-        auto* arr = new_array();
+        if (out->kv.count(oid)) return;
+        auto* arr = static_cast<CFArrayObj*>(make_owning_array(new_array()));
         for (const auto& [aoid, text] : attrs) {
-            auto* item = new_dict();
+            auto* item = own_dict();
             item->kv["type"] = make_nsstring("string");
             item->kv["label"] = make_nsstring(aoid);
             item->kv["localized label"] = make_nsstring(aoid);
             item->kv["value"] = make_nsstring(text);
             arr->items.push_back(item);
         }
-        auto* p = new_dict();
+        auto* p = own_dict();
         p->kv["type"] = make_nsstring("section");
         p->kv["label"] = make_nsstring(label);
         p->kv["localized label"] = make_nsstring(label);
@@ -898,7 +936,8 @@ void* sec_certificate_copy_values(const void* cert, const void* keys, void** err
         out->kv[oid] = p;
     };
     auto add_date = [&](const char* oid, const char* label, double t) {
-        auto* p = new_dict();
+        if (out->kv.count(oid)) return;
+        auto* p = own_dict();
         p->kv["type"] = make_nsstring("date");
         p->kv["label"] = make_nsstring(label);
         p->kv["localized label"] = make_nsstring(label);
@@ -949,7 +988,7 @@ void* sec_certificate_copy_summary(const void* cert) {
 void* sec_policy_copy_properties(const void* policy) {
     auto* p = as_sec<SecPolicyObj>(policy, g_cls_sec_policy);
     if (!p) return nullptr;
-    auto* d = new_dict();
+    auto* d = static_cast<CFDictObj*>(make_owning_dict(new_dict()));  // its values are its own
     // kSecPolicyAppleSSL / kSecPolicyAppleX509Basic as macOS spells their OIDs.
     d->kv["SecPolicyOid"] = make_nsstring(p->ssl ? "1.2.840.113635.100.1.3" : "1.2.840.113635.100.1.2");
     if (!p->host.empty()) d->kv["SecPolicyName"] = make_nsstring(p->host);
@@ -1055,6 +1094,10 @@ void set_host_net(HostHttpFn http, HostTrustFn trust) {
              trust ? "from the launcher" : "none");
 }
 
+namespace {
+void register_secure_transport(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj);  // frameworks_tls.inl
+}
+
 void register_host_net_shims(loader::SymbolResolver& resolver) {
     using objc::IMP;
     using objc::ObjcClass;
@@ -1076,14 +1119,17 @@ void register_host_net_shims(loader::SymbolResolver& resolver) {
     cls_or_new("NSURLResponse", nsobj);
     M(g_cls_http_response, "statusCode", +[](HttpResponseObj* self, SEL) -> int64_t { return self ? self->status : 0; });
     M(g_cls_http_response, "URL", +[](HttpResponseObj* self, SEL) -> void* {
-        return self ? fw_msg(g_cls_nsurl, "URLWithString:", make_nsstring(self->url)) : nullptr;
+        return self ? make_url(self->url) : nullptr;
     });
     M(g_cls_http_response, "allHeaderFields", +[](HttpResponseObj* self, SEL) -> void* {
-        auto* d = new_dict();
-        if (self) {
-            for (const auto& [k, v] : self->headers) d->kv[k] = make_nsstring(v);
+        if (!self) return objc::autorelease_object(new_dict());
+        std::lock_guard lock(self->fields_mtx);
+        if (!self->fields) {
+            auto* d = static_cast<CFDictObj*>(make_owning_dict(new_dict()));
+            for (const auto& [k, v] : self->headers) d->kv[k] = make_nsstring(v);  // the dictionary's from here
+            self->fields = d;
         }
-        return objc::autorelease_object(d);
+        return self->fields;
     });
     M(g_cls_http_response, "valueForHTTPHeaderField:", +[](HttpResponseObj* self, SEL, void* name) -> void* {
         const std::string* v = self ? response_header(self, cf_string_utf8(name)) : nullptr;
@@ -1126,7 +1172,13 @@ void register_host_net_shims(loader::SymbolResolver& resolver) {
     });
     M(uc, "start", +[](ObjcObject* self, SEL) { start_connection(self); });
     M(uc, "cancel", +[](ObjcObject* self, SEL) {
-        if (auto c = conn_of(self)) c->cancelled.store(true);
+        auto c = conn_of(self);
+        if (!c || c->gate.cancel()) return;
+        static std::atomic<uint32_t> s_logs{0};
+        if (s_logs.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGW(kNetTag, "-[NSURLConnection cancel]: a delegate method was still running after %d ms",
+                     static_cast<int>(CallbackGate::kLongestWait.count()));
+        }
     });
     for (const char* sel : {"scheduleInRunLoop:forMode:", "unscheduleFromRunLoop:forMode:"}) {
         M(uc, sel, +[](ObjcObject*, SEL, void*, void*) {});  // the delegate is told on the connection's own thread
@@ -1253,6 +1305,7 @@ void register_host_net_shims(loader::SymbolResolver& resolver) {
     reg_text("_kSecPolicyAppleX509Basic", "1.2.840.113635.100.1.2");
 #undef M
 #undef CM
-    MLR_LOGI(kNetTag, "NSURLConnection, SecTrust and the keychain registered (host network: %s)",
-             g_host_http.load() ? "yes" : "not set yet");
+    register_secure_transport(resolver, nsobj);
+    MLR_LOGI(kNetTag, "NSURLConnection, SecTrust, Secure Transport and the keychain registered (host network: %s, TLS: %s)",
+             g_host_http.load() ? "yes" : "not set yet", host_tls() ? "yes" : "none");
 }

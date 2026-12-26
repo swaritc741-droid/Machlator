@@ -218,6 +218,14 @@ int main(int argc, char** argv) {
         objc::autorelease_pool_pop(p2);
         check(g_heaps == heaps + 1, "what host code autoreleases goes by the class as before");
         release(kept);
+        // A reference taken for the pool (a weak table does that with each member it gives) goes back, of any class.
+        void* const held = new_heap();
+        void* const p3 = objc::autorelease_pool_push();
+        for (int i = 0; i < 5; ++i) objc::retain_autorelease(static_cast<objc::ObjcObject*>(held), nullptr);
+        objc::autorelease_pool_pop(p3);
+        check(g_heaps == heaps + 1, "still the program's");
+        release(held);
+        check(g_heaps == heaps, "and gone with its last reference");
     }
 
     std::vector<std::thread> ts;

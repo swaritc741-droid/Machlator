@@ -363,6 +363,16 @@ object SteamStore {
         log("list: shown are ${if (all) "all Mac games" else "only the games that run on arm64"}")
     }
 
+    // ---------------------------------------------------------------- the saves
+
+    /** Whether a start with Steam brings the game's saves together with Steam Cloud, both ways (runtime: steam_cloud.cpp). */
+    fun syncsSaves(ctx: Context): Boolean = settings(ctx).getBoolean("sync_saves", true)
+
+    fun setSyncsSaves(ctx: Context, on: Boolean) {
+        settings(ctx).edit().putBoolean("sync_saves", on).apply()
+        log("saves: sync with Steam Cloud ${if (on) "on" else "off"}")
+    }
+
     // ---------------------------------------------------------------- the download region
 
     /** A download region Steam named in its answers: its cell id and the servers seen in it. */

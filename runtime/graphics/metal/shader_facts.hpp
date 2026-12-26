@@ -45,6 +45,8 @@ struct ShaderFacts {
     // Framebuffer fetch ([[color(n)]] parameters): color attachments the SPIR-V reads as input attachments (bit n =
     // InputAttachmentIndex n, set kFetchSet). Pipelines of such a stage use g_fetch_pipeline_layout.
     uint32_t fb_fetch_mask = 0;
+    // Kernels: the [[threadgroup(n)]] parameters whose memory gets its length from the encoder (kThreadgroupSpecBase).
+    uint32_t threadgroup_args = 0;
     bool varyings_scanned = false;
     // Fragment shaders: nothing but color outputs can come out of it (spirv_fs_no_effects): no discard / demote, no
     // BuiltIn output (depth, stencil ref, sample mask), no store outside Function / Private / Output memory, no image
@@ -190,6 +192,21 @@ inline bool spirv_writes_layer(const std::vector<uint32_t>& spirv) {
     return false;
 }
 
+// [[threadgroup(n)]] parameters: OpDecorate <id> SpecId kThreadgroupSpecBase + n.
+inline uint32_t spirv_threadgroup_args(const std::vector<uint32_t>& spv) {
+    uint32_t mask = 0;
+    for (size_t i = 5; i < spv.size();) {
+        const uint32_t op = spv[i] & 0xFFFF, wc = spv[i] >> 16;
+        if (wc == 0 || i + wc > spv.size() || op == 54 /* OpFunction */) break;
+        if (op == 71 /* OpDecorate */ && wc >= 4 && spv[i + 2] == 1 /* SpecId */ && spv[i + 3] >= kThreadgroupSpecBase &&
+            spv[i + 3] < kThreadgroupSpecBase + kThreadgroupArgs) {
+            mask |= 1u << (spv[i + 3] - kThreadgroupSpecBase);
+        }
+        i += wc;
+    }
+    return mask;
+}
+
 // Input Locations a translated vertex shader reads (non-BuiltIn Input variables) and their numeric class; for a
 // fragment shader, its varying inputs and their interpolation (frag_input_*). `of_the_game`: no stub and no module made
 // by the runtime.
@@ -204,6 +221,7 @@ inline ShaderFacts read_shader_facts(const std::vector<uint32_t>& spv, ShaderSta
     fn->frag_no_effects = fragment && of_the_game && spirv_fs_no_effects(spv);
     fn->skinned = stage == ShaderStage::Vertex && spirv_vs_skinned(spv);
     fn->writes_layer = spirv_writes_layer(spv);
+    fn->threadgroup_args = stage == ShaderStage::Compute && of_the_game ? spirv_threadgroup_args(spv) : 0u;
     if (spv.size() < 5 || (stage != ShaderStage::Vertex && !fragment)) return facts;
     // A post-tessellation vertex function is translated to a TessellationEvaluation module (exec model 2): its
     // control-point inputs are arrays (of tess_cps vec4) and stand for the vertex inputs of the pass-through

@@ -1,4 +1,5 @@
 #include "heap_guard.hpp"
+#include "mac_blocks.hpp"
 
 #include <pthread.h>
 #include <sys/mman.h>
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <ctime>
 
 namespace machlator::core::heap_guard {
@@ -90,9 +92,9 @@ LineFn g_line = nullptr;
 AddrFn g_addr = nullptr;
 
 // What each thread keeps: whether it is in this module's own work (its allocations go to the system's malloc then) and
-// the bounds of its stack. NOT thread_local: the NDK's is emulated (__emutls_get_address) and takes its memory from
-// malloc, which is this module again: 0.4.99 ran out of stack that way in the first thread made after the start. The
-// values lie in the keys themselves, nothing is allocated for them. Made by start(), used only after it.
+// the bounds of its stack. NOT thread_local: the emulated ones of the NDK's default (this library's too until 0.5.82) take
+// their memory from malloc, which is this module again: 0.4.99 ran out of stack that way in the first thread made after
+// the start. The values lie in the keys themselves, nothing is allocated for them. Made by start(), used only after it.
 pthread_key_t g_key_inside, g_key_lo, g_key_hi;
 bool inside() { return pthread_getspecific(g_key_inside) != nullptr; }
 void set_inside(bool on) { pthread_setspecific(g_key_inside, on ? &g_key_inside : nullptr); }
@@ -550,18 +552,32 @@ ssize_t __real_getline(char**, size_t*, FILE*);
 
 #define MLR_WRAP __attribute__((noinline, visibility("hidden")))
 
+namespace {
+struct System {
+    static void* malloc(size_t n) { return __real_malloc(n); }
+    static void* calloc(size_t a, size_t b) { return __real_calloc(a, b); }
+    static void* realloc(void* p, size_t n) { return __real_realloc(p, n); }
+    static void free(void* p) { __real_free(p); }
+    static void* aligned(size_t n) {
+        void* p = nullptr;
+        return __real_posix_memalign(&p, 16, n) == 0 ? p : nullptr;
+    }
+};
+}  // namespace
+namespace mac = machlator::core::mac_blocks;
+
 MLR_WRAP void* __wrap_malloc(size_t n) {
     if (hg::on()) {
         if (void* p = hg::alloc(n, __builtin_frame_address(0))) return p;
     }
-    return __real_malloc(n);
+    return mac::make<System>(n);
 }
 MLR_WRAP void* __wrap_calloc(size_t a, size_t b) {
     size_t n = 0;
     if (hg::on() && !__builtin_mul_overflow(a, b, &n)) {
         if (void* p = hg::alloc(n, __builtin_frame_address(0))) return std::memset(p, 0, n);
     }
-    return __real_calloc(a, b);
+    return mac::make_zeroed<System>(a, b);
 }
 MLR_WRAP void __wrap_free(void* p) {
     if (p && hg::owns(p)) {
@@ -575,15 +591,15 @@ MLR_WRAP void* __wrap_realloc(void* p, size_t n) {
         if (hg::on()) {
             if (void* q = hg::alloc(n, __builtin_frame_address(0))) return q;
         }
-        return __real_realloc(nullptr, n);
+        return mac::make<System>(n);
     }
-    if (!hg::owns(p)) return __real_realloc(p, n);
+    if (!hg::owns(p)) return mac::resize<System>(p, n);
     if (n == 0) {
         hg::free(p, __builtin_frame_address(0));
         return nullptr;
     }
     void* q = hg::alloc(n, __builtin_frame_address(0));
-    if (!q) q = __real_malloc(n);
+    if (!q) q = mac::make<System>(n);
     if (!q) return nullptr;
     std::memcpy(q, p, std::min(n, hg::size_of(p)));
     hg::free(p, __builtin_frame_address(0));
@@ -596,7 +612,7 @@ MLR_WRAP int __wrap_posix_memalign(void** out, size_t align, size_t n) {
             return 0;
         }
     }
-    return __real_posix_memalign(out, align, n);
+    return __real_posix_memalign(out, align == sizeof(void*) ? 16 : align, n);
 }
 MLR_WRAP size_t __wrap_malloc_usable_size(const void* p) {
     return p && hg::owns(p) ? hg::size_of(p) : __real_malloc_usable_size(p);
@@ -617,4 +633,14 @@ MLR_WRAP ssize_t __wrap_getline(char** line, size_t* cap, FILE* f) {
     return __real_getline(line, cap, f);
 }
 }  // extern "C"
+
+int machlator::core::heap_guard::system_alignment() {
+    void* blocks[24];
+    uintptr_t all = 0;
+    for (size_t i = 0; i < std::size(blocks); ++i) all |= reinterpret_cast<uintptr_t>(blocks[i] = __real_malloc(1 + i % 8));
+    for (void* p : blocks) __real_free(p);
+    return static_cast<int>(all & (~all + 1));
+}
+#else
+int machlator::core::heap_guard::system_alignment() { return 16; }
 #endif

@@ -3,7 +3,7 @@
 
 Compiles the Android-free sources of the controls (ControlModel.kt: the layout as data, its JSON and the reading of
 older versions; ControlsEngine.kt: what fingers do; KeyMouseLogic.kt: what a connected keyboard and mouse do;
-PadMouseLogic.kt: a controller as a mouse and keys) with tests/test_controls/ControlsTest.kt and runs them on this
+PadMouseLogic.kt: a controller as a mouse and keys; GyroStick.kt: a controller's gyroscope) with tests/test_controls/ControlsTest.kt and runs them on this
 machine's JVM. Run it after any change of those files.
 
 Usage: python tests/test_controls/run_controls_test.py [--compile-app]
@@ -27,7 +27,7 @@ import toolchain  # noqa: E402
 
 WORK = ROOT / "work" / "test_controls"
 KT = ROOT / "android-app" / "src" / "main" / "kotlin" / "com" / "K1rAQu" / "Machlator"
-SOURCES = [KT / "ControlModel.kt", KT / "ControlsEngine.kt", KT / "KeyMouseLogic.kt", KT / "PadMouseLogic.kt",
+SOURCES = [KT / "ControlModel.kt", KT / "ControlsEngine.kt", KT / "KeyMouseLogic.kt", KT / "PadMouseLogic.kt", KT / "GyroStick.kt",
            KT / "GameProfiles.kt", Path(__file__).resolve().parent / "ControlsTest.kt"]
 
 

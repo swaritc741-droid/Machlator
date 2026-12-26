@@ -193,6 +193,8 @@ class GameSettingsList(private val activity: Activity, private val ui: UiKit, pr
         add("npuf", str(R.string.npu_files), Control.Action {
             Components.chooseNpuPack(activity) { setup.lookAgain(); host.changed() }
         }, { setup.npuPack?.title ?: "" }) { lite() && setup.npuPackCount > 1 }
+        choice("fmode", str(R.string.fsr_3_1_mode), str(R.string.fsr_3_1_mode_about), listOf(str(R.string.performance_2), str(R.string.quality)), 0,
+            { if (live.fsrQuality) 1 else 0 }, { fsr3() }) { live.fsrQuality = it == 1 }
         percent("sharp", str(R.string.fsr_3_1_sharpness), "", 0, 100, 5, LiveSettings.FSR_SHARPNESS_DEFAULT, { live.fsrSharpness }, { fsr3() }) { live.fsrSharpness = it }
         toggle("ffil", str(R.string.gpu_filter_for_fsr_3_1), str(R.string.less_work_for_the_gpu_nearly), true, { live.fsrDeviceFilter }, { fsr3() }) { live.fsrDeviceFilter = it }
         choice("spatial", str(R.string.upscaler_2), "", LiveSettings.SPATIAL_LABELS, LiveSettings.SPATIAL_OFF, { live.spatialUpscaler }, { !setup.mfxRan }) { live.spatialUpscaler = it }
@@ -316,6 +318,8 @@ class GameSettingsList(private val activity: Activity, private val ui: UiKit, pr
             onReset = { setup.sparseChoice = null }) { setup.sparseChoice = it }, { str(R.string.the_game_reserves_more_video_memory) }) {
             GameProfiles.hasMemoryProfile(game.bundleId)
         }
+        add("cold", str(R.string.cold_memory), Control.Toggle({ setup.coldMemoryByItself() }, { setup.coldMemory() },
+            onReset = { setup.coldChoice = null }) { setup.coldChoice = it }, { str(R.string.cold_memory_hint) })
     }
 
     private fun cores(): View {
@@ -426,6 +430,7 @@ class GameSettingsList(private val activity: Activity, private val ui: UiKit, pr
         fun gyro() = live.gyroMode != 0
         choice("gyro", str(R.string.gyroscope_aiming), str(R.string.marked_buttons_only_while_a_button), LiveSettings.GYRO_LABELS, 0, { live.gyroMode }) { live.gyroMode = it }
         percent("gys", str(R.string.gyroscope_speed), "", sensMin, sensMax, 10, 100, { live.gyroSens }, { gyro() }) { live.gyroSens = it }
+        percent("gysy", str(R.string.gyroscope_speed_up_down), str(R.string.gyroscope_speed_up_down_hint), sensMin, sensMax, 10, 100, { live.gyroSensY }, { gyro() }) { live.gyroSensY = it }
         toggle("gyy", str(R.string.invert_up_down), "", false, { live.gyroInvertY }, { gyro() }) { live.gyroInvertY = it }
         toggle("gyx", str(R.string.invert_left_right), "", false, { live.gyroInvertX }, { gyro() }) { live.gyroInvertX = it }
 

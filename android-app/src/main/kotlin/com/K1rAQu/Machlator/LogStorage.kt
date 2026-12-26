@@ -39,6 +39,7 @@ object LogStorage {
     const val KEY_JAVA_OPTIONS = "java_options"       // a Java game: options for its virtual machine (_JAVA_OPTIONS)
     const val KEY_TEXTURE_MAX = "texture_max_side"    // texture quality: the longest side of a texture, 0 = full; absent = not chosen
     const val KEY_SPARSE_HEAPS = "sparse_heaps"       // a game with a memory profile: heaps backed where used; absent = not chosen
+    const val KEY_COLD_MEMORY = "cold_memory"         // the game's unused memory goes to a file on storage; absent = not chosen
     const val KEY_VARS_MOVED = "env_vars_moved"       // once: RuntimeVars.moveOut
     const val KEY_ENV_VARS = "env_vars"               // debug tab: the game's own environment variables, "NAME=value" lines
 

@@ -6,7 +6,8 @@
 
 // --- Stage-0 measurements (docs/optimization-audit-4.md) -----------------------------------------------------------
 // M2 "Thread scheduling": how the busiest threads are scheduled -- run / user / kernel time, waiting for a core,
-//    sleeps and preemptions, and (sampled 20 times a second) which cores they are on and at what clock.
+//    sleeps and preemptions, and (sampled: 20 times a second with performance diagnostics, 3 times without) which cores
+//    they are on and at what clock.
 // M3 "GPU gaps": the completion thread knows when the GPU finished each command buffer; when the next one reached
 //    the driver only later, the GPU had nothing queued. Each gap is split by what that next command buffer was doing:
 //    not yet created by the game, being encoded (and how much of that our own frame pacing slept or waited), or
@@ -17,6 +18,9 @@
 //    grows). Up to 0.1.176 each of those resources was a separate allocation; the memory they really take since then
 //    is the "Heap memory" line (heapmem).
 // Logged every ~10 s next to "Frame pacing" (stage0::log_window).
+void log_cpu_threads_window(double secs, uint64_t frames);  // metal_runtime_diag_perf_log.inl
+void log_memory_census();                                   // metal_runtime_mem_resources.inl
+
 namespace stage0 {
 
 // Waits on the recording lock so far, both modes, all threads (summed over the thread statistics slots).
@@ -139,6 +143,7 @@ void note_cmdbuf_done(const MlrMTLCommandBuffer* cb, int64_t done_ns, bool ran_o
             pace_sum = game;
         }
     }
+    if (game > pace_sum) machlator::darwin::placement::note_gpu_starved(game - pace_sum);
     const uint64_t lock_at_call = cb->lock_wait_at_commit_ns;
     std::lock_guard lk(g_gap_mtx);
     GapStats& g = g_gap;
@@ -436,11 +441,33 @@ std::unordered_map<int, SmpAcc> g_smp_acc MLR_GUARDED_BY(g_smp_mtx);
 std::array<uint64_t, kMaxClusters> g_cl_khz_sum MLR_GUARDED_BY(g_smp_mtx) = {};
 uint32_t g_cl_samples MLR_GUARDED_BY(g_smp_mtx) = 0;
 
+// A small text file of /proc or /sys that is read again and again: opened once, read from its start each time. False when
+// it cannot be read (the file of a thread that has ended among them).
+struct KeptFile {
+    int fd = -1;
+    KeptFile() = default;
+    explicit KeptFile(const char* path) : fd(open(path, O_RDONLY | O_CLOEXEC)) {}
+    KeptFile(KeptFile&& o) noexcept : fd(std::exchange(o.fd, -1)) {}
+    KeptFile& operator=(KeptFile&& o) noexcept {
+        std::swap(fd, o.fd);
+        return *this;
+    }
+    KeptFile(const KeptFile&) = delete;
+    KeptFile& operator=(const KeptFile&) = delete;
+    ~KeptFile() {
+        if (fd >= 0) close(fd);
+    }
+    bool read(char* buf, size_t cap) const {
+        const ssize_t n = fd >= 0 ? pread(fd, buf, cap - 1, 0) : 0;
+        buf[n > 0 ? n : 0] = 0;
+        return n > 0;
+    }
+};
+
 // /proc/self/task/<tid>/stat: state and the CPU it last ran on.
-bool read_task_state(int tid, char& state, int& cpu) {
-    char path[64], b[1024];
-    std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
-    if (!read_small(path, b, sizeof(b))) return false;
+bool read_task_state(const KeptFile& f, char& state, int& cpu) {
+    char b[1024];
+    if (!f.read(b, sizeof(b))) return false;
     const char* rp = std::strrchr(b, ')');
     if (!rp || !rp[1] || !rp[2]) return false;
     state = rp[2];
@@ -454,22 +481,74 @@ bool read_task_state(int tid, char& state, int& cpu) {
     return true;
 }
 
+// The window lines that walk /proc for every thread of the process, and the memory census: made by the sampling thread
+// below (up to 0.5.82, the census up to 0.5.95, by the presenting one, inside its present). One window at a time; a window
+// that comes while one is still being made is joined to the next.
+// The census sorts and sums every image and buffer the game holds: 10 ms of the presenting thread once a minute, 30 ms and
+// more in games with thousands of textures (phone logs of 0.5.15 - 0.5.77), which is a frame shown late.
+struct Window {
+    double secs = 0.0;
+    uint64_t frames = 0;
+    bool census = false;
+    bool asked() const { return secs != 0.0 || census; }
+};
+std::mutex g_win_mtx;
+auto& g_win_cv = *new std::condition_variable;  // never destroyed: the sampler may wait on it while the process ends
+Window g_win;  // under g_win_mtx
+void log_sched(double secs);
+
+// Between two samples. The figures are shares of the samples taken, whatever their number.
+std::chrono::milliseconds sample_period() { return std::chrono::milliseconds(g_perf_diag ? 50 : 333); }
+
 void sampler_main() {
     pthread_setname_np(pthread_self(), "mlr-sched-smp");
+    build_topology();
     const size_t ncl = std::min<size_t>(g_clusters.size(), kMaxClusters);
+    {
+        std::string topo;
+        for (size_t i = 0; i < g_clusters.size(); ++i) topo += (i ? ", " : " ") + cluster_label(i);
+        MLR_LOGI(kTag, "Thread scheduling (M2): CPU clusters:%s; the busiest threads are sampled %d times a second "
+                 "(thread mlr-sched-smp)", topo.c_str(), g_perf_diag ? 20 : 3);
+    }
     std::vector<int> tids;
+    std::unordered_map<int, KeptFile> stats;  // of the sampled threads
+    std::array<KeptFile, kMaxClusters> clocks;
+    for (size_t i = 0; i < ncl && g_clusters_by_khz; ++i) {
+        char path[128];
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq",
+                      g_clusters[i].cpus.front());
+        clocks[i] = KeptFile(path);
+    }
+    auto next = std::chrono::steady_clock::now() + sample_period();
+    auto last_window = next;
     for (;;) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        Window w;
         {
+            std::unique_lock lk(g_win_mtx);
+            // The windows come with frames, every 10 s. None for longer (a load, the app in the background): the samples
+            // stop until the next one. Not with performance diagnostics: a long load is what they are switched on for.
+            const bool away = !g_perf_diag && next - last_window > std::chrono::seconds(20);
+            if (away) g_win_cv.wait(lk, [] { return g_win.asked(); });
+            while (!g_win.asked() && g_win_cv.wait_until(lk, next) != std::cv_status::timeout) {}
+            w = std::exchange(g_win, Window{});
+        }
+        if (w.census) log_memory_census();
+        if (w.secs > 0.0) {
+            last_window = std::chrono::steady_clock::now();
+            log_cpu_threads_window(w.secs, w.frames);
+            log_sched(w.secs);
             std::lock_guard lk(g_smp_mtx);
             tids = g_smp_tids;
+            std::erase_if(stats, [&](const auto& e) {
+                return e.second.fd < 0 || std::find(tids.begin(), tids.end(), e.first) == tids.end();
+            });
         }
+        if (std::chrono::steady_clock::now() < next) continue;
+        next = std::chrono::steady_clock::now() + sample_period();
         std::array<uint64_t, kMaxClusters> khz{};
-        char path[128];
-        for (size_t i = 0; i < ncl && g_clusters_by_khz; ++i) {
-            std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq",
-                          g_clusters[i].cpus.front());
-            khz[i] = read_u64_file(path);
+        for (size_t i = 0; i < ncl; ++i) {
+            char b[64];
+            if (clocks[i].read(b, sizeof(b))) khz[i] = std::strtoull(b, nullptr, 10);
         }
         struct S {
             int tid;
@@ -480,7 +559,17 @@ void sampler_main() {
         ss.reserve(tids.size());
         for (int tid : tids) {
             S s{tid, 0, -1};
-            if (read_task_state(tid, s.st, s.cpu)) ss.push_back(s);
+            auto it = stats.find(tid);
+            if (it == stats.end()) {
+                char path[64];
+                std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+                it = stats.emplace(tid, KeptFile(path)).first;
+            }
+            if (read_task_state(it->second, s.st, s.cpu)) {
+                ss.push_back(s);
+            } else {
+                it->second = KeptFile();  // the thread has ended: opened again only if the next window names its number
+            }
         }
         std::lock_guard lk(g_smp_mtx);
         for (size_t i = 0; i < ncl; ++i) g_cl_khz_sum[i] += khz[i];
@@ -534,16 +623,6 @@ bool read_task_counters(int tid, TaskCounters& c) {
 }
 
 void log_sched(double secs) {
-    static bool s_started = false;
-    if (!s_started) {
-        s_started = true;
-        build_topology();
-        std::string topo;
-        for (size_t i = 0; i < g_clusters.size(); ++i) topo += (i ? ", " : " ") + cluster_label(i);
-        MLR_LOGI(kTag, "Thread scheduling (M2): CPU clusters:%s; the busiest threads are sampled 20 times a second "
-                 "(thread mlr-sched-smp)", topo.c_str());
-        if (!g_clusters.empty()) std::thread(sampler_main).detach();
-    }
     static std::unordered_map<int, TaskCounters> s_prev;
     std::unordered_map<int, TaskCounters> cur;
     std::error_code ec;
@@ -682,8 +761,16 @@ void log_sched(double secs) {
     for (const Delta* d : others) g_smp_tids.push_back(d->tid);
 }
 
-void log_window(double secs, uint64_t frames) {
-    log_sched(secs);
+void log_window(double secs, uint64_t frames, bool census) {
+    {
+        static const bool s_started = (std::thread(sampler_main).detach(), true);
+        (void)s_started;
+        std::lock_guard lk(g_win_mtx);
+        g_win.secs += secs;
+        g_win.frames += frames;
+        g_win.census |= census;
+    }
+    g_win_cv.notify_one();
     log_gaps(secs, frames);
     log_heaps(secs);
 }

@@ -26,6 +26,7 @@ MLR_DATA(mlr_l4_0008, "0008.spv")
 MLR_DATA(mlr_l4_0009, "0009.spv")
 MLR_DATA(mlr_l4_0010, "0010.spv")
 MLR_DATA(mlr_l4_0013, "0013.spv")
+MLR_DATA(mlr_l4_late, "late_picture.spv")  // ours: late_picture.comp
 MLR_DATA(mlr_l4_weights, "weights.bin")
 MLR_DATA(mlr_l4_net_s8, "fsr412_lite_zc_s8.wpack")
 MLR_DATA(mlr_l4_net_i8, "fsr412_lite_zc_i8.wpack")
@@ -36,6 +37,7 @@ const void *mlr_fsr4l_data(const char *name, size_t *size) {
         E(mlr_l4_0000, "0000.spv"), E(mlr_l4_0001, "0001.spv"), E(mlr_l4_0002, "0002.spv"), E(mlr_l4_0003, "0003.spv"),
         E(mlr_l4_0004, "0004.spv"), E(mlr_l4_0005, "0005.spv"), E(mlr_l4_0006, "0006.spv"), E(mlr_l4_0007, "0007.spv"),
         E(mlr_l4_0008, "0008.spv"), E(mlr_l4_0009, "0009.spv"), E(mlr_l4_0010, "0010.spv"), E(mlr_l4_0013, "0013.spv"),
+        E(mlr_l4_late, "late_picture.spv"),
         E(mlr_l4_weights, "weights.bin"), E(mlr_l4_net_s8, "fsr412_lite_zc_s8.wpack"), E(mlr_l4_net_i8, "fsr412_lite_zc_i8.wpack"),
     };
 #undef E

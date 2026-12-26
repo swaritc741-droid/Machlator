@@ -39,6 +39,12 @@ inline bool pages_must_stay(const void* addr, size_t len) {
     return h && addr && len && h(addr, len);
 }
 
+// The program maps [src, src + len) a second time, over what lies at `dst` (vm_remap). Linux cannot do that with ordinary
+// memory of a process; memory shared with the GPU can be in two places. false: it was not done, nothing at `dst` changed
+// or the program has to map it anew.
+using MemoryTwiceHook = bool (*)(void* src, size_t len, void* dst);
+inline std::atomic<MemoryTwiceHook> g_memory_twice_hook{nullptr};
+
 inline void prepare_memory(const void* addr, size_t len) {
     if (auto h = g_memory_prepare_hook.load(std::memory_order_acquire); h && addr && len) h(addr, len);
 }

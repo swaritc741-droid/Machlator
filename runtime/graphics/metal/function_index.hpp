@@ -48,7 +48,7 @@ static_assert(std::is_trivially_copyable_v<FunctionRecord>);
 class FunctionIndex {
 public:
     // Raise when a record means something else: a change of kernel_kind (not part of the translator id), of the fields.
-    static constexpr uint32_t kVersion = 1;
+    static constexpr uint32_t kVersion = 2;  // 2: ShaderFacts::threadgroup_args
 
     ~FunctionIndex() { close(); }
 

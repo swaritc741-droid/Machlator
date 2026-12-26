@@ -35,6 +35,9 @@ namespace {
 constexpr const char* kTag = "MLR_RECORD";
 constexpr int64_t kSoundDelayNs = 250'000'000;  // a stream's blocks come at most this late to the mix
 constexpr uint64_t kMinFree = 300ull << 20;     // the storage left at which a recording ends by itself
+// The wait for a finished picture; one that comes ends it. In between there is only sound to pass on: a packet each 21 ms,
+// and the rings hold half a second. 8 ms up to 0.5.89: two to four rounds a picture, each several messages to the codecs' threads.
+constexpr int64_t kPictureWaitUs = 20'000;
 constexpr int32_t kColorSurface = 0x7F000789, kColorNv12 = 21, kColorI420 = 19;
 constexpr uint32_t kKeyFrame = 1;  // AMEDIACODEC_BUFFER_FLAG_KEY_FRAME: in the NDK's headers since API 34 only
 
@@ -559,7 +562,7 @@ void run(Session& s) {
             settle(s, false);
         } else {
             adopt(s);
-            drain(s, &s.way(), 8000);
+            drain(s, &s.way(), kPictureWaitUs);
         }
         const int64_t now = now_ns();
         if (s.ending.load(std::memory_order_acquire)) {

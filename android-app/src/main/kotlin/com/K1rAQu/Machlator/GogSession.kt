@@ -8,7 +8,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
-import java.net.URL
 import java.net.URLEncoder
 import java.util.zip.Inflater
 
@@ -132,7 +131,7 @@ class GogSession(private val log: (String) -> Unit = {}) {
 
     /** A connection whose answer is 200 and waits to be read. Throws [HttpError] for any other. */
     private fun open(url: String, bearer: String?): HttpURLConnection {
-        val c = URL(url).openConnection() as HttpURLConnection
+        val c = Https.open(url)
         c.connectTimeout = 15_000
         c.readTimeout = 60_000
         c.setRequestProperty("User-Agent", "Machlator")

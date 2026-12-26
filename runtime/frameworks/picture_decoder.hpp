@@ -94,7 +94,6 @@ public:
         if (want_picture) {
             frame = make_(width_, height_, pts_us);
             if (!frame) return false;
-            blacken(*frame);
             frame->source = shared_from_this();
             frame->waiting.store(true, std::memory_order_release);
             waiting_.emplace(key, frame);
@@ -176,6 +175,7 @@ private:
         if (f.data.size() > luma) std::memset(f.data.data() + luma, 128, f.data.size() - luma);
     }
     static void copy_picture(VideoFrame& to, VideoFrame& from) {
+        if (from.width < to.width || from.height < to.height) blacken(to);
         const int w = std::min(to.width, from.width), h = std::min(to.height, from.height);
         for (int y = 0; y < h; ++y) {
             std::memcpy(to.plane(0) + to.y_stride * static_cast<size_t>(y), from.plane(0) + from.y_stride * static_cast<size_t>(y),
@@ -213,6 +213,8 @@ private:
             auto it = recent_.upper_bound(key);
             if (it != recent_.begin()) --it;
             copy_picture(*f, *it->second);
+        } else {
+            blacken(*f);
         }
         ++given_up_;
         f->waiting.store(false, std::memory_order_release);

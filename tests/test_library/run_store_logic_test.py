@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """PC test of the download card's controls (DownloadControl.kt), Steam's download regions (SteamRegions.kt), the Steam
-client package for games (SteamRuntimePackage.kt) and which games the stores' lists show (StoreListing.kt).
+client package for games (SteamRuntimePackage.kt), which games the stores' lists show (StoreListing.kt) and where a game's
+HTTP request goes on to (HttpRedirect.kt).
 
 Compiles these Android-free sources with tests/test_library/StoreLogicTest.kt and runs them on this machine's JVM.
 No file of Valve's or of any game is read: the manifest and appinfo samples are in the test. Run after any change of
@@ -21,7 +22,7 @@ import host_load  # noqa: E402
 
 WORK = ROOT / "work" / "test_store_logic"
 KT = ROOT / "android-app" / "src" / "main" / "kotlin" / "com" / "K1rAQu" / "Machlator"
-SOURCES = [KT / "DownloadControl.kt", KT / "SteamRegions.kt", KT / "SteamRuntimePackage.kt", KT / "TlsNames.kt", KT / "StoreListing.kt",
+SOURCES = [KT / "DownloadControl.kt", KT / "SteamRegions.kt", KT / "SteamRuntimePackage.kt", KT / "TlsNames.kt", KT / "HttpRedirect.kt", KT / "StoreListing.kt",
            KT / "MacBundle.kt", KT / "Plist.kt", KT / "LaunchScript.kt",
            Path(__file__).resolve().parent / "StoreLogicTest.kt"]
 

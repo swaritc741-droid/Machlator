@@ -17,6 +17,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
+#include <map>
+#include <set>
+#include <utility>
 
 #define LOG_TAG "LsfgDll"
 #define LSFG_LOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
@@ -696,6 +700,78 @@ bool downgradeSpirv(std::vector<uint32_t>& w, uint32_t targetVersion) {
         w.insert(w.begin() + (std::ptrdiff_t)insertAt, e.begin(), e.end());
     }
     w[1] = targetVersion;
+    return true;
+}
+
+namespace {
+
+constexpr uint32_t kSpirvOpConstantComposite = 44u;
+constexpr uint32_t kSpirvOpLoad              = 61u;
+constexpr uint32_t kSpirvOpImageWrite        = 99u;
+constexpr uint32_t kSpirvDecorationBinding   = 33u;
+constexpr uint32_t kPartVectors = 256u;  // constant vectors a kernel may have on every Adreno, whatever its generation
+
+// The module's image writes: the place of each and the binding it writes; false when one does not come from a bound variable.
+bool imageWrites(const std::vector<uint32_t>& w, std::vector<std::pair<size_t, uint32_t>>& writes, uint32_t& vectors) {
+    vectors = 0;
+    writes.clear();
+    if (w.size() < kSpirvHeaderWords || w[0] != kSpirvMagic) return false;
+    std::map<uint32_t, uint32_t> binding, loaded;   // variable -> binding, loaded value -> variable
+    for (size_t off = kSpirvHeaderWords; off < w.size();) {
+        const uint32_t length = w[off] >> kSpirvWordCountShift;
+        const uint32_t opcode = w[off] & kSpirvOpcodeMask;
+        if (length == 0 || off + length > w.size()) return false;
+        if (opcode == kSpirvOpDecorate && length >= 4 && w[off + 2] == kSpirvDecorationBinding) {
+            binding[w[off + 1]] = w[off + 3];
+        } else if (opcode == kSpirvOpConstantComposite) {
+            ++vectors;
+        } else if (opcode == kSpirvOpLoad && length >= 4) {
+            loaded[w[off + 2]] = w[off + 3];
+        } else if (opcode == kSpirvOpImageWrite && length >= 4) {
+            const auto image = loaded.find(w[off + 1]);
+            const auto at = image == loaded.end() ? binding.end() : binding.find(image->second);
+            if (at == binding.end()) return false;
+            writes.emplace_back(off, at->second);
+        }
+        off += length;
+    }
+    return true;
+}
+
+} // namespace
+
+uint32_t spirvParts(const std::vector<uint32_t>& words) {
+    std::vector<std::pair<size_t, uint32_t>> writes;
+    uint32_t vectors = 0;
+    if (!imageWrites(words, writes, vectors)) return 1;
+    std::set<uint32_t> images;
+    for (const auto& write : writes) images.insert(write.second);
+    uint32_t parts = 1;
+    while (parts < 4 && vectors > kPartVectors * parts && images.size() % (parts * 2) == 0) parts *= 2;
+    return parts;
+}
+
+bool keepSpirvWrites(std::vector<uint32_t>& words, uint32_t part, uint32_t parts) {
+    std::vector<std::pair<size_t, uint32_t>> writes;
+    uint32_t vectors = 0;
+    if (parts == 0 || part >= parts || !imageWrites(words, writes, vectors)) return false;
+    std::set<uint32_t> images;
+    for (const auto& write : writes) images.insert(write.second);
+    if (images.empty() || images.size() % parts != 0) return false;
+    const size_t share = images.size() / parts;
+    const auto mine = [&](uint32_t image) {
+        return (size_t)std::distance(images.begin(), images.find(image)) / share == part;
+    };
+    std::vector<uint32_t> out;
+    out.reserve(words.size());
+    size_t from = 0;
+    for (const auto& [at, image] : writes) {
+        if (mine(image)) continue;
+        out.insert(out.end(), words.begin() + (std::ptrdiff_t)from, words.begin() + (std::ptrdiff_t)at);
+        from = at + (words[at] >> kSpirvWordCountShift);
+    }
+    out.insert(out.end(), words.begin() + (std::ptrdiff_t)from, words.end());
+    words.swap(out);
     return true;
 }
 

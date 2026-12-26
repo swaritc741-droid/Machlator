@@ -512,7 +512,7 @@ private:
             }
             const size_t frame_bytes = planar ? stride : static_cast<size_t>(stride) * ch;
             if (!planar) p += static_cast<size_t>(c) * stride;
-            for (uint32_t f = 0; f < frames; ++f) out[f] = read_pcm_sample(fmt, p + f * frame_bytes);
+            read_pcm_samples(fmt, p, frame_bytes, frames, out);
         };
         read(l, 0);
         if (r) read(r, 1);

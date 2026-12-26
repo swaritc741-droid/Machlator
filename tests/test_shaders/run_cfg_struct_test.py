@@ -23,7 +23,7 @@ def main():
                "-I", str(ROOT / "runtime")] + [str(s) for s in SOURCES] + ["-o", str(exe)]
     else:
         cmd = ["zig", "c++", "-target", "x86_64-windows-gnu", "-std=c++20", "-O2", "-g0",
-               "-I", str(ROOT / "runtime")] + [str(s) for s in SOURCES] + ["-o", str(exe)]
+               "-I", str(ROOT / "runtime"), "-Wl,--stack,1048576"] + [str(s) for s in SOURCES] + ["-o", str(exe)]
     print(">>", " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True)
     return subprocess.run([str(exe)] + sys.argv[1:]).returncode

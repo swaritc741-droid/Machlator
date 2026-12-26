@@ -324,7 +324,7 @@ object Components {
                 }
             }
             result.onSuccess { NpuPacks.choose(activity.filesDir, dir.name) }
-            result.onFailure { android.util.Log.w("MLR_NPU", "QNN runtime: $it") }
+            result.onFailure { if (!cancelled.get()) StoreLog.i("MLR_STORE", "npu files: v$arch: ${Https.reason(it)}") }
             activity.runOnUiThread {
                 if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
                 if (dialog.isShowing) dialog.dismiss()

@@ -39,7 +39,7 @@ private fun troubles() {
     eq("InstallException: cannot create /storage/X/Games/G.app", DmgTrouble.REFUSED)
     eq("DmgFormatException: no UDIF trailer: not a .dmg disk image, or the file is cut short", DmgTrouble.CUT_SHORT)
     eq("DmgFormatException: the image is encrypted (it asks for a password on a Mac): not supported", DmgTrouble.ENCRYPTED)
-    eq("DmgFormatException: the image is packed with bzip2: not supported yet (zlib, LZFSE, LZMA and unpacked images are)", DmgTrouble.UNSUPPORTED)
+    eq("DmgFormatException: the image is packed with ADC: not supported yet (zlib, bzip2, LZFSE, LZMA and unpacked images are)", DmgTrouble.UNSUPPORTED)
     eq("DmgFormatException: a zlib chunk is damaged: invalid distance (12 bytes at byte 5 of the image)", DmgTrouble.DAMAGED)
     eq("DmgFormatException: an LZFSE chunk could not be unpacked: bad block", DmgTrouble.DAMAGED)
     eq("DmgFormatException: APFS: object map at block 7 fails its checksum (damaged image, or misread)", DmgTrouble.DAMAGED)

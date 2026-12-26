@@ -45,12 +45,13 @@ void full_barrier(VkCommandBuffer cmd, Site site) {
                            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
                            VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+        const VkPipelineStageFlags mesh = g_mesh_stages.load(std::memory_order_relaxed);
         vkCmdPipelineBarrier(cmd,
-                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                             mesh | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
                                  VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                             VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+                             mesh | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
                                  VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
                              0, 1, &mb, 0, nullptr, 0, nullptr);
         g_full_barriers.fetch_add(1, std::memory_order_relaxed);
@@ -184,6 +185,9 @@ inline void set_layout(vk::VkAllocatedImage& img, VkImageLayout l) {
 // Init batch (defined next to the command-buffer lifecycle code); callers hold g_init_mtx (since 2026-11-30; until then
 // g_vk_cmd_mtx exclusively). flush_init_locked is called by commits inside their submission-order section.
 VkCommandBuffer init_cmd_locked() MLR_REQUIRES(g_init_mtx);
+extern submit_note::InitBatchNote g_init_note MLR_GUARDED_BY(g_init_mtx);  // what the open batch holds
+// Zeroes a range of a buffer in the init batch; `bytes`: its size for the report (`size` may be VK_WHOLE_SIZE).
+void init_zero_locked(VkBuffer buf, VkDeviceSize off, VkDeviceSize size, VkDeviceSize bytes) MLR_REQUIRES(g_init_mtx);
 void flush_init_locked(uint64_t seq) MLR_REQUIRES(g_submit_mtx, g_init_mtx);
 void init_image_create_locked(VkImage img, VkImageAspectFlags aspect, uint32_t mips, uint32_t layers, VkImageLayout home,
                               bool clear = false, VkImageLayout from = VK_IMAGE_LAYOUT_UNDEFINED)
@@ -195,7 +199,8 @@ extern std::atomic<uint64_t> g_present_count;
 std::atomic<uint64_t> g_last_submitted_seq{0};
 extern std::atomic<uint64_t> g_stat_init_batches;
 extern std::atomic<uint64_t> g_stat_init_ops;
-extern std::atomic<uint64_t> g_stat_staging_new, g_stat_staging_reuse;
+extern std::atomic<uint64_t> g_stat_staging_new, g_stat_staging_reuse, g_stat_staging_gone;
+extern std::atomic<uint64_t> g_stat_upload_n, g_stat_upload_bytes, g_stat_upload_ns, g_stat_upload_covered;
 std::atomic<uint64_t> g_stat_new_buffers{0}, g_stat_new_buffer_bytes{0};
 // newBuffer* by MTLResourceOptions: [storage mode Shared/Managed/Private/Memoryless][CPU cache Default/WriteCombined].
 // Evidence for the memory type choice (every MTLBuffer is HOST_VISIBLE|HOST_COHERENT, uncached on Turnip).
@@ -349,6 +354,7 @@ std::atomic<int32_t> g_cs_game_waits{0};  // threads of the game whose dispatch 
 std::atomic<int64_t> g_cs_wait_made_ns{0}, g_cs_wait_end_ns{0};  // when the kernel of the last such wait was made; its end (AheadRule)
 std::atomic<uint64_t> g_hud_done_cached{0}, g_hud_done_compiled{0};
 std::atomic<uint32_t> g_hud_q_background{0};
+std::atomic<uint32_t> g_hud_q_later{0};  // of those, what the start has left (BgRank::kRest)
 std::atomic<int64_t> g_hud_last_ms_x10{0};
 constexpr int64_t kHudCachedNs = 3'000'000;
 // The last compiled pipeline's name: two slots, the writer fills the one readers are not pointed at, then flips.
@@ -426,6 +432,25 @@ void inflight_end(InflightPipeline* s) {
     std::atomic_signal_fence(std::memory_order_seq_cst);
     s->tid.store(0, std::memory_order_release);
 }
+
+// Around a call of the driver that compiles (not around one that only asks the pipeline cache): the workers of the
+// game's concurrent queues take turns, metal_runtime_driver_crowd.hpp.
+DriverCrowd g_driver_crowd;
+long system_memory_left();
+struct DriverTurn {
+    DriverTurn()
+        : queue_worker(darwin_dispatch_on_concurrent_worker() &&
+                       !::machlator::darwin::placement::is_frame_thread(static_cast<int>(gettid()))),
+          waited_ns(g_driver_crowd.enter(queue_worker, [] {
+              return DriverCrowd::limit(::machlator::darwin::bulk_compile_core_count(), system_memory_left());
+          })) {}
+    ~DriverTurn() { g_driver_crowd.leave(queue_worker); }
+    DriverTurn(const DriverTurn&) = delete;
+    DriverTurn& operator=(const DriverTurn&) = delete;
+
+    const bool queue_worker;
+    const int64_t waited_ns;
+};
 std::atomic<uint64_t> g_total_draw_count{0};
 std::atomic<uint64_t> g_swap_draw_count{0};
 std::atomic<uint64_t> g_swap_pass_count{0};       // render passes into a drawable (flash_probe frame context)
@@ -438,11 +463,37 @@ bool env_flag(const char* name) {
     const char* v = std::getenv(name);
     return v && *v && std::strcmp(v, "0") != 0;
 }
-const bool g_no_depth = env_flag("MACHLATOR_NO_DEPTH");
-const bool g_no_blend = env_flag("MACHLATOR_NO_BLEND");
+// The same, asked when it is first needed: the player's own variables are set when a game is started (game_runner.cpp), long
+// after this library was loaded, so a global that reads them in its initializer never sees one of them. Up to 0.6.4 the three
+// switches below did, and their boxes changed nothing.
+class EnvSwitch {
+public:
+    explicit constexpr EnvSwitch(const char* name) : name_(name) {}
+    // 0: off; its number, or 1 for a word.
+    uint32_t value() const {
+        uint32_t v = seen_.load(std::memory_order_relaxed);
+        if (__builtin_expect(v == kUnread, 0)) {
+            v = env_flag(name_) ? std::max(1u, static_cast<uint32_t>(std::strtoul(std::getenv(name_), nullptr, 10))) : 0;
+            seen_.store(v, std::memory_order_relaxed);
+        }
+        return v;
+    }
+    explicit operator bool() const { return value() != 0; }
+
+private:
+    static constexpr uint32_t kUnread = UINT32_MAX;
+    const char* name_;
+    mutable std::atomic<uint32_t> seen_{kUnread};
+};
+const EnvSwitch g_no_depth{"MACHLATOR_NO_DEPTH"};
+const EnvSwitch g_no_blend{"MACHLATOR_NO_BLEND"};
 // MACHLATOR_SWAP_CLEAR=magenta (diagnostic, 2026-12-17): the swapchain pass's clear is forced magenta. Read once,
 // not per attachment - it is read for every colour attachment of every swapchain pass otherwise.
-const bool g_swap_clear_magenta = env_flag("MACHLATOR_SWAP_CLEAR");
+const EnvSwitch g_swap_clear_magenta{"MACHLATOR_SWAP_CLEAR"};
+// Occlusion results marked by the fragment shader (metal_runtime_rec_vis_mark.inl) and runs of small draws made one
+// (metal_runtime_rec_draw_merge.inl). Both off by default.
+const EnvSwitch g_vis_mark{"MACHLATOR_VIS_MARK"};
+const EnvSwitch g_draw_merge{"MACHLATOR_DRAW_MERGE"};
 // Depth state of the swapchain draws since the last 10 s report: (compare function & 7) * 2 + write. A game whose
 // picture never appears while its draws do is usually a compare function its geometry cannot pass (and the log's first
 // five draws only ever showed the fullscreen ones, which run with the test off).
@@ -489,6 +540,15 @@ long long read_sysfs_ll(const char* path) {
     std::fclose(f);
     return v;
 }
+// Every number of a one-line file; empty when the device does not let an app read it.
+std::vector<uint64_t> read_sysfs_numbers(const char* path) {
+    FILE* f = std::fopen(path, "r");
+    if (!f) return {};
+    char line[1024] = "";
+    const bool got = std::fgets(line, sizeof(line), f) != nullptr;
+    std::fclose(f);
+    return got ? machlator::gfx::metal::readings::numbers(line) : std::vector<uint64_t>{};
+}
 void log_device_thermal_state() {
     using AcquireFn = void* (*)();
     using StatusFn = int (*)(void*);
@@ -508,6 +568,7 @@ void log_device_thermal_state() {
     auto mhz = [](long long hz) { return hz > 0 ? (hz > 100000 ? hz / 1000000 : hz) : -1; };  // Hz or MHz files
     long long cur = read_sysfs_ll("/sys/class/kgsl/kgsl-3d0/gpuclk");
     if (cur <= 0) cur = read_sysfs_ll("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq");
+    if (cur <= 0) cur = read_sysfs_ll("/sys/class/kgsl/kgsl-3d0/clock_mhz");  // some phones refuse the two above only
     long long cap = read_sysfs_ll("/sys/class/kgsl/kgsl-3d0/devfreq/max_freq");
     if (cap <= 0) cap = read_sysfs_ll("/sys/class/kgsl/kgsl-3d0/max_gpuclk");
     char clk[64] = "n/a", capb[64] = "n/a";
@@ -517,8 +578,18 @@ void log_device_thermal_state() {
     const float headroom = vk::perf_hint::thermal_headroom();
     char hb[24] = "n/a";
     if (!std::isnan(headroom)) std::snprintf(hb, sizeof(hb), "%.2f", headroom);
-    MLR_LOGI(kTag, "Device state: thermal status %s, headroom %s | GPU clock %s (cap %s)",
-             st >= 0 && st <= 6 ? kStatus[st] : "n/a", hb, clk, capb);
+    // The phone's watts, and the mean clock the GPU worked at: headroom and the clock of one moment do not tell a scene that
+    // costs more from a clock that was lowered.
+    const std::string watts = machlator::gfx::metal::readings::power().take();
+    static machlator::gfx::metal::readings::ClockWindow s_clock;
+    char mean[48] = "";
+    if (const double m = s_clock.look(read_sysfs_numbers("/sys/class/kgsl/kgsl-3d0/gpu_clock_stats"),
+                                      read_sysfs_numbers("/sys/class/kgsl/kgsl-3d0/freq_table_mhz"));
+        m > 0.0) {
+        std::snprintf(mean, sizeof(mean), ", mean while busy %.0f MHz", m);
+    }
+    MLR_LOGI(kTag, "Device state: thermal status %s, headroom %s | GPU clock %s (cap %s)%s%s%s",
+             st >= 0 && st <= 6 ? kStatus[st] : "n/a", hb, clk, capb, mean, watts.empty() ? "" : " | ", watts.c_str());
     // ARM Mali: load over the window since the previous line, from the GPU's own counters (vk/mali_counters.hpp).
     static vk::mali::Totals s_prev{};
     if (vk::mali::Totals t; vk::mali::totals(t)) {
@@ -609,7 +680,8 @@ std::atomic<uint64_t> g_stat_rbuf_views{0}, g_stat_rbuf_no_view{0}, g_stat_rbuf_
 
 // What each bindless texture / sampler slot holds, for 53F4SLOT (cs:53f4e96f7f11 shadow-map fault diagnosis:
 // is the shadow map a dispatch references live, released by the game, or a recycled slot?). Guarded by
-// g_bindless_mtx; sized on first use.
+// g_bindless_mtx; made on first use with calloc: 4 MiB, of which only the pages of slots in use take memory (a vector
+// wrote all of it; most games have a few thousand textures).
 struct SlotDiag {
     uint32_t vk_fmt = 0, mtl_fmt = 0, tex_type = 0;
     uint32_t w = 0, h = 0, layers = 0, mips = 0;
@@ -624,7 +696,7 @@ struct SlotDiag {
     // set by note_slot_live, cleared when the game releases it. Diagnostics only, never dereferenced without state 1.
     const MlrMTLTexture* obj = nullptr;
 };
-std::vector<SlotDiag> g_slot_diag;
+SlotDiag* g_slot_diag = nullptr;
 struct SamplerDiag {
     uint8_t used = 0, cmp_twin = 0;
     uint8_t compare_fn = 0, s_addr = 0, t_addr = 0, r_addr = 0, border = 0;
@@ -633,8 +705,8 @@ struct SamplerDiag {
 std::vector<SamplerDiag> g_sampler_diag;
 SlotDiag* slot_diag_locked(uint64_t gpu_id) {
     if (gpu_id < 0x10000001ULL || gpu_id - 0x10000001ULL >= kMaxBindlessTextures) return nullptr;
-    if (g_slot_diag.empty()) g_slot_diag.resize(kMaxBindlessTextures);
-    return &g_slot_diag[gpu_id - 0x10000001ULL];
+    if (!g_slot_diag) g_slot_diag = static_cast<SlotDiag*>(std::calloc(kMaxBindlessTextures, sizeof(SlotDiag)));
+    return g_slot_diag ? &g_slot_diag[gpu_id - 0x10000001ULL] : nullptr;
 }
 SamplerDiag* sampler_diag_locked(uint64_t gpu_id) {
     if (gpu_id < 0x20000001ULL || gpu_id - 0x20000001ULL >= kMaxBindlessSamplers) return nullptr;
@@ -704,10 +776,30 @@ inline uint32_t pc_push_bytes() {
                      : static_cast<uint32_t>(offsetof(PushConstantsData, views_a));
 }
 
+// Two addresses behind the block, for the two switches whose shaders want one more: the table of a run of merged draws and
+// the slot a draw marks. The push range of the shared layouts is part of every pipeline's key in the driver's cache, so it
+// grows only with one of the switches on.
+constexpr uint32_t kPcMergeTableAt = 232, kPcVisSlotAt = 248, kPcEndWithTail = 256;
+static_assert(sizeof(PushConstantsData) <= kPcMergeTableAt);
+bool pc_tail_on() {
+    static const bool s_on = [] {
+        if (!g_vis_mark && !g_draw_merge) return false;
+        VkPhysicalDeviceProperties pdp{};
+        vkGetPhysicalDeviceProperties(g_vk->physical_device(), &pdp);
+        const bool room = pdp.limits.maxPushConstantsSize >= kPcEndWithTail;
+        MLR_LOGW(kTag, "Occlusion marks (MACHLATOR_VIS_MARK) %u, merged draws (MACHLATOR_DRAW_MERGE) %u%s", g_vis_mark.value(),
+                 g_draw_merge.value(), room ? "" : ": both off, this driver has no room for their push constants");
+        return room;
+    }();
+    return s_on;
+}
+uint32_t shared_push_range() { return pc_tail_on() ? kPcEndWithTail : static_cast<uint32_t>(sizeof(PushConstantsData)); }
+
 // Push constants a draw or dispatch repeats are not sent again (2026-12-15). Games give many draws in a row the same
 // arguments: RE Village pushed ~10-11k blocks a frame, 77-80 % of them the same bytes as the push before (the "Vulkan
 // calls" lines of the performance diagnostics). A target keeps the bytes it last pushed with the shared layout
-// (MlrMTLCommandBuffer::pc_sent) and a push that repeats them is left out: CPU time of the recording threads only.
+// (MlrMTLCommandBuffer::RecordingParts::pc_sent) and a push that repeats them is left out: CPU time of the recording
+// threads only.
 // g_pc_epoch makes every kept copy stale when `cmd` may hold something else: any other vkCmdPushConstants of the
 // process (internal passes: BCn decoding, FSR / MetalFX, frame generation, presentation, the network upscaler, the
 // bindless self-test), any vkBeginCommandBuffer (a recording starts with undefined push constants) and
@@ -719,7 +811,7 @@ std::atomic<uint64_t> g_pc_epoch{1};
 PFN_vkCmdPushConstants g_pc_send = nullptr;  // where kept pushes go: the driver's entry (or the call accounting's)
 PFN_vkBeginCommandBuffer g_pc_orig_begin = nullptr;
 PFN_vkCmdExecuteCommands g_pc_orig_execute = nullptr;
-static_assert(sizeof(PushConstantsData) <= sizeof(MlrMTLCommandBuffer::pc_sent), "pc_sent holds a whole block");
+static_assert(sizeof(PushConstantsData) <= sizeof(MlrMTLCommandBuffer::RecordingParts::pc_sent), "pc_sent holds a whole block");
 
 void VKAPI_PTR pc_other_push(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags st, uint32_t off,
                              uint32_t size, const void* data) {
@@ -757,10 +849,12 @@ struct BufRange {
     // The MTLBuffer's Vulkan buffer (live while the range is registered): a Private buffer without a mapping is mapped
     // on demand (VkContext::map_lazily) when a DEVICE_LOST report reads its indices.
     vk::VkAllocatedBuffer* vkb = nullptr;
-    void* obj = nullptr;  // the MlrMTLBuffer itself, as long as vkb (metal_runtime_mtl4.inl: Metal 4 names buffers by address)
 };
 std::map<uint64_t, BufRange> g_buf_ranges;  // base -> range
-std::atomic<uint64_t> g_buf_range_gen{1};   // grows with every change of the map
+// The live MTLBuffers by address, for commands that name them so (metal_runtime_mtl4.inl, metal_runtime_icb.inl); what a
+// caller keeps of an answer holds until g_buf_cover_gen grows. Both change under g_buf_range_mtx.
+BufferCover<MlrMTLBuffer> g_buf_cover;
+std::atomic<uint64_t> g_buf_cover_gen{1};
 // Ring of the most recently destroyed buffers (guarded by g_buf_range_mtx), for use-after-free diagnosis.
 struct FreedRange {
     uint64_t base = 0, size = 0;
@@ -771,28 +865,27 @@ constexpr size_t kFreedRangeHistory = 8192;
 std::vector<FreedRange> g_freed_ranges;
 size_t g_freed_ranges_next = 0;
 void register_buffer_range(uint64_t base, uint64_t size, std::string label, const void* mapped = nullptr,
-                           vk::VkAllocatedBuffer* vkb = nullptr, void* obj = nullptr) {
+                           vk::VkAllocatedBuffer* vkb = nullptr, MlrMTLBuffer* obj = nullptr) {
     if (!base || !size) return;
     // The translator's pointer guard (air_lower_memory.cpp) treats addresses >= 1 TiB as wild (reads go to the null
-    // buffer).
+    // buffer), or with a driver whose buffers lie in the upper half of the address space (RADV) all below that half. The
+    // first buffer tells: it is made before any shader is translated.
     constexpr uint64_t kMaxGuardedBda = 1ULL << 40;
-    if (base + size > kMaxGuardedBda) {
+    static const bool high = [base] {
+        const bool h = (base >> 32) >= kHighAddressWord;
+        set_high_buffer_addresses(h);
+        if (h) MLR_LOGI("MLR_MTL", "Buffer addresses lie in the upper half of the address space (the first at 0x%llx): the shaders' "
+                        "pointer guard is set for them", static_cast<unsigned long long>(base));
+        return h;
+    }();
+    if (high ? (base >> 32) < kHighAddressWord : base + size > kMaxGuardedBda) {
         static std::atomic<uint32_t> s_warn{0};
         if (s_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
-            MLR_LOGE("MLR_MTL", "Buffer '%s' at 0x%llx (+%llu) is above the shader pointer guard limit 0x%llx: "
-                     "shaders will read zeros from it (raise kWildAddrLimit in air_lower.hpp)",
+            MLR_LOGE("MLR_MTL", "Buffer '%s' at 0x%llx (+%llu) is outside the addresses the shaders' pointer guard lets through "
+                     "(%s 0x%llx): shaders will read zeros from it (addr_valid in air_lower_memory.cpp)",
                      label.c_str(), static_cast<unsigned long long>(base), static_cast<unsigned long long>(size),
-                     static_cast<unsigned long long>(kMaxGuardedBda));
-        }
-    }
-    // Shaders also treat an address outside the null buffer's 2^kVaRegionShift region as wild (air_lower.hpp).
-    if (g_null_bda != 0 && (((base + size - 1) ^ g_null_bda) >> 36) != 0) {
-        static std::atomic<uint32_t> s_region_warn{0};
-        if (s_region_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
-            MLR_LOGE("MLR_MTL", "Buffer '%s' at 0x%llx (+%llu) is outside the null buffer's 64 GiB VA region (0x%llx): "
-                     "shaders will read zeros from it (raise kVaRegionShift in air_lower.hpp)",
-                     label.c_str(), static_cast<unsigned long long>(base), static_cast<unsigned long long>(size),
-                     static_cast<unsigned long long>(g_null_bda));
+                     high ? "from" : "up to",
+                     static_cast<unsigned long long>(high ? uint64_t{kHighAddressWord} << 32 : kMaxGuardedBda));
         }
     }
     constexpr uint64_t kMinGuardedBda = 1ULL << 24;
@@ -806,11 +899,11 @@ void register_buffer_range(uint64_t base, uint64_t size, std::string label, cons
         }
     }
     std::lock_guard lock(g_buf_range_mtx);
+    if (g_buf_cover.add(base, size, obj)) g_buf_cover_gen.fetch_add(1, std::memory_order_acq_rel);
     // A buffer placed at offset 0 of a placement heap starts where the buffer over the whole heap does: the larger one
     // keeps the entry (lookups by address then name the whole-heap buffer for both).
     if (auto it = g_buf_ranges.find(base); it != g_buf_ranges.end() && it->second.size > size) return;
-    g_buf_ranges[base] = {size, std::move(label), mapped, vkb, obj};
-    g_buf_range_gen.fetch_add(1, std::memory_order_acq_rel);
+    g_buf_ranges[base] = {size, std::move(label), mapped, vkb};
 }
 // "args=(x,y,z) in <buffer>": the threadgroup counts at a dispatchIndirect argument address, read through the
 // buffer's host mapping (what the GPU reads, once the writing work has finished).
@@ -1084,14 +1177,19 @@ void push_shared_constants_locked(MlrMTLCommandBuffer* cb, const PushConstantsDa
         cb->pc_epoch = epoch;
         cb->pc_known = 0;
     }
-    if (size <= cb->pc_known && std::memcmp(cb->pc_sent, &pc, size) == 0) {
+    uint8_t* const pc_sent = cb->parts.get().pc_sent;
+    if (size <= cb->pc_known && std::memcmp(pc_sent, &pc, size) == 0) {
         ts->add(ts->hot[kHotPcSkipped], 1);
         return;
     }
     g_pc_send(cb->cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, 0, size, &pc);
-    std::memcpy(cb->pc_sent, &pc, size);
+    std::memcpy(pc_sent, &pc, size);
     if (size > cb->pc_known) cb->pc_known = size;
     ts->add(ts->hot[kHotPcSent], 1);
+}
+// One of the two addresses behind the block. No copy of it is kept.
+void push_tail_locked(MlrMTLCommandBuffer* cb, uint32_t at, uint64_t address) {
+    (g_pc_send ? g_pc_send : vkCmdPushConstants)(cb->cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, at, sizeof(address), &address);
 }
 std::atomic<bool> g_fb_fetch_on{false};
 // VK_EXT_rasterization_order_attachment_access (rasterizationOrderColorAttachmentAccess): fetch pipelines read what
@@ -1151,6 +1249,10 @@ struct DynDepthStencilFns {
     bool ok = false;
 };
 DynDepthStencilFns g_dyn_ds;
+// -setDepthTestMinBound:maxBound: is done by Vulkan's depth bounds test: the two bounds are dynamic state of every pipeline.
+// Only for a program that draws with Metal 4 (mtl4::turn_on), the one kind that can ask for it: for every other program the
+// pipelines stay what they were, and with them the driver's pipeline cache.
+bool g_depth_bounds = false;
 // false = marker machlator_no_depth_clamp (MetalDebugOptions::depth_clamp): Clamp requests get VK_FALSE, as on a
 // driver without dynamic depth clamp. HotStat kHotDepthClampStates counts raster-state flushes that asked for Clamp.
 std::atomic<bool> g_depth_clamp_allowed{true};
@@ -1227,7 +1329,7 @@ void init_dynamic_topology() {
 }
 
 // The Vulkan topology of an MTLPrimitiveType. Points and lines are another topology class than the triangles the game's
-// pipelines are built for: PrimitiveClassScope (rec_cmd_buffer.inl) draws them with a variant of the pipeline.
+// pipelines are built for: class_pipeline (rec_cmd_buffer.inl) finds the variant that draws them.
 VkPrimitiveTopology primitive_topology(uint64_t prim) {
     switch (prim) {
         case 0: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
@@ -1243,6 +1345,7 @@ VkPrimitiveTopology primitive_topology(uint64_t prim) {
 // the engine's CopyBufferRender / ClearBufferRender drawn as points). Such pipelines are built as point
 // lists so every vertex runs exactly once, whatever MTLPrimitiveType the draw uses.
 bool cmd_set_primitive_type(MlrMTLCommandBuffer* cb, uint64_t prim, bool no_raster) {
+    if (no_raster) cb->vertex_writes = true;
     static std::atomic<uint32_t> seen_mask{0};
     if (prim < 32) {
         uint32_t bit = 1u << prim;
@@ -1313,6 +1416,17 @@ constexpr VkSubpassDependency kSplitSelfDep{0, 0, kSplitWaitStages, kSplitWaitSt
 constexpr VkSubpassDependency kOrderSelfDep{0, 0, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
                                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, 0};
+// ... with the object and mesh shaders where the device has them. The same for the whole run: a barrier must fit the
+// dependency its pass was made with.
+inline VkSubpassDependency order_self_dep() {
+    VkSubpassDependency d = kOrderSelfDep;
+    if (g_vk && g_vk->mesh_shaders_enabled()) {
+        constexpr VkPipelineStageFlags kMesh = VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT;
+        d.srcStageMask |= kMesh;
+        d.dstStageMask |= kMesh;
+    }
+    return d;
+}
 
 void init_indexed_draw_split(const MetalDebugOptions& opts) {
     uint32_t driver_version = 0;
@@ -1462,11 +1576,25 @@ VkImageView create_2d_array_view(VkImage img, VkFormat fmt, VkImageAspectFlags a
     ivci.image = img;
     ivci.viewType = view_type;
     ivci.format = fmt;
-    if (alpha_only) {
+    if (alpha_only && fmt == VK_FORMAT_R8_UNORM) {
         ivci.components = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO,
                            VK_COMPONENT_SWIZZLE_R};
     }
-    if (swizzle) ivci.components = *swizzle;
+    if (swizzle) {
+        // Of the texture's own channels, which for an A8Unorm texture stored as R8 are the ones above.
+        const VkComponentMapping own = ivci.components;
+        const auto of = [&](VkComponentSwizzle s, VkComponentSwizzle same) {
+            switch (s) {
+                case VK_COMPONENT_SWIZZLE_IDENTITY: return same;
+                case VK_COMPONENT_SWIZZLE_R: return own.r == VK_COMPONENT_SWIZZLE_IDENTITY ? s : own.r;
+                case VK_COMPONENT_SWIZZLE_G: return own.g == VK_COMPONENT_SWIZZLE_IDENTITY ? s : own.g;
+                case VK_COMPONENT_SWIZZLE_B: return own.b == VK_COMPONENT_SWIZZLE_IDENTITY ? s : own.b;
+                case VK_COMPONENT_SWIZZLE_A: return own.a == VK_COMPONENT_SWIZZLE_IDENTITY ? s : own.a;
+                default: return s;
+            }
+        };
+        ivci.components = {of(swizzle->r, own.r), of(swizzle->g, own.g), of(swizzle->b, own.b), of(swizzle->a, own.a)};
+    }
     ivci.subresourceRange = {aspect, base_mip, std::max(1u, mips), base_layer, std::max(1u, layers)};
     VkImageViewUsageCreateInfo ivuci{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
     if (view_usage != 0) {

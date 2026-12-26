@@ -14,6 +14,7 @@ struct EncoderRasterState {
     uint32_t depth_clip_mode = 0;  // MTLDepthClipModeClip (0 = Clip, 1 = Clamp)
     float bias = 0.0f, bias_slope = 0.0f, bias_clamp = 0.0f;
     float blend_color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float depth_lo = 0.0f, depth_hi = 1.0f;  // bounds of the stored depth a draw passes in; (0, 1): no such test
     bool dirty = true;     // a setter changed something: apply_raster_state_locked looks at the state before the next draw
 };
 // The Vulkan dynamic raster state a render encoder last sent to its recording target (R4, docs/runtime-audit.md): what
@@ -21,12 +22,13 @@ struct EncoderRasterState {
 // is the target's raster owner; every event that disturbs the target's dynamic state clears the owner (see there).
 struct DynRasterValues {
     uint8_t depth_test = 0, depth_write = 0, depth_cmp = 0, stencil_test = 0;
-    uint8_t cull = 0, front_face = 0, bias_enable = 0, clamp = 0;
+    uint8_t cull = 0, front_face = 0, bias_enable = 0, clamp = 0, depth_bounds = 0;
     uint8_t stencil_sent = 0;  // st_* below are what the command buffer holds (0: never sent while the test was off)
     uint32_t st_op[2][4]{};  // per face: fail, pass, depth fail, compare op
     uint32_t st_cmp_mask[2]{}, st_write_mask[2]{}, st_ref[2]{};
     float bias[3]{};  // constant, clamp, slope
     float blend[4]{};
+    float bounds[2]{0.0f, 1.0f};  // sent with the test on
 };
 
 // EXP kExpQcomUboCbuffers: the VkBuffer behind a [[buffer(0..7)]] slot (its start address and size), for the push
@@ -68,22 +70,49 @@ inline void ubo_slot_set_ring(UboSlot* slots, uint64_t idx, VkBuffer vb, uint64_
 
 // Occlusion queries of render passes with a visibilityResultBuffer (enc_set_visibility_result_mode): one
 // VK_QUERY_TYPE_OCCLUSION pool per command buffer, taken from a free list by its first pass that reserves queries
-// and given back when that pass's encoder is freed, which happens after the command buffer completed (the command
-// buffer holds its encoders until then). Each pass reserves (and resets) its own range of the pool.
+// and given back when the command buffer lets that pass's encoder go, which is after the GPU completed it
+// (render_encoder_gone). Each pass reserves (and resets) its own range of the pool.
 struct VisQueryPool {
     VkQueryPool pool = VK_NULL_HANDLE;
+    vk::VkAllocatedBuffer marks{};  // MACHLATOR_VIS_MARK: eight bytes for each query, written by the draws themselves
+    bool marks_failed = false;
 };
 inline constexpr uint32_t kVisPoolQueries = 8192;  // the slots: vis_slots.hpp
 
 // Debug: looks at what every draw reads before it is recorded (draw_bounds_check).
 std::atomic<bool> g_draw_bounds_check{false};
 struct PostponedDraws;     // metal_runtime_rec_postponed.inl
+namespace icb {
+struct PutOffEncoding;  // metal_runtime_icb.inl
+}
+// The Vulkan buffer a GPU address lies in, its start and its size (icb::buffer_at).
+struct BufferAt {
+    VkBuffer buf = VK_NULL_HANDLE;
+    uint64_t base = 0, size = 0;
+    bool holds(uint64_t addr, uint64_t len) const { return buf != VK_NULL_HANDLE && addr >= base && len <= size && addr - base <= size - len; }
+};
 struct PushConstantsData;  // metal_runtime_core_state.inl
+namespace draw_merge {
+struct Runs;  // metal_runtime_rec_draw_merge.inl
+}
 namespace gbuf_log {
 struct DrawRec;  // metal_runtime_diag_draw_stats.inl
 }
 
-struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
+// The object a program holds for a render or compute encoder (metal_runtime_enc_state.hpp). Small, so that one a thread
+// without an autorelease pool keeps for the whole run holds little. What the encoder records with is its state, the
+// struct below (or MlrMTLComputeCommandEncoder): a block of its own, which goes back to its pool when the command buffer
+// lets the encoder go (enc_let_go). The runtime's own code works with the state; `obj` in it is this object.
+struct MlrEncoderObject : objc::ObjcObject {
+    MlrMTLCommandBuffer* cmd_buf;  // where the blit encoder's object has its own: Metal 4's compute encoder runs its methods
+    std::atomic<void*> state;      // by `kind`; nullptr once it was given back
+    uint8_t kind;                  // kEncRender / kEncCompute
+};
+constexpr uint8_t kEncRender = 0, kEncCompute = 1;
+
+// A render encoder's state. Zero when the encoder is made, but for `obj` and `cmd_buf`.
+struct MlrMTLRenderCommandEncoder {
+    MlrEncoderObject* obj = nullptr;  // what the program gets and the command buffer keeps
     MlrMTLCommandBuffer* cmd_buf = nullptr;
     // Where draws and state are recorded (cmd, raster_owner, bound descriptor set, topology): cmd_buf itself, or
     // for a sub-encoder of a parallel encoder a private recording state whose cmd is the sub-encoder's secondary
@@ -92,6 +121,8 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     MlrMTLRenderCommandEncoder* parallel_root = nullptr;  // root encoder when parallel_child == true
     MlrMTLRenderPipelineState* active_pso = nullptr;
     VkPipeline bound_pipeline = VK_NULL_HANDLE;
+    // The point / line variant of it that rec->cmd holds instead since the last draw (apply_raster_state_locked).
+    VkPipeline sent_class_pipeline = VK_NULL_HANDLE;
     VkFramebuffer active_fb = VK_NULL_HANDLE;
     // Framebuffer fetch (active_sig.fetch): set kFetchSet with the pass's color attachments as input attachments,
     // owned by the framebuffer cache entry (fetch_set_for_fb). Bound before each draw of a fetch pipeline.
@@ -101,6 +132,23 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     EncoderRasterState raster{};  // objects are calloc'ed: cb_render_encoder assigns the defaults explicitly
     uint64_t att_hash = 0;  // attachment views + extent of the pass (render pass statistics)
     bool in_render_pass = false;
+    // pass_overlap (metal_runtime_rec_pass_overlap.inl), all zero without it. overlapping: the pass began without its vertex
+    // work waiting for the fragment work before it; overlap_again: the pass to go on with should a draw need that wait.
+    // overlap_blind: what is drawn is not seen here (secondary command buffers). A sub-encoder that draws into the
+    // primary uses its root's, only overlap_pso (looked at last) is its own.
+    bool overlapping = false;
+    bool overlap_needed_wait = false;
+    bool overlap_fragments_wrote = false;
+    bool overlap_blind = false;
+    const MlrMTLRenderPipelineState* overlap_pso = nullptr;
+    VkRenderPass overlap_again = VK_NULL_HANDLE;
+    VkRect2D overlap_area{};  // the pass's render area
+    // pass_join: joined = this encoder draws in the pass the one before it left open; join_kept: all attachments are
+    // stored; join_wrote: a shader of the pass writes memory.
+    bool joined = false;
+    bool join_kept = false;
+    bool join_wrote = false;
+    uint32_t join_layers = 0;  // of the framebuffer
     bool parallel_child = false;
     uint32_t parallel_idx = 0;  // sub-encoder: 1-based place in its parallel encoder (frame probe lines)
     bool is_swapchain_pass = false;
@@ -163,19 +211,27 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     };
     Shadow3d shadow3d[kMaxColorAttachments]{};
     uint32_t shadow3d_n = 0;
-    // Colour attachments of this pass that have a resolveTexture (msaa_resolve::). A multisample texture is a
-    // single-sampled image here, so its resolve is a copy into the resolve texture after the pass. `action` starts as
-    // the descriptor's store action and follows setColorStoreAction:atIndex: (Unity leaves MTLStoreActionUnknown in
-    // the descriptor and names the real action before endEncoding); 2 / 3 at the end of the pass = copy.
+    // Attachments of this pass that have a resolveTexture (msaa_resolve::). `action` starts as the descriptor's store
+    // action and follows setColorStoreAction:atIndex: / setDepthStoreAction: (Unity leaves MTLStoreActionUnknown in the
+    // descriptor and names the real action before endEncoding); 2 / 3 at the end of the pass = resolve.
+    static constexpr uint32_t kDepthResolve = kMaxColorAttachments;  // MsaaResolve::index of the depth attachment
+    static constexpr uint32_t kStencilResolve = kDepthResolve + 1;   // names MsaaResolve::stencil_action (set_action)
     struct MsaaResolve {
         MlrMTLTexture* src = nullptr;
         MlrMTLTexture* dst = nullptr;
-        uint32_t index = 0;  // colour attachment index
+        uint32_t index = 0;  // colour attachment index, or kDepthResolve
         uint32_t src_mip = 0, src_layer = 0, dst_mip = 0, dst_layer = 0;  // absolute, inside the images
+        uint32_t layers = 1;
+        uint32_t filter = 0;  // of depth: MTLMultisampleDepthResolveFilter
+        bool stencil = false;  // of depth: the stencil attachment has the same resolve texture
+        uint64_t stencil_action = 0;  // its store action, like `action`
+        bool inside = false;  // the render pass resolves it itself, at its end
         uint64_t action = 0;
     };
-    MsaaResolve resolves[kMaxColorAttachments]{};
+    MsaaResolve resolves[kMaxColorAttachments + 1]{};
     uint32_t resolve_n = 0;
+    MlrMTLTexture* cpu_fill[kMaxColorAttachments]{};  // colour targets whose CPU copy the end of the pass fills (cpu_copy::)
+    uint32_t cpu_fill_n = 0;
     MlrMTLTexture* probe_tex[kMaxColorAttachments + 1]{};
     uint32_t probe_mip[kMaxColorAttachments + 1]{};
     uint32_t probe_layer[kMaxColorAttachments + 1]{};
@@ -226,6 +282,13 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     // holds them, as Metal 4 asks) and the version of each this encoder has copied.
     void* m4_table[2]{};
     uint64_t m4_version[2]{};
+    mtl4::KeptBuffer<MlrMTLBuffer> m4_indices{};  // until the encoder ends
+    meshdesc::EncoderState* mesh = nullptr;  // arguments of the object and mesh stages; null: none were set
+    // mesh_fallback, zero without it: the pass's kind in MeshPassHistory, whether it had a mesh draw (sub-encoders set it on
+    // their root), and the pass to go on with once it has been ended for compute work (null: it cannot be ended).
+    uint64_t mesh_kind = 0;
+    std::atomic<bool> mesh_drew{false};
+    VkRenderPass mesh_again = VK_NULL_HANDLE;
     MlrMTLTexture* bg3_copy_src = nullptr;  // bg3fx: the pass's only draw was left out; copied into fg_color0 at its end
     // Phase 2 item 4 (docs/runtime-audit.md). Zero (calloc) = nothing pending / nothing known.
     // R10: g_pass_trace has an entry for this encoder (written by cb_render_encoder_impl or enc_set_pso; a sub-encoder
@@ -259,6 +322,13 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     uint32_t vis_active_mode = 0;
     bool vis_lacks_draw = false;
     uint64_t vis_active_off = 0;
+    // MACHLATOR_VIS_MARK (metal_runtime_rec_vis_mark.inl): what answers the open slot (vis_mark::How; zero: its query, begun
+    // with it), and the marking pipeline picked for the draw that is about to be recorded.
+    uint8_t vis_how = 0;
+    VkPipeline vis_mark_pipe = VK_NULL_HANDLE;
+    // MACHLATOR_DRAW_MERGE (metal_runtime_rec_draw_merge.inl). draw_seq: goes up with every draw and barrier recorded.
+    uint32_t draw_seq = 0;
+    draw_merge::Runs* merge_runs = nullptr;
     // Vertex source statistics of this encoder's draws (count_vertex_source), added to the run-wide counters when the
     // encoder ends: a draw only touches its own encoder.
     uint32_t vsrc_draws_vin = 0, vsrc_draws_pulled = 0;
@@ -275,12 +345,26 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     CompileSlot<VkPipeline>* pso_slot = nullptr;
     PostponedDraws* postponed = nullptr;         // null: none, and every draw is recorded at once
     const PushConstantsData* draw_pc = nullptr;  // arguments of the put-off draw that is being recorded
-    uint32_t pass_w = 0, pass_h = 0;  // the pass's size, for the log (note_draw_wait)
+    uint32_t pass_w = 0, pass_h = 0;  // the pass's size
+    uint64_t pass_depth = 0;       // what PassHistory knows its depth buffer by (target_key); 0 = it has none, or is not asked
+    bool pass_view = false;        // it has the view's proportions
+    bool pass_depth_kept = false;  // it begins with the depth that was there
+    bool pass_recoloured = false;  // its colours are cleared in every frame (PassHistory::recoloured)
+    // Batches of indexed draws from the game's own tables (metal_runtime_icb_batches.hpp): the tables, the game's encoding
+    // draws while no batch has needed them (null: none, or recorded), and the buffers the last batch's indices, arguments
+    // and counter lay in, as of g_buf_cover_gen == icb_at_gen.
+    BatchTables icb_tables{};
+    bool icb_checked = false;  // shaders/icb_check.vert has run over the group's draws
+    icb::PutOffEncoding* icb_work = nullptr;
+    BufferAt icb_at[3]{};
+    uint64_t icb_at_gen = 0;
     uint32_t trail_pass = 0;   // draw trail: the number of this pass (0 = the trail is off)
     bool trail_begun = false;  // ... and whether this encoder has drawn
 };
 
-struct MlrMTLComputeCommandEncoder : objc::ObjcObject {
+// A compute encoder's state. Zero when the encoder is made, but for `obj` and `cmd_buf`.
+struct MlrMTLComputeCommandEncoder {
+    MlrEncoderObject* obj = nullptr;  // as in MlrMTLRenderCommandEncoder
     MlrMTLCommandBuffer* cmd_buf = nullptr;
     MlrMTLComputePipelineState* active_pso = nullptr;
     VkPipeline bound_pipeline = VK_NULL_HANDLE;
@@ -292,6 +376,7 @@ struct MlrMTLComputeCommandEncoder : objc::ObjcObject {
     // setStageInRegion: the size of the region (0 = never set). A dispatchThreadgroups of a pipeline with a stage-in
     // descriptor runs only the threads inside it (cenc_dispatch).
     uint32_t stage_in_grid[3]{};
+    uint32_t threadgroup_words[kThreadgroupArgs]{};  // setThreadgroupMemoryLength:atIndex:, in 32-bit words (0 = never set)
     uint64_t cs_buf_base[32]{};
     uint64_t cs_span[32]{};  // the handle of a buffer that spans a sparse heap (heapmem::back_bound), else 0
     UboSlot cs_ubo[kPcInlineBufs]{};  // EXP kExpQcomUboCbuffers (UboSlot)
@@ -411,6 +496,86 @@ objc::ObjcClass* g_cls_pso = nullptr;
 objc::ObjcClass* g_cls_compute_pso = nullptr;
 objc::ObjcClass* g_cls_layer = nullptr;
 objc::ObjcClass* g_cls_drawable = nullptr;
+
+// --- Encoder objects and their states (metal_runtime_enc_state.hpp) ---------------------------------------------------
+// Blocks for the states, zero when handed out. Up to kEncStatesKept of each kind wait for the next encoder (2 MiB of
+// render states, 0.6 MiB of compute ones); what comes back beyond that goes to the allocator. Never destroyed: threads
+// may still record when the process ends.
+constexpr uint32_t kEncStatesKept = 256;
+enc_state::Pool& g_render_enc_states = *new enc_state::Pool(sizeof(MlrMTLRenderCommandEncoder), kEncStatesKept);
+enc_state::Pool& g_compute_enc_states = *new enc_state::Pool(sizeof(MlrMTLComputeCommandEncoder), kEncStatesKept);
+std::atomic<int64_t> g_enc_objects_alive{0};  // for the "Encoders" line of the log
+
+// A method of the encoder classes, for objc::register_method: MLR_ENC_IMP(function or +[] lambda). One whose first
+// parameter is the encoder's state is called with the state of the object the message went to, and not at all (the
+// answer is zero) once that state was given back. One that takes the object as void* or objc::ObjcObject* does not look
+// into the encoder and is registered as it is. Anything else does not compile.
+template <auto Fn>
+struct EncMethod;
+template <class R, class... A, R (*Fn)(MlrMTLRenderCommandEncoder*, objc::SEL, A...)>
+struct EncMethod<Fn> {
+    static constexpr auto imp = &enc_state::Call<MlrEncoderObject, MlrMTLRenderCommandEncoder, Fn>::run;
+};
+template <class R, class... A, R (*Fn)(MlrMTLComputeCommandEncoder*, objc::SEL, A...)>
+struct EncMethod<Fn> {
+    static constexpr auto imp = &enc_state::Call<MlrEncoderObject, MlrMTLComputeCommandEncoder, Fn>::run;
+};
+template <class R, class... A, R (*Fn)(void*, objc::SEL, A...)>
+struct EncMethod<Fn> {
+    static constexpr auto imp = Fn;
+};
+template <class R, class... A, R (*Fn)(objc::ObjcObject*, objc::SEL, A...)>
+struct EncMethod<Fn> {
+    static constexpr auto imp = Fn;
+};
+#define MLR_ENC_IMP(...) reinterpret_cast<objc::IMP>(EncMethod<(__VA_ARGS__)>::imp)
+
+void render_encoder_gone(MlrMTLRenderCommandEncoder* enc);  // metal_runtime_rec_render_encoder.inl
+
+// The state of `o` goes back to its pool, with what the encoder still owned. Once per object, whoever asks first: the
+// command buffer that lets the encoder go, or the object's own end.
+inline void enc_state_gone(MlrEncoderObject* o) {
+    void* const s = enc_state::detach(o);
+    if (!s) return;
+    if (o->kind == kEncRender) {
+        render_encoder_gone(static_cast<MlrMTLRenderCommandEncoder*>(s));
+        g_render_enc_states.give(s);
+    } else {
+        g_compute_enc_states.give(s);
+    }
+}
+inline void enc_object_dtor(objc::ObjcObject* o) {
+    enc_state_gone(static_cast<MlrEncoderObject*>(o));
+    g_enc_objects_alive.fetch_sub(1, std::memory_order_relaxed);
+}
+// A command buffer lets go of `k`, an object it kept until its GPU work was done (or until it died uncommitted): if `k`
+// is an encoder, its state goes now, whoever else still holds the object. Metal 4's encoder classes are subclasses.
+inline void enc_let_go(objc::ObjcObject* k) {
+    const objc::ObjcClass* c = k->isa;
+    if (c && c != g_cls_render_enc && c != g_cls_compute_enc) c = c->superclass;
+    if (c && (c == g_cls_render_enc || c == g_cls_compute_enc)) enc_state_gone(static_cast<MlrEncoderObject*>(k));
+}
+
+// A new encoder of `cb`: the object and its state, both zero but for their links.
+template <class State>
+inline State* enc_new(objc::ObjcClass* cls, uint8_t kind, MlrMTLCommandBuffer* cb) {
+    auto* const o = static_cast<MlrEncoderObject*>(objc::alloc_object(cls, sizeof(MlrEncoderObject)));
+    auto* const s = static_cast<State*>((kind == kEncRender ? g_render_enc_states : g_compute_enc_states).take());
+    s->obj = o;
+    s->cmd_buf = cb;
+    o->cmd_buf = cb;
+    o->kind = kind;
+    o->state.store(s, std::memory_order_release);
+    objc::set_object_dtor(o, &enc_object_dtor);
+    g_enc_objects_alive.fetch_add(1, std::memory_order_relaxed);
+    return s;
+}
+inline MlrMTLRenderCommandEncoder* new_render_encoder(MlrMTLCommandBuffer* cb) {
+    return enc_new<MlrMTLRenderCommandEncoder>(g_cls_render_enc, kEncRender, cb);
+}
+inline MlrMTLComputeCommandEncoder* new_compute_encoder(MlrMTLCommandBuffer* cb) {
+    return enc_new<MlrMTLComputeCommandEncoder>(g_cls_compute_enc, kEncCompute, cb);
+}
 
 MlrMTLDevice* g_default_device = nullptr;
 

@@ -15,6 +15,8 @@ import android.os.VibratorManager
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -63,6 +65,7 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
             gathering = false
             engine.setProfile(v)
             applyLayout()
+            poll()
             onSelectionChanged?.invoke(chosen)
         }
 
@@ -87,7 +90,8 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
             engine.reset()
             engine.enabled = v
             wake()
-            updatePointer()
+            placeViews()
+            invalidate()
         }
 
     /** The gear was tapped: GameActivity opens the settings panel. */
@@ -113,7 +117,7 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
         set(v) {
             if (engine.pointerMouse == v) return
             engine.pointerMouse = v
-            updatePointer()
+            placeViews()
             invalidate()
         }
 
@@ -131,10 +135,38 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
      */
     val pointerView = PointerView(ctx)
 
+    /**
+     * Sticks under a finger, for the same reason: this view is as large as the screen, and a held stick changes with every step
+     * of the finger. Up to 0.5.89 all controls were drawn again, over the whole screen, for each. Only a stick that touches no
+     * other control goes there (ControlsEngine.liesClear), so the picture is the same; the others are drawn here.
+     */
+    val stickViews = List(2) { StickView(ctx, engine, painter) }
+
+    private fun placeSticks() {
+        val on = active && !editing && visibility == VISIBLE && width > 0
+        var n = 0
+        for (it in engine.items) {
+            if (!it.isStick) continue
+            val apart = on && n < stickViews.size && stickViews[n].parent != null && engine.liesClear(it)
+            if (apart) stickViews[n++].show(it, left, top)
+            if (it.apart != apart) {
+                it.apart = apart
+                invalidate()
+            }
+        }
+        for (i in n until stickViews.size) stickViews[i].hide()
+    }
+
+    override fun setAlpha(alpha: Float) {
+        super.setAlpha(alpha)
+        for (v in stickViews) v.alpha = alpha
+    }
+
     private var cursorHidden = false
 
-    /** Puts the pointer where the engine has it; gone when the mouse mode is not at work. */
-    private fun updatePointer() {
+    /** Puts the views of held sticks and the pointer where the engine has them; no pointer when the mouse mode is not at work. */
+    private fun placeViews() {
+        placeSticks()
         val on = active && controlsEnabled && !editing && engine.steering && visibility == VISIBLE && width > 0
         if (!on) {
             if (pointerView.visibility != INVISIBLE) pointerView.visibility = INVISIBLE
@@ -151,7 +183,7 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
-        updatePointer()
+        placeViews()
     }
 
     /** Size of every control, 0.6..1.4 of the layout's (LiveSettings.padScale). */
@@ -177,9 +209,10 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
         }
 
     /** The gyroscope's settings (LiveSettings.gyro*). */
-    fun setGyro(mode: Int, sens: Int, invertX: Boolean, invertY: Boolean) {
+    fun setGyro(mode: Int, sens: Int, sensY: Int, invertX: Boolean, invertY: Boolean) {
         engine.gyroMode = mode
         engine.gyroSens = sens
+        engine.gyroSensY = sensY
         engine.gyroInvertX = invertX
         engine.gyroInvertY = invertY
         if (mode == ControlsEngine.GYRO_OFF) engine.gyro(0f, 0f, 0f)
@@ -248,7 +281,7 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
         systemGestureExclusionRects = engine.items.filter { !it.isService && !it.isTouchpad }.take(24).map {
             Rect((it.cx - it.hw - m).toInt(), (it.cy - it.hh - m).toInt(), (it.cx + it.hw + m).toInt(), (it.cy + it.hh + m).toInt())
         }
-        updatePointer()
+        placeViews()
         invalidate()
     }
 
@@ -261,15 +294,14 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
 
     private var lastNudgeMs = 0L
 
-    /** This view is on screen with a running game: polls the game's cursor mode and sends the keep-alive moves. */
+    /** This view is on screen with a running game: its touches are the game's, and [poller] runs. */
     var active = false
         set(v) {
             if (field == v) return
             field = v
             engine.reset()
-            removeCallbacks(poller)
-            if (v && isAttachedToWindow) post(poller)
-            updatePointer()
+            poll()
+            placeViews()
         }
 
     /** The mouse mode: the game moved its cursor itself, the pointer follows it before the next finger's move counts. */
@@ -280,26 +312,38 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
         if (at != -1L) engine.pointerWarped(Float.fromBits((at ushr 32).toInt()), Float.fromBits(at.toInt()))
     }
 
+    /**
+     * Starts [poller], or stops it: a controller's layout asks the game for nothing, and nobody sees the cursor of a game
+     * in the background. Until 0.5.89 it ran for those as well.
+     */
+    private fun poll() {
+        removeCallbacks(poller)
+        if (active && engine.isKbm && windowVisibility == VISIBLE) post(poller)
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility == VISIBLE) poll() else removeCallbacks(poller)
+    }
+
+    /** The game's cursor mode, and the moves by nothing that make the game look at it. */
     private val poller = object : Runnable {
         override fun run() {
-            if (!active) return
-            if (engine.isKbm) {
-                followGameCursor()
-                val menu = MachlatorJni.nativeGetCursorMode() != 2
-                if (menu != engine.menuMode) {
-                    engine.changeMode(menu)
-                    invalidate()
-                }
-                if (engine.steering) cursorHidden = MachlatorJni.nativeIsCursorHidden()
-                // The game re-checks its cursor lock when the mouse moves. While nothing touches the screen, a zero
-                // move now and then lets it say when a menu opened or closed by itself (cut-scene, load).
-                val now = SystemClock.uptimeMillis()
-                if (controlsEnabled && !editing && engine.pointerCount == 0 && now - lastNudgeMs >= NUDGE_MS) {
-                    lastNudgeMs = now
-                    MachlatorJni.nativeMouseMove(0f, 0f)
-                }
+            followGameCursor()
+            val menu = MachlatorJni.nativeGetCursorMode() != 2
+            if (menu != engine.menuMode) {
+                engine.changeMode(menu)
+                invalidate()
             }
-            updatePointer()
+            if (engine.steering) cursorHidden = MachlatorJni.nativeIsCursorHidden()
+            // The game re-checks its cursor lock when the mouse moves. While nothing touches the screen, a zero
+            // move now and then lets it say when a menu opened or closed by itself (cut-scene, load).
+            val now = SystemClock.uptimeMillis()
+            if (controlsEnabled && !editing && engine.pointerCount == 0 && now - lastNudgeMs >= NUDGE_MS) {
+                lastNudgeMs = now
+                MachlatorJni.nativeMouseMove(0f, 0f)
+            }
+            placeViews()
             postDelayed(this, POLL_MS)
         }
     }
@@ -307,17 +351,11 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
     // ---------------------------------------------------------------- time: turbo, macros, sticks that move the mouse
 
     private var ticking = false
-    private var lastLook = 0
+    private var drawnLook = 0L
 
-    /** What decides the picture, as one number: a tick redraws only when it changed. */
-    private fun lookOfState(): Int {
-        var h = if (engine.hidden) 1 else 0
-        if (engine.rmbArmed) h += 2
-        for (it in engine.items) {
-            h = h * 31 + (if (it.pressed) 1 else 0) + (if (it.latched) 2 else 0) + (if (it.running) 4 else 0) + (it.sector + 1) * 8 +
-                (if (it.engaged) 64 else 0)
-        }
-        return h
+    /** After a touch or a tick: a finger that turns the camera moves many times a frame and changes nothing drawn here. */
+    private fun redrawIfChanged() {
+        if (editing || engine.look() != drawnLook) invalidate()
     }
 
     private val ticker = object : Runnable {
@@ -325,12 +363,8 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
             ticking = false
             if (!active || editing) return
             engine.tick(SystemClock.uptimeMillis())
-            updatePointer()
-            val look = lookOfState()
-            if (look != lastLook) {
-                lastLook = look
-                invalidate()
-            }
+            placeViews()
+            redrawIfChanged()
             schedule()
         }
     }
@@ -373,10 +407,7 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         wake()
-        if (active) {
-            removeCallbacks(poller)
-            post(poller)
-        }
+        poll()
     }
 
     override fun onDetachedFromWindow() {
@@ -406,6 +437,8 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
 
     // ---------------------------------------------------------------- touches of the game
 
+    private val fingers = Array(11) { IntArray(it) }  // by how many there are: a move comes many times a frame
+
     private fun controlTouch(ev: MotionEvent) {
         val now = SystemClock.uptimeMillis()
         followGameCursor()
@@ -423,7 +456,10 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
                 engine.pointerDown(ev.getPointerId(i), ev.getX(i), ev.getY(i), now)
             }
             MotionEvent.ACTION_MOVE -> {
-                engine.syncPointers(IntArray(ev.pointerCount) { ev.getPointerId(it) }, now)
+                val n = ev.pointerCount
+                val ids = fingers.getOrNull(n) ?: IntArray(n)
+                for (i in 0 until n) ids[i] = ev.getPointerId(i)
+                engine.syncPointers(ids, now)
                 for (i in 0 until ev.pointerCount) engine.pointerMove(ev.getPointerId(i), ev.getX(i), ev.getY(i), now)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
@@ -433,14 +469,14 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
             }
             MotionEvent.ACTION_CANCEL -> engine.syncPointers(IntArray(0), now)
         }
-        updatePointer()
+        placeViews()
         schedule()
     }
 
     /** Neutral state to the game: keys, buttons, latches and sticks released. */
     fun reset() {
         engine.reset()
-        updatePointer()
+        placeViews()
         invalidate()
     }
 
@@ -510,7 +546,7 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
             gathering = false
             choose(emptyList())
             wake()
-            updatePointer()
+            placeViews()
             invalidate()
         }
 
@@ -816,7 +852,7 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
         controlTouch(ev)
         // The countdown to the fade starts when the last finger leaves.
         wake()
-        invalidate()
+        redrawIfChanged()
         return true
     }
 
@@ -829,13 +865,14 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val u = engine.unit
+        drawnLook = engine.look()
         if (editing && !offline) canvas.drawColor(0x66000000)
         painter.layerOn = engine.layerOn
         // Areas first, so the things standing on them are drawn over their outlines.
         for (pass in 0..1) {
             for (it in engine.items) {
                 if ((pass == 0) != it.el.isZone) continue
-                if (if (editing) !inView(it) else !engine.shown(it)) continue
+                if (if (editing) !inView(it) else !engine.shown(it) || it.apart) continue
                 painter.draw(canvas, it, !editing && engine.active(it), engine.stickRadius(it))
             }
         }
@@ -877,6 +914,58 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
         // Two short strokes: the corner grip.
         canvas.drawLine(hx - 0.7f * u, hy + 0.5f * u, hx + 0.5f * u, hy - 0.7f * u, stroke)
         canvas.drawLine(hx + 0.1f * u, hy + 0.7f * u, hx + 0.7f * u, hy + 0.1f * u, stroke)
+    }
+}
+
+/** A held stick ([ControlsView.stickViews]): what ControlsView would draw, on the same pixels. */
+class StickView(ctx: Context, private val engine: ControlsEngine, private val painter: ControlPainter) : View(ctx) {
+    private var item: ControlsEngine.Item? = null
+    private var half = 0  // of its side
+    private var x0 = 0  // its corner in ControlsView: whole pixels, or the circles would lie between them
+    private var y0 = 0
+    private val drawn = FloatArray(5)
+
+    init {
+        visibility = INVISIBLE
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    /** [left], [top]: ControlsView's place in the parent of both. */
+    fun show(it: ControlsEngine.Item, left: Int, top: Int) {
+        val h = ceil(engine.stickReach(it)).toInt() + 1
+        if (h != half) {
+            half = h
+            requestLayout()
+        }
+        x0 = floor(it.ox).toInt() - h
+        y0 = floor(it.oy).toInt() - h
+        translationX = (left + x0).toFloat()
+        translationY = (top + y0).toFloat()
+        val edge = if (it.edgeHeld != null) 1f else 0f
+        if (item !== it || drawn[0] != it.nx || drawn[1] != it.ny || drawn[2] != it.ox || drawn[3] != it.oy || drawn[4] != edge) {
+            item = it
+            drawn[0] = it.nx
+            drawn[1] = it.ny
+            drawn[2] = it.ox
+            drawn[3] = it.oy
+            drawn[4] = edge
+            invalidate()
+        }
+        if (visibility != VISIBLE) visibility = VISIBLE
+    }
+
+    fun hide() {
+        if (item == null) return
+        item = null
+        visibility = INVISIBLE
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) = setMeasuredDimension(half * 2, half * 2)
+
+    override fun onDraw(canvas: Canvas) {
+        val it = item ?: return
+        canvas.translate(-x0.toFloat(), -y0.toFloat())
+        painter.draw(canvas, it, engine.active(it), engine.stickRadius(it))
     }
 }
 

@@ -6,7 +6,7 @@ import java.security.cert.X509Certificate
  * Whether a server certificate is for a host name (RFC 6125): its subjectAltName DNS names, a wildcard standing for
  * exactly one whole left-most label ("*.epicgames.dev" is "api.epicgames.dev", not "epicgames.dev" nor "a.b.epicgames.dev"),
  * or its IP addresses for a literal address. The common name counts only when the certificate has no
- * subjectAltName at all. Used by [HostNet.verifyChain] for the game's SecTrust checks; Android-free, tested on the PC
+ * subjectAltName at all. Used by [HostNet.verify] for the game's SecTrust checks and TLS sessions; Android-free, tested on the PC
  * (tests/test_library/run_store_logic_test.py).
  */
 object TlsNames {
@@ -22,7 +22,7 @@ object TlsNames {
         return label.isNotEmpty() && !label.contains('.')
     }
 
-    private fun isIpLiteral(host: String) = host.contains(':') || host.matches(Regex("""\d{1,3}(\.\d{1,3}){3}"""))
+    fun isIpLiteral(host: String) = host.contains(':') || host.matches(Regex("""\d{1,3}(\.\d{1,3}){3}"""))
 
     fun certificateMatches(cert: X509Certificate, host: String): Boolean {
         val sans = runCatching { cert.subjectAlternativeNames }.getOrNull()

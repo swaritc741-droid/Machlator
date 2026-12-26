@@ -13,7 +13,7 @@ Usage: python tests/test_dmg/run_dmg_test.py [mode]
                         stopped three ways and continued; the result compared with the unpacked game, every byte
   --links-only          only the links test (no image needed)
   --lzfse-only          only the LZFSE decoder on real LZFSE streams
-  --lzma-only           only LZMA-packed images made by udif_images.py (no image needed)
+  --lzma-only           only LZMA- and bzip2-packed images made by udif_images.py (no image needed)
   --keep-only [IMAGE]   only the installer with the image kept, on a made-up image and on IMAGE (only read; needs room
                         for its game under work/, which is deleted afterwards)
   --update-only [OLD NEW]
@@ -47,7 +47,7 @@ import udif_images  # noqa: E402
 
 KT = ROOT / "android-app" / "src" / "main" / "kotlin" / "com" / "K1rAQu" / "Machlator"
 HERE = Path(__file__).resolve().parent
-SOURCES = [KT / "Plist.kt", KT / "Lzfse.kt", KT / "ImageSource.kt", KT / "DmgImage.kt", KT / "ApfsVolume.kt", KT / "ImageFs.kt", KT / "DmgInstaller.kt",
+SOURCES = [KT / "Plist.kt", KT / "Lzfse.kt", KT / "Bzip2.kt", KT / "ImageSource.kt", KT / "DmgImage.kt", KT / "ApfsVolume.kt", KT / "ImageFs.kt", KT / "DmgInstaller.kt",
            KT / "DmgTrouble.kt", HERE / "KeepInstallTest.kt", HERE / "UpdateInstallTest.kt",
            KT / "MacBundle.kt", KT / "LaunchScript.kt", HERE / "XzImageTest.kt",
            HERE / "DmgTest.kt", HERE / "DmgInstallTest.kt", HERE / "LzfseTest.kt", HERE / "DmgInspect.kt", HERE / "LinkTest.kt"]

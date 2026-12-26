@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 namespace lsfg {
 
@@ -142,7 +143,7 @@ void Buffer::Release() {
     memory = VK_NULL_HANDLE;
 }
 
-LsfgImage::LsfgImage(const Device& device_, VkExtent2D extent_, VkFormat format_)
+LsfgImage::LsfgImage(const Device& device_, VkExtent2D extent_, VkFormat format_, bool written)
     : device{device_.Handle()},
       extent{std::max(1u, extent_.width), std::max(1u, extent_.height)}, format{format_} {
     VkImageCreateInfo image_ci{};
@@ -155,7 +156,7 @@ LsfgImage::LsfgImage(const Device& device_, VkExtent2D extent_, VkFormat format_
     image_ci.samples = VK_SAMPLE_COUNT_1_BIT;
     image_ci.tiling = VK_IMAGE_TILING_OPTIMAL;
     image_ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+                     VK_IMAGE_USAGE_SAMPLED_BIT | (written ? VK_IMAGE_USAGE_STORAGE_BIT : 0u);
     image_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     image_ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkd.CreateImage(device, &image_ci, nullptr, &image) != VK_SUCCESS) {
@@ -478,26 +479,30 @@ LsfgPass::LsfgPass(const Device& device_, const LsfgShaders& shaders, uint32_t s
         return;
     }
 
-    const VkShaderModule module = shaders.Get(shader_id);
-    if (module == VK_NULL_HANDLE) {
+    const std::vector<VkShaderModule>& modules = shaders.Get(shader_id);
+    if (modules.empty()) {
         Release();
         return;
     }
 
-    VkPipelineShaderStageCreateInfo stage{};
-    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stage.module = module;
-    stage.pName = "main";
+    for (const VkShaderModule module : modules) {
+        VkPipelineShaderStageCreateInfo stage{};
+        stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        stage.module = module;
+        stage.pName = "main";
 
-    VkComputePipelineCreateInfo pipeline_ci{};
-    pipeline_ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    pipeline_ci.stage = stage;
-    pipeline_ci.layout = pipeline_layout;
-    if (vkd.CreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeline_ci, nullptr, &pipeline) !=
-        VK_SUCCESS) {
-        pipeline = VK_NULL_HANDLE;
-        Release();
+        VkComputePipelineCreateInfo pipeline_ci{};
+        pipeline_ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        pipeline_ci.stage = stage;
+        pipeline_ci.layout = pipeline_layout;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        if (vkd.CreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeline_ci, nullptr, &pipeline) !=
+            VK_SUCCESS) {
+            Release();
+            return;
+        }
+        pipelines.push_back(pipeline);
     }
 }
 
@@ -507,12 +512,12 @@ LsfgPass::~LsfgPass() {
 
 LsfgPass::LsfgPass(LsfgPass&& other) noexcept
     : device{other.device}, descriptor_set_layout{other.descriptor_set_layout},
-      pipeline_layout{other.pipeline_layout}, pipeline{other.pipeline},
+      pipeline_layout{other.pipeline_layout}, pipelines{std::move(other.pipelines)},
       descriptor_count{other.descriptor_count} {
     other.device = VK_NULL_HANDLE;
     other.descriptor_set_layout = VK_NULL_HANDLE;
     other.pipeline_layout = VK_NULL_HANDLE;
-    other.pipeline = VK_NULL_HANDLE;
+    other.pipelines.clear();
 }
 
 LsfgPass& LsfgPass::operator=(LsfgPass&& other) noexcept {
@@ -521,33 +526,37 @@ LsfgPass& LsfgPass::operator=(LsfgPass&& other) noexcept {
         device = other.device;
         descriptor_set_layout = other.descriptor_set_layout;
         pipeline_layout = other.pipeline_layout;
-        pipeline = other.pipeline;
+        pipelines = std::move(other.pipelines);
         descriptor_count = other.descriptor_count;
         other.device = VK_NULL_HANDLE;
         other.descriptor_set_layout = VK_NULL_HANDLE;
         other.pipeline_layout = VK_NULL_HANDLE;
-        other.pipeline = VK_NULL_HANDLE;
+        other.pipelines.clear();
     }
     return *this;
 }
 
 void LsfgPass::Release() {
     if (device == VK_NULL_HANDLE) return;
-    if (pipeline) vkd.DestroyPipeline(device, pipeline, nullptr);
+    for (const VkPipeline pipeline : pipelines) vkd.DestroyPipeline(device, pipeline, nullptr);
     if (pipeline_layout) vkd.DestroyPipelineLayout(device, pipeline_layout, nullptr);
     if (descriptor_set_layout) vkd.DestroyDescriptorSetLayout(device, descriptor_set_layout, nullptr);
-    pipeline = VK_NULL_HANDLE;
+    pipelines.clear();
     pipeline_layout = VK_NULL_HANDLE;
     descriptor_set_layout = VK_NULL_HANDLE;
 }
 
-void LsfgPass::Bind(VkCommandBuffer cmdbuf, VkDescriptorSet set) const {
-    BindPipeline(cmdbuf);
+void LsfgPass::Dispatch(VkCommandBuffer cmdbuf, VkDescriptorSet set, uint32_t groups_x,
+                        uint32_t groups_y) const {
     BindSet(cmdbuf, set);
+    for (size_t part = 0; part < pipelines.size(); ++part) {
+        BindPipeline(cmdbuf, part);
+        vkd.CmdDispatch(cmdbuf, groups_x, groups_y, 1);
+    }
 }
 
-void LsfgPass::BindPipeline(VkCommandBuffer cmdbuf) const {
-    vkd.CmdBindPipeline(cmdbuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+void LsfgPass::BindPipeline(VkCommandBuffer cmdbuf, size_t part) const {
+    vkd.CmdBindPipeline(cmdbuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[part]);
 }
 
 void LsfgPass::BindSet(VkCommandBuffer cmdbuf, VkDescriptorSet set) const {

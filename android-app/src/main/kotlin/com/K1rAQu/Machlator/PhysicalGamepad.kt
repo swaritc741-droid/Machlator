@@ -110,6 +110,8 @@ class PhysicalGamepad(
     private var hatMask = 0       // d-pad from the hat axes
     private var keyLt = false     // digital triggers (controllers without analog ones)
     private var keyRt = false
+    /** The controller whose triggers have moved an axis. A DualSense or DualShock 4 sends the key as well, at a light touch. */
+    private var analogTriggers = -1
     private var lx = 0f
     private var ly = 0f
     private var rx = 0f
@@ -130,8 +132,8 @@ class PhysicalGamepad(
             else -> return false
         }
         when (event.keyCode) {
-            KeyEvent.KEYCODE_BUTTON_L2 -> keyLt = down
-            KeyEvent.KEYCODE_BUTTON_R2 -> keyRt = down
+            KeyEvent.KEYCODE_BUTTON_L2 -> keyLt = down && event.deviceId != analogTriggers
+            KeyEvent.KEYCODE_BUTTON_R2 -> keyRt = down && event.deviceId != analogTriggers
             KeyEvent.KEYCODE_BUTTON_MODE -> {
                 if (down && event.repeatCount == 0) onModeButton()
                 return true
@@ -185,6 +187,11 @@ class PhysicalGamepad(
         stick(rawRx, rawRy).let { (x, y) -> rx = x; ry = -y }
         lt = max(axis(ev, MotionEvent.AXIS_LTRIGGER), axis(ev, MotionEvent.AXIS_BRAKE)).coerceIn(0f, 1f)
         rt = max(axis(ev, MotionEvent.AXIS_RTRIGGER), axis(ev, MotionEvent.AXIS_GAS)).coerceIn(0f, 1f)
+        if ((lt > 0f || rt > 0f) && analogTriggers != ev.deviceId) {
+            analogTriggers = ev.deviceId
+            keyLt = false
+            keyRt = false
+        }
         val hx = ev.getAxisValue(MotionEvent.AXIS_HAT_X)
         val hy = ev.getAxisValue(MotionEvent.AXIS_HAT_Y)
         var hat = 0

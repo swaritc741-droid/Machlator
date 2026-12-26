@@ -12,6 +12,7 @@ import com.K1rAQu.Machlator.DriverCaches
 import com.K1rAQu.Machlator.GameOption
 import com.K1rAQu.Machlator.GameOptions
 import com.K1rAQu.Machlator.GameProfiles
+import com.K1rAQu.Machlator.Https
 import com.K1rAQu.Machlator.RecordNames
 import com.K1rAQu.Machlator.RecordedHudPlace
 import com.K1rAQu.Machlator.LaunchScript
@@ -20,6 +21,8 @@ import com.K1rAQu.Machlator.LibraryOrder
 import com.K1rAQu.Machlator.NpuFiles
 import com.K1rAQu.Machlator.NpuPacks
 import com.K1rAQu.Machlator.PadGeometry
+import com.K1rAQu.Machlator.ProcessEnd
+import com.K1rAQu.Machlator.RunRecord
 import com.K1rAQu.Machlator.StoreInstalls
 import com.K1rAQu.Machlator.RunningGameNotice
 import com.K1rAQu.Machlator.RuntimeVars
@@ -57,6 +60,10 @@ fun runtimeVarsTests() {
     eq("vars: a line added", RuntimeVars.with("A=1", "B", "2"), "A=1\nB=2")
     eq("vars: a line replaced", RuntimeVars.with("export B = 5\n\nA=1\nBB=3", "B", "2"), "A=1\nBB=3\nB=2")
     eq("vars: a line removed", RuntimeVars.with("A=1\nB=2\n# B=3\nword", "B", null), "A=1\n# B=3\nword")
+    eq("vars: switches that are gone leave, the others and an own line stay",
+        RuntimeVars.withoutGone("A=1\nexport MACHLATOR_KEEP_PIPELINES=1\nMACHLATOR_CLOUD_SAVES=off\nMACHLATOR_ICB_UNPACK=1"),
+        "A=1\nMACHLATOR_CLOUD_SAVES=off")
+    eq("vars: nothing gone, the text as it was", RuntimeVars.withoutGone("A=1\n\nMACHLATOR_ROW_LOADS=1\n"), "A=1\n\nMACHLATOR_ROW_LOADS=1\n")
     eq("switch: off by default, not set / set", listOf(null, "1").map { RuntimeVars.ticked(it, "1", false) }, listOf(false, true))
     eq("switch: on by default, not set / turned off / set to on by hand",
         listOf(null, "0", "1").map { RuntimeVars.ticked(it, "0", true) }, listOf(true, false, true))
@@ -67,6 +74,12 @@ fun runtimeVarsTests() {
     eq("switch: an emptied field (no line) is every default",
         listOf("1" to false, "0" to true, "off" to true).map { (v, on) ->
             RuntimeVars.ticked(null, v, on) }, listOf(false, true, true))
+    eq("pad order of Windows: a converted game, two builds for the Mac, one with both parts, no Rewired, no folder", listOf(
+        listOf("Assembly-CSharp.dll", "Rewired_CSharp.dll", "Rewired_Core.dll", "Rewired_Windows.dll", "Rewired_Windows_Functions.dll"),
+        listOf("Rewired_Core.dll", "Rewired_OSX.dll"), listOf("Rewired_Core.dll", "Rewired_OSX_Lib.dll"),
+        listOf("Rewired_Core.dll", "Rewired_Linux.dll", "Rewired_OSX.dll", "Rewired_Windows.dll"),
+        listOf("Assembly-CSharp.dll", "Rewired_Windows.xml"), emptyList()).map { RuntimeVars.windowsRewired(it) },
+        listOf(true, false, false, false, false, false))
     fun moved(text: String, profile: Boolean = false) = RuntimeVars.moveOut(text, profile).let { it.text to it.textureSide }
     eq("vars: the old switches leave the field",
         moved("MACHLATOR_TEXTURE_MAX=256\nMACHLATOR_SPARSE_HEAPS=1\nMACHLATOR_DRIVER_HEAP=1"), "MACHLATOR_SPARSE_HEAPS=1" to 256)
@@ -79,7 +92,19 @@ fun runtimeVarsTests() {
     val robocop = "com.nacon.robocoproguecitysteam"
     eq("memory profile: phones of 8, 12, 16 GB, unknown",
         listOf(7400, 11170, 15100, 0).map { GameProfiles.savesMemoryByItself(robocop, it) }, listOf(true, true, false, false))
-    eq("memory profile: Assassin's Creed Shadows", GameProfiles.savesMemoryByItself("com.ubisoft.assassinscreed.Red.mobile", 11170), true)
+    val shadows = "com.ubisoft.assassinscreed.Red.mobile"
+    eq("memory profile: Assassin's Creed Shadows on phones of 8, 12, 16, 24 GB, unknown",
+        listOf(7400, 11170, 15234, 23100, 0).map { GameProfiles.savesMemoryByItself(shadows, it) }, listOf(true, true, true, false, false))
+    eq("memory profile: Assassin's Creed Shadows with 16 GB, what it saves",
+        Triple(GameProfiles.textureSideByItself(shadows, 15234), GameProfiles.sparseHeapsByItself(shadows, 15234),
+            GameProfiles.coldMemoryByItself(shadows, 15234)), Triple(256, false, false))
+    eq("memory profile: Assassin's Creed Shadows, heaps backed where used on 8 and 12 GB only",
+        listOf(7400, 11170, 15234, 23100, 0).map { GameProfiles.sparseHeapsByItself(shadows, it) }, listOf(true, true, false, false, false))
+    eq("memory profile: Assassin's Creed Shadows, textures in the heaps",
+        listOf(11170, 15234, 23100, 0).map { GameProfiles.heapTexturesByItself(shadows, it) }, listOf(true, true, false, false))
+    eq("memory profile: no other game's textures in its heaps by themselves",
+        listOf(robocop, "uk.co.hellogames.nms", "com.aspyr.civ6.steam").map { GameProfiles.heapTexturesByItself(it, 7400) },
+        listOf(false, false, false))
     val nms = "uk.co.hellogames.nms"
     eq("memory profile: No Man's Sky, textures of 512, heaps as they are",
         GameProfiles.textureSideByItself(nms, 11170) to GameProfiles.sparseHeapsByItself(nms, 11170), 512 to false)
@@ -87,6 +112,11 @@ fun runtimeVarsTests() {
         GameProfiles.textureSideByItself(robocop, 11170) to GameProfiles.sparseHeapsByItself(robocop, 11170), 256 to true)
     eq("memory profile: nothing by itself with 16 GB",
         GameProfiles.textureSideByItself(nms, 15100) to GameProfiles.sparseHeapsByItself(robocop, 15100), 0 to false)
+    val rust = "com.Facepunch-Studios-LTD.Rust"
+    eq("memory profile: Rust, textures of 512, unused memory on storage", listOf(7400, 11170, 15100).map {
+        GameProfiles.textureSideByItself(rust, it) to GameProfiles.coldMemoryByItself(rust, it) }, listOf(512 to true, 512 to true, 0 to false))
+    eq("memory profile: unused memory stays for the others",
+        listOf(robocop, nms, "com.aspyr.civ6.steam").map { GameProfiles.coldMemoryByItself(it, 7400) }, listOf(false, false, false))
     eq("memory profile: no texture limit for another game", GameProfiles.textureSideByItself("com.aspyr.civ6.steam", 7400), 0)
     val at = java.time.LocalDateTime.of(2026, 12, 19, 23, 5, 9)
     eq("video name: plain", RecordNames.file("No Man's Sky", at), "No Man's Sky 2026-12-19_23-05-09.mp4")
@@ -106,6 +136,10 @@ fun runtimeVarsTests() {
     eq("Java options: 2 GB of heap with 8 GB", GameProfiles.javaOptionsByItself("Project Zomboid", 7400).contains("-Xmx2048m"), true)
     eq("LRZ on Turnip: off for Dead Island 2 only",
         listOf("com.plaion.DeadIsland2", "jp.co.capcom.VillageUS", "").map { GameProfiles.hangsWithLrz(it) }, listOf(true, false, false))
+    eq("preamble on Turnip: off for Baldur's Gate 3 on an Adreno 7xx only",
+        listOf("com.larian.bg3" to "QCS8550", "com.larian.bg3" to "SM8650-AC", "com.larian.bg3" to "SM8850", "com.larian.bg3" to "",
+            "com.plaion.DeadIsland2" to "SM8550").map { GameProfiles.flickersWithPreamble(it.first, it.second) },
+        listOf(true, true, false, false, false))
     eq("memory profile: no other game", GameProfiles.savesMemoryByItself("com.aspyr.civ6.steam", 7400), false)
 }
 
@@ -239,6 +273,13 @@ fun libraryIdsTests() {
     eq("one installation, two bundles of one id: both stay", shown(lib), listOf(tld to root, "$tld~episode5" to ep5, old to wm))
     eq("the bundle id of a tagged key", LibraryIds.bundleIdOf("$tld~episode5"), tld)
     eq("the bundle id of a plain key", LibraryIds.bundleIdOf(tld), tld)
+    // One game's copies from several stores.
+    for ((id, want) in listOf("com.neowiz.game.lop.steam" to "com.neowiz.game.lop", "com.neowiz.game.lop" to "com.neowiz.game.lop",
+        "com.coffeestain.valheim-steam" to "com.coffeestain.valheim", "com.nacon.robocoproguecitysteam" to "com.nacon.robocoproguecity",
+        "com.aspyr.civ6.Steam" to "com.aspyr.civ6", "a.b.macappstore" to "a.b", "a.b.epic" to "a.b", "a.b.christmas" to "a.b.christmas",
+        "org.steam" to "org", "steam" to "steam", tld to tld)) {
+        eq("$id without its store", LibraryIds.withoutStore(id), want)
+    }
     // The same installation read again (files checked, an add-on added): nothing moves.
     var again = lib
     for ((id, path) in listOf(tld to root, tld to ep5, old to wm)) again = added(again, id, path, all)
@@ -547,6 +588,25 @@ private fun zipOf(files: Map<String, ByteArray>): ByteArray {
     return out.toByteArray()
 }
 
+private fun httpsTests() {
+    val said = mutableListOf<String>()
+    Https.log = { said += it }
+    fun broken(): javax.net.ssl.SSLContext = throw java.security.NoSuchAlgorithmException("Error constructing implementation",
+        java.security.KeyStoreException("no store", java.io.IOException("too many open files")))
+    check("https: the system's own context stays when it works",
+        Https.check({ Https.ordinary() }, { error("not asked for") }, { error("not used") }) && said.isEmpty())
+    var used: javax.net.ssl.SSLContext? = null
+    check("https: an ordinary one takes the place of a broken one", Https.check(::broken, Https::ordinary) { used = it } && used != null)
+    check("https: that makes connections", used?.socketFactory?.supportedCipherSuites?.isNotEmpty() == true)
+    eq("https: the reason goes to the log", said.toList(), listOf(
+        "https: the system's default TLS context cannot be made: java.security.NoSuchAlgorithmException: Error constructing implementation; " +
+            "caused by java.security.KeyStoreException: no store; caused by java.io.IOException: too many open files",
+        "https: an ordinary TLS context is used in its place"))
+    check("https: neither can be made", !Https.check(::broken, ::broken) { error("not used") })
+    check("https: a connection is opened", Https.ready && Https.open("https://localhost/").url.host == "localhost")
+    Https.log = {}
+}
+
 private fun npuPacksTests() {
     val files = java.io.File(System.getProperty("java.io.tmpdir"), "mlr_packs_${System.nanoTime()}").apply { mkdirs() }
     val arm = 183
@@ -756,10 +816,41 @@ private fun driverCachesTests() {
     root.deleteRecursively()
 }
 
+/** A game's process on its way out, from what /proc says (GameClosing). */
+private fun processEndTests() {
+    fun stat(state: String, flags: Long, name: String = "Machlator:game") = "21473 ($name) $state 1628 1628 0 0 -1 $flags 52 0 0 0 1 2 0 0 20 0 97"
+    fun status(shared: String, own: String = "0000000000000000") = "Name:\tMachlator:game\nState:\tS (sleeping)\nSigPnd:\t$own\nShdPnd:\t$shared\nSigBlk:\t0000000000000100\n"
+    val none = status("0000000000000000")
+    eq("process end: a running game", ProcessEnd.leaving(stat("S", 0x40404140), none), false)
+    eq("process end: PF_EXITING", ProcessEnd.leaving(stat("D", 0x40404144), none), true)
+    eq("process end: a zombie", ProcessEnd.leaving(stat("Z", 0x40404140), none), true)
+    eq("process end: SIGKILL waits", ProcessEnd.leaving(stat("D", 0x40404140), status("0000000000000100")), true)
+    eq("process end: SIGKILL waits for its first thread", ProcessEnd.leaving(stat("D", 0x40404140), status("0000000000000000", "0000000000000100")), true)
+    eq("process end: another signal waits", ProcessEnd.leaving(stat("S", 0x40404140), status("0000000000004000")), false)
+    eq("process end: brackets in the name", ProcessEnd.leaving(stat("S", 0x40404140, "a) Z (b"), none), false)
+    eq("process end: nothing to read", ProcessEnd.leaving("", ""), false)
+}
+
+/** Did the phone restart while a game ran (PhoneRestart)? */
+private fun runRecordTests() {
+    val started = RunRecord.text(41, 5000L)
+    eq("phone restart: cut by it", RunRecord.cutByRestart(started, 42, 0L), 5000L)
+    eq("phone restart: an older game's end does not count", RunRecord.cutByRestart(started, 43, 4999L), 5000L)
+    eq("phone restart: the game had ended before", RunRecord.cutByRestart(started, 42, 5001L), null)
+    eq("phone restart: the phone runs on", RunRecord.cutByRestart(started, 41, 0L), null)
+    eq("phone restart: reset to the factory state", RunRecord.cutByRestart(started, 2, 0L), null)
+    eq("phone restart: no game yet", RunRecord.cutByRestart(null, 42, 0L), null)
+    eq("phone restart: not a record", RunRecord.cutByRestart("41", 42, 0L), null)
+    eq("phone restart: the phone does not count its starts", RunRecord.cutByRestart(RunRecord.text(0, 5000L), 0, 0L), null)
+}
+
 fun main() {
+    processEndTests()
+    runRecordTests()
     gameOptionsTests()
     driverCachesTests()
     npuFilesTests()
+    httpsTests()
     npuPacksTests()
     launchOptionsTests()
     runtimeVarsTests()

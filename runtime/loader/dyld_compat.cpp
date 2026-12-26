@@ -22,14 +22,26 @@ bool is_apple_system_path(const std::string& name) {
 // Crash reporters a game bundles: they install signal and Mach exception handlers and send reports home, nothing the
 // game needs to run, and the Swift ones need a Swift runtime the runtime does not have. Treated as absent, as a missing
 // bundled dylib is: their classes become placeholders and their setup calls return nil. Hades II's Backtrace.framework
-// (Swift, around PLCrashReporter) crashed it at launch in Foundation.URL.
+// (Swift, around PLCrashReporter) crashed it at launch in Foundation.URL. Also the library form some ship as:
+// libSentry.dylib, libsentry.macos.release.dylib (Sentry's Cocoa SDK and Godot addon, Slay the Spire 2), libCrashlytics.dylib.
 bool is_crash_reporter(const std::string& name) {
     static constexpr const char* kNames[] = {"Backtrace", "Sentry", "Crashlytics", "FirebaseCrashlytics",
                                              "Bugsnag", "CrashReporter", "Raygun4Apple", "Instabug"};
     // The framework's binary: <Name>.framework/<Name> or <Name>.framework/Versions/<v>/<Name>.
     const std::string base = dylib_basename(name);
-    return std::any_of(std::begin(kNames), std::end(kNames), [&](const char* n) {
+    const bool is_framework = std::any_of(std::begin(kNames), std::end(kNames), [&](const char* n) {
         return base == n && name.find("/" + base + ".framework/") != std::string::npos;
+    });
+    if (is_framework) return true;
+    // A library: lib<Name>.dylib or lib<Name>.<variant>.dylib, in any letter case (libSentry, libsentry.macos.release).
+    // Not Backtrace: libbacktrace is a common helper that only reads the stack.
+    if (base.size() <= 6 || base.compare(base.size() - 6, 6, ".dylib") != 0) return false;
+    return std::any_of(std::begin(kNames), std::end(kNames), [&](const char* n) {
+        if (std::strcmp(n, "Backtrace") == 0) return false;
+        const std::string prefix = std::string("lib") + n;
+        if (strncasecmp(base.c_str(), prefix.c_str(), prefix.size()) != 0) return false;
+        const char next = base.size() > prefix.size() ? base[prefix.size()] : '\0';
+        return next == '\0' || next == '.' || next == '-' || next == '_';
     });
 }
 
@@ -227,6 +239,13 @@ LoadedImage* DyldRuntime::load_image_locked(const std::string& path, std::string
     std::string base = dylib_basename(path);
     if (LoadedImage* known = known_locked(path)) return known;
 
+    // dlopen of a bundled crash reporter (the Godot Sentry addon, Slay the Spire 2): absent like its framework form.
+    if (is_crash_reporter(path)) {
+        out_error = base + ": crash reporter, not loaded";
+        MLR_LOGI(kTag, "Crash reporter %s: not mapped, as if absent", base.c_str());
+        return nullptr;
+    }
+
     boot::phase(boot::Phase::kLoadingImage, base.c_str());
     ParsedImage parsed;
     if (!parse_macho_file(path, parsed, out_error)) {
@@ -385,9 +404,10 @@ void* DyldRuntime::lookup_symbol(LoadedImage* image, const std::string& name) co
     if (image) {
         uint64_t vm_off = 0;
         bool is_weak = false;
-        // Mach-O C symbols are prefixed with '_'
-        std::string mangled = (!name.empty() && name[0] == '_') ? name : ("_" + name);
-        if (image->parsed.find_export(mangled, vm_off, is_weak)) {
+        // `name` is a C name, and Mach-O puts a '_' in front of each, of one that begins with '_' too: dlsym("_CKBConnect")
+        // is the export "__CKBConnect" (Angry Birds Reloaded's CloudKit plug-in, issue 123: such names were not found up to
+        // 0.6.18). The name as it is comes second, for a caller that has the symbol's own name.
+        if (image->parsed.find_export("_" + name, vm_off, is_weak)) {
             return reinterpret_cast<void*>(image->base + vm_off);
         }
         if (image->parsed.find_export(name, vm_off, is_weak)) {

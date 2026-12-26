@@ -182,13 +182,17 @@ bool ends_early(const float* out, size_t frames, size_t channels) {
     return first > 0.001f;
 }
 
-// Reads sample `f` of channel `c` from the guest-rendered buffers as float.
-float read_sample(const StreamDesc& fmt, const AudioBufferList* abl, uint32_t c, uint32_t f) {
+// Reads `n` samples of channel `c` from the guest-rendered buffers as floats, one into every `out_step`-th of `out`.
+void read_channel(const StreamDesc& fmt, const AudioBufferList* abl, uint32_t c, size_t n, float* out, size_t out_step) {
     const bool planar = (fmt.mFormatFlags & kFmtFlagNonInterleaved) != 0;
     const auto* base = static_cast<const uint8_t*>(abl->mBuffers[planar ? c : 0].mData);
-    if (!base) return 0.0f;
-    const size_t step = pcm_sample_bytes(fmt);
-    return read_pcm_sample(fmt, base + (planar ? f * step : (static_cast<size_t>(f) * std::max<uint32_t>(1, fmt.mChannelsPerFrame) + c) * step));
+    if (!base) {
+        for (size_t f = 0; f < n; ++f) out[f * out_step] = 0.0f;
+        return;
+    }
+    const size_t bytes = pcm_sample_bytes(fmt);
+    if (planar) return read_pcm_samples(fmt, base, bytes, n, out, out_step);
+    read_pcm_samples(fmt, base + c * bytes, bytes * std::max<uint32_t>(1, fmt.mChannelsPerFrame), n, out, out_step);
 }
 
 // The output unit's own render notifications, before and after a slice.
@@ -309,13 +313,10 @@ aaudio_data_callback_result_t aaudio_callback(
             ++g->error_calls;
             std::memset(dst, 0, static_cast<size_t>(n) * out_ch * sizeof(float));
         } else {
-            for (uint32_t f = 0; f < n; ++f) {
-                for (uint32_t c = 0; c < out_ch; ++c) {
-                    const float v = read_sample(fmt, abl, std::min(c, src_ch - 1), f);
-                    dst[static_cast<size_t>(f) * out_ch + c] = v;
-                    g->peak = std::max(g->peak, std::fabs(v));
-                }
-            }
+            for (uint32_t c = 0; c < out_ch; ++c) read_channel(fmt, abl, std::min(c, src_ch - 1), n, dst + c, out_ch);
+            float peak = g->peak;
+            for (size_t i = 0; i < static_cast<size_t>(n) * out_ch; ++i) peak = std::max(peak, std::fabs(dst[i]));
+            g->peak = peak;
         }
         done += n;
     }
@@ -369,6 +370,7 @@ aaudio_result_t au_open_stream_locked(AUGraphInstance* g) {
     AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
     AAudioStreamBuilder_setDataCallback(builder, aaudio_callback, g);
     AAudioStreamBuilder_setErrorCallback(builder, au_aaudio_error_callback, g);
+    MLR_LOG_STEP(kTag, "AAudio: the game's sound stream is opened and started");
     rc = AAudioStreamBuilder_openStream(builder, &g->stream);
     AAudioStreamBuilder_delete(builder);
     if (rc != AAUDIO_OK || !g->stream) {
@@ -1048,7 +1050,12 @@ void aq_stream_restart_worker(AudioQueueObj* q, AAudioStream* dead) {
         if (g_aq_live.count(q) == 0 || q->stream) return;
         rc = aq_open_stream_locked(q);
     }
-    if (rc == AAUDIO_OK) AAudioStream_requestStart(q->stream);
+    bool started;  // a queue stopped meanwhile starts its stream with the next AudioQueueStart
+    {
+        std::lock_guard qlock(q->mtx);
+        started = q->started;
+    }
+    if (rc == AAUDIO_OK && started) AAudioStream_requestStart(q->stream);
     MLR_LOGI(kTag, "AudioQueue #%u: AAudio stream reopened after an error: %s", q->id,
              rc == AAUDIO_OK ? "ok" : AAudio_convertResultToText(rc));
 }

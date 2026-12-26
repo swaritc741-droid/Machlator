@@ -432,6 +432,34 @@ void test_converter_calls() {
     check(audio_converter_get_property(c, 0x12345678, &size, &v) == 0x70726f70, "unknown property: 'prop'");
     audio_converter_dispose(c);
 }
+
+// A run of samples is what read_pcm_sample gives one by one: every format, distances, starts that are not aligned.
+void test_sample_runs() {
+    std::vector<uint8_t> in(4096);
+    uint32_t seed = 1;
+    for (uint8_t& b : in) b = static_cast<uint8_t>((seed = seed * 1664525u + 1013904223u) >> 24);
+    for (const uint32_t bits : {8u, 16u, 24u, 32u, 64u}) {
+        for (uint32_t flags = 0; flags < 8; ++flags) {
+            if (bits == 64 && !(flags & kFmtFlagFloat)) continue;
+            if (bits < 32 && (flags & kFmtFlagFloat)) continue;
+            const StreamDesc d{48000, kFormatLpcm, flags, 0, 1, 0, 1, bits, 0};
+            bool same = true;
+            for (const size_t n : {0, 1, 2, 3, 7, 8, 63}) {
+                for (const size_t step : {bits / 8, bits / 8 * 2, bits / 8 * 6}) {
+                    for (const size_t out_step : {1, 2, 3}) {
+                        for (const size_t start : {0, 1, 2, 3}) {
+                            std::vector<float> want(n * out_step + 1, 7.0f), got = want;
+                            for (size_t i = 0; i < n; ++i) want[i * out_step] = read_pcm_sample(d, in.data() + start + i * step);
+                            read_pcm_samples(d, in.data() + start, step, n, got.data(), out_step);
+                            same = same && std::memcmp(want.data(), got.data(), want.size() * sizeof(float)) == 0;
+                        }
+                    }
+                }
+            }
+            check(same, "a run of samples is the samples one by one");
+        }
+    }
+}
 }  // namespace
 
 int main() {
@@ -447,6 +475,7 @@ int main() {
     test_adpcm(1);
     test_adpcm(2);
     test_converter_calls();
+    test_sample_runs();
     std::printf("audio units: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

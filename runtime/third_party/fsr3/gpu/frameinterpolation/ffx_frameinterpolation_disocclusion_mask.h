@@ -19,6 +19,8 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
+//
+// Changed for Machlator (2026-12-24): ComputeDepthClip takes its four depths by one gather.
 
 #ifndef FFX_FRAMEINTERPOLATION_DISOCCLUSION_MASK_H
 #define FFX_FRAMEINTERPOLATION_DISOCCLUSION_MASK_H
@@ -70,6 +72,9 @@ FfxFloat32 ComputeDepthClip(FfxUInt32 estimatedIndex, FfxFloat32x2 fUvSample, Ff
     FfxFloat32 fDilatedSum = 0.0f;
     FfxFloat32 fDepth = 0.0f;
     FfxFloat32 fWeightSum = 0.0f;
+    // Machlator: with a distortion field each of the four may lie elsewhere (LoadEstimatedDepth).
+    const FfxFloat32x4 fMlrDepths = estimatedIndex == 0 ? MlrGatherReconstructedDepthPreviousFrame(bilinearInfo.iBasePos)
+                                                        : MlrGatherDilatedDepth(bilinearInfo.iBasePos);
     for (FfxInt32 iSampleIndex = 0; iSampleIndex < 4; iSampleIndex++) {
 
         const FfxInt32x2 iOffset = bilinearInfo.iOffsets[iSampleIndex];
@@ -79,7 +84,7 @@ FfxFloat32 ComputeDepthClip(FfxUInt32 estimatedIndex, FfxFloat32x2 fUvSample, Ff
             const FfxFloat32 fWeight = bilinearInfo.fWeights[iSampleIndex];
             if (fWeight > fReconstructedDepthBilinearWeightThreshold) {
 
-                const FfxFloat32 fPrevDepthSample = LoadEstimatedDepth(estimatedIndex, iSamplePos);
+                const FfxFloat32 fPrevDepthSample = kMlrDistortionGiven ? LoadEstimatedDepth(estimatedIndex, iSamplePos) : fMlrDepths[iSampleIndex];
                 const FfxFloat32 fPrevNearestDepthViewSpace = ConvertFromDeviceDepthToViewSpace(fPrevDepthSample);
 
                 const FfxFloat32 fDepthDiff = fCurrentDepthViewSpace - fPrevNearestDepthViewSpace;

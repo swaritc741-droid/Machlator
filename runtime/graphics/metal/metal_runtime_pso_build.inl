@@ -16,6 +16,15 @@ struct HeldFunction {
     ~HeldFunction() { hold_function(fn, nullptr); }
 };
 
+// What is drawn with a pipeline: the state's own stages, or one of them replaced (metal_runtime_pso_draw_variants.inl).
+enum class DrawVariant : uint8_t {
+    kOwn,
+    kMarkSeen,   // the fragments write 1 to an occlusion slot
+    kMarkCount,  // the fragments count themselves there
+    kMerged,     // a run of draws as the instances of one
+};
+namespace draw_merge { struct Shader; }
+
 struct GfxBuild {
     HeldFunction vs, fs;
     bool raster = true;
@@ -31,6 +40,9 @@ struct GfxBuild {
     TessPipelineConfig tess_cfg{};
     bool not_cached = false;  // the driver's pipeline cache was asked: it does not have this pipeline
     bool linked = false;      // result: linked from libraries, the full compile is still to come
+    DrawVariant variant = DrawVariant::kOwn;
+    std::shared_ptr<draw_merge::Shader> merge;  // of kMerged
+    std::shared_ptr<const meshdesc::Build> mesh;  // a mesh pipeline's object and mesh functions (metal_runtime_mesh_desc.inl)
 };
 
 // The pipeline state's build for a pass with the formats `sig`: its own, or those of the pass it is used in.

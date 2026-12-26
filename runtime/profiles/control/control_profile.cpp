@@ -30,8 +30,8 @@ std::string event_name(size_t i) {
     static constexpr const char* kNames[] = {"Select", "Cancel", "Start", "Back", "NavigateLeft", "NavigateRight",
                                              "NavigateUp", "NavigateDown", "Next", "Prev", "X", "Y", "Options", "LB", "RB"};
     static constexpr const char* kKinds[] = {"", " down", " up"};
-    const size_t key = i % kKeys;
-    return (key < std::size(kNames) ? std::string(kNames[key]) : "key " + std::to_string(key)) + kKinds[i / kKeys];
+    const size_t key = i % g_events.lists().keys;
+    return (key < std::size(kNames) ? std::string(kNames[key]) : "key " + std::to_string(key)) + kKinds[i / g_events.lists().keys];
 }
 
 void update(uint8_t* manager, bool menu) {
@@ -49,7 +49,7 @@ bool picture(void* renderer, bool a, bool b) {
         // The first ones one by one, then a line per hundred: a log shows that it happens and how often.
         if (g_kept <= 30 || g_kept % 100 == 0) {
             std::string which;
-            for (size_t i = 0; i < kEventBytes; ++i) {
+            for (size_t i = 0; i < g_events.lists().bytes(); ++i) {
                 if (g_events.added(i)) which += (which.empty() ? "" : ", ") + event_name(i);
             }
             MLR_LOGI(kTag, "Menu event of a pass without a picture kept for this one (#%llu): %s",
@@ -67,19 +67,24 @@ void keep_menu_events(const loader::LoadedImage& img) {
     if (!places.missing.empty()) {
         MLR_LOGW(kTag, "Another build of the game (not found: %s): it runs unchanged and may lose presses in the menus opened "
                  "from its world while it draws fewer than 60 pictures a second", places.missing.c_str());
+        for (const std::string& line : looks_like_them(code, text->size / 4, reinterpret_cast<uint64_t>(code), places.manager)) {
+            MLR_LOGI(kTag, "%s", line.c_str());
+        }
         return;
     }
     g_update = reinterpret_cast<UpdateFn>(places.update);
     g_picture = reinterpret_cast<PictureFn>(places.picture);
     g_manager = reinterpret_cast<uint8_t* const*>(places.manager);
+    g_events = KeptEvents(places.lists);
     const game::CallRedirect calls[] = {
         {"the key manager's turn", places.update_call, reinterpret_cast<void*>(&update)},
         {"the start of a picture", places.picture_call, reinterpret_cast<void*>(&picture)},
     };
     if (!game::redirect_calls(img, calls, std::size(calls), "control_menu_events")) return;
-    MLR_LOGI(kTag, "Menu events are kept until a picture shows them (key manager's turn +0x%llx, start of a picture +0x%llx)",
-             static_cast<unsigned long long>(places.update - img.base),
-             static_cast<unsigned long long>(places.picture - img.base));
+    MLR_LOGI(kTag, "Menu events are kept until a picture shows them (key manager's turn +0x%llx, start of a picture +0x%llx, "
+             "%zu keys at 0x%zx%s)", static_cast<unsigned long long>(places.update - img.base),
+             static_cast<unsigned long long>(places.picture - img.base), places.lists.keys, places.lists.at,
+             places.by_meaning ? "; another build, its places were found by what they do" : "");
 }
 
 class ControlProfile final : public game::GameProfile {

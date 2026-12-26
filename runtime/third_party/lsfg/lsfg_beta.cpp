@@ -132,25 +132,20 @@ void LsfgBeta::Dispatch(VkCommandBuffer cmdbuf, uint64_t frame_count) {
     }
     barriers.ReadToWriteAll(temp1).Build();
 
-    passes[0].Bind(cmdbuf, first_descriptor_sets[frame_count % LSFG_HISTORY_SLOTS]);
-    vkd.CmdDispatch(cmdbuf, groups_x, groups_y, 1);
+    passes[0].Dispatch(cmdbuf, first_descriptor_sets[frame_count % LSFG_HISTORY_SLOTS], groups_x, groups_y);
 
     LsfgBarriers(cmdbuf).WriteToReadAll(temp1).ReadToWriteAll(temp2).Build();
-    passes[1].Bind(cmdbuf, descriptor_sets[0]);
-    vkd.CmdDispatch(cmdbuf, groups_x, groups_y, 1);
+    passes[1].Dispatch(cmdbuf, descriptor_sets[0], groups_x, groups_y);
 
     LsfgBarriers(cmdbuf).WriteToReadAll(temp2).ReadToWriteAll(temp1).Build();
-    passes[2].Bind(cmdbuf, descriptor_sets[1]);
-    vkd.CmdDispatch(cmdbuf, groups_x, groups_y, 1);
+    passes[2].Dispatch(cmdbuf, descriptor_sets[1], groups_x, groups_y);
 
     LsfgBarriers(cmdbuf).WriteToReadAll(temp1).ReadToWriteAll(temp2).Build();
-    passes[3].Bind(cmdbuf, descriptor_sets[2]);
-    vkd.CmdDispatch(cmdbuf, groups_x, groups_y, 1);
+    passes[3].Dispatch(cmdbuf, descriptor_sets[2], groups_x, groups_y);
 
     LsfgBarriers(cmdbuf).WriteToReadAll(temp2).ReadToWriteAll(out_images).Build();
-    passes[4].Bind(cmdbuf, descriptor_sets[3]);
-    vkd.CmdDispatch(cmdbuf, GroupCount(extent.width, OUTPUT_TILE_SHIFT),
-                  GroupCount(extent.height, OUTPUT_TILE_SHIFT), 1);
+    passes[4].Dispatch(cmdbuf, descriptor_sets[3], GroupCount(extent.width, OUTPUT_TILE_SHIFT),
+                       GroupCount(extent.height, OUTPUT_TILE_SHIFT));
 }
 
 }

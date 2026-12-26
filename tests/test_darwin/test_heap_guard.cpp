@@ -3,6 +3,7 @@
 #include <malloc.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "core/heap_guard.hpp"
+#include "core/mac_blocks.hpp"
 
 namespace hg = machlator::core::heap_guard;
 
@@ -33,6 +35,74 @@ void expect(bool ok, const char* what) {
     if (!ok) ++g_failed;
 }
 bool logged(const char* t) { return std::strstr(g_log, t) != nullptr; }
+
+// A system allocator as on some phones with Android 17: small blocks at multiples of 8 bytes only (issue 156). `worst`: all.
+struct Badly {
+    static inline bool worst = false;
+    static inline int live = 0;
+    struct Head { size_t size, back; };
+    static void* put(size_t n, size_t shift) {
+        auto* raw = static_cast<char*>(::aligned_alloc(16, (sizeof(Head) + shift + n + 31) / 16 * 16));
+        char* u = raw + sizeof(Head) + shift;
+        reinterpret_cast<Head*>(u)[-1] = {n, sizeof(Head) + shift};
+        std::memset(u, 0xAA, n);
+        ++live;
+        return u;
+    }
+    static void* malloc(size_t n) { return put(n, worst || n <= 8 ? 8 : 0); }
+    static void* calloc(size_t a, size_t b) {
+        size_t n = 0;
+        return __builtin_mul_overflow(a, b, &n) ? nullptr : std::memset(malloc(n), 0, n);
+    }
+    static void* realloc(void* p, size_t n) {
+        if (!p) return malloc(n);
+        if (n == 0) return free(p), nullptr;
+        void* q = malloc(n);
+        std::memcpy(q, p, std::min(n, static_cast<Head*>(p)[-1].size));
+        free(p);
+        return q;
+    }
+    static void free(void* p) {
+        if (!p) return;
+        --live;
+        ::free(static_cast<char*>(p) - static_cast<Head*>(p)[-1].back);
+    }
+    static void* aligned(size_t n) { return put(n, 0); }
+};
+
+void blocks_of_a_mac() {
+    namespace mac = machlator::core::mac_blocks;
+    for (bool worst : {false, true}) {
+        Badly::worst = worst;
+        bool well = true, zero = true, kept = true;
+        for (size_t n = 0; n < 300; ++n) {
+            void* a = mac::make<Badly>(n);
+            auto* b = static_cast<unsigned char*>(mac::make_zeroed<Badly>(n, 3));
+            for (size_t i = 0; i < 3 * n; ++i) zero = zero && b[i] == 0;
+            for (size_t i = 0; i < 3 * n; ++i) b[i] = static_cast<unsigned char>(i * 7);
+            const size_t to = n % 2 ? n + 1 : 5 * n + 3;
+            well = well && mac::lies_well(a) && mac::lies_well(b);
+            b = static_cast<unsigned char*>(mac::resize<Badly>(b, to));
+            for (size_t i = 0; i < std::min(3 * n, to); ++i) kept = kept && b[i] == static_cast<unsigned char>(i * 7);
+            void* c = mac::resize<Badly>(nullptr, n);
+            well = well && mac::lies_well(b) && mac::lies_well(c);
+            Badly::free(a);
+            Badly::free(b);
+            Badly::free(c);
+        }
+        expect(well && zero && kept, worst ? "an allocator of multiples of 8: the game gets multiples of 16" : "only its small blocks so: the same");
+        expect(mac::resize<Badly>(mac::make<Badly>(3), 0) == nullptr && Badly::live == 0, "every block of it is freed once");
+        expect(mac::make_zeroed<Badly>(~size_t{0} / 2, 4) == nullptr, "a size past the end is refused");
+    }
+    bool well = true;
+    std::vector<void*> own;
+    for (size_t n = 0; n < 64; ++n) own.push_back(std::malloc(n % 9));
+    for (void* p : own) well = well && mac::lies_well(p);
+    for (void* p : own) std::free(p);
+    expect(well, "the program's own malloc: multiples of 16");
+    std::printf("     the system's: multiples of %d\n", hg::system_alignment());
+}
+
 void fresh() {
     g_len = 0;
     g_log[0] = '\0';
@@ -94,6 +164,7 @@ int main(int argc, char**) {
         expect(hg::check() == 0 && g_len == 0, "120 threads one after the other: no false report");
         return g_failed ? 1 : 0;
     }
+    blocks_of_a_mac();
     void* early = hide(std::malloc(40));  // the system's, freed after the check started
     expect(!hg::owns(early), "nothing comes from the arena before the start");
     expect(hg::start(&line, &addr, /*thread=*/false), "start");

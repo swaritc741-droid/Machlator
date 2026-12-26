@@ -19,6 +19,8 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
+//
+// Changed for Machlator (2026-12-24): SampleOpticalFlowMotionVectorField takes its four vectors by two gathers.
 
 #if !defined(FFX_FRAMEINTERPOLATION_COMMON_H)
 #define FFX_FRAMEINTERPOLATION_COMMON_H
@@ -382,6 +384,9 @@ void SampleOpticalFlowMotionVectorField(FfxFloat32x2 fUv, out VectorFieldEntry v
 
     vfElement = NewVectorFieldEntry();
 
+    FfxUInt32x4 uMlrPackedX, uMlrPackedY;
+    MlrGatherOpticalFlowFieldMv(bilinearInfo.iBasePos, uMlrPackedX, uMlrPackedY);
+
     FfxFloat32 fWeightSum = 0.0f;
     for (FfxInt32 iSampleIndex = 0; iSampleIndex < 4; iSampleIndex++)
     {
@@ -393,7 +398,7 @@ void SampleOpticalFlowMotionVectorField(FfxFloat32x2 fUv, out VectorFieldEntry v
             const FfxFloat32 fWeight = bilinearInfo.fWeights[iSampleIndex];
 
             VectorFieldEntry fOfVectorSample = NewVectorFieldEntry();
-            FfxInt32x2 packedOpticalFlowMv = FfxInt32x2(LoadOpticalFlowFieldMv(iSamplePos));
+            FfxInt32x2 packedOpticalFlowMv = FfxInt32x2(uMlrPackedX[iSampleIndex], uMlrPackedY[iSampleIndex]);
             UnpackVectorFieldEntries(packedOpticalFlowMv, fOfVectorSample);
 
             vfElement.fMotionVector += fOfVectorSample.fMotionVector * fWeight;

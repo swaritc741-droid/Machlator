@@ -1621,7 +1621,8 @@ void steam_cloud_before_start(const std::string& data_dir) {
     const char* mode = std::getenv("MACHLATOR_CLOUD_SAVES");
     if (!mode || !*mode) return;
     if (std::strcmp(mode, "off") == 0) {
-        MLR_LOGI(kTag, "Steam Cloud: the sync of the game's saves is switched off (MACHLATOR_CLOUD_SAVES=off)");
+        MLR_LOGI(kTag, "Steam Cloud: the sync of the game's saves is switched off (the launcher's Steam settings, or MACHLATOR_CLOUD_SAVES=off "
+                 "among the game's variables)");
         return;
     }
     if (std::strcmp(mode, "sync") != 0 && std::strcmp(mode, "download") != 0) {

@@ -333,6 +333,15 @@ FfxFloat32 LoadInputDepth(FfxInt32x2 iPxPos)
 	const FfxFloat32 d = texelFetch(r_input_depth, FfxInt32x3(MlrClampToRender(iPxPos), 0), 0).r;
 	return kMlrStandardDepth ? 1.0 - d : d;
 }
+
+// Machlator: the four texels around the corner between iPxPos - 1 and iPxPos: x = (-1, 0), y = (0, 0), z = (0, -1),
+// w = (-1, -1). Texels outside the render size are what the texture holds there: the caller leaves them out.
+FfxFloat32x4 MlrGatherInputDepth(FfxInt32x2 iPxPos)
+{
+	const FfxFloat32x2 fUv = FfxFloat32x2(iPxPos) / FfxFloat32x2(textureSize(r_input_depth, 0).xy);
+	const FfxFloat32x4 d = textureGather(sampler2DArray(r_input_depth, s_PointClamp), FfxFloat32x3(fUv, 0.0));
+	return kMlrStandardDepth ? 1.0 - d : d;
+}
 #endif
 
 #if defined(FSR3UPSCALER_BIND_SRV_REACTIVE_MASK)
@@ -616,6 +625,12 @@ FfxFloat32 LoadCurrentLuma(FfxInt32x2 iPxPos)
     return texelFetch(r_current_luma, iPxPos, 0).r;
 }
 
+// Machlator: the four texels around the corner between iPxPos - 1 and iPxPos (see MlrGatherInputDepth).
+FfxFloat32x4 MlrGatherCurrentLuma(FfxInt32x2 iPxPos)
+{
+    return textureGather(sampler2D(r_current_luma, s_PointClamp), FfxFloat32x2(iPxPos) / FfxFloat32x2(MaxRenderSize()));
+}
+
 FfxFloat32 SampleCurrentLuma(FfxFloat32x2 uv)
 {
     return textureLod(sampler2D(r_current_luma, s_LinearClamp), uv, 0.0).r;
@@ -692,6 +707,12 @@ layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_RECONSTRUCTED_PREV_NEAREST_DEPT
 FfxFloat32 LoadReconstructedPrevDepth(FfxInt32x2 iPxPos)
 {
 	return uintBitsToFloat(texelFetch(r_reconstructed_previous_nearest_depth, iPxPos, 0).r);
+}
+
+// Machlator: the four texels around the corner between iPxPos - 1 and iPxPos (see MlrGatherInputDepth).
+FfxFloat32x4 MlrGatherReconstructedPrevDepth(FfxInt32x2 iPxPos)
+{
+	return uintBitsToFloat(textureGather(usampler2D(r_reconstructed_previous_nearest_depth, s_PointClamp), FfxFloat32x2(iPxPos) / FfxFloat32x2(MaxRenderSize())));
 }
 #endif
 

@@ -25,6 +25,7 @@ def main() -> int:
         "-Wl,--unresolved-symbols=ignore-all", "-I", rt, TEST_DIR / "locale_test.cpp",
         rt / "objc" / "objc_runtime.cpp", ROOT / "tests" / "test_app_extras" / "frameworks_core_pc.cpp",
         rt / "frameworks" / "frameworks_ext.cpp", rt / "frameworks" / "host_net_util.cpp",
+        rt / "frameworks" / "secure_transport.cpp",
         rt / "loader" / "symbol_resolver.cpp", rt / "loader" / "macho_parser.cpp", rt / "loader" / "macho_mapper.cpp",
         "-o", exe)], check=True)
     cmd = [str(exe)] if sys.platform != "win32" else ["wsl", "-e", f"/mnt/{exe.drive[0].lower()}{exe.as_posix()[2:]}"]

@@ -9,9 +9,12 @@
 #include <android/dlext.h>
 #include <stdint.h>
 
+#include "kgsl_range.hpp"
+#include "kgsl_state.hpp"
+
 namespace machlator::gfx::vk {
 
-constexpr uint32_t kVkHookAbiVersion = 3;
+constexpr uint32_t kVkHookAbiVersion = 4;
 constexpr uint64_t kNamespaceTypeShared = 2;  // ANDROID_NAMESPACE_TYPE_SHARED (bionic linker)
 
 using LoaderCreateNamespaceFn = android_namespace_t* (*)(const char* name, const char* ld_library_path,
@@ -34,7 +37,6 @@ struct VkHookParams {
     LoaderLinkNamespacesFn link_namespaces;  // may be null
     const void* caller_addr;        // address inside libdl (namespace-privileged caller)
     uint32_t driver_heap;           // 1 = the driver allocates from a heap of its own (driver_heap.hpp)
-    uint32_t pixel_waves;           // turnip_patch::Waves; 0 = the driver as it is
 };
 
 // What the driver's own heap holds (mlr_vkhook_heap_stats).
@@ -58,6 +60,16 @@ extern "C" {
 typedef int (*MlrVkHookKgslContextsFn)(machlator::gfx::vk::VkHookKgslContext* out, int max);
 // 1 = the driver runs on its own heap (`out` filled), 0 = it does not.
 typedef int (*MlrVkHookHeapStatsFn)(machlator::gfx::vk::VkHookHeapStats* out);
+// Gives the memory of that heap's free pages back to the system. Returns the bytes.
+typedef uint64_t (*MlrVkHookHeapTrimFn)(void);
+// The kernel calls of the driver that were refused so far. 1 = the hook sees them, 0 = this driver makes them where the hook
+// does not look (Qualcomm's: in another of its libraries).
+typedef int (*MlrVkHookKgslRefusalsFn)(machlator::gfx::vk::kgsl::Refusals* submits, machlator::gfx::vk::kgsl::Refusals* memory);
+// GPU faults the kernel got over and the driver was not told of (kgsl::Survived).
+typedef uint64_t (*MlrVkHookFaultsSurvivedFn)(void);
+// Watches the calling thread's kernel memory allocations until it is called with null (kgsl_range.hpp). 1 = done; 0 = the
+// hook does not see this driver's kernel calls, or too many threads watch theirs.
+typedef int (*MlrVkHookWatchAllocFn)(machlator::gfx::vk::kgsl::AllocWatch* watch);
 // Returns 0 on success, negative on ABI mismatch / bad parameters.
 typedef int (*MlrVkHookInitFn)(const machlator::gfx::vk::VkHookParams* params);
 // Returns the hook's accumulated status text; *hal_loaded = 1 when the custom HAL was loaded.

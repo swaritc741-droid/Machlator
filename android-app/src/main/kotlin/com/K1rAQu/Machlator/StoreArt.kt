@@ -11,8 +11,6 @@ import android.view.View
 import android.view.ViewOutlineProvider
 import android.widget.ImageView
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
@@ -130,7 +128,7 @@ object StoreArt {
     }
 
     private fun fetch(url: String): ByteArray {
-        val c = URL(url).openConnection() as HttpURLConnection
+        val c = Https.open(url)
         c.connectTimeout = 10_000
         c.readTimeout = 15_000
         try {

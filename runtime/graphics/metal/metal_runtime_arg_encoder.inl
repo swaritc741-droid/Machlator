@@ -30,11 +30,19 @@ struct Layout {
     }
 };
 
+std::atomic<uint64_t> g_created{0}, g_writes{0}, g_misses{0};
+void note_writes(uint32_t n) {
+    if (n) g_writes.fetch_add(n, std::memory_order_relaxed);
+}
+
 struct Encoder : objc::ObjcObject {
     std::shared_ptr<const Layout> layout;
     MlrMTLBuffer* buffer = nullptr;  // retained
     uint64_t offset = 0;
+    uint32_t last = 0;    // the member written last: games write them in order, or one again and again
+    uint32_t writes = 0;  // not in g_writes yet
     ~Encoder() {
+        note_writes(writes);
         if (buffer) objc::release_object(buffer);
     }
 };
@@ -42,7 +50,8 @@ struct Encoder : objc::ObjcObject {
 objc::ObjcClass* g_cls = nullptr;
 std::mutex g_mtx;
 std::unordered_map<uint64_t, std::shared_ptr<const Layout>> g_layouts;  // guarded by g_mtx
-std::atomic<uint64_t> g_created{0}, g_writes{0}, g_misses{0};
+// The same layouts by (MlrMTLFunction::lib_key, index), for functions whose bitcode was dropped: its copy lies in a file.
+std::unordered_map<uint64_t, std::shared_ptr<const Layout>> g_by_lib_key;  // guarded by g_mtx
 
 uint64_t fnv1a(const uint8_t* p, size_t n, uint64_t h = 1469598103934665603ULL) {
     for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ULL;
@@ -52,6 +61,12 @@ uint64_t fnv1a(const uint8_t* p, size_t n, uint64_t h = 1469598103934665603ULL) 
 // The layout of `fn`'s argument buffer at `index`, decoded once per function bitcode and index.
 std::shared_ptr<const Layout> layout_of(MlrMTLFunction* fn, uint32_t index) {
     if (!fn || fn->is_passthrough) return nullptr;
+    const uint64_t lib_key =
+        fn->meta.bitcode.empty() && fn->lib_key ? fnv1a(reinterpret_cast<const uint8_t*>(&index), sizeof(index), fn->lib_key) : 0;
+    if (lib_key) {
+        std::lock_guard lock(g_mtx);
+        if (auto it = g_by_lib_key.find(lib_key); it != g_by_lib_key.end()) return it->second;
+    }
     MetallibFunction tmp;
     const MetallibFunction* src = reflect::air_of(fn, tmp);
     if (!src) {
@@ -63,11 +78,18 @@ std::shared_ptr<const Layout> layout_of(MlrMTLFunction* fn, uint32_t index) {
                                                                                 sizeof(index)));
     {
         std::lock_guard lock(g_mtx);
-        if (auto it = g_layouts.find(key); it != g_layouts.end()) return it->second;
+        if (auto it = g_layouts.find(key); it != g_layouts.end()) {
+            if (lib_key) g_by_lib_key.emplace(lib_key, it->second);
+            return it->second;
+        }
     }
     air::AirParamMeta pm;
     std::string err;
-    if (!air::air_argument_buffer_layout(*src, index, pm, err)) {
+    // A function of a library made from source (possibly specialised) has no bitcode to decode: its compiler answers.
+    MetallibFunction plain;
+    const bool from_source = msl::is_msl_function(split_specialized_function(*src, nullptr, &plain) ? plain : *src);
+    if (!(from_source ? source_argument_buffer(*src, index, pm, err)
+                      : air::air_argument_buffer_layout(*src, index, pm, err))) {
         MLR_LOGW(kTag, "MTLArgumentEncoder for '%s' buffer %u: %s (nil returned)", fn->meta.name.c_str(), index,
                  err.c_str());
         return nullptr;
@@ -107,14 +129,27 @@ std::shared_ptr<const Layout> layout_of(MlrMTLFunction* fn, uint32_t index) {
                  l->fn_name.c_str(), index, l->size, l->align, l->members.size(), s.c_str());
     }
     std::lock_guard lock(g_mtx);
-    return g_layouts.emplace(key, std::move(l)).first->second;
+    const auto& kept = g_layouts.emplace(key, std::move(l)).first->second;
+    if (lib_key) g_by_lib_key.emplace(lib_key, kept);
+    return kept;
 }
 
 // Address of [[id(id)]] in the bound argument buffer, nullptr (logged) when the layout has no such id.
 uint8_t* slot_of(Encoder* e, uint64_t id, const char* what) {
     if (!e || !e->layout || !e->buffer) return nullptr;
-    for (const auto& m : e->layout->members) {
-        if (m.id == UINT32_MAX || id < m.id || id >= static_cast<uint64_t>(m.id) + m.count) continue;
+    const auto& members = e->layout->members;
+    const auto has = [id](const air::AirParamMeta::ArgBufMember& m) {
+        return m.id != UINT32_MAX && id >= m.id && id < static_cast<uint64_t>(m.id) + m.count;
+    };
+    size_t at = e->last;  // this one or the next, else the first that has the id
+    if (at >= members.size() || !has(members[at])) {
+        if (++at >= members.size() || !has(members[at])) {
+            for (at = 0; at < members.size() && !has(members[at]);) ++at;
+        }
+    }
+    if (at < members.size()) {
+        const auto& m = members[at];
+        e->last = static_cast<uint32_t>(at);
         const uint64_t elem = m.size;
         const uint64_t off = e->offset + m.offset + (id - m.id) * elem;
         auto* base = static_cast<uint8_t*>(e->buffer->vk_buf.mapped);
@@ -129,7 +164,7 @@ uint8_t* slot_of(Encoder* e, uint64_t id, const char* what) {
             }
             return nullptr;
         }
-        g_writes.fetch_add(1, std::memory_order_relaxed);
+        ++e->writes;
         return base + off;
     }
     g_misses.fetch_add(1, std::memory_order_relaxed);
@@ -152,7 +187,10 @@ uint64_t resource_id(void* o) {
     if (!o) return 0;
     return reinterpret_cast<uint64_t (*)(void*, objc::SEL)>(&objc::mlr_objc_msgSend)(o, sel);
 }
-uint64_t tex_id(void* t) { return resource_id(t); }
+uint64_t tex_id(void* t) {
+    if (t && static_cast<objc::ObjcObject*>(t)->isa == g_cls_texture) return static_cast<MlrMTLTexture*>(t)->gpu_id;
+    return resource_id(t);
+}
 uint64_t smp_id(void* s) { return resource_id(s); }
 uint64_t buf_addr(void* b, uint64_t off) {
     return b ? static_cast<MlrMTLBuffer*>(b)->vk_buf.device_address + off : 0;

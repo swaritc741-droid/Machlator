@@ -261,7 +261,7 @@ const PassObjs* pass_objs(uint32_t fs, VkFormat fmt, bool final_pass, bool clear
     gpci.pDynamicState = &ds;
     gpci.layout = g_layout;
     gpci.renderPass = po.rp;
-    if (vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &po.pipe) != VK_SUCCESS) {
+    if (vkCreateGraphicsPipelines(dev, g_vk->pipeline_cache(), 1, &gpci, nullptr, &po.pipe) != VK_SUCCESS) {
         vkDestroyRenderPass(dev, po.rp, nullptr);
         return nullptr;
     }
@@ -517,7 +517,7 @@ bool record(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, VkImageView swap_view, 
     ib.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
     ib.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    if (ib.newLayout == VK_IMAGE_LAYOUT_UNDEFINED) ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (ib.newLayout == VK_IMAGE_LAYOUT_UNDEFINED) ib.newLayout = tex_home_layout(src);
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
                          0, nullptr, 1, &ib);
     src->vk_img.current_layout = ib.newLayout;
@@ -682,7 +682,8 @@ void record_composite_into(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, uint32_t
     back.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, std::max(1u, src->vk_img.mip_levels), 0,
                              std::max(1u, src->vk_img.array_layers)};
     back.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    back.newLayout = src_home;
+    // A drawable shown before anything was drawn into it: no image can go back to UNDEFINED.
+    back.newLayout = src_home == VK_IMAGE_LAYOUT_UNDEFINED ? tex_home_layout(src) : src_home;
     back.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     back.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -691,7 +692,7 @@ void record_composite_into(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, uint32_t
     vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0,
                          nullptr, 2, both);
-    src->vk_img.current_layout = src_home;
+    src->vk_img.current_layout = back.newLayout;
 }
 
 void record_drawable_composite(MlrMTLCommandBuffer* cb, MlrCAMetalDrawable* d) MLR_REQUIRES(g_vk_cmd_mtx) {
@@ -768,10 +769,15 @@ bool take_returned_image(ReturnedImage& out) MLR_REQUIRES(g_swapchain_op_mtx) {
 // Metal's nextDrawable gives up after one second and returns nil. Here a frame can take that long on the GPU while
 // nothing is wrong, so the limit is longer; without one, a game holding every drawable stopped here for ever.
 constexpr int64_t kAcquireGiveUpNs = 3'000'000'000;
+// After this long a present that stands for an MTLEvent goes without it: its image may be the one missing here.
+constexpr int64_t kAcquireLetGoNs = 100'000'000;
+namespace mtl_events {
+void let_present_go();  // metal_runtime_submit_event_order.inl
+}
 
 // `sem` may come back changed (a returned image brings its own, or none).
 bool acquire_drawable_image(uint32_t& idx, VkSemaphore& sem, VkResult& res, AcquiredFrom& from) {
-    const int64_t give_up = mono_now_ns() + kAcquireGiveUpNs;
+    const int64_t begin = mono_now_ns(), give_up = begin + kAcquireGiveUpNs;
     for (;;) {
         const int64_t t0 = mono_now_ns();
         {
@@ -795,6 +801,7 @@ bool acquire_drawable_image(uint32_t& idx, VkSemaphore& sem, VkResult& res, Acqu
         if (res != VK_TIMEOUT && res != VK_NOT_READY) return false;
         if (g_surface_lost.load(std::memory_order_acquire)) return false;
         if (t0 > give_up) return false;
+        if (t0 > begin + kAcquireLetGoNs) mtl_events::let_present_go();
         acquire_retry_pause(t0);
     }
 }
@@ -837,6 +844,7 @@ namespace fg_present {
 constexpr uint32_t kMaxGen = 2;  // x3: two generated frames per game frame
 // How long the game waited for swapchain images since its last frame (own_pace reads and clears it).
 std::atomic<int64_t> g_image_wait_ns{0};
+std::atomic<int64_t> g_fed_ns{0};  // when the generator last took a game frame (even_presents)
 
 struct Target {
     vk::VkAllocatedImage img{};
@@ -1167,6 +1175,7 @@ void plan(MlrMTLCommandBuffer* cb, Frame& out) {
 // caller) and, for every swapchain image plan() acquired, the generated frame composited into it.
 void record(MlrMTLCommandBuffer* cb, MlrCAMetalDrawable* d, Frame& out) MLR_REQUIRES(g_vk_cmd_mtx) {
     if (!out.engine_fed && !out.fsr.feed) return;
+    g_fed_ns.store(mono_now_ns(), std::memory_order_relaxed);
     MlrMTLTexture* src = d->texture;
     const uint32_t got = out.count;
     // The image as acquired in plan() (no recording lock there): after a swapchain change in between, the current

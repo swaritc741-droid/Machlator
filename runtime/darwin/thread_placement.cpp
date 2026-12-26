@@ -38,6 +38,22 @@ constexpr int kScanEveryTicks = 5;       // the thread list: the game starts and
 constexpr uint64_t kPlayingFrames = 5;   // frames in a second that mean "the game is running", not loading
 constexpr float kHotHeadroom = 0.95f;    // 1.0 = the phone throttles
 constexpr float kHotLimited = 0.90f;     // under a frame limit: from where the thermal guard sets one
+// The same for a clock raised for a GPU that waits for the CPU, in mode 2 of MACHLATOR_CLOCK_STARVED. The forecast is the
+// skin's (1.0 = 50 C on the Odin 3, a handheld with a fan), not the chip's: at 1.0-1.2 its GPU still ran at the full 1100 MHz
+// in 23 of 27 busy windows, and the chip was at 87 C at most in walks up to 1.32 (Cronos, 2026-12-22). A phone held in the
+// hand and without a fan is not to be taken there: mode 1 keeps the limits above.
+constexpr float kHotHold = 1.40f;
+// MACHLATOR_CLOCK_STARVED, off by default: 1 = a GPU that waits for the CPU may raise the clock as well, after a trial
+// (Cronos under a limit of 40: the worst second of a walk 38 fps with it, 31 and 36 without). 2 = without a trial, and
+// the clock stays ready for the next dip (BoostInput::hold), also on a hot device: for one with a fan.
+int starved_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("MACHLATOR_CLOCK_STARVED");
+        return v && (v[0] == '1' || v[0] == '2') ? v[0] - '0' : 0;
+    }();
+    return mode;
+}
+bool starved_on() { return starved_mode() != 0; }
 
 std::atomic<bool> g_enabled{true};
 std::atomic<bool> g_running{false};  // mlr-place runs
@@ -47,6 +63,7 @@ std::atomic<int64_t> g_tick_ns{16'666'667};
 
 // Written by the frame path, read once a second.
 std::atomic<uint64_t> g_frames{0}, g_gpu_total_ns{0};
+std::atomic<uint64_t> g_starved_ns{0};  // written by the completion thread
 std::atomic<int64_t> g_last_present_ns{0}, g_paced_ns{0};
 std::atomic<int> g_present_tid{0};
 constexpr int kCommitSlots = 16;
@@ -480,6 +497,9 @@ private:
         const bool first = judged_present_ns_ == 0;
         judged_present_ns_ = last_present;
         judged_gpu_ns_ = gpu_total;
+        const uint64_t starved_total = g_starved_ns.load(std::memory_order_relaxed);
+        const uint64_t starved = starved_total - judged_starved_ns_;
+        judged_starved_ns_ = starved_total;
         double cpu = 0.0;
         std::string busiest;
         for (auto& slot : g_frame_tids) {
@@ -501,7 +521,11 @@ private:
         in.cpu_ms = cpu / n;
         const auto headroom = g_headroom.load(std::memory_order_relaxed);
         const float heat = headroom ? headroom() : NAN;
-        in.hot = !std::isnan(heat) && heat >= (paced > 0 ? kHotLimited : kHotHeadroom);
+        if (starved_on()) in.starved_ms = static_cast<double>(starved) / n;
+        in.hold = starved_mode() == 2;
+        const bool for_gpu = boost_.starving() || (!boost_.active() && in.starved_ms >= BoostController::kStarved);
+        const float too_hot = for_gpu && in.hold ? kHotHold : paced > 0 ? kHotLimited : kHotHeadroom;
+        in.hot = !std::isnan(heat) && heat >= too_hot;
         const BoostController::Event e = boost_.tick(in);
         g_target_ns.store(target, std::memory_order_relaxed);
         apply_floor();
@@ -519,6 +543,7 @@ private:
                            : e == Event::kLowered ? "the game keeps its rate, one step down"
                            : e == Event::kRaised  ? "missed frames again, full clock"
                            : e == Event::kHot     ? "off, the phone is hot"
+                           : e == Event::kStarved ? "raised, the GPU waits for the CPU"
                            : e == Event::kNewTarget ? "off, the frame limit changed"
                                                   : "off, not needed";
         char more[96] = "";
@@ -527,9 +552,10 @@ private:
                           boost_.after_ms());
         }
         MLR_LOGI(kTag, "Frame clock: %s%s | level %d of %d%s | this second: a frame every %.1f ms, target %.1f ms, GPU "
-                 "%.1f ms, busiest frame thread %.1f ms of CPU, thermal headroom %.2f (line #%u)", what, more,
+                 "%.1f ms (%.1f ms idle for want of work), busiest frame thread %.1f ms of CPU, thermal headroom %.2f "
+                 "(line #%u)", what, more,
                  boost_.level(), BoostController::kFull, clamp_ == 0 ? "" : ", through ADPF only", in.period_ms,
-                 in.target_ms, in.gpu_ms, in.cpu_ms, static_cast<double>(heat), boost_logs_);
+                 in.target_ms, in.gpu_ms, in.starved_ms, in.cpu_ms, static_cast<double>(heat), boost_logs_);
     }
 
     // The controller's level on the frame threads that do not have it yet.
@@ -578,6 +604,7 @@ private:
     uint32_t compiler_logs_ = 0;
     int64_t judged_present_ns_ = 0;
     uint64_t judged_gpu_ns_ = 0;
+    uint64_t judged_starved_ns_ = 0;
 };
 
 }  // namespace
@@ -666,6 +693,8 @@ void note_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_peri
     g_last_present_ns.store(now_ns, std::memory_order_relaxed);
     g_frames.fetch_add(1, std::memory_order_relaxed);
 }
+
+void note_gpu_starved(int64_t ns) noexcept { g_starved_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed); }
 
 void cores_changed() noexcept {
     if (!g_running.load(std::memory_order_acquire)) return;

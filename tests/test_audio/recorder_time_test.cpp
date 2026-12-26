@@ -97,6 +97,115 @@ static void times() {
     CHECK(u.shown(6'000'050'000) == 5'990'000'000);
 }
 
+// Pictures `fps` a second, each up to `jitter` ms late, on a screen with refreshes of `period`.
+struct Placed {
+    std::vector<int64_t> calls, file;
+    ScreenBeat beat;
+    int off_grid = 0, backwards = 0;
+    double farthest = 0.0;  // refreshes between a hand-over and its moment in the file
+};
+static Placed place(double fps, double jitter, int64_t period, bool every, double seconds, int bunch = 1) {
+    std::mt19937 rnd(11);
+    Placed r;
+    int64_t before = 0;
+    for (int i = 0; i < fps * seconds; ++i) {
+        // `bunch` pictures leave together, as a generated frame and the real one behind it.
+        const double due = (i - i % bunch) / fps * 1e9 + (i % bunch) * 2e6;
+        const int64_t at = std::max(before + 100'000, 1'000'000'000 + static_cast<int64_t>(due + jitter * 1e6 * (rnd() % 1000) / 1000.0));
+        before = at;
+        r.calls.push_back(at);
+        const int64_t t = r.beat.place(at, period, every);
+        if (t < 0) continue;
+        if (!r.file.empty()) {
+            const int64_t d = t - r.file.back(), n = (d + period / 2) / period;
+            r.off_grid += std::abs(d - n * period) > 2;
+            r.backwards += d <= 0;
+        }
+        r.farthest = std::max(r.farthest, std::abs(static_cast<double>(at - t)) / static_cast<double>(period));
+        r.file.push_back(t);
+    }
+    return r;
+}
+
+// How often a picture stands for another number of refreshes than the one before it when a player with a screen of 60 Hz shows
+// the file: each refresh the newest picture whose time has come. Also counts the pictures it never shows.
+static int uneven(const std::vector<int64_t>& t, int* skipped) {
+    const double p = 1e9 / 60.0;
+    int changes = 0, last = 0;
+    *skipped = 0;
+    int64_t slot = 0;
+    for (size_t i = 0; i + 1 < t.size(); ++i) {
+        const auto at = [&](size_t k) { return static_cast<int64_t>(std::ceil(static_cast<double>(t[k] - t[0]) / p + 0.3)); };
+        slot = at(i + 1) - at(i);
+        if (slot == 0) ++*skipped;
+        changes += i > 0 && slot != last;
+        last = static_cast<int>(slot);
+    }
+    return changes;
+}
+
+static void beats() {
+    constexpr int64_t k60 = 16'630'000, k120 = 8'279'000;
+    int lost = 0;
+    {
+        // Resident Evil Village: 57.5 a second on 60 Hz, 12 to 30 ms apart. The rates alone ask for a second refresh now and then.
+        const Placed r = place(57.5, 12.0, k60, false, 60.0);
+        const double needed = (1e9 / k60 - 57.5) * 60.0;
+        CHECK(r.off_grid == 0 && r.backwards == 0 && r.beat.beyond == 0);
+        CHECK(r.beat.steps[2] == 0 && r.beat.steps[3] == 0);
+        CHECK(static_cast<double>(r.beat.steps[1]) < needed + 4.0);
+        CHECK(r.farthest < 2.0);
+        const int before = uneven(r.calls, &lost), lost_before = lost, now = uneven(r.file, &lost);
+        std::printf("  57.5 fps on 60 Hz, 60 s: changes of pace %d -> %d, pictures a player skips %d -> %d\n", before, now, lost_before, lost);
+        CHECK(now * 2 < before && lost * 4 < lost_before);
+    }
+    {
+        // A menu at 106 a second: every refresh has a picture, the others are left out.
+        const Placed r = place(106.0, 3.0, k60, false, 60.0);
+        CHECK(r.off_grid == 0 && r.backwards == 0);
+        CHECK(r.beat.steps[1] + r.beat.steps[2] + r.beat.steps[3] == 0);
+        CHECK(std::abs(static_cast<double>(r.file.size()) - 60.0 * 1e9 / k60) < 5.0);
+        CHECK(r.file.size() + r.beat.beyond == r.calls.size());
+        const int before = uneven(r.calls, &lost), now = uneven(r.file, &lost);
+        std::printf("  106 fps on 60 Hz, 60 s: changes of pace %d -> %d, %zu of %zu pictures kept\n", before, now, r.file.size(), r.calls.size());
+        CHECK(now * 4 < before);
+    }
+    // Steady speeds stay steady whatever the hand-over does.
+    CHECK(place(30.0, 9.0, k60, false, 60.0).beat.steps[1] > 1790);
+    CHECK(place(60.0, 9.0, k60, true, 60.0).beat.beyond == 0);
+    {
+        const Placed r = place(120.0, 5.0, k120, false, 60.0);
+        CHECK(r.off_grid == 0 && r.beat.beyond < 30 && r.beat.steps[1] < 90);
+    }
+    {
+        // The queue shows both pictures of a pair that left together, at two refreshes.
+        const Placed r = place(60.0, 1.0, k60, true, 60.0, 2);
+        CHECK(r.off_grid == 0 && r.backwards == 0 && r.beat.beyond == 0 && r.file.size() == r.calls.size());
+        CHECK(r.beat.steps[0] > 3500);
+    }
+    {
+        // The game speeds up, slows down, stops for two seconds: the file stays beside it.
+        ScreenBeat b;
+        int64_t at = 5'000'000'000, last = 0;
+        double worst = 0.0;
+        for (int i = 0; i < 4000; ++i) {
+            at += i == 1000 ? 2'000'000'000 : i < 1500 ? 17'400'000 : i < 2500 ? 41'000'000 : 9'500'000;
+            const int64_t t = b.place(at, k60, false);
+            if (t < 0) continue;
+            CHECK(t > last);
+            last = t;
+            worst = std::max(worst, std::abs(static_cast<double>(at - t)) / k60);
+        }
+        CHECK(worst < 2.0);
+    }
+    // A screen said to be half as fast as it is: the file does not run away from the game.
+    CHECK(place(120.0, 1.0, k60, true, 60.0).farthest < 5.0);
+    // No refresh known: every picture keeps its moment.
+    ScreenBeat b;
+    CHECK(b.place(1'000'000'000, 0, false) == 1'000'000'000);
+    CHECK(b.place(1'003'000'000, 0, false) == 1'003'000'000);
+}
+
 static constexpr double kPi = 3.14159265358979;
 
 // Plays a 440 Hz tone at `rate` in blocks, `ppm` off the clock, with jittered callback times; returns the track.
@@ -227,6 +336,7 @@ int main() {
     contests();
     pictures();
     times();
+    beats();
     sound();
     std::printf("recorder_time: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

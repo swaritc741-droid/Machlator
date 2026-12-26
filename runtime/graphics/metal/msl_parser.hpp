@@ -5,17 +5,21 @@
 // declarations, expressions with C++ precedence (calls, constructors, swizzles, member / index access, ?:, C-style
 // casts), if / else, while, do / while, for, switch / case / default, break / continue / return, blocks. Templates
 // appear as texture types (texture2d<float, access::sample>), as `vec<T, N>` and as helper function templates with
-// type and integer parameters. Anything else is a parse error at its line:column -- nothing is skipped silently.
+// type and integer parameters, a type parameter pack included, and as struct templates whose operator[] indexes a member
+// (SPIRV-Cross's spvUnsafeArray). Structs may have member functions. Anything else is a parse error at its line:column --
+// nothing is skipped silently.
 // Part of the MSL -> AIR compiler (msl_to_air.hpp).
 
 #pragma once
 
 #include <cstdint>
-#include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "msl_lexer.hpp"
+#include "msl_nodes.hpp"
 
 namespace machlator::gfx::metal::msl {
 
@@ -33,7 +37,7 @@ struct TypeRef {
 };
 
 struct Expr;
-using ExprP = std::unique_ptr<Expr>;
+using ExprP = Ref<Expr>;  // of the Arena of its Program, or of the Compiler that made it
 
 struct Attr {
     SrcLoc loc;
@@ -43,7 +47,7 @@ struct Attr {
 
 struct Expr {
     enum Kind : uint8_t {
-        IntLit,     // int_value, is_unsigned
+        IntLit,     // int_value, is_unsigned, is_long
         FloatLit,   // float_value, float_suffix
         BoolLit,    // int_value 0 / 1
         Ident,      // name
@@ -57,20 +61,29 @@ struct Expr {
         Assign,     // kids[0] op kids[1], op "=", "+=", ...
         Ternary,    // kids[0] ? kids[1] : kids[2]
         InitList,   // { kids... }
-        Cast,       // (cast_type) kids[0]
+        Cast,       // (cast_type) kids[0]; kids[0] an InitList: a temporary, `(T){...}`, `T{...}` or `T({...})`
         Comma,      // kids[0], kids[1]: both evaluated, the second is the value
+        Pack,       // kids[0]... : a function parameter pack (an Ident) expanded in an argument list
     };
     Kind kind = IntLit;
-    SrcLoc loc;
-    std::string name;  // identifier / member / operator
-    uint64_t int_value = 0;
     bool is_unsigned = false;
-    double float_value = 0;
+    bool is_long = false;
     char float_suffix = 0;
-    TypeRef cast_type;
-    std::vector<ExprP> kids;
-    std::string designator;  // element of an InitList written `.member = value`
+    SrcLoc loc;
+    Name name;  // identifier / member / operator
+    uint64_t int_value = 0;
+    double float_value = 0;
+    Refs<Expr> kids;
+    Name designator;  // element of an InitList written `.member = value`
+    const TypeRef* type = nullptr;  // null: none was written (cast_type() answers an empty one)
+
+    explicit Expr(Arena& a) : kids(a) {}
+    const TypeRef& cast_type() const {
+        static const TypeRef kNone;
+        return type ? *type : kNone;
+    }
 };
+static_assert(std::is_trivially_destructible_v<Expr>);
 
 struct Declarator {
     SrcLoc loc;
@@ -84,7 +97,7 @@ struct Declarator {
 };
 
 struct Stmt;
-using StmtP = std::unique_ptr<Stmt>;
+using StmtP = Ref<Stmt>;
 
 struct Stmt {
     enum Kind : uint8_t { Block, Decl, ExprS, If, While, DoWhile, For, Switch, Case, Default, Break, Continue, Return,
@@ -108,22 +121,18 @@ struct StructMember {
     std::vector<Attr> attrs;
 };
 
-struct StructDecl {
-    SrcLoc loc;
-    std::string name;
-    std::vector<StructMember> members;
-};
-
 struct Param {
     SrcLoc loc;
     TypeRef type;
     std::string name;
     std::vector<Attr> attrs;
+    ExprP array_size;      // `thread T (&x)[N]`, a reference to an array (type: a reference to T)
+    bool is_pack = false;  // `A... a` of a `typename... A` template: every further argument (the last parameter)
 };
 
 struct FunctionDecl {
     SrcLoc loc;
-    std::string qualifier;  // "vertex", "fragment", "kernel" or "" (a helper function)
+    std::string qualifier;  // "vertex", "fragment", "kernel", "mesh", "object" or "" (a helper function)
     TypeRef ret;
     std::string name;
     std::vector<Param> params;
@@ -132,6 +141,21 @@ struct FunctionDecl {
     std::vector<std::string> tparams;  // `template <typename T, ...>`: type parameters (helper functions only)
     std::vector<std::string> vparams;  // `template <int N>`: integer value parameters, deduced from the lane count
                                        // of a `vec<T, N>` argument (HLSLcc's bitFieldInsert / bitFieldExtract*)
+    std::vector<std::pair<std::string, bool>> torder;  // both in the order written, name and whether it is a type: for
+                                                       // a call that names them, `spvMulExtended<S, uint>(a, b)`
+};
+
+struct StructDecl {
+    SrcLoc loc;
+    std::string name;
+    std::vector<StructMember> members;
+    // `template <typename T, uint N> struct S { T elements[N]; ... };` (SPIRV-Cross's spvUnsafeArray): the parameters in
+    // order, name and whether it is a type. S<float, 4> is made where it is named.
+    std::vector<std::pair<std::string, bool>> tmpl;
+    std::string index_member;  // the member its `operator[]` indexes ("" = no operator[])
+    // Its other member functions, `operator[]` with another body among them (name "operator[]"): inlined where they are
+    // called, with the object's members in scope.
+    std::vector<FunctionDecl> methods;
 };
 
 // A struct template that wraps one texture (Civilization VI 1.4.6's texture-buffer emulation):
@@ -152,7 +176,13 @@ struct TextureWrapperDecl {
     std::vector<FunctionDecl> methods;  // params[0] is the member; tparams as above
 };
 
+// How deep statements and expressions may lie in each other, and how long one chain of operators may be: past it the source is
+// refused, so that no source can overflow the stack (on_deep_stack in msl_to_air.cpp).
+inline constexpr unsigned kMaxNesting = 2000;
+
 struct Program {
+    Arena arena;  // of all nodes
+    Names names;
     std::vector<StructDecl> structs;
     std::vector<TextureWrapperDecl> wrappers;
     std::vector<StmtP> globals;  // Decl statements at file scope
@@ -160,9 +190,9 @@ struct Program {
 };
 
 // Parses the token stream; false with "line:col: message" in `err`.
-bool parse_program(const std::vector<Token>& toks, Program& out, std::string& err);
+bool parse_program(std::vector<Token> toks, Program& out, std::string& err);
 
 // The built-in scalar / vector / texture / sampler type names the parser treats as types.
-bool is_builtin_type_name(const std::string& n);
+bool is_builtin_type_name(std::string_view n);
 
 }  // namespace machlator::gfx::metal::msl

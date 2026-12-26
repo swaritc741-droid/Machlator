@@ -3,6 +3,7 @@
 #include <elf.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdarg>
@@ -53,7 +54,15 @@ uint64_t game_vm_address(const void* p) { return reinterpret_cast<uint64_t>(p); 
 }  // namespace objc
 namespace darwin {
 std::string remap_darwin_path(const char* p) { return p ? p : ""; }
-void note_host_path_changed(const std::string&) {}
+void note_host_path_changed(const std::string&, bool) {}
+int linux_errno_to_darwin(int e) { return e == ENOTEMPTY ? 66 : e; }  // the two that the test meets: this and ENOENT
+extern "C" {
+const char* darwin_strerror(int e) { return e == 66 ? "Directory not empty" : e == 2 ? "No such file or directory" : "?"; }
+int darwin_unlink(const char* p) { return ::unlink(p); }
+int darwin_rmdir(const char* p) { return ::rmdir(p); }
+int darwin_rename(const char* a, const char* b) { return ::rename(a, b); }
+int darwin_mkdir(const char* p, mode_t mode) { return ::mkdir(p, mode); }
+}
 int guest_cxa_atexit(void (*)(void*), void*, void*) { return 0; }
 const uint32_t* darwin_rune_types() {  // as darwin_crt.cpp builds it
     static uint32_t t[256];

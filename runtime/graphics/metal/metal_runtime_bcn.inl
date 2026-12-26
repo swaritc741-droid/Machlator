@@ -27,26 +27,9 @@ struct Kind {
     uint32_t texel_bytes = 0;
     VkFormat decoded = VK_FORMAT_UNDEFINED;
     bool astc = false;
-    bool eac = false;   // BC4 / BC5 UNORM only: EAC R11 / RG11 blocks (8 / 16 bytes, as BC4 / BC5) instead of R8 / RG8
-    bool e5 = false;    // BC6H unsigned only: RGB9E5 (4 bytes a texel) instead of RGBA16F (8)
-    bool etc2 = false;  // BC1 only: ETC2 RGB8A1 blocks (8 bytes, as BC1) instead of ASTC 4x4 (16)
 };
 
 constexpr uint32_t kAstcOut = 0x100;  // bcn_decode.comp kAstcOut
-constexpr uint32_t kEtcOut = 0x200;   // bcn_decode.comp kEtcOut
-constexpr uint32_t kEacOut = 0x400;   // bcn_decode.comp kEacOut
-constexpr uint32_t kE5Out = 0x800;    // bcn_decode.comp kE5Out
-// BC6H unsigned as RGB9E5 (half of RGBA16F; 9-bit mantissa, no alpha: BC6H has none; shaders/rgb9e5.glsl, tools/rgb9e5_test.cpp).
-// shortcut: signed BC6H stays RGBA16F (RGB9E5 has no sign), no launcher switch.
-std::atomic<bool> g_e5{false};
-// BC4 / BC5 UNORM as EAC R11 / RG11 where the driver has ETC2 (decided in emulated()): half the size of R8 / RG8
-// (shaders/eac_encode.glsl, tools/eac_encode_test.cpp: 8 levels a block like BC4, ~32 dB). The SNORM forms stay R8 /
-// RG8. shortcut: no launcher switch, a build without it is the way back.
-std::atomic<bool> g_eac{false};
-// BC1 stored as ETC2 RGB8A1 where the driver has ETC2 (decided in emulated()): half the size of the ASTC 4x4 form, at
-// ETC1 quality (shaders/etc2_encode.glsl, tools/etc2_encode_test.cpp). shortcut: no launcher switch, a build without
-// it is the way back.
-std::atomic<bool> g_etc2{false};
 // The RGBA8 BC formats are stored as ASTC 4x4 where the driver samples it (decided in emulated()): 1 byte a texel
 // instead of 4, the size of BC2 / BC3 / BC7 and twice that of BC1 (shaders/astc_encode.glsl re-encodes each block).
 std::atomic<bool> g_astc{false};
@@ -54,23 +37,6 @@ std::atomic<bool> g_astc{false};
 bool kind_of_raw(uint64_t mtl_fmt, Kind& k);
 bool kind_of(uint64_t mtl_fmt, Kind& k) {
     if (!kind_of_raw(mtl_fmt, k)) return false;
-    if ((k.mode == 4 || k.mode == 6) && g_eac.load(std::memory_order_relaxed)) {  // BC4 / BC5 UNORM
-        k.decoded = k.mode == 4 ? VK_FORMAT_EAC_R11_UNORM_BLOCK : VK_FORMAT_EAC_R11G11_UNORM_BLOCK;
-        k.eac = true;
-        return true;
-    }
-    if (k.mode == 8 && g_e5.load(std::memory_order_relaxed)) {  // BC6H unsigned
-        k.decoded = VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
-        k.texel_bytes = 4;
-        k.e5 = true;
-        return true;
-    }
-    if (k.mode == 1 && g_etc2.load(std::memory_order_relaxed)) {  // BC1
-        const bool srgb = k.decoded == VK_FORMAT_R8G8B8A8_SRGB;
-        k.decoded = srgb ? VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK : VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK;
-        k.etc2 = true;
-        return true;
-    }
     if (k.texel_bytes == 4 && g_astc.load(std::memory_order_relaxed)) {
         const bool srgb = k.decoded == VK_FORMAT_R8G8B8A8_SRGB;
         k.decoded = srgb ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
@@ -115,8 +81,32 @@ void set_force(bool on) {
 }
 std::atomic<uint64_t> g_stat_blits{0}, g_stat_replace{0}, g_stat_bytes_in{0}, g_stat_bytes_out{0}, g_stat_skipped{0};
 
+// The memory of a 1024x1024 BC1 texture with one level, by what the driver asks for it; the blocks are 512 KiB. 0: unknown.
+constexpr uint64_t kProbeBlocks = 512 * 1024;
+uint64_t probe_bytes() {
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+    ici.extent = {1024, 1024, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkImage img = VK_NULL_HANDLE;
+    if (vkCreateImage(g_vk->device(), &ici, nullptr, &img) != VK_SUCCESS) return 0;
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(g_vk->device(), img, &req);
+    vkDestroyImage(g_vk->device(), img, nullptr);
+    return req.size;
+}
+
 // Decided once, on the first question after the Vulkan device exists (the first texture): the driver's BC feature
 // and the format features of every BC format the game uses (SAMPLED + TRANSFER_DST).
+// A driver can also offer BC on a GPU that has none, and unpack the blocks itself: PanVK builds for Android do so on Mali.
+// Its textures then take the memory of their texels. Resident Evil Village on a Mali-G720 (logs of 2026-12-25): 1549 MiB in
+// 1908 textures with such a driver, 1136 MiB in 1967 with Arm's driver and the ASTC blocks made here, on an 8 GB phone
+// that had 1.3 GB of the game swapped out. Where ASTC can be used, such a driver is treated as one without BC.
 bool emulated() {
     const int s = g_state.load(std::memory_order_acquire);
     if (s >= 0) return s == 1;
@@ -136,7 +126,16 @@ bool emulated() {
             missing += mtl_pixel_format_name(id);
         }
     }
-    const bool native = f.textureCompressionBC == VK_TRUE && missing.empty();
+    const VkFormatFeatureFlags need_astc = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+                                           VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                                           VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    const bool has_astc = f.textureCompressionASTC_LDR == VK_TRUE &&
+                          (vk_format_features(VK_FORMAT_ASTC_4x4_UNORM_BLOCK) & need_astc) == need_astc &&
+                          (vk_format_features(VK_FORMAT_ASTC_4x4_SRGB_BLOCK) & need_astc) == need_astc;
+    const bool offered = f.textureCompressionBC == VK_TRUE && missing.empty();
+    const uint64_t probed = offered && !g_vk->gpu().adreno() ? probe_bytes() : 0;  // every Adreno has BC
+    const bool unpacked = probed >= 2 * kProbeBlocks && has_astc && g_vk->supports_bda();
+    const bool native = offered && !unpacked;
     const bool force = g_force.load(std::memory_order_relaxed);
     bool decode = !native || force;
     if (decode && !g_vk->supports_bda()) {
@@ -147,27 +146,12 @@ bool emulated() {
     // ASTC 4x4 for the RGBA8 BC formats: needs everything the texture images ask of their format.
     bool astc = false;
     if (decode) {
-        const VkFormatFeatureFlags need_astc = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
-                                               VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
-                                               VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-        astc = f.textureCompressionASTC_LDR == VK_TRUE &&
-               (vk_format_features(VK_FORMAT_ASTC_4x4_UNORM_BLOCK) & need_astc) == need_astc &&
-               (vk_format_features(VK_FORMAT_ASTC_4x4_SRGB_BLOCK) & need_astc) == need_astc;
+        astc = has_astc;
         g_astc.store(astc, std::memory_order_relaxed);
-        // BC1 as ETC2 RGB8A1: the same format needs as the ASTC form above.
-        const bool etc2 = f.textureCompressionETC2 == VK_TRUE &&
-                          (vk_format_features(VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK) & need_astc) == need_astc &&
-                          (vk_format_features(VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK) & need_astc) == need_astc;
-        g_etc2.store(etc2, std::memory_order_relaxed);
-        const bool eac = f.textureCompressionETC2 == VK_TRUE &&
-                         (vk_format_features(VK_FORMAT_EAC_R11_UNORM_BLOCK) & need_astc) == need_astc &&
-                         (vk_format_features(VK_FORMAT_EAC_R11G11_UNORM_BLOCK) & need_astc) == need_astc;
-        g_eac.store(eac, std::memory_order_relaxed);
-        const bool e5 = (vk_format_features(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) & need_astc) == need_astc;
-        g_e5.store(e5, std::memory_order_relaxed);
-        if (e5) MLR_LOGW(kTag, "BC6H (unsigned) textures are stored as RGB9E5 (4 bytes a texel, half of RGBA16F)");
-        if (eac) MLR_LOGW(kTag, "BC4 / BC5 (UNORM) textures are stored as EAC R11 / RG11 (as many bytes as the BC data, half of R8 / RG8)");
-        if (etc2) MLR_LOGW(kTag, "BC1 textures are stored as ETC2 RGB8A1 (8 bytes a block, half of ASTC 4x4; softer: ETC1-class quality)");
+    }
+    if (probed != 0) {
+        MLR_LOGI(kTag, "BC textures: this driver gives a 1024x1024 BC1 texture %llu KiB, its blocks are %llu KiB",
+                 static_cast<unsigned long long>(probed >> 10), static_cast<unsigned long long>(kProbeBlocks >> 10));
     }
     if (!decode) {
         MLR_LOGI(kTag, "BC textures: sampled natively by the driver (textureCompressionBC)");
@@ -175,6 +159,7 @@ bool emulated() {
         MLR_LOGW(kTag, "BC textures: DECODED ON THE GPU (%s): BC1/2/3/7 -> %s, BC4 -> R8, BC5 -> RG8, BC6H -> RGBA16F; "
                  "every upload runs a decode dispatch",
                  force && native ? "forced by the launcher A/B switch; the driver has BC"
+                 : unpacked ? "the driver unpacks them itself, into several times the memory"
                  : f.textureCompressionBC != VK_TRUE
                      ? "the driver has no textureCompressionBC"
                      : ("formats without SAMPLED/TRANSFER_DST: " + missing).c_str(),
@@ -187,7 +172,7 @@ bool emulated() {
         vkGetPhysicalDeviceProperties(g_vk->physical_device(), &p);
         const uint32_t wave = g_vk->translated_subgroup_size();
         const bool wave_ok = wave == 64;
-        const bool arm = p.vendorID == 0x13B5;
+        const bool arm = g_vk->gpu().mali();
         if (!wave_ok || !native || arm) {
             MLR_LOGW(kTag, "GPU compatibility (%s, vendor 0x%x): BC textures %s; subgroup size seen by translated "
                      "shaders %u (%s); %s", p.deviceName, p.vendorID, native ? "native" : "DECODED",
@@ -245,7 +230,7 @@ VkPipeline pipeline() {
     cpci.stage.module = mod;
     cpci.stage.pName = "main";
     cpci.layout = g_shared_pipeline_layout;
-    const VkResult r = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &g_pipe);
+    const VkResult r = vkCreateComputePipelines(dev, g_vk->pipeline_cache(), 1, &cpci, nullptr, &g_pipe);
     vkDestroyShaderModule(dev, mod, nullptr);
     if (r != VK_SUCCESS) {
         g_pipe = VK_NULL_HANDLE;
@@ -297,22 +282,14 @@ uint64_t plan(const Kind& k, uint64_t src_addr, uint64_t bpr, uint64_t bpi, uint
     j.src_addr = src_addr;
     j.src_row = static_cast<uint32_t>(row);
     j.src_slice = static_cast<uint32_t>(slice);
-    if (k.eac) {  // one 8-byte EAC block per BC4 block, two per BC5 block
-        j.dst_row = j.blocks_x * k.block_bytes;
-        j.dst_slice = j.dst_row * j.blocks_y;
-        j.mode = k.mode | kEacOut;
-    } else if (k.etc2) {  // one 8-byte ETC2 block per BC1 block
-        j.dst_row = j.blocks_x * 8u;
-        j.dst_slice = j.dst_row * j.blocks_y;
-        j.mode = k.mode | kEtcOut;
-    } else if (k.astc) {  // one 16-byte ASTC block per BC block: dst_row = bytes between block rows
+    if (k.astc) {  // one 16-byte ASTC block per BC block: dst_row = bytes between block rows
         j.dst_row = j.blocks_x * 16u;
         j.dst_slice = j.dst_row * j.blocks_y;
         j.mode = k.mode | kAstcOut;
     } else {
         j.dst_row = j.blocks_x * 4u * k.texel_bytes;
         j.dst_slice = j.dst_row * j.blocks_y * 4u;
-        j.mode = k.e5 ? (k.mode | kE5Out) : k.mode;
+        j.mode = k.mode;
     }
     return uint64_t(j.dst_slice) * j.depth;
 }
@@ -341,7 +318,7 @@ void note(const char* path, const Kind& k, const Job& j, uint64_t in_bytes, uint
     if (n <= 5 || (n & (n - 1)) == 0) {
         MLR_LOGI(kTag, "BC decode #%llu (%s): mode %u%s, %ux%u blocks x %u, %llu -> %llu bytes (totals: %llu blits, %llu "
                  "replaceRegion, %llu MiB -> %llu MiB, %llu skipped)", static_cast<unsigned long long>(n), path,
-                 k.mode, k.e5 ? " -> RGB9E5" : k.eac ? " -> EAC R11 / RG11" : k.etc2 ? " -> ETC2 RGB8A1" : k.astc ? " -> ASTC 4x4" : "", j.blocks_x, j.blocks_y, j.depth,
+                 k.mode, k.astc ? " -> ASTC 4x4" : "", j.blocks_x, j.blocks_y, j.depth,
                  static_cast<unsigned long long>(in_bytes),
                  static_cast<unsigned long long>(out_bytes),
                  static_cast<unsigned long long>(g_stat_blits.load(std::memory_order_relaxed)),

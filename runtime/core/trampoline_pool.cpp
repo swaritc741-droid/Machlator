@@ -103,7 +103,12 @@ __asm__(
     "  ldp x29, x30, [sp], #64\n"
     "  mov x0, #0\n"
     "  mov x1, #0\n"
+    /* d0-d3: a rectangle comes back in all four. With d0 alone the game took what the log call had left in the others for a
+       width and a height (NBA 2K26, CTLineGetBoundsWithOptions, issues 169 and 173). */
     "  fmov d0, xzr\n"
+    "  fmov d1, xzr\n"
+    "  fmov d2, xzr\n"
+    "  fmov d3, xzr\n"
     "  ret\n"
 );
 #else

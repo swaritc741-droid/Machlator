@@ -1,4 +1,5 @@
 #include "darwin_crt.hpp"
+#include "cold_memory.hpp"
 #include "darwin_abi.hpp"
 #include "darwin_libsystem_ext.hpp"
 #include "darwin_tsd.hpp"
@@ -12,7 +13,9 @@
 #include <fcntl.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <string>
+#include <thread>
 #include <string_view>
 #include <mutex>
 #include <unordered_set>
@@ -130,7 +133,40 @@ void run_process_end_hook() {
     if (auto* hook = g_process_end_hook.load()) hook();
 }
 
+// Bytes this process has given to write calls so far; 0 where the kernel does not count them.
+static uint64_t bytes_written() {
+    uint64_t n = 0;
+    if (FILE* f = std::fopen("/proc/self/io", "r")) {
+        char line[96];
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::strncmp(line, "wchar:", 6) == 0) n = std::strtoull(line + 6, nullptr, 10);
+        }
+        std::fclose(f);
+    }
+    return n;
+}
+
 void guest_exit(int code) {
+    // A handler may wait for a thread that never answers: the picture stands still, and the launcher takes the process for
+    // a running game for ever. A Mac's player would force it to quit; here the process ends by itself. Not while it still
+    // writes (a large save on slow storage; more than the log does), for two minutes at most.
+    static std::atomic<bool> watched{false}, handled{false};
+    if (!watched.exchange(true)) {
+        std::thread([code] {
+            std::this_thread::sleep_for(std::chrono::seconds(20));
+            int waited = 20;
+            for (uint64_t had = bytes_written(), has = 0; waited < 120 && !handled.load(); had = has) {
+                std::this_thread::sleep_for(std::chrono::seconds(5));
+                waited += 5;
+                has = bytes_written();
+                if (has - had < 64 * 1024) break;
+            }
+            if (handled.load()) return;  // what follows them (the saves on their way to Steam Cloud) takes its own time
+            MLR_LOGW("MLR_CRT", "exit(%d): its handlers did not come back within %d s, the process ends without them", code, waited);
+            machlator::flush_log();
+            ::_exit(code);
+        }).detach();
+    }
     // One handler at a time, without the lock: a handler may register another or call exit() itself (the rest then run).
     for (;;) {
         ExitHandler h{};
@@ -142,6 +178,7 @@ void guest_exit(int code) {
         }
         h.func(h.arg);
     }
+    handled.store(true);
     std::fflush(nullptr);
     run_process_end_hook();
     machlator::flush_log();
@@ -178,6 +215,14 @@ int darwin_renamex_np(const char*, const char*, unsigned);
 int darwin_unlinkat(int, const char*, int);
 int darwin_chmod(const char*, mode_t);
 int darwin_fchmodat(int, const char*, mode_t, int);
+int darwin_utimensat(int, const char*, const DarwinTimespec*, int);
+int darwin_mkdirat(int, const char*, mode_t);
+int darwin_renameat(int, const char*, int, const char*);
+int darwin_faccessat(int, const char*, int, int);
+ssize_t darwin_readlinkat(int, const char*, char*, size_t);
+int darwin_symlinkat(const char*, int, const char*);
+int darwin_linkat(int, const char*, int, const char*, int);
+int darwin_fchownat(int, const char*, uid_t, gid_t, int);
 int darwin_fsync(int);
 int darwin_ftruncate(int, off_t);
 int darwin_truncate(const char*, off_t);
@@ -252,6 +297,11 @@ void darwin_os_unfair_lock_lock_with_flags(uint32_t*, uint32_t);
 bool darwin_os_unfair_lock_trylock(uint32_t*);
 void darwin_os_unfair_lock_unlock(uint32_t*);
 int darwin_os_sync_wait_on_address(void*, uint64_t, size_t, uint32_t);
+int darwin_os_sync_wait_on_address_with_timeout(void*, uint64_t, size_t, uint32_t, uint32_t, uint64_t);
+int darwin_os_sync_wait_on_address_with_deadline(void*, uint64_t, size_t, uint32_t, uint32_t, uint64_t);
+int darwin_ulock_wait(uint32_t, void*, uint64_t, uint32_t);
+int darwin_ulock_wait2(uint32_t, void*, uint64_t, uint64_t, uint64_t);
+int darwin_ulock_wake(uint32_t, void*, uint64_t);
 int darwin_os_sync_wake_by_address_any(void*, size_t, uint32_t);
 int darwin_os_sync_wake_by_address_all(void*, size_t, uint32_t);
 uint64_t darwin_game_mach_absolute_time();
@@ -946,6 +996,7 @@ constexpr auto errno_synced = &ErrnoSync<Fn, M>::call;
 size_t darwin_fread(void* ptr, size_t size, size_t n, FILE* f) {
     size_t bytes = 0;
     if (f && !__builtin_mul_overflow(size, n, &bytes)) sd_reads_before_fread(f, bytes);
+    const machlator::darwin::cold::KernelWrite kernel_write(ptr, bytes);  // a large read goes past the stream's buffer
     errno = 0;
     size_t r = std::fread(ptr, size, n, f);
     if (r < n && errno != 0) sync_darwin_errno_from_host();
@@ -1000,13 +1051,12 @@ int darwin_fclose(FILE* f) {
 int darwin_dup2(int from, int to) {
     if (from != to && !guest_fd_check_replace(to, __builtin_return_address(0))) return -1;
     errno = 0;
-    const int r = ::dup2(from, to);
+    const int r = kqueue_dup2(from, to);
     if (r >= 0 && r != from) guest_fd_adopt(r);
     if (r < 0) {
         sync_darwin_errno_from_host();
         return r;
     }
-    kqueue_note_dup(from, r);
     if (r != from) vfs::dup_fd(from, r);
     return r;
 }
@@ -1765,6 +1815,14 @@ void register_darwin_symbols(
     reg("_unlinkat", &darwin_unlinkat);
     reg("_chmod", &darwin_chmod);
     reg("_fchmodat", &darwin_fchmodat);
+    reg("_utimensat", &darwin_utimensat);
+    reg("_mkdirat", &darwin_mkdirat);
+    reg("_renameat", &darwin_renameat);
+    reg("_faccessat", &darwin_faccessat);
+    reg("_readlinkat", &darwin_readlinkat);
+    reg("_symlinkat", &darwin_symlinkat);
+    reg("_linkat", &darwin_linkat);
+    reg("_fchownat", &darwin_fchownat);
     reg("_fsync", &darwin_fsync);
     reg("_ftruncate", &darwin_ftruncate);
     reg("_truncate", &darwin_truncate);
@@ -1955,7 +2013,9 @@ void register_darwin_symbols(
         for (size_t i = 0; i < n; ++i) d = static_cast<uint8_t>(d | (x[i] ^ y[i]));
         return d != 0;
     });
-    reg("_pthread_yield_np", +[]() { ::sched_yield(); });
+    // sched_yield under another name, as on a Mac: a wait filled with it sleeps between its calls as well once it is long
+    // (up to 0.5.89 it went past that and kept a core busy to its end). The answer in x0 is not looked at.
+    reg("_pthread_yield_np", &darwin_sched_yield);
     reg("_sigemptyset", +[](uint32_t* set) -> int { *set = 0; return 0; });  // macOS sigset_t: 32 bits, signal n = bit n-1
     reg("_sigaddset", +[](uint32_t* set, int sig) -> int { *set |= 1u << (static_cast<unsigned>(sig - 1) & 31); return 0; });
     // compiler-rt's calls for atomics whose size the compiler does not handle inline: one lock for all of them.
@@ -2166,6 +2226,9 @@ void register_darwin_symbols(
     reg("_erfc", static_cast<double (*)(double)>(&::erfc));
     reg("_erff", &::erff);
     reg("_erfcf", &::erfcf);
+    // The logarithm of |gamma(x)|, its sign (1 or -1) through the pointer: the same calls on both systems.
+    reg("_lgamma_r", static_cast<double (*)(double, int*)>(&::lgamma_r));
+    reg("_lgammaf_r", static_cast<float (*)(float, int*)>(&::lgammaf_r));
     reg("_hypotf", +[](float a, float b) -> float { return std::hypot(a, b); });
     reg("_tanhf", +[](float a) -> float { return std::tanh(a); });
     reg("_logbf", +[](float a) -> float { return std::logb(a); });
@@ -2246,6 +2309,28 @@ void register_darwin_symbols(
     reg("_nextafter", static_cast<double (*)(double, double)>(&std::nextafter));
     reg("_frexpf", &std::frexpf);
     reg("___isfinited", +[](double x) -> int { return std::isfinite(x) ? 1 : 0; });
+    reg("___isfinitel", +[](double x) -> int { return std::isfinite(x) ? 1 : 0; });
+    // The FP_* numbers of Darwin's <math.h> are not those of Bionic and glibc. Factorio writes numbers as text with
+    // ___fpclassifyd: without it 0 became "0e-2147483648", also in names of files.
+    static constexpr auto darwin_fpclassify = [](int c) -> int {
+        switch (c) {
+            case FP_NAN: return 1;
+            case FP_INFINITE: return 2;
+            case FP_ZERO: return 3;
+            case FP_NORMAL: return 4;
+            case FP_SUBNORMAL: return 5;
+            default: return 0;
+        }
+    };
+    reg("___fpclassifyd", +[](double x) -> int { return darwin_fpclassify(std::fpclassify(x)); });
+    reg("___fpclassifyf", +[](float x) -> int { return darwin_fpclassify(std::fpclassify(x)); });
+    reg("___fpclassifyl", +[](double x) -> int { return darwin_fpclassify(std::fpclassify(x)); });  // a Mac's long double is a double
+    reg("___isnand", +[](double x) -> int { return std::isnan(x) ? 1 : 0; });
+    reg("___isnanf", +[](float x) -> int { return std::isnan(x) ? 1 : 0; });
+    reg("___isinfd", +[](double x) -> int { return std::isinf(x) ? 1 : 0; });
+    reg("___isinff", +[](float x) -> int { return std::isinf(x) ? 1 : 0; });
+    reg("___isnormald", +[](double x) -> int { return std::isnormal(x) ? 1 : 0; });
+    reg("___isnormalf", +[](float x) -> int { return std::isnormal(x) ? 1 : 0; });
     reg("_feclearexcept", &feclearexcept);
     reg("_feholdexcept", &feholdexcept);
     reg("_fetestexcept", &fetestexcept);
@@ -2285,6 +2370,7 @@ void register_darwin_symbols(
     reg("_wcschr", +[](const wchar_t* s, wchar_t c) -> const wchar_t* { return std::wcschr(s, c); });
     reg("_wcsrchr", +[](const wchar_t* s, wchar_t c) -> const wchar_t* { return std::wcsrchr(s, c); });
     reg("_wcsstr", +[](const wchar_t* s, const wchar_t* f) -> const wchar_t* { return std::wcsstr(s, f); });
+    reg("_wcstok", +[](wchar_t* s, const wchar_t* sep, wchar_t** last) -> wchar_t* { return std::wcstok(s, sep, last); });
     reg("_wcspbrk", +[](const wchar_t* s, const wchar_t* a) -> const wchar_t* { return std::wcspbrk(s, a); });
     reg("_wcslcpy", +[](wchar_t* d, const wchar_t* s, size_t n) -> size_t { return wcslcpy(d, s, n); });
     reg("_wcsnlen", +[](const wchar_t* s, size_t n) -> size_t {
@@ -2308,9 +2394,7 @@ void register_darwin_symbols(
     reg("_lldiv", +[](long long a, long long b) -> std::lldiv_t { return std::lldiv(a, b); });
     // memset_pattern4: fills len bytes with the 4-byte pattern, the last copy cut short.
     reg("_memset_pattern4", +[](void* dst, const void* pattern, size_t len) {
-        auto* d = static_cast<uint8_t*>(dst);
-        const auto* p = static_cast<const uint8_t*>(pattern);
-        for (size_t i = 0; i < len; ++i) d[i] = p[i & 3];
+        fill_pattern(dst, pattern, 4, len);
     });
     reg("_wmemcmp", &std::wmemcmp);
     reg("_wcstod", +[](const wchar_t* s, wchar_t** e) -> double { return std::wcstod(s, e); });
@@ -2319,6 +2403,7 @@ void register_darwin_symbols(
     // mbstate_t is 128 bytes on Darwin and 8 on Bionic: the guest's larger object holds Bionic's at its start.
     reg("_wctomb", &std::wctomb);
     reg("_mbtowc", &std::mbtowc);
+    reg("_mblen", &std::mblen);
     reg("_mbstowcs", &std::mbstowcs);
     reg("_wcrtomb", errno_synced<&std::wcrtomb, Fails::kMinusOne>);
     reg("_mbrtowc", errno_synced<&std::mbrtowc, Fails::kErrnoSet>);
@@ -2457,6 +2542,11 @@ void register_darwin_symbols(
     reg("_os_unfair_lock_trylock", &darwin_os_unfair_lock_trylock);
     reg("_os_unfair_lock_unlock", &darwin_os_unfair_lock_unlock);
     reg("_os_sync_wait_on_address", &darwin_os_sync_wait_on_address);
+    reg("_os_sync_wait_on_address_with_timeout", &darwin_os_sync_wait_on_address_with_timeout);
+    reg("_os_sync_wait_on_address_with_deadline", &darwin_os_sync_wait_on_address_with_deadline);
+    reg("___ulock_wait", &darwin_ulock_wait);
+    reg("___ulock_wait2", &darwin_ulock_wait2);
+    reg("___ulock_wake", &darwin_ulock_wake);
     reg("_os_sync_wake_by_address_any", &darwin_os_sync_wake_by_address_any);
     reg("_os_sync_wake_by_address_all", &darwin_os_sync_wake_by_address_all);
     reg("_mach_absolute_time", &darwin_game_mach_absolute_time);
@@ -2703,6 +2793,8 @@ void register_darwin_symbols(
     reg("_pthread_sigmask", &darwin_pthread_sigmask);
     reg("_sigaction", &darwin_sigaction);
     reg("_signal", &darwin_signal);
+    // macOS saves the signal mask in setjmp (not in _setjmp). Left out: two system calls for each pair, and a game that
+    // leaves a signal handler with longjmp has not been seen.
     reg("_setjmp", &darwin_setjmp);
     reg("__setjmp", &darwin_setjmp);
     reg("_longjmp", &darwin_longjmp);
@@ -2782,6 +2874,14 @@ void register_darwin_symbols(
     // _Unwind_Context and _Unwind_Exception only pass between these, all the host's (LLVM libunwind, as on a Mac).
     reg("__Unwind_Backtrace", &_Unwind_Backtrace);
     reg("__Unwind_GetIP", &_Unwind_GetIP);
+    // What a program's own C++ library asks for while it looks for who catches an exception, and its crash handler for a
+    // list of calls. Factorio has both: without these no catch was found.
+    reg("__Unwind_GetIPInfo", &_Unwind_GetIPInfo);
+    reg("__Unwind_GetLanguageSpecificData", &_Unwind_GetLanguageSpecificData);
+    reg("__Unwind_GetRegionStart", &_Unwind_GetRegionStart);
+    reg("__Unwind_GetGR", &_Unwind_GetGR);
+    reg("__Unwind_GetDataRelBase", &_Unwind_GetDataRelBase);
+    reg("__Unwind_GetTextRelBase", &_Unwind_GetTextRelBase);
     // What a JIT raising its errors through the unwinder imports (LuaJIT: Balatro's Lua.framework).
     reg("__Unwind_RaiseException", &_Unwind_RaiseException);
     reg("__Unwind_DeleteException", &_Unwind_DeleteException);

@@ -10,7 +10,7 @@
 // FSR 4 Lite (AMD's FSR 4.1.2 INT8 network) as an implementation of MetalFX's temporal scaler: the runtime's side of
 // libmlr_fsr4lite.so (runtime/third_party/fsr4lite/, GPL-3.0), which is opened with dlopen when it is first asked for.
 // The network runs on the GPU; with the files of Qualcomm's QNN the player downloads in the launcher (Components) it runs on
-// the phone's NPU instead, one frame later. Android only: elsewhere nothing here is available.
+// the phone's NPU instead: ready one frame later, moved to the current frame. Android only: elsewhere nothing here is available.
 namespace machlator::gfx::fsr4lite {
 
 struct Image {

@@ -13,6 +13,7 @@
 #include <mutex>
 #include <pthread.h>
 #include <semaphore.h>
+#include <sys/resource.h>
 #include <thread>
 #include <time.h>
 #include <vector>
@@ -155,7 +156,8 @@ void byref_release(void* arg) {
 void* block_copy_impl(void* blk_raw) {
     auto* blk = static_cast<BlockLiteral*>(blk_raw);
     if (!blk) return nullptr;
-    if (blk->flags & kBlockNeedsFree) {  // already on the heap: share it
+    const int32_t flags = __atomic_load_n(&blk->flags, __ATOMIC_RELAXED);  // other threads count on a heap block
+    if (flags & kBlockNeedsFree) {  // already on the heap: share it
         latching_incr(&blk->flags);
         return blk;
     }
@@ -174,7 +176,9 @@ void* block_copy_impl(void* blk_raw) {
 
 void block_release_impl(void* blk_raw) {
     auto* blk = static_cast<BlockLiteral*>(blk_raw);
-    if (!blk || (blk->flags & kBlockIsGlobal) || !(blk->flags & kBlockNeedsFree)) return;
+    if (!blk) return;
+    const int32_t flags = __atomic_load_n(&blk->flags, __ATOMIC_RELAXED);  // other threads count on it
+    if ((flags & kBlockIsGlobal) || !(flags & kBlockNeedsFree)) return;
     if (latching_decr_is_zero(&blk->flags)) {
         if ((blk->flags & kBlockHasCopyDispose) && blk->descriptor && blk->descriptor->dispose_helper) {
             blk->descriptor->dispose_helper(blk);
@@ -207,6 +211,16 @@ void* clone_block_for_async(void* blk_raw) { return block_copy_impl(blk_raw); }
 // that sleeps in a loop, like CP2077's controller-assignment waiter at 0x100030aa0) a new worker is
 // started, up to kMaxConcurrentWorkers. A fixed pool of 4 let long-running blocks starve the rest.
 constexpr size_t kMaxConcurrentWorkers = 64;
+
+// The start of a thread of the queues. It is made by whichever thread hands work over and takes its cores
+// (thread_placement.hpp), its priority and its name from it. The cores and a lowered priority are not for the work of
+// everybody else that ends up here. A name of its own: the ADPF thread scan (perf_hint.cpp) picks the game's frame
+// threads by name.
+void own_thread(const char* name) {
+    reset_inherited_affinity();
+    if (getpriority(PRIO_PROCESS, 0) > 0) setpriority(PRIO_PROCESS, 0, 0);
+    pthread_setname_np(pthread_self(), name);
+}
 
 struct DispatchQueue;
 // The queue whose worker this thread is (nullptr on any other thread), and the serial queue this thread holds through
@@ -285,6 +299,8 @@ struct DispatchQueue : objc::ObjcObject {
             barrier = barrier && !serial;  // a serial queue runs every block alone already
             tasks.push_back({copied_block, barrier});
             if (barrier) ++barriers_queued;
+            // A serial queue's thread comes with its first block: many queues are only ever locks (dispatch_sync).
+            if (serial && workers.empty()) workers.emplace_back([this]() { worker_loop(); });
             // Blocks held back by a barrier or a suspended queue need no more workers.
             if (!serial && barriers_queued == 0 && !barrier_running && suspend_count == 0 && idle < tasks.size() &&
                 workers.size() < kMaxConcurrentWorkers) {
@@ -297,12 +313,7 @@ struct DispatchQueue : objc::ObjcObject {
     }
 
     void worker_loop() {
-        // A worker is started by whichever thread enqueues; a frame thread is bound to the fastest cores
-        // (thread_placement.hpp), and the worker would inherit the binding without being one.
-        reset_inherited_affinity();
-        // A name of its own: a thread inherits its creator's ("GameThread", "RenderThread" ...), and the ADPF thread
-        // scan (perf_hint.cpp) picks the game's frame threads by name. The game may rename it from a block.
-        pthread_setname_np(pthread_self(), "mlr-gcd");
+        own_thread("mlr-gcd");  // the game may rename it from a block
         t_worker_of_queue = this;
         bool ran = false;
         QueueTask task;
@@ -333,6 +344,27 @@ struct DispatchQueue : objc::ObjcObject {
         --running;
         if (barrier) barrier_running = false;
         if (barrier || (running == 0 && barriers_queued > 0)) wake_all();
+    }
+
+    // dispatch_sync on a queue with nothing to do: the caller takes it as a barrier block would, no worker involved.
+    bool take_idle() {
+        std::lock_guard lock(mtx);
+        if (!tasks.empty() || running != 0 || suspend_count != 0 || barrier_running) return false;
+        ++running;
+        barrier_running = true;
+        return true;
+    }
+    void give_back() {
+        bool waiting = false;
+        {
+            std::lock_guard lock(mtx);
+            --running;
+            barrier_running = false;
+            waiting = !tasks.empty();
+            if (sync_stuck.load(std::memory_order_relaxed)) sync_stuck.store(false, std::memory_order_relaxed);
+        }
+        if (!serial) wake_all();
+        else if (waiting) cv.notify_one();
     }
 };
 
@@ -572,7 +604,7 @@ extern "C" void* darwin_dispatch_queue_attr_make_initially_inactive(void* attr) 
 
 extern "C" void* darwin_dispatch_queue_create(const char* label, void* attr) {
     const QueueAttr a = queue_attr_of(attr);
-    DispatchQueue* q = make_queue(label, a.serial, a.serial ? 1 : 2);
+    DispatchQueue* q = make_queue(label, a.serial, a.serial ? 0 : 2);  // see DispatchQueue::enqueue
     if (a.inactive) {
         std::lock_guard lock(q->mtx);
         q->inactive = true;
@@ -588,6 +620,11 @@ extern "C" const char* darwin_dispatch_queue_get_label(void* queue) {
     }
     if (queue == darwin_dispatch_main_q) return "com.apple.main-thread";
     return is_queue(queue) ? static_cast<DispatchQueue*>(queue)->label.c_str() : "";
+}
+
+// Whether this thread runs a block of a concurrent queue as one of its workers.
+extern "C" bool darwin_dispatch_on_concurrent_worker() {
+    return t_worker_of_queue && !t_worker_of_queue->serial;
 }
 
 // Not implemented: a queue keeps running on its own workers whatever its target. Logged (first 16) so it is known
@@ -864,23 +901,74 @@ extern "C" void darwin_dispatch_group_async_f(void* group, void* queue, void* co
     darwin_dispatch_group_async(group, queue, &b);
 }
 
-// dispatch_after / dispatch_after_f: the work goes to the queue when the time has come. One short-lived thread waits
-// for each (a game uses this for a handful of delayed calls, not as a timer wheel).
+// dispatch_after / dispatch_after_f: the work goes to the queue when the time has come. One thread waits for all of them
+// and only hands over, so a block that runs long holds up no other; until 0.5.82 each call started a thread of its own,
+// and two calls for the same moment could change places.
+namespace {
+struct AfterList {
+    struct Item {
+        uint64_t when;  // as the game gave it
+        void* queue;
+        void* block;  // heap copy
+    };
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::multimap<uint64_t, Item> items;  // by darwin_mach_absolute_time; equal ones in the order they came
+    bool started = false;
+};
+void after_thread(AfterList* a) {
+    own_thread("mlr-gcd-after");
+    std::unique_lock lock(a->mtx);
+    for (;;) {
+        if (a->items.empty()) {
+            a->cv.wait(lock);
+            continue;
+        }
+        const auto first = a->items.begin();
+        const uint64_t now = darwin_mach_absolute_time();
+        if (first->first > now) {
+            constexpr uint64_t kDayNs = 24ULL * 3600 * 1000000000ULL;
+            a->cv.wait_for(lock, std::chrono::nanoseconds(std::min(first->first - now, kDayNs)));
+            continue;
+        }
+        const AfterList::Item due = first->second;
+        a->items.erase(first);
+        lock.unlock();
+        darwin_dispatch_async(due.queue, due.block);  // takes its own reference
+        block_release_impl(due.block);
+        lock.lock();
+    }
+}
+}  // namespace
 extern "C" void darwin_dispatch_after(uint64_t when, void* queue, void* block) {
     // DISPATCH_TIME_FOREVER: libdispatch never runs the work (and returns). Until 2026-12-09 ~0 went to the
     // wall-clock branch of dispatch_timeout_remaining_ns, a deadline long past, and the block ran at once.
     if (when == ~0ULL) return;
+    if (when == 0) {  // DISPATCH_TIME_NOW: dispatch_async, as in libdispatch
+        darwin_dispatch_async(queue, block);
+        return;
+    }
+    static auto* const s_list = new AfterList;  // its thread never ends
     void* copy = clone_block_for_async(block);
     const int64_t ns = dispatch_timeout_remaining_ns(when, __builtin_return_address(0));
-    std::thread([queue, copy, ns]() {
-        pthread_setname_np(pthread_self(), "mlr-gcd-after");
-        if (ns > 0) {
-            timespec ts{static_cast<time_t>(ns / 1000000000LL), static_cast<long>(ns % 1000000000LL)};
-            while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+    const uint64_t now = darwin_mach_absolute_time();
+    // An uptime value is the moment itself, so equal ones stay equal; a passed one is now.
+    const bool uptime = static_cast<int64_t>(when) >= 0;
+    uint64_t at = uptime ? std::max(when, now) : now + static_cast<uint64_t>(std::max<int64_t>(ns, 0));
+    {
+        std::lock_guard lock(s_list->mtx);
+        if (!uptime && when != ~1ULL) {  // another clock: converted at each call, a little differently every time
+            for (const auto& [t, item] : s_list->items) {
+                if (item.when == when) at = t;
+            }
         }
-        darwin_dispatch_async(queue, copy);  // takes its own reference
-        block_release_impl(copy);
-    }).detach();
+        s_list->items.emplace(at, AfterList::Item{when, queue, copy});
+        if (!s_list->started) {
+            s_list->started = true;
+            std::thread(after_thread, s_list).detach();
+        }
+    }
+    s_list->cv.notify_one();
 }
 
 extern "C" void darwin_dispatch_after_f(uint64_t when, void* queue, void* context, void (*fn)(void*)) {
@@ -932,6 +1020,8 @@ struct DispatchSource : objc::ObjcObject {
     bool thread_started = false;
     std::atomic<bool> handler_running{false};
     uint64_t fired = 0;
+    uint64_t fired_new = 0;   // since the handler last began
+    uint64_t fired_told = 0;  // what dispatch_source_get_data answers in it
     ~DispatchSource() {
         block_release_impl(handler);
         block_release_impl(cancel_handler);
@@ -958,6 +1048,7 @@ struct SourceFireBlock {
     BlockLiteral lit;
     DispatchSource* src;
 };
+void fire_source(DispatchSource* src, std::unique_lock<std::mutex>& lock);
 void source_fire_invoke(void* raw, ...) {
     auto* src = static_cast<SourceFireBlock*>(raw)->src;
     void* handler = nullptr;
@@ -969,6 +1060,7 @@ void source_fire_invoke(void* raw, ...) {
             handler = src->handler ? block_copy_impl(src->handler) : nullptr;
             handler_f = src->handler_f;
             context = src->context;
+            src->fired_told = std::exchange(src->fired_new, 0);
         }
     }
     if (handler) {
@@ -980,9 +1072,16 @@ void source_fire_invoke(void* raw, ...) {
     }
     void* cancel = nullptr;
     {
-        std::lock_guard lock(src->mtx);
+        std::unique_lock lock(src->mtx);
         src->handler_running.store(false, std::memory_order_release);
-        if (src->cancelled) std::swap(cancel, src->cancel_handler);
+        if (src->cancelled) {
+            std::swap(cancel, src->cancel_handler);
+        } else if (src->fired_new > 0 && src->next_ns < 0 && src->suspend_count == 0) {
+            // A one-shot timer armed again by its handler came due before the handler ended: no later firing will tell.
+            --src->fired;  // fire_source counts it again
+            --src->fired_new;
+            fire_source(src, lock);
+        }
     }
     if (cancel) {  // cancelled during or just before this firing: its handler comes after the event handler, never beside
         auto* blk = static_cast<BlockLiteral*>(cancel);
@@ -996,6 +1095,7 @@ BlockDescriptor g_source_fire_descriptor{0, sizeof(SourceFireBlock), nullptr, nu
 // Hands the event handler to the source's queue; `lock` holds src->mtx and is let go meanwhile.
 void fire_source(DispatchSource* src, std::unique_lock<std::mutex>& lock) {
     ++src->fired;
+    ++src->fired_new;
     if (src->handler_running.exchange(true, std::memory_order_acq_rel)) return;  // coalesced with the running one
     objc::retain_object(src);
     SourceFireBlock fire{{darwin_NSConcreteStackBlock, 0, 0, &source_fire_invoke, &g_source_fire_descriptor}, src};
@@ -1038,7 +1138,7 @@ bool read_free_memory(uint64_t& avail, uint64_t& total) {
 }
 
 void pressure_thread(DispatchSource* src) {
-    pthread_setname_np(pthread_self(), "mlr-gcd-memory");
+    own_thread("mlr-gcd-memory");
     auto now = MemoryPressure::kNormal;
     int64_t told_ns = 0;
     std::unique_lock lock(src->mtx);
@@ -1067,7 +1167,7 @@ void pressure_thread(DispatchSource* src) {
 }
 
 void source_thread(DispatchSource* src) {
-    pthread_setname_np(pthread_self(), "mlr-gcd-timer");
+    own_thread("mlr-gcd-timer");
     std::unique_lock lock(src->mtx);
     while (!src->cancelled) {
         if (src->suspend_count > 0 || src->next_ns < 0) {
@@ -1251,7 +1351,8 @@ extern "C" uintptr_t darwin_dispatch_source_get_data(void* obj) {
     if (!is_source(obj)) return 0;
     auto* src = static_cast<DispatchSource*>(obj);
     std::lock_guard lock(src->mtx);
-    return src->inert ? src->data : static_cast<uintptr_t>(src->fired);
+    // A timer: how often it fired since the last time its handler began, as in libdispatch.
+    return src->inert ? src->data : static_cast<uintptr_t>(src->fired_told);
 }
 
 extern "C" uintptr_t darwin_dispatch_source_get_handle(void* obj) {
@@ -1713,8 +1814,9 @@ extern "C" long darwin_dispatch_block_testcancel(void* block) {
 // also runs in the queue's order and excluded from the queue's other blocks, as in libdispatch: games use a serial
 // queue as a lock (dispatch_sync(q, ^{ touch shared state })) around state its dispatch_async blocks touch too. Until
 // 2026-12-08 the block simply ran inline, at the same time as whatever the queue's worker was running.
-// How: a token block is queued; when the queue's worker reaches it, the worker parks and the caller runs its work on
-// its own thread, then lets the worker go on. Lenient where libdispatch would deadlock or crash: a dispatch_sync onto
+// How: a queue with nothing queued or running is simply taken (take_idle). Otherwise a token block is queued; when the
+// queue's worker reaches it, the worker parks and the caller runs its work on its own thread, then lets the worker go
+// on: two thread switches, which every call paid until 0.5.82. Lenient where libdispatch would deadlock or crash: a dispatch_sync onto
 // the queue the thread is already in (its worker, or inside another dispatch_sync on it) runs inline; a caller that
 // has waited kSyncTurnTimeout for its turn (the queue's worker sits in a block that does not return) runs inline
 // without the exclusion, logs it, and marks the queue so that later calls do not wait out the same block again.
@@ -1789,9 +1891,22 @@ void run_sync(void* queue_raw, const void* caller, bool barrier, Work&& work) {
         }
         return;
     }
-    if (g_sync_logs.fetch_add(1, std::memory_order_relaxed) == 0) {
+    if (g_sync_logs.load(std::memory_order_relaxed) == 0 && g_sync_logs.fetch_add(1, std::memory_order_relaxed) == 0) {
         MLR_LOGI("MLR_GCD", "dispatch_sync on serial queue '%s' (caller=%p): the work runs on the calling thread, in "
                  "the queue's order and excluded from its other blocks (first use logged)", q->label.c_str(), caller);
+    }
+    if (q->take_idle()) {
+        struct Taken {  // given back also when the work leaves by an exception
+            DispatchQueue* q;
+            SyncHold hold;
+            ~Taken() {
+                t_sync_holding = hold.outer;
+                q->give_back();
+            }
+        } taken{q, {q, t_sync_holding}};
+        t_sync_holding = &taken.hold;
+        work();
+        return;
     }
     auto token = std::make_shared<SyncToken>();
     FnBlock turn = make_fn_block(new std::shared_ptr<SyncToken>(token), &sync_token_turn);
@@ -1857,24 +1972,70 @@ extern "C" void darwin_dispatch_sync_f(void* queue, void* context, void (*fn)(vo
 }
 
 // dispatch_apply / dispatch_apply_f: `iterations` calls of fn(context, index), spread over the CPUs and finished
-// before the call returns, as libdispatch does for a concurrent queue (the queue argument only picks the priority).
-extern "C" void darwin_dispatch_apply_f(size_t iterations, void* /*queue*/, void* context, void (*fn)(void*, size_t)) {
+// before the call returns, as libdispatch does for a concurrent queue (the queue argument only picks the priority); on a
+// serial queue one after the other, in the queue's order.
+// The helpers are blocks on the shared pool; until 0.5.82 every call started and ended threads of its own. The caller
+// works too and waits only for iterations somebody has begun, so it needs no helper to get done: a full pool or an apply
+// inside an apply cannot hold it up, and a helper that comes late finds nothing left and does not touch `fn` or `context`.
+namespace {
+struct ApplyWork {
+    size_t iterations;
+    void* context;
+    void (*fn)(void*, size_t);
+    int nice;  // the caller's: its helpers do the same work
+    std::atomic<size_t> next{0};
+    std::atomic<size_t> done{0};
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::atomic<uint32_t> refs;
+
+    void run() {
+        size_t mine = 0;
+        for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < iterations; ++mine) fn(context, i);
+        if (mine != 0 && done.fetch_add(mine, std::memory_order_acq_rel) + mine == iterations) {
+            std::lock_guard lock(mtx);  // the caller is before its check or in the wait, not between
+            cv.notify_all();
+        }
+    }
+    void release() {
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
+    }
+};
+void apply_helper(void* p) {
+    auto* w = static_cast<ApplyWork*>(p);
+    if (w->next.load(std::memory_order_relaxed) < w->iterations) {
+        const int own = getpriority(PRIO_PROCESS, 0);
+        if (own != w->nice) setpriority(PRIO_PROCESS, 0, w->nice);
+        w->run();
+        if (own != w->nice) setpriority(PRIO_PROCESS, 0, own);
+    }
+    w->release();
+}
+}  // namespace
+extern "C" void darwin_dispatch_apply_f(size_t iterations, void* queue, void* context, void (*fn)(void*, size_t)) {
     if (!fn || iterations == 0) return;
-    const size_t cpus = std::max<size_t>(1, std::thread::hardware_concurrency());
-    const size_t workers = std::min(iterations, cpus);
-    if (workers <= 1) {
+    static const size_t s_cpus = std::max<size_t>(1, std::thread::hardware_concurrency());
+    const size_t workers = std::min(iterations, s_cpus);
+    const auto in_turn = [&] {
         for (size_t i = 0; i < iterations; ++i) fn(context, i);
+    };
+    if (queue == darwin_dispatch_main_q || (is_queue(queue) && static_cast<DispatchQueue*>(queue)->serial)) {
+        run_sync(queue, __builtin_return_address(0), false, in_turn);
         return;
     }
-    std::atomic<size_t> next{0};
-    auto run = [&] {
-        for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < iterations;) fn(context, i);
-    };
-    std::vector<std::thread> pool;
-    pool.reserve(workers - 1);
-    for (size_t w = 1; w < workers; ++w) pool.emplace_back(run);
-    run();  // the caller works too, as in libdispatch
-    for (auto& t : pool) t.join();
+    if (workers <= 1) {
+        in_turn();
+        return;
+    }
+    auto* w = new ApplyWork{.iterations = iterations, .context = context, .fn = fn, .nice = getpriority(PRIO_PROCESS, 0),
+                            .refs = static_cast<uint32_t>(workers)};
+    for (size_t h = 1; h < workers; ++h) darwin_dispatch_async_f(&get_global_queue_singleton(), w, &apply_helper);
+    w->run();
+    if (w->done.load(std::memory_order_acquire) != iterations) {
+        std::unique_lock lock(w->mtx);
+        w->cv.wait(lock, [w, iterations] { return w->done.load(std::memory_order_acquire) == iterations; });
+    }
+    w->release();
 }
 
 extern "C" void darwin_dispatch_apply(size_t iterations, void* queue, void* block) {

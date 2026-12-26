@@ -418,7 +418,7 @@ void set_render_pipelines_no_wait(bool on);
 
 // For an engine whose shaders write indirect draws of 0 vertices with a huge instance count (Turnip hangs on them): the
 // GPU leaves out indirect draws without vertices. An engine module calls it before the first indirect draw
-// (skip_empty_indirect, metal_runtime_rec_draw_dispatch.inl; MACHLATOR_INDIRECT_PLAIN=1 overrules it).
+// (skip_empty_indirect, metal_runtime_rec_draw_dispatch.inl).
 void leave_out_empty_indirect_draws();
 bool render_pipelines_no_wait();  // also asked by mvk/mvk_direct.cpp, for a game that calls Vulkan itself
 
@@ -446,6 +446,10 @@ void offer_metal4(loader::SymbolResolver& resolver);
 // The size of the thread groups this program dispatches: its kernels are built for it as they are made, not at their first
 // dispatch (which waits for the driver's compiler).
 void set_usual_thread_group(uint32_t x, uint32_t y, uint32_t z);
+// Asked for every compiled library the program loads (a file or its bytes), with the names of its functions: Metal source to
+// make the library from instead, or nullptr to leave it as it is.
+using LibraryStandIn = const char* (*)(const std::vector<std::string>& functions);
+void set_library_stand_in(LibraryStandIn ask);
 // Cyberpunk 2077's profile, Debug switches, off: extra views of its braindances are not drawn (probe_skip), and its
 // ambient occlusion kernel cs:600416aa9a98 runs the same invocations in 8x8 groups instead of 16x16, for the texture
 // cache (ao_tile). Both come from the OdinPunk project, measured on a Snapdragon 8 Elite.
@@ -629,6 +633,10 @@ void request_diag_window(const char* why);
 
 // Maps Apple MTLPixelFormat enum to VkFormat (unmapped formats log once and return RGBA8Unorm).
 VkFormat mtl_pixel_format_to_vk(uint64_t mtl_fmt);
+// The same for images, their views and colour attachments: A8Unorm is kVkFormatA8 there where the driver has it.
+VkFormat mtl_image_format_to_vk(uint64_t mtl_fmt);
+// VK_FORMAT_A8_UNORM_KHR; Vulkan headers before 1.3.263 do not name it.
+constexpr VkFormat kVkFormatA8 = static_cast<VkFormat>(1000470001);
 // Metal enum name without the "MTLPixelFormat" prefix ("?" when unknown).
 const char* mtl_pixel_format_name(uint64_t mtl_fmt);
 

@@ -32,6 +32,16 @@ def main() -> int:
             print("==", name, flush=True)
             rc |= subprocess.run([*shell, exe, data], stderr=subprocess.PIPE if name == "plain" else None,
                                  timeout=120).returncode
+        # The order of the two files is the test: the first one's static initialisers run first.
+        print("== static", flush=True)
+        exe = f"{folder}/static"
+        if subprocess.run([*shell, "g++", "-std=c++20", "-g", "-O1", "-I", f"{root}/runtime",
+                           f"{root}/tests/test_early_log/static_log_test.cpp", f"{root}/runtime/core/logger.cpp",
+                           "-o", exe, "-lpthread"], timeout=300).returncode != 0:
+            print("FAIL build static")
+            return 1
+        rc |= subprocess.run([*shell, "env", f"MLR_STATIC_LOG={folder}/static.log", exe], stderr=subprocess.PIPE,
+                             timeout=120).returncode
     finally:
         if folder.startswith("/dev/shm/mlr_early_log_"):
             subprocess.run([*shell, "rm", "-rf", folder], timeout=60)

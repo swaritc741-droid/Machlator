@@ -69,6 +69,7 @@ struct PendingPresent {
     // present_after_commit or by the present thread after the hold.
     PresentGate gate;
     bool skip_in_flight_wait = false;  // drawable present worker: do not wait for the frame before (in_flight)
+    int64_t limit_ns = 0;  // the frame rate limit is held at this present (limit_at_present::expect): shown() has to follow
 };
 void present_after_commit(const PendingPresent& pp);
 
@@ -237,21 +238,42 @@ void cb_commit(MlrMTLCommandBuffer* cb, objc::SEL) {
     rb_trace::resolve_args(cb, false);  // diagnostic: kernel argument tables as the game left them at commit
     cb->status.store(2, std::memory_order_release);  // MTLCommandBufferStatusCommitted, also while it is held below
     // Behind a buffer the game enqueued earlier and has not committed yet: submitted when that one is (enqueue_order).
-    const bool held = enqueue_order::hold(cb);
-    if (!held) cb_commit_now(cb);
+    const bool held = enqueue_order::hold(cb) || !cb_commit_now(cb);
     enqueue_order::release_ready();
     // "GPU polls" statistics (a held buffer is counted when it is submitted on another thread: not here).
     gpu_polls_commit(held ? nullptr : cb);
 }
 
-// The commit itself, for a buffer whose turn it is. Runs on the thread that called -commit, or, for a buffer that
-// was held, on the thread that committed the buffer it waited for.
-void cb_commit_now(MlrMTLCommandBuffer* cb) {
+namespace mtl_events {
+bool admit(MlrMTLCommandBuffer* cb);  // metal_runtime_submit_event_order.inl
+}
+void cb_commit_final(MlrMTLCommandBuffer* cb, PendingPresent& pp);
+// The commit of a buffer whose turn it is by -enqueue. Runs on the thread that called -commit, or, for a buffer that
+// was held, on the thread that committed the buffer it waited for. False: MTLEvents decide when it goes (mtl_events), it may
+// be submitted already or not.
+bool cb_commit_now(MlrMTLCommandBuffer* cb) {
+    if (!mtl_events::admit(cb)) return false;
+    PendingPresent pp;
+    cb_commit_final(cb, pp);
+    if (pp.active) present_after_commit(pp);
+    return true;
+}
+
+// The commit itself. The caller presents what is in `pp` (present_after_commit).
+void cb_commit_final(MlrMTLCommandBuffer* cb, PendingPresent& pp) {
     cb->commit_tid = static_cast<int32_t>(gettid());
     machlator::darwin::placement::note_commit();
     cb->lock_wait_at_commit_ns = stage0::rec_lock_wait_ns();
+    if (MlrCAMetalDrawable* d = cb->pending_present; d && __atomic_exchange_n(&d->claimed, true, __ATOMIC_ACQ_REL)) {
+        // Another command buffer has shown this drawable: its swapchain image is not ours any more.
+        cb->pending_present = nullptr;
+        static std::atomic<uint32_t> s_log{0};
+        if (s_log.fetch_add(1, std::memory_order_relaxed) < 5) {
+            MLR_LOGW(kTag, "presentDrawable: drawable %llu is presented by a second command buffer: shown once",
+                     static_cast<unsigned long long>(d->drawable_id));
+        }
+    }
     cb->presents = cb->pending_present != nullptr;
-    PendingPresent pp;
     // Frame generation: what the engine plans for this frame and a swapchain image per generated frame. Before the
     // recording lock, because the wait for an image can take a display refresh.
     fg_present::Frame fg_frame;
@@ -275,7 +297,6 @@ void cb_commit_now(MlrMTLCommandBuffer* cb) {
         reap_completed_cmds();
         reap_released_resources();
     }
-    if (pp.active) present_after_commit(pp);
 }
 
 // Submission number and the bookkeeping that must follow submission order (first part of the g_submit_mtx section).
@@ -291,6 +312,7 @@ void cb_number_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_submit_mtx) {
     host_read_on_commit(cb);  // its copies for the CPU now carry this number (getBytes: waits for it)
     low_latency::note_commit(cb->submit_seq, cb->submit_ns, cb->pending_present != nullptr);
     frame_probe::on_commit(cb);
+    if (g_perf_diag) batch_counts::committed(cb);
     tex_dump::on_commit(cb);
     diag_watch::on_commit(cb);
     if (cb->cube_traced.exchange(false, std::memory_order_relaxed) && cube_trace::take_line()) {
@@ -304,6 +326,22 @@ void cb_number_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_submit_mtx) {
 
 void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::Frame& fg_frame)
     MLR_REQUIRES(g_submit_mtx);
+
+// VkCommandBuffers in their order in the queue; alone[i]: nothing goes into the same vkQueueSubmit behind cmds[i] (it ends in
+// heavy compute, CmdOwnedHandles::prior_alone).
+struct SubmitRow {
+    std::vector<VkCommandBuffer> cmds;
+    std::vector<uint8_t> alone;
+    void add(const CmdOwnedHandles& h, size_t from, size_t to) {
+        cmds.insert(cmds.end(), h.prior_cmds.begin() + static_cast<ptrdiff_t>(from), h.prior_cmds.begin() + static_cast<ptrdiff_t>(to));
+        alone.insert(alone.end(), h.prior_alone.begin() + static_cast<ptrdiff_t>(from), h.prior_alone.begin() + static_cast<ptrdiff_t>(to));
+    }
+};
+// First parts of command buffers that go into the queue with whatever is submitted next, in front of it (mtl_events: one
+// vkQueueSubmit less for each). They never outlast mtl_events::pump, and nothing else reaches the queue before them but
+// texture uploads (flush_init_locked).
+SubmitRow g_taken_parts MLR_GUARDED_BY(g_submit_mtx);
+void submit_taken_parts_locked() MLR_REQUIRES(g_submit_mtx);
 void cb_record_present_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& fg_frame) MLR_REQUIRES(g_vk_cmd_mtx);
 
 // The commit of a command buffer that recorded with images of a swapchain destroyed since (cb_swapchain_gone, see
@@ -329,6 +367,11 @@ void cb_complete_unsubmitted_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& 
         retire_cmd_batch(std::move(sems));
     }
     fg_frame.count = 0;
+    if (cb->chunks_sent != 0) {  // its first parts went ahead (mtl_events): the GPU may still be at them
+        submit_taken_parts_locked();
+        std::lock_guard qlock(g_vk->queue_mutex());
+        vkQueueWaitIdle(g_vk->graphics_queue());
+    }
     cb_drop_unsubmitted(cb);
     enqueue_completion(cb, VK_NULL_HANDLE, /*failed=*/false);
 }
@@ -398,14 +441,14 @@ void cb_record_present_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& fg_fra
         bar.image = ptex->vk_img.image;
         bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         bar.dstAccessMask = 0;
-        VkPipelineStageFlags src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        // Where the submission waits for the acquired image (cb_submit_locked).
+        const VkPipelineStageFlags src_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         if (ptex->vk_img.current_layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
             // Rendered by an earlier command buffer: keep the contents (no UNDEFINED transition) and
             // make this submission's semaphore signal wait for those color writes.
             bar.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
             bar.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
             bar.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-            src_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
             present_sync = "cross-cmdbuf";
         } else {
             // Nothing ever rendered into this drawable: only a layout transition is needed.
@@ -421,16 +464,71 @@ void cb_record_present_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& fg_fra
     } else if (cb->pending_present) {
         present_sync = "same-cmdbuf render pass";
     }
-    if (cb->pending_present || cb->swap_passes > 0) {
+    const bool closely = log_kept_closely();  // the phone restarted during the last game: which submission was the last?
+    if (cb->pending_present || cb->swap_passes > 0 || closely) {
         static std::atomic<uint32_t> s_commit_logs{0};
-        if (s_commit_logs.fetch_add(1, std::memory_order_relaxed) < 12) {
+        const uint32_t nth = s_commit_logs.fetch_add(1, std::memory_order_relaxed);
+        if (nth < (closely ? 4000 : 12)) {
             MLR_LOGI(kTag, "Commit cmdbuf=%p swap_passes=%u present=%d image=%d acquire_wait=%d sync=%s",
                      static_cast<void*>(cb), cb->swap_passes, cb->pending_present ? 1 : 0,
                      cb->pending_present ? static_cast<int>(cb->pending_present->image_index) : -1,
                      cb->acquire_sem != VK_NULL_HANDLE ? 1 : 0, present_sync);
+            if (closely && nth < 200) store_log();  // before the GPU gets it
         }
     }
     if (cb->pending_present) flash_probe::record_locked(cb, present_sync);
+}
+
+// Does what the game recorded write a swapchain image? Else only the present's own work at the end of the buffer does.
+bool cb_draws_to_swapchain(const MlrMTLCommandBuffer* cb) { return cb->swap_direct || cb->swap_passes > 0; }
+
+// Submits the first `to` chunks of a row (queue lock held): one vkQueueSubmit up to each chunk that ends in heavy compute
+// (`alone`), and one for the rest. `first_wait`: the semaphore the first of them waits for, null once one did. `taken` counts
+// the chunks the driver accepted.
+VkResult submit_chunks_locked(const SubmitRow& row, size_t to, VkSemaphore& first_wait, size_t& taken) {
+    size_t from = 0;
+    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    while (from < to) {
+        size_t end = from + 1;
+        while (end < to && !row.alone[end - 1]) ++end;
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        if (first_wait != VK_NULL_HANDLE) {
+            si.waitSemaphoreCount = 1;
+            si.pWaitSemaphores = &first_wait;
+            si.pWaitDstStageMask = &wait_stage;
+        }
+        si.commandBufferCount = static_cast<uint32_t>(end - from);
+        si.pCommandBuffers = row.cmds.data() + from;
+        const VkResult r = vkQueueSubmit(g_vk->graphics_queue(), 1, &si, VK_NULL_HANDLE);
+        if (r != VK_SUCCESS) return r;
+        first_wait = VK_NULL_HANDLE;
+        taken += end - from;
+        from = end;
+    }
+    return VK_SUCCESS;
+}
+
+// A vkQueueSubmit of first parts alone was refused: the next numbered submission finds out why and ends the run.
+void ahead_failed(VkResult r, size_t taken, size_t of) {
+    g_submit_failed.store(true, std::memory_order_release);
+    static std::atomic<uint32_t> s_log{0};
+    if (s_log.fetch_add(1, std::memory_order_relaxed) < 4) {
+        MLR_LOGE(kTag, "vkQueueSubmit failed: %d, for the first parts of a command buffer (%zu of %zu taken)", static_cast<int>(r),
+                 taken, of);
+    }
+}
+
+void submit_taken_parts_locked() {
+    if (g_taken_parts.cmds.empty()) return;
+    const SubmitRow row = std::exchange(g_taken_parts, {});
+    VkSemaphore none = VK_NULL_HANDLE;
+    size_t taken = 0;
+    VkResult r;
+    {
+        std::lock_guard qlock(g_vk->queue_mutex());
+        r = submit_chunks_locked(row, row.cmds.size(), none, taken);
+    }
+    if (r != VK_SUCCESS) ahead_failed(r, taken, row.cmds.size());
 }
 
 // The rest of the g_submit_mtx section of a commit whose recording has ended (vkEndCommandBuffer done).
@@ -443,9 +541,10 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
     // The buffer's earlier chunks, pool and parallel sub-encoders (recording of `cb` has ended: nothing adds to them).
     CmdOwnedHandles owned = take_cmd_handles(cb);
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    bool acquire_pending = (cb->acquire_sem != VK_NULL_HANDLE);
+    bool acquire_pending = cb->acquire_sem != VK_NULL_HANDLE && !cb->acquire_waited;
+    if (acquire_pending) submit_taken_parts_locked();  // they do not wait for the swapchain image
     trace_submit(cb, g_present_count.load(std::memory_order_relaxed));
-    gpu_timing_note_submit(cb->submit_seq);
+    gpu_timing_note_submit(cb->submit_seq, cb->timed_for_faults);
     // The semaphores the main submission signals, taken before the queue lock (R6: from the free list when it has one).
     // Those a failed chunk submission leaves unused were never signalled and go back to the list below.
     VkSemaphore new_done = VK_NULL_HANDLE;
@@ -462,21 +561,26 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
         while (qw > mx && !g_stat_qlock_wait_max_ns.compare_exchange_weak(mx, qw, std::memory_order_relaxed)) {
         }
     }
-    if (!owned.prior_cmds.empty()) {
-        for (VkCommandBuffer pcmd : owned.prior_cmds) {
-            VkSubmitInfo psi{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            if (acquire_pending) {
-                psi.waitSemaphoreCount = 1;
-                psi.pWaitSemaphores = &cb->acquire_sem;
-                psi.pWaitDstStageMask = &wait_stage;
-                acquire_pending = false;
-            }
-            psi.commandBufferCount = 1;
-            psi.pCommandBuffers = &pcmd;
-            sub_res = vkQueueSubmit(g_vk->graphics_queue(), 1, &psi, VK_NULL_HANDLE);
-            if (sub_res != VK_SUCCESS) break;
-        }
+    // The chunks not submitted yet, behind the first parts of other buffers that wait for a submission (g_taken_parts). The
+    // last vkQueueSubmit takes those that were cut for an event along ([own, end)), unless it waits for the swapchain image,
+    // which they do not touch.
+    SubmitRow row = std::exchange(g_taken_parts, {});
+    const size_t n_others = row.cmds.size();
+    row.add(owned, cb->chunks_sent, owned.prior_cmds.size());
+    const size_t n_prior = row.cmds.size();
+    size_t own = n_prior;
+    if (!acquire_pending) {
+        while (own > 0 && !row.alone[own - 1]) --own;
     }
+    size_t row_taken = 0;
+    {
+        const bool early = acquire_pending && cb_draws_to_swapchain(cb);
+        VkSemaphore first_wait = early ? cb->acquire_sem : VK_NULL_HANDLE;
+        sub_res = submit_chunks_locked(row, own, first_wait, row_taken);
+        if (early && first_wait == VK_NULL_HANDLE) acquire_pending = false;
+    }
+    // Chunks of this command buffer the driver has accepted.
+    const size_t parts_taken = cb->chunks_sent + (row_taken > n_others ? row_taken - n_others : 0);
     if (sub_res == VK_SUCCESS) {
         // Waits: this frame's swapchain image (unless an earlier chunk already waited) and the images of the
         // generated frames; signals: one semaphore per present (a present consumes the one it waits on).
@@ -490,8 +594,13 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
         VkSemaphore signal_sems[1 + fg_present::kMaxGen];
         uint32_t n_signal = 0;
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cb->cmd;
+        std::vector<VkCommandBuffer> with_own;
+        if (own < n_prior) {
+            with_own.assign(row.cmds.begin() + static_cast<ptrdiff_t>(own), row.cmds.end());
+            with_own.push_back(cb->cmd);
+        }
+        si.commandBufferCount = with_own.empty() ? 1 : static_cast<uint32_t>(with_own.size());
+        si.pCommandBuffers = with_own.empty() ? &cb->cmd.raw : with_own.data();
         if (cb->pending_present) {
             if (cb->render_done_sem == VK_NULL_HANDLE) {
                 cb->render_done_sem = new_done;
@@ -534,10 +643,14 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
                      static_cast<unsigned long long>(g_present_count.load(std::memory_order_relaxed)),
                      static_cast<unsigned long long>(g_pipelines_created.load(std::memory_order_relaxed)));
             const vk::PipelineDestroys gone = vk::pipeline_destroys();
-            MLR_LOGE(kTag, "Pipelines destroyed this run: %llu%s, the last one %.0f ms ago",
-                     static_cast<unsigned long long>(gone.count), gone.kept ? " (kept alive: MACHLATOR_KEEP_PIPELINES)" : "",
+            MLR_LOGE(kTag, "Pipelines destroyed this run: %llu, the last one %.0f ms ago",
+                     static_cast<unsigned long long>(gone.count),
                      gone.last_ns ? static_cast<double>(steady_now_ns() - gone.last_ns) * 1e-6 : 0.0);
+            MLR_LOGE(kTag, "Refused: command buffer #%llu, part %zu of %zu", static_cast<unsigned long long>(cb->submit_seq),
+                     parts_taken + 1, owned.prior_cmds.size() + 1);
+            if (parts_taken == 0) g_refused_seq.store(cb->submit_seq, std::memory_order_relaxed);
             dump_recent_submits();
+            dump_init_batches();
             dump_breadcrumbs();
             trail::dump();
             name_barrier_kernels(g_finished_ok_seq.load(std::memory_order_acquire) + 1);
@@ -547,6 +660,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
                 const std::vector<uint64_t> fault_addrs = g_vk->log_device_fault();
                 std::vector<uint64_t> wild;
                 for (uint64_t a : fault_addrs) {
+                    heapmem::describe_range_address(a);
                     if (!describe_fault_address(a) && a >= 0x100000) wild.push_back(a);
                 }
                 scan_buffers_for_fault_pointers(std::move(wild));
@@ -603,6 +717,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
         pp.wait_sem = cb->render_done_sem;
         pp.submit_seq = cb->submit_seq;
         pp.skip_in_flight_wait = cb->skip_in_flight_wait;
+        pp.limit_ns = limit_at_present::expect(cb->submit_seq);  // before enqueue_completion below
         {
             // The command buffer still keeps its events alive here (CbSyncInfo::keep, until it completed); the gate
             // takes its own references, because the values may come after the completion.
@@ -747,7 +862,7 @@ bool wait_gpu(uint64_t seq, int64_t max_ns) {
     if (g_completed_seq.load(std::memory_order_acquire) >= seq) return true;
     std::unique_lock lock(g_cq_mtx);
     return g_done_cv.wait_for(lock, std::chrono::nanoseconds(max_ns),
-                              [seq] { return g_completed_seq.load(std::memory_order_acquire) >= seq; });
+                              [seq] { return seq_there(g_completed_seq, g_completed_wanted, seq); });
 }
 
 uint64_t g_shortened MLR_GUARDED_BY(g_mtx) = 0;
@@ -914,14 +1029,14 @@ void note(int64_t commit, int64_t gpu_ns, bool gpu_timeout, int64_t at, int64_t 
     MLR_LOGI(kTag, "Present %.1fs: %llu presents after the GPU finished, without a semaphore | wait for the GPU (from commit) avg %.1f "
              "max %.1f ms (%llu over %.0f ms, presented with the semaphore) | present call avg %.2f max %.1f ms | "
              "commit to present avg %.1f max %.1f ms | the game waited for the frame before avg %.1f max %.1f ms | "
-             "interval min %.1f max %.1f ms, under %.0f ms %llu of %llu%s%s",
+             "interval min %.1f max %.1f ms, under %.0f ms %llu of %llu%s%s%s",
              static_cast<double>(at - g_win_start_ns) / 1e9, static_cast<unsigned long long>(g_presents),
              g_gpu_sum_ms / n, g_gpu_max_ms, static_cast<unsigned long long>(g_gpu_timeouts),
              static_cast<double>(game_fg_pacing::kGpuWaitMaxNs) / 1e6, g_call_sum_ms / n, g_call_max_ms,
              g_lat_sum_ms / n, g_lat_max_ms, g_waits ? g_wait_sum_ms / static_cast<double>(g_waits) : 0.0,
              g_wait_max_ms, g_iv_min_ms, g_iv_max_ms, static_cast<double>(kCloseNs) / 1e6,
              static_cast<unsigned long long>(g_close), static_cast<unsigned long long>(g_intervals),
-             present_gate::take_stats().c_str(), low_latency::take_stats().c_str());
+             present_gate::take_stats().c_str(), low_latency::take_stats().c_str(), limit_at_present::take_stats().c_str());
     g_win_start_ns = at;
     g_intervals = g_close = 0;
     g_iv_min_ms = g_iv_max_ms = 0.0;
@@ -1067,6 +1182,7 @@ struct Item {
     int64_t step_ns = 0;    // paced: the time between the presents of the game frame
     uint64_t frame = 0;     // the game's frame generation: the game frame (game_fg::current_frame) of the pair
     PresentGate gate;       // plain: event values to wait for after the GPU (present_gate::hold releases the events)
+    int64_t limit_ns = 0;   // plain: the frame rate limit is held here, to this period (limit_at_present); 0 = not
 };
 // Checked by -Wthread-safety (core/thread_annotations.hpp): every access below must hold g_mtx. The predicates of
 // the condition-variable waits run with it held, which a lambda cannot declare.
@@ -1080,6 +1196,8 @@ void present_paced(const Item& it);
 void thread_main() {
     pthread_setname_np(pthread_self(), "mlr-fg-pacer");
     machlator::darwin::apply_runtime_thread_policy("present");  // docs/runtime-audit.md D4
+    limit_at_present::t_present_thread = true;
+    PresentGrid grid;
     UniqueLock lk(g_mtx);
     for (;;) {
         g_cv.wait(lk.std_lock(), []() MLR_NO_THREAD_SAFETY_ANALYSIS { return !g_items.empty(); });
@@ -1090,9 +1208,14 @@ void thread_main() {
             const bool gpu_ok = game_fg_pacing::wait_gpu(it.submit_seq, game_fg_pacing::kGpuWaitMaxNs);
             const int64_t gpu_done = mono_now_ns();
             present_gate::hold(it.gate);  // the game's own pacing (FSR 3 frame generation): see PresentGate
+            const int64_t ready = mono_now_ns();
+            const int64_t slot = grid.slot(ready, it.limit_ns);
+            if (slot > ready) std::this_thread::sleep_for(std::chrono::nanoseconds(slot - ready));
+            if (it.limit_ns) limit_at_present::note_slot(slot - ready);
             const int64_t at = mono_now_ns();
             present_image_now(it.image_index, it.swap_gen, it.wait_sem, it.submit_seq, /*gpu_done=*/gpu_ok);
             plain_present_stats::note(it.commit_ns, gpu_done - it.commit_ns, !gpu_ok, at, mono_now_ns() - at);
+            if (it.limit_ns) limit_at_present::shown(it.submit_seq, at);
         } else {
             // The generated frame (between the previous and the current real frame) comes first and the real one after
             // it; both go out in that order. (0.1.162-0.1.234 the extrapolation mode reordered the pair here and showed
@@ -1186,6 +1309,7 @@ void present_after_commit(const PendingPresent& pp) {
         // The game's own frame generation: in order through the pacer, which shows it once the GPU finished it and
         // half the game's time step after the previous present (game_fg_pacing).
         fg_pacer::Item it{pp.image_index, pp.swap_gen, pp.wait_sem, pp.submit_seq, commit_ns};
+        if (pp.limit_ns) limit_at_present::shown(pp.submit_seq, commit_ns);  // frame generation began after nextDrawable
         // The game's MetalFX frame interpolation goes through the same present loop and event waits; game_fg_pacing
         // already spaces these presents (verified 0.1.168), so the gate is not held on top of it.
         if (pp.gate.n) {
@@ -1218,6 +1342,7 @@ void present_after_commit(const PendingPresent& pp) {
         fg_pacer::Item it{pp.image_index, pp.swap_gen, pp.wait_sem, pp.submit_seq, commit_ns};
         it.plain = true;
         it.gate = pp.gate;  // the pacer thread holds the present for it and releases the events
+        it.limit_ns = pp.limit_ns;
         fg_pacer::enqueue(it);
         ok = true;  // the result comes later, on the pacer thread
         if (pp.own_fg) own_pace::game_frame(commit_ns, 2);  // no frame wanted this time: the period goes on
@@ -1235,6 +1360,7 @@ void present_after_commit(const PendingPresent& pp) {
             }
         }
     } else {
+        if (pp.limit_ns) limit_at_present::shown(pp.submit_seq, commit_ns);  // frame generation began after nextDrawable
         present_gate::release(pp.gate);  // our own frame generation (FSR 3.1 / LSFG) presents on its own schedule
         // The generated frames and the real one are spread over the game's frame, from the moment the GPU finished them
         // (own_pace, metal_runtime_present_pacing.hpp). A game frame whose generated frame found no swapchain image goes the same
@@ -1307,6 +1433,7 @@ void present_after_commit(const PendingPresent& pp) {
             last_frames = fnum;
             last_draws = cur_d;
             last_fps_ns.store(now_ns, std::memory_order_relaxed);
+            msl::forget_old_checked_functions();
         }
         note_frame_gap(now_ns, g_last_present_ns.load(std::memory_order_relaxed), fnum);  // pso_compile_pool.inl
         g_last_present_ns.store(now_ns, std::memory_order_relaxed);

@@ -23,7 +23,8 @@ METAL = ROOT / "runtime" / "graphics" / "metal"
 # The translator: AIR module (decode, layout, constant hoisting, ray tracing link) and the lowering (air_lower*.cpp).
 TRANSLATOR = [METAL / f"{n}.cpp" for n in (
     "air_decode", "air_layout", "air_const_hoist", "air_rt_link", "air_lower", "air_lower_interface",
-    "air_lower_memory", "air_lower_cfg", "air_lower_ops", "air_lower_textures", "air_lower_builtins",
+    "air_lower_memory", "air_lower_cfg", "air_lower_ops", "air_lower_textures", "air_lower_matrix", "air_lower_mesh",
+    "air_lower_builtins",
     "air_cfg_struct", "constexpr_sampler")]
 HEADERS = list(METAL.glob("*.hpp"))
 SOURCES = [ROOT / "tests" / "test_shaders" / "air_corpus_main.cpp"] + TRANSLATOR + [

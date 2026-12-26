@@ -303,16 +303,6 @@ MLR_CXX_THIS("_ZNSt14overflow_errorD1Ev", "__ZNSt14overflow_errorD1Ev")
 MLR_CXX_THIS("_ZNSt14overflow_errorD2Ev", "__ZNSt14overflow_errorD2Ev")
 MLR_CXX_THIS("_ZNSt15underflow_errorD1Ev", "__ZNSt15underflow_errorD1Ev")
 MLR_CXX_THIS("_ZNSt15underflow_errorD2Ev", "__ZNSt15underflow_errorD2Ev")
-MLR_CXX_THIS("_ZNSt6__ndk112system_errorC1EiRKNS_14error_categoryE",
-            "__ZNSt3__112system_errorC1EiRKNS_14error_categoryE")
-MLR_CXX_THIS("_ZNSt6__ndk112system_errorC1EiRKNS_14error_categoryEPKc",
-            "__ZNSt3__112system_errorC1EiRKNS_14error_categoryEPKc")
-MLR_CXX_THIS("_ZNSt6__ndk112system_errorC2ENS_10error_codeE", "__ZNSt3__112system_errorC2ENS_10error_codeE")
-MLR_CXX_THIS("_ZNSt6__ndk112system_errorC2ENS_10error_codeEPKc", "__ZNSt3__112system_errorC2ENS_10error_codeEPKc")
-MLR_CXX_THIS("_ZNSt6__ndk112system_errorC2EiRKNS_14error_categoryE",
-            "__ZNSt3__112system_errorC2EiRKNS_14error_categoryE")
-MLR_CXX_THIS("_ZNSt6__ndk112system_errorC2EiRKNS_14error_categoryEPKc",
-            "__ZNSt3__112system_errorC2EiRKNS_14error_categoryEPKc")
 MLR_CXX_THIS("_ZNSt6__ndk112system_errorD2Ev", "__ZNSt3__112system_errorD2Ev")
 MLR_CXX_THIS("_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE6sentryC2ERS3_b",
             "__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE6sentryC2ERS3_b")

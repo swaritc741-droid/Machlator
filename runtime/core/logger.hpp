@@ -26,6 +26,12 @@ int get_log_file_fd();
 // Info / Warn / Debug lines are written by a background thread in batches (Error lines drain synchronously).
 // flush_log() writes everything queued so far; call it before fsync(get_log_file_fd()) or _exit().
 void flush_log();
+// The phone restarted during the last game: in the first three minutes of this one every line is on the storage about 10 ms
+// after it was logged, instead of a second, so the log's end shows what the phone was doing.
+void keep_log_closely();
+bool log_kept_closely();
+// Returns once every line logged so far is on the storage.
+void store_log();
 // Crash-handler variant: never blocks on a lock the faulting thread may hold (lines may be lost then).
 void flush_log_from_crash();
 // Unbuffered write to the log file (crash handlers); call flush_log_from_crash() first to keep the order.
@@ -53,5 +59,13 @@ void log_msg(LogLevel level, const char* tag, const char* fmt, ...)
 
 #define MLR_LOGD(tag, ...) ::machlator::log_msg(::machlator::LogLevel::Debug, (tag), __VA_ARGS__)
 #define MLR_LOGI(tag, ...) ::machlator::log_msg(::machlator::LogLevel::Info, (tag), __VA_ARGS__)
+// What is done next, in a log kept closely only: the line is on the storage before the thread goes on.
+#define MLR_LOG_STEP(tag, ...) \
+    do { \
+        if (::machlator::log_kept_closely()) { \
+            MLR_LOGI(tag, __VA_ARGS__); \
+            ::machlator::store_log(); \
+        } \
+    } while (0)
 #define MLR_LOGW(tag, ...) ::machlator::log_msg(::machlator::LogLevel::Warn, (tag), __VA_ARGS__)
 #define MLR_LOGE(tag, ...) ::machlator::log_msg(::machlator::LogLevel::Error, (tag), __VA_ARGS__)

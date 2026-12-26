@@ -6,8 +6,9 @@
 
 namespace machlator::frameworks {
 
-// Steam Cloud saves on Android, both ways (MACHLATOR_CLOUD_SAVES=sync, set by the launcher for every start with Steam;
-// "download" only brings them down, "off" leaves them alone; MACHLATOR_CLOUD_UPLOAD=0 turns the upload off): the game's
+// Steam Cloud saves on Android, both ways (MACHLATOR_CLOUD_SAVES, set by the launcher for every start with Steam: "sync", or
+// "off" when its Steam settings say so; "download" only brings them down, and so does MACHLATOR_CLOUD_UPLOAD=0, a debug switch
+// up to 0.6.14 that a game's variables may still hold): the game's
 // Auto-Cloud files, in the folders its Steam Cloud rules give them on macOS in the game's home. The rules come from the
 // launcher (<data_dir>/steam_cloud_rules.vdf, appinfo "ufs" read through its own Steam session), the files go through
 // Valve's client the game uses (the Cloud service's calls and ISteamHTTP).

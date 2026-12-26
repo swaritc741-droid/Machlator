@@ -17,8 +17,11 @@
 #include "../core/logger.hpp"
 #include "../darwin/darwin_tsd.hpp"
 #include "../loader/dyld_compat.hpp"
+#include "../loader/lazy_code.hpp"
+#include "pac_a_key.hpp"
 #include "stub_pool.hpp"
 #include "tpidrro_inplace.hpp"
+#include "tpidrro_stubs.hpp"
 #include "verified_patch.hpp"
 
 namespace machlator::game {
@@ -308,10 +311,9 @@ struct TpidrroCluster {
 // is the existence condition of that window: hi - lo + bytes must be strictly below twice the reach. Hollow Knight's
 // 118 reads are close together, make one group and take the old one-pool path.
 constexpr intptr_t kTpidrroBranchRange = (128ll << 20) - (1 << 20);  // map_stub_pool's B reach, margin included
-constexpr size_t kTpidrroStubWords = 14;
 
 size_t tpidrro_pool_bytes(size_t count, size_t page_sz) {
-    return ((count * kTpidrroStubWords * 4) + page_sz - 1) & ~(page_sz - 1);
+    return ((tpidrro::pool_words(count) * 4) + page_sz - 1) & ~(page_sz - 1);
 }
 
 bool tpidrro_pool_possible(uintptr_t lo, uintptr_t hi, size_t bytes) {
@@ -400,7 +402,6 @@ void patch_tpidrro_reads_in_place(loader::LoadedImage* img, const std::vector<Tp
 // nothing was changed. `writable`: the code is memory the program can still write (nothing runs there yet).
 bool stub_tpidrro_reads(uintptr_t base, const std::string& where, std::vector<TpidrroSite>& sites, size_t skipped,
                         bool writable) {
-    constexpr uint32_t kNop = 0xD503201Fu;
     if (sites.empty() && skipped == 0) return true;
     if (sites.empty()) {
         MLR_LOGW(kTag, "Mac thread register: %zu reads of TPIDRRO_EL0 into xzr are left as they are", skipped);
@@ -419,40 +420,18 @@ bool stub_tpidrro_reads(uintptr_t base, const std::string& where, std::vector<Tp
         unmap_tpidrro_clusters(clusters);
         return false;
     }
-    auto branch = [](uintptr_t from, uintptr_t to) {
-        return 0x14000000u | (static_cast<uint32_t>((static_cast<intptr_t>(to) - static_cast<intptr_t>(from)) >> 2) &
-                              0x03FFFFFFu);
-    };
-    const uint64_t slow = reinterpret_cast<uint64_t>(&mlr_tsd_slow);
     std::vector<VerifiedInsnPatch> patches;
     patches.reserve(sites.size());
     for (TpidrroCluster& c : clusters) {
-        uint32_t* w = c.pool;
+        const auto head = reinterpret_cast<uintptr_t>(c.pool);
+        tpidrro::write_pool_head(c.pool, reinterpret_cast<uint64_t>(&mlr_tsd_slow));
+        uint32_t* w = c.pool + tpidrro::kPoolHeadWords;
         const size_t end = c.first + c.count;
-        for (size_t i = c.first; i < end; ++i) {
+        for (size_t i = c.first; i < end; ++i, w += tpidrro::kStubWords) {
             const TpidrroSite& s = sites[i];
-            const uint32_t t = s.word & 31u;
-            uint32_t* stub = w;
-            const uint32_t read_tls = 0xD53BD040u | t;                  // mrs Xt, TPIDR_EL0
-            const uint32_t load_slot = 0xF9400800u | (t << 5) | t;      // ldr Xt, [Xt, #16]   (TLS_SLOT_APP)
-            w[0] = read_tls;
-            w[1] = load_slot;
-            w[2] = 0xB5000000u | (9u << 5) | t;                         // cbnz Xt, -> w[11]
-            w[3] = 0xD10403FFu;                                         // sub sp, sp, #0x100  (clear of the red zone)
-            // A read into x30 itself: what x30 held is gone anyway.
-            w[4] = t == 30u ? kNop : 0xF90003FEu;                       // str x30, [sp]
-            w[5] = 0x58000000u | (7u << 5) | 30u;                       // ldr x30, w[12]
-            w[6] = 0xD63F03C0u;                                         // blr x30             (mlr_tsd_slow)
-            w[7] = t == 30u ? kNop : 0xF94003FEu;                       // ldr x30, [sp]
-            w[8] = 0x910403FFu;                                         // add sp, sp, #0x100
-            w[9] = read_tls;
-            w[10] = load_slot;
-            w[11] = branch(reinterpret_cast<uintptr_t>(w + 11), s.addr + 4);
-            w[12] = static_cast<uint32_t>(slow);
-            w[13] = static_cast<uint32_t>(slow >> 32);
-            w += kTpidrroStubWords;
-            patches.push_back({"tpidrro_read_to_stub", s.addr - base, s.word,
-                               branch(s.addr, reinterpret_cast<uintptr_t>(stub))});
+            const auto at = reinterpret_cast<uintptr_t>(w);
+            tpidrro::write_stub(w, at, head, s.addr, s.word & 31u);
+            patches.push_back({"tpidrro_read_to_stub", s.addr - base, s.word, tpidrro::branch_word(s.addr, at)});
         }
         __builtin___clear_cache(reinterpret_cast<char*>(c.pool), reinterpret_cast<char*>(w));
     }
@@ -546,8 +525,13 @@ void patch_memory_made_executable(void* addr, size_t len) {
     const uintptr_t hi = (reinterpret_cast<uintptr_t>(addr) + len + page - 1) & ~(page - 1);
     if (len == 0 || mprotect(reinterpret_cast<void*>(lo), hi - lo, PROT_READ | PROT_WRITE) != 0) return;
     std::vector<TpidrroSite> sites;
-    size_t skipped = 0;
-    for (auto* w = reinterpret_cast<const uint32_t*>(lo); w < reinterpret_cast<const uint32_t*>(hi); ++w) {
+    size_t skipped = 0, signing = 0;
+    for (auto* w = reinterpret_cast<uint32_t*>(lo); w < reinterpret_cast<const uint32_t*>(hi); ++w) {
+        if (const uint32_t plain = pac::without_key_ia(*w)) {  // here the key is another one in each thread
+            *w = plain;
+            ++signing;
+            continue;
+        }
         if ((*w & 0xFFFFFFE0u) != 0xD53BD060u) continue;  // mrs Xt, TPIDRRO_EL0
         if ((*w & 31u) == 31u) {
             ++skipped;
@@ -557,6 +541,10 @@ void patch_memory_made_executable(void* addr, size_t len) {
     }
     char where[96];
     std::snprintf(where, sizeof(where), "code the program made itself (%p, %zu KiB)", addr, len / 1024);
+    if (signing) {
+        MLR_LOGI(kTag, "Pointer signing: %zu instructions with the key IA in %s now leave the address as it is, as on a Mac "
+                 "(Android gives each thread a key of its own)", signing, where);
+    }
     if (!stub_tpidrro_reads(lo, where, sites, skipped, true)) {
         MLR_LOGE(kTag, "Mac thread register: no free memory within branch range of the %zu reads of TPIDRRO_EL0 in %s; "
                  "NOT patched (the program will stop at the first read)", sites.size(), where);
@@ -604,6 +592,7 @@ void strengthen_acquire_loads(loader::LoadedImage* img) {
             const uintptr_t lo = reinterpret_cast<uintptr_t>(host) & ~(page_sz - 1);
             const uintptr_t hi = (reinterpret_cast<uintptr_t>(host + n) + page_sz - 1) & ~(page_sz - 1);
             auto* range = reinterpret_cast<void*>(lo);
+            loader::lazy_code::make_present(range, hi - lo);  // the search above has read it all already
             if (mprotect(range, hi - lo, PROT_READ | PROT_WRITE) == 0) {
                 // LDAR / LDARB / LDARH: size 001000 110 11111 111111 Rn Rt
                 for (uint32_t* p : sites) *p = (*p & 0xC00003FFu) | 0x08DFFC00u;

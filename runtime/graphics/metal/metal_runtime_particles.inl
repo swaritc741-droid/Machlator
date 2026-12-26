@@ -5,7 +5,8 @@
 // From the .metallib files in the game's bundle (Unreal Engine) and from the PSO library (the others), those that are not
 // built yet:
 //   * before the game starts, on all the compile threads and with a count on the start screen, those the game would stand
-//     still for: what many effects share, and what it has made a function of before. After kMaxWaitNs it starts all the same;
+//     still for: what many effects share, and what it has made a function of before. After kMaxWaitNs it starts all the same,
+//     after kMaxWaitUnsureNs if what is left will most likely not be needed (use_is_unsure), and when the player says so;
 //   * while it runs, on one thread at the lowest priority and only while nothing the game waits for is being built, the
 //     simulations it has never made: the first dispatches of one that is not there are left out (simulation_may_wait).
 //     Where they cannot be, the start waits for these too;
@@ -15,11 +16,11 @@
 
 VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, uint32_t z,
                                    const uint32_t* stage_in = nullptr, VkPipelineCache into = VK_NULL_HANDLE,
-                                   bool* not_cached = nullptr);
+                                   bool* not_cached = nullptr, const uint32_t* threadgroup_words = nullptr,
+                                   bool grid_free = false);
 
 namespace particles {
 
-constexpr int64_t kMaxWaitNs = 300'000'000'000;         // a start with a game waits for them no longer than that
 constexpr size_t kMaxInGame = 500;                      // of those, once the game runs: they wait in memory, 20 KiB each
 constexpr size_t kMaxInGameBytes = 12u << 20;           // or 50 KiB, of Apple's shader converter
 constexpr uint64_t kMaxPackBytes = 400ull << 20;        // about 100 KiB each
@@ -27,7 +28,9 @@ constexpr uint64_t kMinFreeBytes = 2ull << 30;          // the disk has to have 
 // Processor time for one kernel after which its build counts as one that does not end. On Adreno the longest known takes
 // 1 - 2 s. Arm's compiler and PanVK need 10 - 32 s for the same ones (Mali-G68, RE Village): with 10 s for all, the first of
 // them ended the building of the other 810.
-int64_t endless_ns() { return device::gpu_vendor_id() == 0x5143 ? 10'000'000'000 : 180'000'000'000; }
+int64_t endless_ns() {
+    return vk::vendor_of(device::gpu_vendor_id()) == vk::GpuVendor::kQualcomm ? 10'000'000'000 : 180'000'000'000;
+}
 constexpr size_t kMinCacheData = 256;                   // less is a cache without a pipeline in it (its header is 32)
 
 PipelinePack g_pack;
@@ -158,6 +161,7 @@ struct Work {
 };
 std::mutex g_work_mtx;
 std::shared_ptr<Work> g_work;  // guarded by g_work_mtx
+std::atomic<uint32_t> g_seconds_left{0};  // startup_seconds_left()
 
 // --- A build that does not end ---
 // The last resort. A thread inside the driver's compiler cannot be stopped, so all that can be done about a kernel whose
@@ -312,6 +316,19 @@ uint64_t file_id(const std::string& path) {
     return PipelinePack::hash(id.data(), id.size());
 }
 
+// Takes out of `keys` (functions of the PSO library) those the function index knows to be no kernel of a kind `wanted`: their
+// files are not opened. All of Path of Exile 2's, 11 862 to 13 867, took 2.9 to 3.7 s of a start (0.5.69 - 0.5.72), again at
+// each start after a run that had made a new function. In two of those four starts the index knew four in five of them, in
+// the other two none: it is empty at the first start with a new translator, and then all are opened.
+template <typename Wanted>
+void leave_out_known(std::vector<uint64_t>& keys, Wanted&& wanted) {
+    std::unordered_set<uint64_t> others;
+    g_fn_index.each([&](const FunctionRecord& r) {
+        if (r.stage != static_cast<uint8_t>(ShaderStage::Compute) || !wanted(static_cast<KernelKind>(r.kind))) others.insert(r.key);
+    });
+    std::erase_if(keys, [&others](uint64_t key) { return others.count(key) != 0; });
+}
+
 // The kernels of the PSO library by key_of(): which the game has made, and the group sizes it has dispatched them with.
 struct Known {
     std::unordered_set<uint64_t> made;
@@ -320,13 +337,14 @@ struct Known {
 Known known_kernels() {
     Known out;
     const std::string& dir = g_debug_opts.pso_library_dir;
-    std::unordered_set<uint64_t> keys;
+    std::vector<uint64_t> keys;
     std::unordered_map<uint64_t, std::vector<std::array<uint32_t, 3>>> sizes;
     {
         std::lock_guard lock(g_psolib_mtx);
-        keys = g_psolib_fns;
+        keys.assign(g_psolib_fns.begin(), g_psolib_fns.end());
         sizes = g_psolib_cs_sizes;
     }
+    leave_out_known(keys, [](KernelKind k) { return k != KernelKind::None; });
     for (const uint64_t key : keys) {
         PsoLibFnHeader h{};  // first, for most are no kernels
         if (FILE* f = std::fopen(psolib_fn_path(dir, key).c_str(), "rb")) {
@@ -354,12 +372,17 @@ void find_in_library(Work& work) {
         keys.assign(g_psolib_fns.begin(), g_psolib_fns.end());
         for (const auto& [key, sizes] : g_psolib_cs_sizes) dispatched.insert(key);
     }
-    // Read once for each number of functions: none ever leaves the library. The first number: which kinds are looked for.
+    // Read once for each number of functions: none leaves the library but one whose file is damaged. The first number: which kinds are looked for.
     const std::string what = "functions 4 " + std::to_string(keys.size());
     const uint64_t id = PipelinePack::hash(what.data(), what.size());
     uint32_t unknown = 0, states = 0;
     if (keys.empty() || g_pack.file_is_done(id, &unknown, &states)) return;
     const int64_t t0 = steady_now_ns();
+    const size_t all = keys.size();
+    // build() takes none whose AIR is of another kind than its name says, so the index's kind is enough to leave one out.
+    leave_out_known(keys, [](KernelKind k) {
+        return k == KernelKind::EffectStart || k == KernelKind::EffectStep || k == KernelKind::GraphStep || k == KernelKind::GraphOther;
+    });
     uint32_t found = 0, used = 0, settled = 0;
     std::vector<Kernel> kernels;
     bool graphs = false;  // else those of kind GraphOther are another engine's, and may be any number of anything
@@ -395,9 +418,10 @@ void find_in_library(Work& work) {
     const auto others = std::count_if(kernels.begin(), kernels.end(), [](const Kernel& k) { return k.kind == KernelKind::GraphOther; });
     std::stable_sort(kernels.begin(), kernels.end(), [](const Kernel& a, const Kernel& b) { return a.bytes > b.bytes; });
     if (found) {
-        MLR_LOGI(kTag, "Particle kernels: %u among %zu functions of earlier runs (%.0f ms): %u used by the game "
-                 "before, %u settled, %zu to build (%lld of them without group memory)", found, keys.size(),
-                 static_cast<double>(steady_now_ns() - t0) * 1e-6, used, settled, kernels.size(), static_cast<long long>(others));
+        MLR_LOGI(kTag, "Particle kernels: %u among %zu functions of earlier runs (%.0f ms, %zu files read): %u used by the game "
+                 "before, %u settled, %zu to build (%lld of them without group memory)", found, all,
+                 static_cast<double>(steady_now_ns() - t0) * 1e-6, keys.size(), used, settled, kernels.size(),
+                 static_cast<long long>(others));
     }
     std::move(kernels.begin(), kernels.end(), std::back_inserter(work.kernels));
 }
@@ -541,7 +565,7 @@ bool build(Work& w, Kernel&& k) {
     GroupSize group;
     if (k.kind == KernelKind::GraphStep || k.kind == KernelKind::GraphOther) {
         air::AirModule mod;  // its AIR says it; its group arrays have several elements per thread
-        if (std::string why; air::decode_air_module(fn->meta, mod, why)) group = usual_group(group_class_of(mod));
+        if (std::string why; air::decode_air_declarations(fn->meta, mod, why)) group = usual_group(group_class_of(mod));
         if (!group) return give_up("its AIR does not tell its group size");
         threads = group.x * group.y * group.z;
     }
@@ -708,17 +732,25 @@ void prepare(const std::vector<std::string>& files, bool game_follows) {
     const auto total = static_cast<uint32_t>(work->first);
     const uint32_t threads = std::clamp(total, 1u, compile_gov::pool_threads());
     work->threads = threads;
-    work->in_game = total == 0;
+    work->in_game = total == 0 || (game_follows && g_skip_compiling);
+    const auto sure = static_cast<uint32_t>(std::count_if(work->kernels.begin(), work->kernels.begin() + total,
+                                                          [](const Kernel& k) { return !use_is_unsure(k.kind); }));
     if (total) set_startup_stage(static_cast<StartupStage>(kStartupStageParticles), 0, total);
     for (uint32_t i = 0; i < threads; ++i) std::thread(worker, work, i).detach();
     std::unique_lock lock(work->mtx);
     const int64_t began = steady_now_ns();
-    int64_t last_log = began;
+    int64_t last_log = began, only_unsure = 0;
     while (work->threads != 0 && !work->in_game) {
         work->cv.wait_for(lock, std::chrono::milliseconds(200));
         // A thread that stands in the driver with the last of them is not waited for once the time is up.
         if (work->first < work->kernels.size() && work->done >= work->first) work->in_game = true;
-        if (game_follows && steady_now_ns() - began > kMaxWaitNs) work->in_game = true;
+        if (game_follows) {
+            const int64_t now = steady_now_ns();
+            if (!only_unsure && sure < total && work->done >= sure) only_unsure = now;
+            const int64_t left = start_wait_left(now - began, only_unsure ? now - only_unsure : -1);
+            if (left == 0 || g_skip_compiling) work->in_game = true;
+            g_seconds_left = std::max(1u, static_cast<uint32_t>(left / 1'000'000'000));
+        }
         set_startup_stage(static_cast<StartupStage>(kStartupStageParticles), work->done, total);
         if (steady_now_ns() - last_log > 5'000'000'000) {
             last_log = steady_now_ns();
@@ -737,7 +769,12 @@ void prepare(const std::vector<std::string>& files, bool game_follows) {
         work->cv.notify_all();
         MLR_LOGI(kTag, "Particle kernels: the game starts with %u of %u built; one thread goes on with up to %zu while it runs",
                  work->done, total, work->kernels.size() - work->next);
+        if (sure < total && !g_skip_compiling && work->done < total) {
+            MLR_LOGI(kTag, "Particle kernels: %u of them belong to effects the game may never show: the start waits %lld s for those, "
+                     "all are built by the launcher's \"Compile now\"", total - sure, static_cast<long long>(kMaxWaitUnsureNs / 1'000'000'000));
+        }
     }
+    g_seconds_left = 0;
     set_startup_stage(StartupStage::LoadingGame);
 }
 

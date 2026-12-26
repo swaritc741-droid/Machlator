@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <unordered_set>
+#include <utility>
 
 #include "../core/logger.hpp"
 
@@ -26,6 +27,12 @@ constexpr uint32_t kMaxTreeEntries = 300000;
 constexpr size_t kMaxHandlesPerConn = 48;
 constexpr const char kIndexMagic[8] = {'M', 'L', 'R', 'N', 'C', '0', '0', '1'};
 constexpr uint32_t kGivenBack = UINT32_MAX;  // stamp of a block this run gave back (counts refetches)
+
+uint64_t bytes_of(const NetCache::File* f, const std::vector<uint32_t>& blocks) {
+    uint64_t n = 0;
+    for (const uint32_t b : blocks) n += std::min<uint64_t>(kBlock, f->size - static_cast<uint64_t>(b) * kBlock);
+    return n;
+}
 
 int64_t now_ms() {
     timespec ts{};
@@ -655,11 +662,8 @@ bool NetCache::fetch_claimed(File* f, std::vector<uint32_t> left, bool prefetch)
     auto len_of = [f](uint32_t b) {
         return static_cast<uint32_t>(std::min<uint64_t>(kBlock, f->size - static_cast<uint64_t>(b) * kBlock));
     };
-    uint64_t total = 0;
-    for (const uint32_t b : left) total += len_of(b);
-    ensure_room(total, f);
+    ensure_room(bytes_of(f, left), f);
     Pool& pool = prefetch ? pf_pool_ : demand_pool_;
-    thread_local std::vector<uint8_t> body;
     std::string why;
     bool fatal = false, lost = false;
     static const int kBackoffMs[] = {250, 1000, 2000, 4000};
@@ -698,7 +702,7 @@ bool NetCache::fetch_claimed(File* f, std::vector<uint32_t> left, bool prefetch)
             for (size_t i = 0; i < left.size(); ++i) {
                 const uint8_t* data = nullptr;
                 uint32_t got = 0;
-                const int st = c->c.recv_pread(seqs[i], ranges[i].len, body, data, got);
+                const int st = c->c.recv_pread(seqs[i], ranges[i].len, c->body, data, got);
                 if (i == 0 && st != kTransportError) first_us_ += static_cast<uint64_t>(now_us() - t0);
                 if (st == kTransportError) {
                     broken = true;
@@ -774,9 +778,10 @@ bool NetCache::fetch_claimed(File* f, std::vector<uint32_t> left, bool prefetch)
 }
 
 // Least recently used first. Never given back: blocks of files the game has mapped or that must stay whole (pinned),
-// blocks of the file being fetched, and blocks of files a reader or fetcher holds right now (f->rw). Every hit
-// renews a block's stamp (ensure, read_guarded), so a block the game has just read is among the last to go.
-void NetCache::ensure_room(uint64_t need, const File* fetching) {
+// blocks of `held` (the caller has its f->rw), blocks first .. last of `wanted` (the caller is about to have them all),
+// and blocks of files a reader or fetcher holds right now (f->rw). Every hit renews a block's stamp (ensure,
+// read_guarded), so a block the game has just read is among the last to go.
+void NetCache::ensure_room(uint64_t need, const File* held, const File* wanted, uint32_t first, uint32_t last) {
     if (!cfg_.evict) return;
     const uint64_t limit = limit_.load();
     if (used_.load() + need <= limit) return;
@@ -791,8 +796,9 @@ void NetCache::ensure_room(uint64_t need, const File* fetching) {
     };
     std::vector<Victim> cand;
     for (auto& [rel, f] : files_) {
-        if (f.get() == fetching || f->pinned.load()) continue;
+        if (f.get() == held || f->pinned.load()) continue;
         for (uint32_t b = 0; b < f->nblocks; ++b) {
+            if (f.get() == wanted && b >= first && b <= last) continue;
             if (f->state[b].load(std::memory_order_relaxed) == 2) cand.push_back({f->stamp[b].load(), f.get(), b});
         }
     }
@@ -875,6 +881,14 @@ bool NetCache::complete(const File* f) const {
     return true;
 }
 
+void NetCache::close_cache_fd(File* f) {
+    if (!complete(f)) return;
+    std::unique_lock lk(f->rw, std::try_to_lock);  // the descriptor's users hold it shared (fetchers) or alone (eviction)
+    if (!lk.owns_lock()) return;
+    std::lock_guard fl(f->fd_mu);
+    if (f->cache_fd >= 0) ::close(std::exchange(f->cache_fd, -1));
+}
+
 bool NetCache::ensure(File* f, uint64_t off, uint64_t len, bool pin) {
     if (pin) f->pinned = true;
     if (len == 0 || off >= f->size) return true;
@@ -892,6 +906,9 @@ bool NetCache::ensure(File* f, uint64_t off, uint64_t len, bool pin) {
     }
     if (missing.empty()) return true;
     const int64_t t0 = now_us();
+    // Before this file's lock is taken: the fetches below hold it, and then nothing of this file can be given back. One
+    // file larger than the limit would grow until the phone's storage is full.
+    ensure_room(bytes_of(f, missing), nullptr, f, b0, b1);
     // Batches of up to `pipeline` blocks, spread over the connections; each batch travels pipelined on one.
     const size_t conns = static_cast<size_t>(cfg_.connections);
     const size_t per = std::clamp<size_t>((missing.size() + conns - 1) / conns, 1, static_cast<size_t>(cfg_.pipeline));
@@ -916,6 +933,7 @@ bool NetCache::ensure(File* f, uint64_t off, uint64_t len, bool pin) {
     for (size_t k = 1; k < workers; ++k) threads.emplace_back(work);
     work();
     for (auto& t : threads) t.join();
+    close_cache_fd(f);
     const uint64_t us = static_cast<uint64_t>(now_us() - t0);
     wait_us_ += us;
     ++waits_;
@@ -989,8 +1007,12 @@ void NetCache::start_prefetcher() {
                     }
                 }
                 if (f) {
-                    std::shared_lock lk(f->rw);
-                    fetch_blocks(f, run, true);
+                    ensure_room(bytes_of(f, run), nullptr, f, run.front(), run.back());
+                    {
+                        std::shared_lock lk(f->rw);
+                        fetch_blocks(f, run, true);
+                    }
+                    close_cache_fd(f);
                 }
                 if (k == 0) {
                     if (dirty_.load() && now_ms() - last_save > 30000) {

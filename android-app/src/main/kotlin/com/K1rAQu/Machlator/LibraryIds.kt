@@ -21,6 +21,14 @@ object LibraryIds {
     /** The CFBundleIdentifier of the bundle a key stands for. */
     fun bundleIdOf(id: String): String = id.substringBefore(TAG)
 
+    private val STORE_END = Regex("(?:[.-](?:epic|egs|gog|mas)|[.-]?(?:steam|macappstore|appstore))$", RegexOption.IGNORE_CASE)
+
+    /**
+     * The identifier without a store's name at its end: many games have one for each store, and Lies of P's changed with an
+     * update ("com.neowiz.game.lop", later "com.neowiz.game.lop.steam"). For what is known of a game in any of its copies.
+     */
+    fun withoutStore(bundleId: String): String = STORE_END.replace(bundleId, "").ifEmpty { bundleId }
+
     /** What of a library entry the decision needs. */
     class Rec(val id: String, val appDir: String)
 

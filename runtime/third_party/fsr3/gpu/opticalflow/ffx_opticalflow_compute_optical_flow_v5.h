@@ -19,6 +19,9 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
+//
+// Changed for Machlator: no subgroup operations (2026-12-08); the same vectors with fewer reads and barriers (2026-12-24),
+// see the notes below.
 
 #ifndef FFX_OPTICALFLOW_COMPUTE_OPTICAL_FLOW_V5_H
 #define FFX_OPTICALFLOW_COMPUTE_OPTICAL_FLOW_V5_H
@@ -34,69 +37,43 @@
 #define SearchBufferSizeX ((CompareSize + SearchRadiusX*2)/4)
 #define SearchBufferSizeY  (CompareSize + SearchRadiusY*2)
 
-FFX_GROUPSHARED FfxUInt32 pixels[CompareSize][CompareSize / 4];
+// Machlator: what the group shares, one entry per block of the group (four) where AMD writes one entry again for every
+// block: all of it but the search window is ready before the loop over the blocks, which then needs two barriers a block
+// instead of five. The differences of a thread's own four candidates (AMD's sadMapBuffer) were read by that thread alone and
+// are not shared any more.
+#define MlrBlocks (BlockCount * BlockCount)
+FFX_GROUPSHARED FfxUInt32 pixels[MlrBlocks][CompareSize][CompareSize / 4];
 FFX_GROUPSHARED FfxUInt32 searchBuffer[1][SearchBufferSizeY * SearchBufferSizeX];
-#define bankBreaker 1
-FFX_GROUPSHARED FfxUInt32 sadMapBuffer[4][SearchRadiusY * 2][(SearchRadiusX * 2) / 4 + bankBreaker];
 
 // Machlator: AMD reduces over the 64 invocations of the group with wave (subgroup) operations, which give the group's
 // sum / minimum only where a subgroup holds 32 or 64 invocations and one group fills whole subgroups. Phones differ
 // (Mali: 16 or fewer, Adreno: up to 128, and no promise about how a group is laid out), so both reductions go through
-// one shared word and atomics instead: any subgroup size gives the same result. Each call is in uniform control flow
+// shared words and atomics instead: any subgroup size gives the same result. The barriers are in uniform control flow
 // (the loop over the four blocks has fixed bounds), as barrier() requires.
-FFX_GROUPSHARED FfxUInt32 sGroupSad;
-FFX_GROUPSHARED FfxUInt32 sGroupMin;
+FFX_GROUPSHARED FfxUInt32  sGroupSad[MlrBlocks];
+FFX_GROUPSHARED FfxUInt32  sGroupMin[MlrBlocks];
+FFX_GROUPSHARED FfxInt32x2 sGroupVector[MlrBlocks];  // the prediction from the level above
 
-FfxUInt32 BlockSad64(FfxUInt32 blockSadSum, FfxInt32 iLocalIndex, FfxInt32 iLaneToBlockId, FfxInt32 block)
-{
-    if (iLocalIndex == 0)
-    {
-        sGroupSad = 0u;
-    }
-    FFX_GROUP_MEMORY_BARRIER;
-    if (iLaneToBlockId == block)
-    {
-        atomicAdd(sGroupSad, blockSadSum);
-    }
-    FFX_GROUP_MEMORY_BARRIER;
-
-    return sGroupSad;
-}
-
-FfxUInt32 SadMapMinReduction256(FfxInt32x2 iSearchId, FfxInt32 iLocalIndex)
-{
-    FfxUInt32 min01 = ffxMin(sadMapBuffer[0][iSearchId.y][iSearchId.x], sadMapBuffer[1][iSearchId.y][iSearchId.x]);
-    FfxUInt32 min23 = ffxMin(sadMapBuffer[2][iSearchId.y][iSearchId.x], sadMapBuffer[3][iSearchId.y][iSearchId.x]);
-    FfxUInt32 min0123 = ffxMin(min01, min23);
-
-    if (iLocalIndex == 0)
-    {
-        sGroupMin = 0xffffffffu;
-    }
-    FFX_GROUP_MEMORY_BARRIER;
-    atomicMin(sGroupMin, min0123);
-    FFX_GROUP_MEMORY_BARRIER;
-
-    return sGroupMin;
-}
-
+// Machlator: a thread reads two rows at a time (two gathers).
 void LoadSearchBuffer(FfxInt32 iLocalIndex, FfxInt32x2 iPxPosShifted)
 {
     FfxInt32 baseX = (iPxPosShifted.x - SearchRadiusX);
     FfxInt32 baseY = (iPxPosShifted.y - SearchRadiusY);
 
-    for (FfxInt32 id = iLocalIndex; id < SearchBufferSizeX * SearchBufferSizeY; id += ThreadCount)
+    for (FfxInt32 id = iLocalIndex; id < SearchBufferSizeX * SearchBufferSizeY / 2; id += ThreadCount)
     {
         FfxInt32 idx = id % SearchBufferSizeX;
-        FfxInt32 idy = id / SearchBufferSizeX;
+        FfxInt32 idy = id / SearchBufferSizeX * 2;
         FfxInt32 x = baseX + idx * 4;
         FfxInt32 y = baseY + idy;
-        searchBuffer[0][id] = LoadSecondImagePackedLuma(FfxInt32x2(x, y));
+        const FfxUInt32x2 rows = MlrLoadSecondImagePackedLumaRows(FfxInt32x2(x, y));
+        searchBuffer[0][idy * SearchBufferSizeX + idx] = rows.x;
+        searchBuffer[0][(idy + 1) * SearchBufferSizeX + idx] = rows.y;
     }
     FFX_GROUP_MEMORY_BARRIER;
 }
 
-FfxUInt32x4 CalculateQSads2(FfxInt32x2 iSearchId)
+FfxUInt32x4 CalculateQSads2(FfxInt32x2 iSearchId, FfxInt32 block)
 {
     FfxUInt32x4 sad = ffxBroadcast4(0u);
 
@@ -104,29 +81,29 @@ FfxUInt32x4 CalculateQSads2(FfxInt32x2 iSearchId)
 
     FfxInt32 idx = iSearchId.y * 6 + iSearchId.x;
 
-    sad = msad4(pixels[0][0], FfxUInt32x2(searchBuffer[0][idx],     searchBuffer[0][idx + 1]), sad);
-    sad = msad4(pixels[0][1], FfxUInt32x2(searchBuffer[0][idx + 1], searchBuffer[0][idx + 2]), sad);
+    sad = msad4(pixels[block][0][0], FfxUInt32x2(searchBuffer[0][idx],     searchBuffer[0][idx + 1]), sad);
+    sad = msad4(pixels[block][0][1], FfxUInt32x2(searchBuffer[0][idx + 1], searchBuffer[0][idx + 2]), sad);
     idx += 6;
-    sad = msad4(pixels[1][0], FfxUInt32x2(searchBuffer[0][idx], searchBuffer[0][idx + 1]), sad);
-    sad = msad4(pixels[1][1], FfxUInt32x2(searchBuffer[0][idx + 1], searchBuffer[0][idx + 2]), sad);
+    sad = msad4(pixels[block][1][0], FfxUInt32x2(searchBuffer[0][idx], searchBuffer[0][idx + 1]), sad);
+    sad = msad4(pixels[block][1][1], FfxUInt32x2(searchBuffer[0][idx + 1], searchBuffer[0][idx + 2]), sad);
     idx += 6;
-    sad = msad4(pixels[2][0], FfxUInt32x2(searchBuffer[0][idx], searchBuffer[0][idx + 1]), sad);
-    sad = msad4(pixels[2][1], FfxUInt32x2(searchBuffer[0][idx + 1], searchBuffer[0][idx + 2]), sad);
+    sad = msad4(pixels[block][2][0], FfxUInt32x2(searchBuffer[0][idx], searchBuffer[0][idx + 1]), sad);
+    sad = msad4(pixels[block][2][1], FfxUInt32x2(searchBuffer[0][idx + 1], searchBuffer[0][idx + 2]), sad);
     idx += 6;
-    sad = msad4(pixels[3][0], FfxUInt32x2(searchBuffer[0][idx], searchBuffer[0][idx + 1]), sad);
-    sad = msad4(pixels[3][1], FfxUInt32x2(searchBuffer[0][idx + 1], searchBuffer[0][idx + 2]), sad);
+    sad = msad4(pixels[block][3][0], FfxUInt32x2(searchBuffer[0][idx], searchBuffer[0][idx + 1]), sad);
+    sad = msad4(pixels[block][3][1], FfxUInt32x2(searchBuffer[0][idx + 1], searchBuffer[0][idx + 2]), sad);
     idx += 6;
-    sad = msad4(pixels[4][0], FfxUInt32x2(searchBuffer[0][idx], searchBuffer[0][idx + 1]), sad);
-    sad = msad4(pixels[4][1], FfxUInt32x2(searchBuffer[0][idx + 1], searchBuffer[0][idx + 2]), sad);
+    sad = msad4(pixels[block][4][0], FfxUInt32x2(searchBuffer[0][idx], searchBuffer[0][idx + 1]), sad);
+    sad = msad4(pixels[block][4][1], FfxUInt32x2(searchBuffer[0][idx + 1], searchBuffer[0][idx + 2]), sad);
     idx += 6;
-    sad = msad4(pixels[5][0], FfxUInt32x2(searchBuffer[0][idx], searchBuffer[0][idx + 1]), sad);
-    sad = msad4(pixels[5][1], FfxUInt32x2(searchBuffer[0][idx + 1], searchBuffer[0][idx + 2]), sad);
+    sad = msad4(pixels[block][5][0], FfxUInt32x2(searchBuffer[0][idx], searchBuffer[0][idx + 1]), sad);
+    sad = msad4(pixels[block][5][1], FfxUInt32x2(searchBuffer[0][idx + 1], searchBuffer[0][idx + 2]), sad);
     idx += 6;
-    sad = msad4(pixels[6][0], FfxUInt32x2(searchBuffer[0][idx], searchBuffer[0][idx + 1]), sad);
-    sad = msad4(pixels[6][1], FfxUInt32x2(searchBuffer[0][idx + 1], searchBuffer[0][idx + 2]), sad);
+    sad = msad4(pixels[block][6][0], FfxUInt32x2(searchBuffer[0][idx], searchBuffer[0][idx + 1]), sad);
+    sad = msad4(pixels[block][6][1], FfxUInt32x2(searchBuffer[0][idx + 1], searchBuffer[0][idx + 2]), sad);
     idx += 6;
-    sad = msad4(pixels[7][0], FfxUInt32x2(searchBuffer[0][idx], searchBuffer[0][idx + 1]), sad);
-    sad = msad4(pixels[7][1], FfxUInt32x2(searchBuffer[0][idx + 1], searchBuffer[0][idx + 2]), sad);
+    sad = msad4(pixels[block][7][0], FfxUInt32x2(searchBuffer[0][idx], searchBuffer[0][idx + 1]), sad);
+    sad = msad4(pixels[block][7][1], FfxUInt32x2(searchBuffer[0][idx + 1], searchBuffer[0][idx + 2]), sad);
 
 #else
     for (FfxInt32 dy = 0; dy < CompareSize; dy++)
@@ -135,8 +112,8 @@ FfxUInt32x4 CalculateQSads2(FfxInt32x2 iSearchId)
         FfxUInt32 a0 = searchBuffer[0][rowOffset + iSearchId.x];
         FfxUInt32 a1 = searchBuffer[0][rowOffset + iSearchId.x + 1];
         FfxUInt32 a2 = searchBuffer[0][rowOffset + iSearchId.x + 2];
-        sad += QSad(a0, a1, pixels[dy][0]);
-        sad += QSad(a1, a2, pixels[dy][1]);
+        sad += QSad(a0, a1, pixels[block][dy][0]);
+        sad += QSad(a1, a2, pixels[block][dy][1]);
     }
 #endif
 
@@ -176,13 +153,15 @@ FfxInt32x2 DecodeSearchCoord(FfxUInt32 bits)
 #endif
 }
 
-void PrepareSadMap(FfxInt32x2 iSearchId, FfxUInt32x4 qsad)
+// The least difference among the thread's own four candidates, with its place in the low half.
+FfxUInt32 MlrLeastSad(FfxInt32x2 iSearchId, FfxUInt32x4 qsad)
 {
-    sadMapBuffer[0][iSearchId.y][iSearchId.x] = (qsad.x << 16) | EncodeSearchCoord(FfxInt32x2(iSearchId.x * 4 + 0, iSearchId.y));
-    sadMapBuffer[1][iSearchId.y][iSearchId.x] = (qsad.y << 16) | EncodeSearchCoord(FfxInt32x2(iSearchId.x * 4 + 1, iSearchId.y));
-    sadMapBuffer[2][iSearchId.y][iSearchId.x] = (qsad.z << 16) | EncodeSearchCoord(FfxInt32x2(iSearchId.x * 4 + 2, iSearchId.y));
-    sadMapBuffer[3][iSearchId.y][iSearchId.x] = (qsad.w << 16) | EncodeSearchCoord(FfxInt32x2(iSearchId.x * 4 + 3, iSearchId.y));
-    FFX_GROUP_MEMORY_BARRIER;
+    const FfxUInt32 sad0 = (qsad.x << 16) | EncodeSearchCoord(FfxInt32x2(iSearchId.x * 4 + 0, iSearchId.y));
+    const FfxUInt32 sad1 = (qsad.y << 16) | EncodeSearchCoord(FfxInt32x2(iSearchId.x * 4 + 1, iSearchId.y));
+    const FfxUInt32 sad2 = (qsad.z << 16) | EncodeSearchCoord(FfxInt32x2(iSearchId.x * 4 + 2, iSearchId.y));
+    const FfxUInt32 sad3 = (qsad.w << 16) | EncodeSearchCoord(FfxInt32x2(iSearchId.x * 4 + 3, iSearchId.y));
+
+    return ffxMin(ffxMin(sad0, sad1), ffxMin(sad2, sad3));
 }
 
 
@@ -220,49 +199,55 @@ void ComputeOpticalFlowAdvanced(FfxInt32x2 iGlobalId, FfxInt32x2 iLocalId, FfxIn
 
     FfxUInt32 packedLuma_4blocks = LoadFirstImagePackedLuma(iPxPos);
 
-#if FFX_LOCAL_SEARCH_FALLBACK == 1
-    FfxUInt32 prevPackedLuma_4blocks = LoadSecondImagePackedLuma(iPxPos);
-    FfxUInt32 sad_4blocks = Sad(packedLuma_4blocks, prevPackedLuma_4blocks);
-#endif //FFX_LOCAL_SEARCH_FALLBACK
-
     FfxInt32x2 ofGroupOffset = iGroupId << 1u;
     FfxInt32x2 pixelGroupOffset = iGroupId << 4u;
+
+    // Machlator: everything the four blocks need but their search windows.
+    if (iLocalIndex < MlrBlocks)
+    {
+        sGroupSad[iLocalIndex] = 0u;
+        sGroupMin[iLocalIndex] = 0xffffffffu;
+        sGroupVector[iLocalIndex] = bUsePredictionFromPreviousLevel
+            ? LoadRwOpticalFlow(ofGroupOffset + FfxInt32x2(iLocalIndex & 1, iLocalIndex >> 1)) : FfxInt32x2(0, 0);
+    }
+    pixels[iLaneToBlockId][iSearchId.y & 0x7][iSearchId.x & 0x1] = packedLuma_4blocks;
+    FFX_GROUP_MEMORY_BARRIER;
+
+#if FFX_LOCAL_SEARCH_FALLBACK == 1
+    // Machlator: only the last level looks at it. The barriers in the loop put the sums before their use.
+    if (OpticalFlowPyramidLevel() == 0)
+    {
+        FfxUInt32 prevPackedLuma_4blocks = LoadSecondImagePackedLuma(iPxPos);
+        atomicAdd(sGroupSad[iLaneToBlockId], Sad(packedLuma_4blocks, prevPackedLuma_4blocks));
+    }
+#endif //FFX_LOCAL_SEARCH_FALLBACK
 
     FfxInt32x2 blockId;
     for (blockId.y = 0; blockId.y < BlockCount; blockId.y++)
     {
         for (blockId.x = 0; blockId.x < BlockCount; blockId.x++)
         {
-            FfxInt32x2 currentVector = LoadRwOpticalFlow(ofGroupOffset + blockId);
-            if (!bUsePredictionFromPreviousLevel)
-            {
-                currentVector = FfxInt32x2(0, 0);
-            }
-
-            if (iLaneToBlockId == blockId.y * 2 + blockId.x)
-            {
-                pixels[iSearchId.y & 0x7][iSearchId.x & 0x1] = packedLuma_4blocks;
-            }
+            const FfxInt32 block = blockId.y * 2 + blockId.x;
+            const FfxInt32x2 currentVector = sGroupVector[block];
 
             LoadSearchBuffer(iLocalIndex, pixelGroupOffset + blockId * 8 + currentVector);
 
-            FfxUInt32x4 qsad = CalculateQSads2(iSearchId);
+            atomicMin(sGroupMin[block], MlrLeastSad(iSearchId, CalculateQSads2(iSearchId, block)));
+            FFX_GROUP_MEMORY_BARRIER;
 
-            PrepareSadMap(iSearchId, qsad);
-            FfxUInt32 minSad = SadMapMinReduction256(iSearchId, iLocalIndex);
-
-            FfxInt32x2 minSadCoord = DecodeSearchCoord(minSad);
-            FfxInt32x2 newVector = currentVector + minSadCoord;
+            // Machlator: one thread stores the vector (AMD: each of the 64 the same one).
+            if (iLocalIndex == 0)
+            {
+                const FfxUInt32 minSad = sGroupMin[block];
+                FfxInt32x2 newVector = currentVector + DecodeSearchCoord(minSad);
 
 #if FFX_LOCAL_SEARCH_FALLBACK == 1
-            FfxUInt32 blockSadSum = BlockSad64(sad_4blocks, iLocalIndex, iLaneToBlockId, blockId.x + blockId.y * 2);
-            if (OpticalFlowPyramidLevel() == 0 && blockSadSum <= (minSad >> 16u))
-            {
-                newVector = FfxInt32x2(0, 0);
-            }
+                if (OpticalFlowPyramidLevel() == 0 && sGroupSad[block] <= (minSad >> 16u))
+                {
+                    newVector = FfxInt32x2(0, 0);
+                }
 #endif //FFX_LOCAL_SEARCH_FALLBACK
 
-            {
                 StoreOpticalFlow(ofGroupOffset + blockId, newVector);
             }
         }

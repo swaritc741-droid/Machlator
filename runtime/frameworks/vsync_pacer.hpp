@@ -178,18 +178,30 @@ public:
         if (m >= 1 && off * 50 < period_ns_) {  // within 2 %: the same rate; smooth the estimate
             period_ns_ += (unit - period_ns_) / 8;
             odd_ = 0;
+            // A panel gone from 120 to 60 Hz sends every interval twice as long, never a single one; callbacks left out
+            // come between single ones.
+            thinned_ = m >= 2 && m == multiple_ ? thinned_ + 1 : m >= 2 ? 1 : 0;
+            multiple_ = m;
+            if (thinned_ >= kSlowerRun) {
+                period_ns_ *= m;
+                thinned_ = 0;
+            }
         } else if (++odd_ >= 6) {  // six intervals in a row that do not fit: another rate
             period_ns_ = d;
             odd_ = 0;
+            thinned_ = 0;
         }
         return period_ns_;
     }
     int64_t period_ns() const { return period_ns_; }
 
 private:
+    static constexpr int kSlowerRun = 12;  // this many equal multiples in a row are the panel's new rate
     int64_t last_ns_ = 0;
     int64_t period_ns_ = 0;
+    int64_t multiple_ = 0;
     int odd_ = 0;
+    int thinned_ = 0;
 };
 
 }  // namespace machlator::frameworks::vsync

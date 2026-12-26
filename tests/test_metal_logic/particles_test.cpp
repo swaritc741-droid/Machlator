@@ -250,6 +250,12 @@ void test_rank() {
               build_rank(K::IntoScene, false, many) == 0 && build_rank(K::EffectStart, true, many) == 0,
               "what many effects share comes first");
         check(build_rank(K::EffectStep, true, many) == 1, "RE Engine's next");
+    check(use_is_unsure(K::EffectStep) && !use_is_unsure(K::EffectStart) && !use_is_unsure(K::GraphStep) && !use_is_unsure(K::GraphOther) &&
+          !use_is_unsure(K::Particles) && !use_is_unsure(K::Sort), "of which having been made says nothing");
+    constexpr int64_t s = 1'000'000'000;
+    check(start_wait_left(0, -1) == 300 * s && start_wait_left(301 * s, -1) == 0, "five minutes for those a game stands still for");
+    check(start_wait_left(10 * s, 0) == 30 * s && start_wait_left(40 * s, 30 * s) == 0, "half a minute for the others, after them");
+    check(start_wait_left(290 * s, 5 * s) == 10 * s, "and five minutes for all together");
         check(build_rank(K::Particles, false, many) == 2, "a simulation the game has not made can come later");
     }
     check(build_rank(K::Particles, true, false) == 1, "one it has made is waited for");

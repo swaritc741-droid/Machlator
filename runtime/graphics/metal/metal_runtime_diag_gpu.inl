@@ -47,14 +47,19 @@ std::atomic<uint64_t> g_finished_ok_seq{0};
 struct RecentSubmit {
     uint64_t seq = 0;
     std::string text;
+    submit_note::WorkNote work;
+    bool present = false;
 };
 std::array<RecentSubmit, 64> g_recent_submits;  // guarded by g_trace_mtx
 uint64_t g_recent_submit_seq = 0;
+// The command buffer whose submission the driver refused, set before the report: it is among the recent ones (they are
+// noted before they are submitted), but the GPU never had it. 0 = none, or its first parts did reach the GPU.
+std::atomic<uint64_t> g_refused_seq{0};
 
+// `item` has no spaces: they stand between the items. One that the trace ends with is not written again.
 void trace_append(std::string& t, std::string_view item) {
     if (t.size() > 6000) return;
-    size_t last = t.rfind(' ');
-    if (std::string_view(t).substr(last == std::string::npos ? 0 : last + 1) == item) return;
+    if (t.ends_with(item) && (t.size() == item.size() || t[t.size() - item.size() - 1] == ' ')) return;
     if (!t.empty()) t.push_back(' ');
     t += item;
 }
@@ -76,10 +81,24 @@ void trace_cb(MlrMTLCommandBuffer* cb, std::string_view item) {
     trace_append(*cb->trace, item);
     cb->trace_busy.store(false, std::memory_order_release);
 }
-// Runs with the address report (GPU breadcrumbs or MACHLATOR_ADDRESS_REPORT=1): the copies of a command buffer join its trace, so that one without shaders does not
-// read as empty after a lost device. `to`: the size of the picture written, 0 for a buffer.
-void trace_copy(MlrMTLCommandBuffer* cb, const char* what, uint64_t w, uint64_t h, uint64_t to_w = 0, uint64_t to_h = 0,
+enum class CopyKind { kBufCopy, kFill, kUpload, kReadback, kTexCopy, kMipmaps };
+// A copy of a command buffer is counted for the report of a lost GPU (`w` x `h` texels; bytes and 1 for a buffer). Runs with
+// the address report (GPU breadcrumbs or MACHLATOR_ADDRESS_REPORT=1) also have each of them in the trace, in its place among
+// the shaders. `to`: the size of the picture written, 0 for a buffer. The caller holds the recording lock.
+void trace_copy(MlrMTLCommandBuffer* cb, CopyKind kind, uint64_t w, uint64_t h, uint64_t to_w = 0, uint64_t to_h = 0,
                 int format = 0) {
+    if (!cb) return;
+    const char* what = "";
+    const auto pw = static_cast<uint32_t>(w), ph = static_cast<uint32_t>(h);
+    submit_note::WorkNote& work = cb->parts.get().work;
+    switch (kind) {
+        case CopyKind::kBufCopy: what = "bufcopy", work.buffer_copies.buffer(w); break;
+        case CopyKind::kFill: what = "fill", work.fills.buffer(w); break;
+        case CopyKind::kUpload: what = "upload", work.uploads.picture(pw, ph); break;
+        case CopyKind::kReadback: what = "readback", work.readbacks.picture(pw, ph); break;
+        case CopyKind::kTexCopy: what = "texcopy", work.texture_copies.picture(pw, ph); break;
+        case CopyKind::kMipmaps: what = "mipmaps", work.mipmaps.picture(pw, ph); break;
+    }
     if (!g_vk || !g_vk->address_report_requested()) return;
     char b[128];
     if (to_w) {
@@ -335,7 +354,8 @@ void trace_submit(MlrMTLCommandBuffer* cb, uint64_t frame) {
     if (!own.empty()) t = t.empty() ? std::move(own) : t + " " + own;  // a mode switch while it was recorded
     g_recent_submits[g_recent_submit_seq % g_recent_submits.size()] = {
         cb->submit_seq,
-        "#" + std::to_string(cb->submit_seq) + " frame=" + std::to_string(frame) + ": " + (t.empty() ? "(no shaders)" : t)};
+        "#" + std::to_string(cb->submit_seq) + " frame=" + std::to_string(frame) + ": " + (t.empty() ? "(no shaders)" : t),
+        cb->parts.peek() ? cb->parts.peek()->work : submit_note::WorkNote{}, cb->pending_present != nullptr};
     SubmittedBreadcrumbs& sb = g_submit_bc[g_recent_submit_seq % g_submit_bc.size()];
     sb.submit_no = g_recent_submit_seq;
     sb.frame = frame;
@@ -357,7 +377,16 @@ VkQueryPool g_ts_pool = VK_NULL_HANDLE;
 double g_ts_period_ns = 1.0;
 uint64_t g_ts_mask = ~0ULL;
 std::mutex g_ts_mtx;
-std::unordered_map<uint64_t, std::vector<uint32_t>> g_ts_pending;  // submit_seq -> breadcrumb seqs
+struct TimedSubmit {
+    std::vector<uint32_t> seqs;  // its breadcrumbs
+    bool only_faults = false;    // MlrMTLCommandBuffer::timed_for_faults: not for the profile
+};
+std::unordered_map<uint64_t, TimedSubmit> g_ts_pending;  // by submit_seq
+// GPU faults the kernel got over (look_for_survived_faults): how many, when the last one was seen, how many were named.
+std::atomic<uint64_t> g_faults_seen{0};
+std::atomic<int64_t> g_fault_seen_ns{0};
+std::atomic<uint64_t> g_fault_seen_at{0};  // the command buffer that was done then
+std::atomic<uint32_t> g_faults_named{0};
 struct SlowUnit {
     double max_ms = 0.0;
     double sum_ms = 0.0;
@@ -368,6 +397,7 @@ std::vector<SlowUnit> g_ts_slowest;  // top distinct units of the current window
 double g_ts_window_gpu_ms = 0.0;      // sum of command buffer GPU spans (guarded by g_ts_mtx)
 uint64_t g_ts_window_cbs = 0;
 double g_ts_window_max_cb_ms = 0.0;
+GpuPauses g_ts_pauses;  // where no timed unit ran, between the command buffers of the timed frames (guarded by g_ts_mtx)
 std::atomic<uint64_t> g_gpu_busy_ns_total{0};  // all command buffer GPU spans (HUD GPU load when kgsl is closed)
 // Per-shader aggregate of EVERY timed unit of the window (not only the slowest ones): where the GPU time goes.
 struct ProfileAgg {
@@ -724,8 +754,35 @@ struct RtAgg {
     uint64_t draws = 0;
     uint32_t fmt = 0, n_color = 0;
     int ds = 0;
+    uint32_t targets = 1;  // how many textures the row stands for (rt_rows_by_kind)
 };
 std::unordered_map<std::string, RtAgg> g_ts_rt;
+
+// Rows of g_ts_rt for the report, the longest first. A game that makes its targets anew every frame has thousands of them, each
+// with next to no time (Assassin's Creed Shadows): then all of one size, format and number of colours are one row.
+std::vector<std::pair<std::string, RtAgg>> rt_rows_by_kind(const std::unordered_map<std::string, RtAgg>& rt) {
+    std::vector<std::pair<std::string, RtAgg>> rows(rt.begin(), rt.end());
+    if (rows.size() > 48) {
+        std::map<std::string, RtAgg> kinds;
+        for (const auto& [key, a] : rows) {
+            const size_t size_at = key.find(' ');  // "0x<id> <W>x<H> mip<n>"
+            const std::string kind = key.substr(size_at == std::string::npos ? 0 : size_at + 1) + " fmt" + std::to_string(a.fmt) +
+                                     " n" + std::to_string(a.n_color) + (a.ds ? " ds" : "");
+            const auto [it, first] = kinds.try_emplace(kind, a);
+            if (first) continue;
+            RtAgg& k = it->second;
+            k.sum_ms += a.sum_ms;
+            k.passes += a.passes;
+            k.loads += a.loads;
+            k.draws += a.draws;
+            ++k.targets;
+        }
+        rows.clear();
+        for (const auto& [kind, a] : kinds) rows.emplace_back(kind.substr(0, kind.find(" fmt")), a);
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.sum_ms > b.second.sum_ms; });
+    return rows;
+}
 
 // "render pass: [rt id=0x.. fmt=.. WxH mip=a/b layer=c/d load=L n=N ds=D] {d=.. v=..} ..." -> per-target row.
 void note_render_target_time(const std::string& d, double ms) {
@@ -753,7 +810,8 @@ void note_render_target_time(const std::string& d, double ms) {
     a.ds |= ds;
 }
 
-// Aggregation key of a breadcrumb description: render passes by attachment signature + first two pipelines,
+// Aggregation key of a breadcrumb description: render passes by attachment signature (without the texture's id: some games
+// make their targets anew every frame, and one pass was then a thousand rows of nothing) + first two pipelines,
 // dispatches by kind + compute shader tag; `cat` = 0 render pass, 1 compute, 2 other.
 std::string profile_unit_key(const std::string& d, int& cat) {
     auto token_end = [&](size_t p) {
@@ -765,6 +823,9 @@ std::string profile_unit_key(const std::string& d, int& cat) {
         const size_t rb = d.find(']');
         size_t p = rb == std::string::npos ? token_end(0) : rb + 1;
         std::string key = d.substr(0, p);
+        if (const size_t id = key.find("[rt id=0x"); id != std::string::npos) {
+            if (const size_t end = key.find(' ', id + 9); end != std::string::npos) key.erase(id + 4, end - id - 3);
+        }
         for (int k = 0; k < 2 && p < d.size();) {
             while (p < d.size() && d[p] == ' ') ++p;
             if (p < d.size() && d[p] == '{') {  // "{d=.. v=..}" draw counts are not part of the key
@@ -824,19 +885,44 @@ void init_gpu_timestamps(VkDevice dev) {
     MLR_LOGI(kTag, "GPU timestamps on: period %.3f ns, %u valid bits", g_ts_period_ns, bits);
 }
 
+// The first unit of a chunk that began with the wait for an MTLEvent (start_next_chunk_locked): work of other command buffers.
+constexpr const char* kEventWaitUnit = "wait for an event";
+
+// Completion thread: unit `at` of command buffer `submit_seq` is the first whose end the GPU did not write. If a fault was seen
+// just now, that is where it was; each fault is named once. Without breadcrumbs, which make the GPU wait after every unit.
+void name_fault_point(uint64_t submit_seq, const std::vector<uint32_t>& seqs, size_t at) {
+    static uint64_t s_named = 0;
+    const uint64_t fault = g_faults_seen.load(std::memory_order_relaxed);
+    if (fault == s_named || !may_name(submit_seq, g_fault_seen_at.load(std::memory_order_relaxed), at)) return;
+    if (g_faults_named.load(std::memory_order_relaxed) >= kFaultsNamedMost) return;
+    s_named = fault;
+    g_faults_named.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard lock(g_trace_mtx);
+    MLR_LOGE("MLR_MTL", "GPU fault %llu, by the times the GPU wrote: command buffer #%llu ended %zu of its %zu units%s",
+             static_cast<unsigned long long>(fault), static_cast<unsigned long long>(submit_seq), at, seqs.size(),
+             at == 0 ? " (the fault was in work in front of it)" : "");
+    for (size_t k = at > 2 ? at - 2 : 0; k < std::min(seqs.size(), at + 3); ++k) {
+        MLR_LOGE("MLR_MTL", "  %s %zu: %s", k < at ? "ended    " : k == at ? "STOPPED  " : "not ended", k + 1,
+                 g_bc_desc[seqs[k] % kBcSlots].substr(0, 700).c_str());
+    }
+}
+
 // Completion thread, after the command buffer's fence signalled.
 void gpu_timing_collect(uint64_t submit_seq) {
     if (g_ts_pool == VK_NULL_HANDLE || !g_vk) return;
     std::vector<uint32_t> seqs;
+    bool only_faults = false;
     {
         std::lock_guard lock(g_ts_mtx);
         auto it = g_ts_pending.find(submit_seq);
         if (it == g_ts_pending.end()) return;
-        seqs = std::move(it->second);
+        seqs = std::move(it->second.seqs);
+        only_faults = it->second.only_faults;
         g_ts_pending.erase(it);
     }
     if (seqs.size() < 2) return;
     std::vector<uint64_t> ts(seqs.size(), 0);
+    std::vector<uint8_t> written(seqs.size(), 0);
     for (size_t i = 0; i < seqs.size();) {
         const uint32_t first_slot = seqs[i] % kBcSlots;
         size_t run = 1;
@@ -848,34 +934,61 @@ void gpu_timing_collect(uint64_t submit_seq) {
             heap_raw.resize(run * 2, 0);
             raw = heap_raw.data();
         }
-        if (vkGetQueryPoolResults(g_vk->device(), g_ts_pool, first_slot, static_cast<uint32_t>(run),
-                                  run * 2 * sizeof(uint64_t), raw, 2 * sizeof(uint64_t),
-                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != VK_SUCCESS) {
-            return;  // slot reused or not written: skip this command buffer
-        }
+        std::fill(raw, raw + run * 2, 0);
+        const VkResult res = vkGetQueryPoolResults(g_vk->device(), g_ts_pool, first_slot, static_cast<uint32_t>(run),
+                                                   run * 2 * sizeof(uint64_t), raw, 2 * sizeof(uint64_t),
+                                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        if (res != VK_SUCCESS && res != VK_NOT_READY) return;
         for (size_t k = 0; k < run; ++k) {
-            if (raw[k * 2 + 1] == 0) return;
+            written[i + k] = raw[k * 2 + 1] != 0;
             ts[i + k] = raw[k * 2] & g_ts_mask;
         }
         i += run;
     }
+    static FaultPoints s_points;
+    const auto slack = static_cast<uint64_t>(1e6 / g_ts_period_ns);  // 1 ms
+    if (const size_t at = s_points.look(ts.data(), written.data(), ts.size(), slack); at != ts.size()) {
+        name_fault_point(submit_seq, seqs, at);  // or a slot was reused: no times to take either way
+        const uint64_t seen_at = g_fault_seen_at.load(std::memory_order_relaxed);
+        if (at == 0 && seen_at != 0 && submit_seq > seen_at + 1 && submit_seq - seen_at < 256) s_points.begin_anew();
+        return;
+    }
+    if (only_faults) return;
     auto span_ms = [](uint64_t a, uint64_t b) {
         return b >= a ? static_cast<double>(b - a) * g_ts_period_ns * 1e-6 : 0.0;
     };
-    const double cb_ms = span_ms(ts.front(), ts.back());
-    // Sampled profiling: one frame in kProfileEvery carries timestamps; scale to an every-frame estimate.
-    const double sample_scale = g_bc_forensic ? 1.0 : static_cast<double>(kProfileEvery);
-    g_gpu_busy_ns_total.fetch_add(static_cast<uint64_t>(cb_ms * 1e6 * sample_scale), std::memory_order_relaxed);
+    double cb_ms = span_ms(ts.front(), ts.back());
     std::vector<std::pair<double, uint32_t>> units;
     units.reserve(seqs.size() - 1);
     for (size_t i = 1; i < seqs.size(); ++i) units.emplace_back(span_ms(ts[i - 1], ts[i]), seqs[i]);
     // Every unit's description, for the per-shader aggregate (profile_unit_key).
     std::vector<std::pair<double, std::string>> all;
     all.reserve(units.size());
+    std::vector<GpuPauses::Piece> pieces;  // the units between two waits for an event: unit k ran from ts[k] to ts[k + 1]
     {
         std::lock_guard lock(g_trace_mtx);
-        for (const auto& [ms, s] : units) all.emplace_back(ms, g_bc_desc[s % kBcSlots].substr(0, 240));
+        for (const auto& [ms, s] : units) {
+            const std::string& desc = g_bc_desc[s % kBcSlots];
+            if (desc == kEventWaitUnit) {
+                cb_ms -= ms;
+            } else {
+                all.emplace_back(ms, desc.substr(0, 240));
+            }
+        }
+        const auto name = [&](size_t k) {
+            int cat = 0;
+            return profile_unit_key(g_bc_desc[units[k].second % kBcSlots], cat).substr(0, 120);
+        };
+        size_t begin = 0;
+        for (size_t k = 0; k <= units.size(); ++k) {
+            if (k != units.size() && g_bc_desc[units[k].second % kBcSlots] != kEventWaitUnit) continue;
+            if (k > begin) pieces.push_back({ts[begin], ts[k], name(begin), name(k - 1)});
+            begin = k + 1;
+        }
     }
+    // Sampled profiling: one frame in kProfileEvery carries timestamps; scale to an every-frame estimate.
+    const double sample_scale = g_bc_forensic ? 1.0 : static_cast<double>(kProfileEvery);
+    g_gpu_busy_ns_total.fetch_add(static_cast<uint64_t>(std::max(cb_ms, 0.0) * 1e6 * sample_scale), std::memory_order_relaxed);
     std::vector<std::pair<double, std::string>> named;
     {
         std::vector<size_t> order(all.size());
@@ -885,6 +998,7 @@ void gpu_timing_collect(uint64_t submit_seq) {
     }
     std::lock_guard lock(g_ts_mtx);
     g_ts_window_gpu_ms += cb_ms;
+    for (GpuPauses::Piece& p : pieces) g_ts_pauses.add(std::move(p), 20 * slack);  // 20 ms: another timed frame
     g_ts_window_max_cb_ms = std::max(g_ts_window_max_cb_ms, cb_ms);
     ++g_ts_window_cbs;
     for (const auto& [ms, desc] : all) {
@@ -933,8 +1047,10 @@ void log_gpu_timing_window(double secs, uint64_t frames) {
     std::unordered_map<std::string, RtAgg> rt;
     double gpu_ms, max_cb, cat_ms[3];
     uint64_t cbs, cat_n[3];
+    GpuPauses::Window pauses;
     {
         std::lock_guard lock(g_ts_mtx);
+        pauses = g_ts_pauses.take();
         top.swap(g_ts_slowest);
         agg.swap(g_ts_agg);
         rt.swap(g_ts_rt);
@@ -963,10 +1079,25 @@ void log_gpu_timing_window(double secs, uint64_t frames) {
              "other %.2f ms (%.1f units)",
              cat_ms[0] / fdiv, static_cast<double>(cat_n[0]) / fdiv, cat_ms[1] / fdiv,
              static_cast<double>(cat_n[1]) / fdiv, cat_ms[2] / fdiv, static_cast<double>(cat_n[2]) / fdiv);
+    if (pauses.frames != 0) {
+        const double per = g_ts_period_ns * 1e-6 / pauses.frames;
+        MLR_LOGI(kTag, "GPU pauses: %.1f ms/frame (%.0f%% of the %.1f ms from the first unit of a frame to its last) with no timed "
+                 "unit running, in %.1f places a frame (%u timed frames): barriers and submissions between command buffers, and work "
+                 "that is not timed",
+                 static_cast<double>(pauses.paused) * per,
+                 pauses.whole != 0 ? 100.0 * static_cast<double>(pauses.paused) / static_cast<double>(pauses.whole) : 0.0,
+                 static_cast<double>(pauses.whole) * per, static_cast<double>(pauses.pauses) / pauses.frames, pauses.frames);
+        for (size_t i = 0; i < std::min<size_t>(8, pauses.rows.size()); ++i) {
+            const GpuPauses::Row& r = pauses.rows[i];
+            MLR_LOGI(kTag, "  GPU pause %zu: %.2f ms/frame x%.1f/frame max %.2f ms: %s", i + 1, static_cast<double>(r.sum) * per,
+                     static_cast<double>(r.count) / pauses.frames, static_cast<double>(r.longest) * g_ts_period_ns * 1e-6,
+                     r.where.c_str());
+        }
+    }
     std::vector<std::pair<std::string, ProfileAgg>> rows(agg.begin(), agg.end());
     std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.sum_ms > b.second.sum_ms; });
     const double total = cat_ms[0] + cat_ms[1] + cat_ms[2];
-    for (size_t i = 0; i < std::min<size_t>(48, rows.size()); ++i) {
+    for (size_t i = 0; i < std::min<size_t>(16, rows.size()); ++i) {
         const ProfileAgg& a = rows[i].second;
         char dv[96] = "";
         if (a.draws) {
@@ -980,11 +1111,34 @@ void log_gpu_timing_window(double secs, uint64_t frames) {
         if (i < 6) dump_heavy_shaders(rows[i].first, a.sum_ms / fdiv);
         note_hot_pipelines(rows[i].first, a.sum_ms / fdiv);  // all 16 rows: save_hot_pipelines picks per category
     }
+    // The kernels that did not get a row, in short: a game with hundreds of small dispatches a frame spends more in them
+    // together than in the few above.
+    std::string rest;
+    size_t kinds = 0, listed = 0;
+    double rest_ms = 0.0, rest_n = 0.0;
+    for (size_t i = 16; i < rows.size(); ++i) {
+        const std::string& key = rows[i].first;
+        if (key.rfind("dispatch", 0) != 0) continue;
+        const ProfileAgg& a = rows[i].second;
+        ++kinds;
+        rest_ms += a.sum_ms;
+        rest_n += static_cast<double>(a.count);
+        if (listed >= 48) continue;
+        ++listed;
+        const size_t cs = key.find("cs:");
+        char one[80];
+        std::snprintf(one, sizeof(one), " %.12s x%.1f %.3f", cs == std::string::npos ? "?" : key.c_str() + cs + 3,
+                      static_cast<double>(a.count) / fdiv, a.sum_ms / fdiv);
+        rest += one;
+    }
+    if (kinds != 0) {
+        MLR_LOGI(kTag, "  GPU other kernels: %.2f ms/frame in %.0f dispatches of %zu kinds (kernel, times a frame, ms a frame; the "
+                 "first %zu):%s",
+                 rest_ms / fdiv, rest_n / fdiv, kinds, listed, rest.c_str());
+    }
     save_hot_pipelines();
     if (!rt.empty()) {
-        std::vector<std::pair<std::string, RtAgg>> rows_rt(rt.begin(), rt.end());
-        std::sort(rows_rt.begin(), rows_rt.end(),
-                  [](const auto& a, const auto& b) { return a.second.sum_ms > b.second.sum_ms; });
+        const std::vector<std::pair<std::string, RtAgg>> rows_rt = rt_rows_by_kind(rt);
         const uint32_t null_fs = g_null_fs_pipelines.load(std::memory_order_relaxed);
         const std::string null_note =
             (g_gbuffer_null_fs || g_gbuffer_null_vs || g_gbuffer_raster_discard)
@@ -993,17 +1147,17 @@ void log_gpu_timing_window(double secs, uint64_t frames) {
                                                    : " EXPERIMENT: rasterizer discard in ") +
                    std::to_string(null_fs) + " G-buffer pipelines")
                 : "";
-        MLR_LOGI(kTag, "GPU per render target (render passes by first attachment, %zu targets)%s:", rows_rt.size(),
+        MLR_LOGI(kTag, "GPU per render target (render passes by first attachment, %zu targets)%s:", rt.size(),
                  null_note.c_str());
         for (size_t i = 0; i < std::min<size_t>(8, rows_rt.size()); ++i) {
             const RtAgg& a = rows_rt[i].second;
             MLR_LOGI(kTag, "  GPU rt %2zu: %6.2f ms/frame (%4.1f%% of render passes) %5.1f passes/frame, %5.1f load it, "
-                     "%4.0f draws/frame (%4.1f us/draw): %s fmt=%u n=%u%s",
+                     "%4.0f draws/frame (%4.1f us/draw): %s fmt=%u n=%u%s%s",
                      i + 1, a.sum_ms / fdiv, cat_ms[0] > 0 ? 100.0 * a.sum_ms / cat_ms[0] : 0.0,
                      static_cast<double>(a.passes) / fdiv, static_cast<double>(a.loads) / fdiv,
                      static_cast<double>(a.draws) / fdiv, a.draws ? 1000.0 * a.sum_ms / static_cast<double>(a.draws) : 0.0,
-                     rows_rt[i].first.c_str(), a.fmt, a.n_color,
-                     a.ds ? " +ds" : "");
+                     rows_rt[i].first.c_str(), a.fmt, a.n_color, a.ds ? " +ds" : "",
+                     a.targets > 1 ? (" (" + std::to_string(a.targets) + " textures)").c_str() : "");
         }
     }
     for (size_t i = 0; i < std::min<size_t>(3, top.size()); ++i) {
@@ -1016,7 +1170,7 @@ void log_gpu_timing_window(double secs, uint64_t frames) {
 
 // cb_commit, right after trace_submit(): the just-submitted command buffer's breadcrumbs become its
 // timestamp list, read back by gpu_timing_collect() on completion.
-void gpu_timing_note_submit(uint64_t submit_seq) {
+void gpu_timing_note_submit(uint64_t submit_seq, bool only_faults) {
     if (g_ts_pool == VK_NULL_HANDLE) return;
     std::vector<uint32_t> seqs;
     {
@@ -1026,7 +1180,7 @@ void gpu_timing_note_submit(uint64_t submit_seq) {
     }
     if (seqs.size() < 2) return;
     std::lock_guard lock(g_ts_mtx);
-    g_ts_pending[submit_seq] = std::move(seqs);
+    g_ts_pending[submit_seq] = {std::move(seqs), only_faults};
 }
 
 // GPU address of the indirect arguments of a dispatchIndirect breadcrumb (0 = none), guarded by g_trace_mtx.
@@ -1107,9 +1261,15 @@ std::atomic<bool> g_bc_hang_dumped{false};
 // dispatch). Under g_trace_mtx. lost_pipelines() takes them first.
 std::string g_lost_suspect_trace;
 
+// More than any game draws at once: such indirect arguments were not written yet or were written over (Assassin's Creed
+// Shadows, 2026-12-23: 6 indices x 2807801962 instances of grass kept the GPU busy for ever).
+constexpr bool absurd_draw(uint32_t elements, uint32_t instances) {
+    return static_cast<uint64_t>(elements) * instances > 4'000'000'000ull;
+}
+
 // Per-draw breadcrumbs of the suspect render pass `pass_seq` (caller holds g_trace_mtx): which draw did not finish,
-// and the buffers that draw and the next one were given.
-void dump_pass_draws(uint32_t pass_seq) {
+// and the buffers that draw and the next one were given. True = that draw's indirect arguments are garbage (absurd_draw).
+bool dump_pass_draws(uint32_t pass_seq) {
     if (g_draw_bc_record_only && g_draw_bc_info) {
         // Mali: no GPU marker, so no "first unfinished draw"; list how many draws the pass had and its distinct draw
         // descriptions (pipelines), so name_draws_holding's results can be matched to this pass.
@@ -1125,13 +1285,13 @@ void dump_pass_draws(uint32_t pass_seq) {
             seen.push_back(key);
             MLR_LOGE("MLR_MTL", "    draw %zu (#%u): %s", k + 1, draws[k], in.desc.c_str());
         }
-        return;
+        return false;
     }
-    if (!g_draw_bc_on || !g_draw_bc_buf.mapped || !g_draw_bc_info) return;
+    if (!g_draw_bc_on || !g_draw_bc_buf.mapped || !g_draw_bc_info) return false;
     const std::vector<uint32_t>& draws = g_bc_pass_draws[pass_seq % kBcSlots];
     if (draws.empty()) {
         MLR_LOGE("MLR_MTL", "  per-draw breadcrumbs: none recorded for #%u", pass_seq);
-        return;
+        return false;
     }
     const auto* slots = static_cast<const uint32_t*>(g_draw_bc_buf.mapped);
     const uint32_t issued = g_draw_bc_seq.load(std::memory_order_relaxed);
@@ -1150,7 +1310,7 @@ void dump_pass_draws(uint32_t pass_seq) {
     if (first_open == draws.size()) {
         MLR_LOGE("MLR_MTL", "  every draw of the pass finished: the fault is in the end of the pass (attachment store, "
                  "layout change) or in work overlapping it");
-        return;
+        return false;
     }
     // The unfinished draw's shaders go to the dump folder (a pass with several pipelines is never blamed as a whole, so
     // dump_blamed_shader did not run for it and the report had only their tags).
@@ -1167,6 +1327,7 @@ void dump_pass_draws(uint32_t pass_seq) {
         }
     }
     std::lock_guard dlock(g_draw_bc_mtx);
+    bool garbage = false;
     const size_t from = first_open > 3 ? first_open - 3 : 0;
     const size_t to = std::min(draws.size(), first_open + 4);
     for (size_t k = from; k < to; ++k) {
@@ -1199,6 +1360,10 @@ void dump_pass_draws(uint32_t pass_seq) {
                          "first instance %u", static_cast<unsigned long long>(in.indirect), label.c_str(), a[0], a[1], a[2],
                          a[3]);
             }
+            if (k == first_open && absurd_draw(a[0], a[1])) {
+                garbage = true;
+                MLR_LOGE("MLR_MTL", "      no game draws that much: the arguments are garbage, not the shader's fault");
+            }
         }
         if (k < first_open || k > first_open + 1) continue;  // buffers: the first unfinished draw and the one after it
         if (in.ib_type_bytes) {
@@ -1210,6 +1375,7 @@ void dump_pass_draws(uint32_t pass_seq) {
                      describe_draw_buffer(b.base, b.addr).c_str());
         }
     }
+    return garbage;
 }
 
 // DEVICE_LOST, after the fault-pointer scan (scan_buffers_for_fault_pointers): `hit` is the GPU address of a qword in
@@ -1291,7 +1457,13 @@ bool dump_unit_resources(uint32_t s) {
     return bad;
 }
 
-void dump_breadcrumbs(bool from_hang_watchdog = false) {
+// Why the breadcrumbs are read: the device is lost; the GPU has been in one command buffer for 5 s; it faulted, the kernel
+// skipped the rest of that submission and the game goes on (nothing is blamed or remembered for a later report then).
+enum class BcDump { kLost, kStuck, kWentOn };
+uint64_t g_bc_reported_upto = 0;  // submissions whose fault the game went on after: not the next report's (g_trace_mtx)
+
+void dump_breadcrumbs(BcDump why = BcDump::kLost) {
+    const bool from_hang_watchdog = why == BcDump::kStuck;
     if (!g_breadcrumb_buf.mapped) return;
     if (!g_bc_forensic) {
         // Since the 2026-12-08 clean-up nothing turns them on by itself after a crash (0.2.22 and older left a marker
@@ -1315,7 +1487,7 @@ void dump_breadcrumbs(bool from_hang_watchdog = false) {
     uint64_t complete_cbs = 0, untouched_cbs = 0, partial_cbs = 0;
     for (uint64_t i = total - n; i < total; ++i) {
         const SubmittedBreadcrumbs& sb = g_submit_bc[i % g_submit_bc.size()];
-        if (sb.seqs.empty()) continue;
+        if (sb.seqs.empty() || sb.submit_no <= g_bc_reported_upto) continue;
         size_t done = 0, first_open = sb.seqs.size();
         for (size_t k = 0; k < sb.seqs.size(); ++k) {
             if (landed(sb.seqs[k])) {
@@ -1337,7 +1509,8 @@ void dump_breadcrumbs(bool from_hang_watchdog = false) {
         }
     }
     MLR_LOGE("MLR_MTL", "GPU breadcrumbs%s (%u recorded): of the last %llu submitted command buffers with breadcrumbs, "
-             "%llu completed, %llu partially, %llu not started", from_hang_watchdog ? " [GPU stuck for 5 s]" : "", issued,
+             "%llu completed, %llu partially, %llu not started",
+             from_hang_watchdog ? " [GPU stuck for 5 s]" : why == BcDump::kWentOn ? " [fault, the game goes on]" : "", issued,
              static_cast<unsigned long long>(n), static_cast<unsigned long long>(complete_cbs),
              static_cast<unsigned long long>(partial_cbs), static_cast<unsigned long long>(untouched_cbs));
     // Nothing in the window started: the stuck work was submitted before it (the queue executes in order), so
@@ -1361,14 +1534,16 @@ void dump_breadcrumbs(bool from_hang_watchdog = false) {
                  g_bc_desc[s % kBcSlots].c_str(), ia ? (" " + describe_indirect_args(ia)).c_str() : "");
     }
     // While the GPU hung the watchdog has already picked the right one; a later dump sees newer, unstarted work.
+    const std::string suspect_before = g_lost_suspect_trace;
     std::string hang_suspect;
     if (!from_hang_watchdog && g_bc_hang_dumped.load()) hang_suspect = g_lost_suspect_trace;
     g_lost_suspect_trace = window_untouched ? std::string() : g_bc_desc[seqs[sus_idx] % kBcSlots];
+    bool garbage_draw = false;
     if (g_bc_desc[seqs[sus_idx] % kBcSlots].rfind("render pass", 0) == 0) {
-        dump_pass_draws(seqs[sus_idx]);
+        garbage_draw = dump_pass_draws(seqs[sus_idx]);
     } else if (g_draw_bc_on && sus_idx + 1 < seqs.size() &&
                g_bc_desc[seqs[sus_idx + 1] % kBcSlots].rfind("render pass", 0) == 0) {
-        dump_pass_draws(seqs[sus_idx + 1]);  // a pass right after an unfinished non-draw unit
+        garbage_draw = dump_pass_draws(seqs[sus_idx + 1]);  // a pass right after an unfinished non-draw unit
     }
     if (window_untouched) g_lost_suspect_trace.clear();
     if (!hang_suspect.empty()) g_lost_suspect_trace = std::move(hang_suspect);
@@ -1440,6 +1615,11 @@ void dump_breadcrumbs(bool from_hang_watchdog = false) {
     }
     MLR_LOGE("MLR_MTL", "  resources of the suspect #%u:", seqs[sus_idx]);
     const bool sus_data_bad = dump_unit_resources(seqs[sus_idx]);
+    if (why == BcDump::kWentOn) {
+        g_lost_suspect_trace = suspect_before;
+        g_bc_reported_upto = sus_sb->submit_no;
+        return;
+    }
 
     if (window_untouched) {
         MLR_LOGE("MLR_MTL", "  none of these %llu command buffers started: the stuck work is older than the breadcrumb "
@@ -1511,7 +1691,8 @@ void dump_breadcrumbs(bool from_hang_watchdog = false) {
     //    driver dropped the rest of the command buffer): kgsl's ~2 s hangcheck cannot have been spent on it; the time
     //    went into the slow steps listed above;
     //  * a texture buffer it was given lies outside live memory: the data is wrong (a write into freed memory stalls
-    //    the GPU on fault), not the shader -- a stub would hide the bug.
+    //    the GPU on fault), not the shader -- a stub would hide the bug;
+    //  * the unfinished draw's indirect arguments are garbage.
     constexpr int64_t kMinStuckNs = 1'000'000'000;
     if (stuck_ns >= 0 && stuck_ns < kMinStuckNs) {
         MLR_LOGW(kTag, "Shader %s NOT blamed: the GPU was on it for only %.0f ms (a hang of the shader itself keeps "
@@ -1522,6 +1703,10 @@ void dump_breadcrumbs(bool from_hang_watchdog = false) {
     if (data_bad) {
         MLR_LOGW(kTag, "Shader %s NOT blamed: a texture buffer it was given lies outside live memory (see above): "
                  "suspected use after free / stale texture-buffer table entry", tag.c_str());
+        return;
+    }
+    if (garbage_draw) {
+        MLR_LOGW(kTag, "Shader %s NOT blamed: its indirect draw had garbage for arguments (see above)", tag.c_str());
         return;
     }
     const uint32_t strikes = record_gpu_fault_shader(tag, "breadcrumb #" + std::to_string(seqs[pick]) + ": " + d);
@@ -1543,25 +1728,41 @@ void log_submit_text(const std::string& s) {
     }
 }
 
+// A command buffer of the report: its shaders, then what it held besides them.
+void log_submit(const RecentSubmit& r) {
+    std::string s = r.text;
+    const std::string work = submit_note::work_text(r.work);
+    if (!work.empty()) s += " | " + work;
+    if (r.present) s += " | shows a frame";
+    if (r.seq != 0 && r.seq == g_refused_seq.load(std::memory_order_relaxed)) s += " | REFUSED by the driver: the GPU never had it";
+    log_submit_text(s);
+}
+
 // The oldest submissions the GPU has not finished (at most `count`): the queue runs in order, so a hang or fault is in
 // the first of them that has shaders. Needs no breadcrumbs.
 void dump_unfinished_submits(size_t count) {
     const uint64_t done = g_finished_ok_seq.load(std::memory_order_acquire);
+    const uint64_t refused = g_refused_seq.load(std::memory_order_relaxed);
     std::lock_guard lock(g_trace_mtx);
     const uint64_t n = std::min<uint64_t>(g_recent_submit_seq, g_recent_submits.size());
     size_t shown = 0;
     for (uint64_t i = g_recent_submit_seq - n; i < g_recent_submit_seq && shown < count; ++i) {
         const RecentSubmit& r = g_recent_submits[i % g_recent_submits.size()];
-        if (r.seq <= done) continue;
+        if (r.seq <= done || r.seq == refused) continue;
         if (shown++ == 0) {
             MLR_LOGE("MLR_MTL", "Finished up to command buffer #%llu; the oldest unfinished ones (the GPU is in the first "
                      "with shaders%s):", static_cast<unsigned long long>(done),
                      r.seq > done + 1 ? "; older unfinished ones are no longer known" : "");
         }
-        log_submit_text(r.text);
+        log_submit(r);
     }
-    if (shown == 0) MLR_LOGE("MLR_MTL", "No unfinished command buffer known (finished up to #%llu)",
-                             static_cast<unsigned long long>(done));
+    if (shown == 0 && refused != 0) {
+        MLR_LOGE("MLR_MTL", "Every command buffer before the refused #%llu was reported finished (up to #%llu). That does not rule "
+                 "out a GPU fault: the kernel may skip a faulting submission and let the next one in (its count of faults is below)",
+                 static_cast<unsigned long long>(refused), static_cast<unsigned long long>(done));
+    } else if (shown == 0) {
+        MLR_LOGE("MLR_MTL", "No unfinished command buffer known (finished up to #%llu)", static_cast<unsigned long long>(done));
+    }
 }
 
 // The pipelines the breadcrumbs point at, if they were on (until 0.5.25 left out: Resident Evil Village was lost in command
@@ -1571,6 +1772,7 @@ void dump_unfinished_submits(size_t count) {
 std::vector<std::string> lost_pipelines() {
     std::vector<std::string> keys;
     const uint64_t done = g_finished_ok_seq.load(std::memory_order_acquire);
+    const uint64_t refused = g_refused_seq.load(std::memory_order_relaxed);
     std::lock_guard lock(g_trace_mtx);
     for (size_t pos = 0; pos < g_lost_suspect_trace.size();) {  // line by line: the draw's own pipeline before the pass's
         const size_t end = std::min(g_lost_suspect_trace.find('\n', pos), g_lost_suspect_trace.size());
@@ -1581,13 +1783,48 @@ std::vector<std::string> lost_pipelines() {
     int taken = 0;
     for (uint64_t i = g_recent_submit_seq - n; i < g_recent_submit_seq && taken < 2; ++i) {
         const RecentSubmit& r = g_recent_submits[i % g_recent_submits.size()];
-        if (r.seq <= done) continue;
+        if (r.seq <= done || r.seq == refused) continue;
         const size_t before = keys.size();
         pick_lost_pipelines(r.text, kLostDumpMax, keys);
         if (keys.size() != before) ++taken;
     }
     return keys;
 }
+
+// Completion thread, after command buffer `seq`: has the GPU faulted, the kernel got over it and the driver not been told?
+// The work of the first three such faults is named (with GPU breadcrumbs), later ones get a short line. Android only: the
+// Linux host has no hook under its driver.
+#if defined(__ANDROID__)
+void look_for_survived_faults(uint64_t seq) {
+    static uint64_t s_seen = 0;
+    const uint64_t n = vk::custom_driver_faults_survived();
+    if (n == s_seen) return;
+    s_seen = n;
+    g_faults_seen.store(n, std::memory_order_relaxed);
+    g_fault_seen_ns.store(mono_now_ns(), std::memory_order_relaxed);
+    g_fault_seen_at.store(seq, std::memory_order_relaxed);
+    if (n <= 64) {
+        const std::string place = vk::kernel_fault_place();
+        if (!place.empty()) MLR_LOGE("MLR_MTL", "GPU fault %llu, by the kernel: %s", static_cast<unsigned long long>(n), place.c_str());
+    }
+    if (n > 3 && (n & (n - 1)) != 0) {
+        if (n <= 64) {
+            MLR_LOGE("MLR_MTL", "GPU fault %llu of this run, seen when command buffer #%llu was done",
+                     static_cast<unsigned long long>(n), static_cast<unsigned long long>(seq));
+        }
+        return;
+    }
+    MLR_LOGE("MLR_MTL", "GPU fault %llu of this run, seen when command buffer #%llu was done: the kernel skipped what was left of "
+             "the submission that faulted and went on, and so does the game. A picture may be wrong for a moment. "
+             "MACHLATOR_GPU_FAULT_GO_ON=0 ends the run at the first one instead, to get its address",
+             static_cast<unsigned long long>(n), static_cast<unsigned long long>(seq));
+    if (n > 3) return;
+    if (g_vk) g_vk->log_recent_binds(seq - 1);
+    dump_breadcrumbs(BcDump::kWentOn);
+}
+#else
+void look_for_survived_faults(uint64_t) {}
+#endif
 
 void dump_recent_submits() {
     dump_unfinished_submits(6);
@@ -1597,6 +1834,6 @@ void dump_recent_submits() {
     MLR_LOGE("MLR_MTL", "Last %llu submitted command buffers before the failure (oldest first):",
              static_cast<unsigned long long>(n));
     for (uint64_t i = g_recent_submit_seq - n; i < g_recent_submit_seq; ++i) {
-        log_submit_text(g_recent_submits[i % g_recent_submits.size()].text);
+        log_submit(g_recent_submits[i % g_recent_submits.size()]);
     }
 }

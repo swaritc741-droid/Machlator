@@ -855,8 +855,8 @@ bool steam_bridge_mach_msg(void* msg, int option, uint32_t send_size, uint32_t r
             reply = std::move(it->second);
             g_replies.erase(it);
         }
-        std::memcpy(h, reply.data(), std::min<size_t>(reply.size(), rcv_size ? rcv_size : reply.size()));
-        *rc = 0;
+        std::memcpy(h, reply.data(), std::min<size_t>(reply.size(), rcv_size));
+        *rc = rcv_size ? 0 : 0x10004004;  // MACH_RCV_TOO_LARGE: no room at all
         return true;
     }
     return handled;

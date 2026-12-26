@@ -19,6 +19,9 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
+//
+// Changed for Machlator: the pixel's own motion against the dilated one (2026-12-16); the four previous depths and the
+// nine luma values around a pixel come from gathers (2026-12-24).
 
 FfxFloat32 ComputeDisocclusions(FfxFloat32x2 fUv, FfxFloat32x2 fMotionVector, FfxFloat32 fCurrentDepthViewSpace)
 {
@@ -34,17 +37,22 @@ FfxFloat32 ComputeDisocclusions(FfxFloat32x2 fUv, FfxFloat32x2 fMotionVector, Ff
     FfxFloat32 fWeightSum               = 0.0f;
     FfxBoolean bPotentialDisocclusion   = true;
 
-    for (FfxInt32 iSampleIndex = 0; iSampleIndex < 4 && bPotentialDisocclusion; iSampleIndex++)
+    // Machlator: the four depths by one gather, held inside the frame as ClampLoad holds each of them: past the left and the
+    // upper edge by the sampler, past the others here.
+    const FfxInt32x2 iLastPx = FfxInt32x2(RenderSize()) - 1;
+    const FfxInt32x2 iBase   = clamp(bilinearInfo.iBasePos, FfxInt32x2(-1, -1), iLastPx);
+    FfxFloat32x4 fPrevDepths = MlrGatherReconstructedPrevDepth(iBase + 1).wzxy;  // in the order of iOffsets
+    if (iBase.x == iLastPx.x) fPrevDepths = fPrevDepths.xxzz;
+    if (iBase.y == iLastPx.y) fPrevDepths = fPrevDepths.xyxy;
+
+    FFX_UNROLL
+    for (FfxInt32 iSampleIndex = 0; iSampleIndex < 4; iSampleIndex++)
     {
-
-        const FfxInt32x2 iOffset    = bilinearInfo.iOffsets[iSampleIndex];
-        const FfxInt32x2 iSamplePos = ClampLoad(bilinearInfo.iBasePos, iOffset, FfxInt32x2(RenderSize()));
-
-        if (IsOnScreen(iSamplePos, RenderSize())) {
+        {
             const FfxFloat32 fWeight = bilinearInfo.fWeights[iSampleIndex];
             if (fWeight > fReconstructedDepthBilinearWeightThreshold) {
 
-                const FfxFloat32 fPrevNearestDepthViewSpace = GetViewSpaceDepth(LoadReconstructedPrevDepth(iSamplePos));
+                const FfxFloat32 fPrevNearestDepthViewSpace = GetViewSpaceDepth(fPrevDepths[iSampleIndex]);
                 const FfxFloat32 fDepthDifference           = fCurrentDepthViewSpace - fPrevNearestDepthViewSpace;
                 
                 bPotentialDisocclusion = bPotentialDisocclusion && (fDepthDifference > FSR3UPSCALER_FP32_MIN);
@@ -140,10 +148,28 @@ FfxFloat32 ComputeThinFeatureConfidence(FfxInt32x2 iPxPos)
     FfxFloat32 fLumaMin = FSR3UPSCALER_FP32_MAX;
     FfxFloat32 fLumaMax = FSR3UPSCALER_FP32_MIN;
 
+    // Machlator: four gathers instead of nine reads. A neighbour outside the frame is the frame's nearest texel: the
+    // sampler sees to the left and the upper edge, the other two are seen to here.
+    const FfxInt32x2 iLastPx = FfxInt32x2(RenderSize()) - 1;
+    const FfxFloat32x4 fTL = MlrGatherCurrentLuma(iPxPos);
+    FfxFloat32x4 fTR = MlrGatherCurrentLuma(iPxPos + FfxInt32x2(1, 0));
+    FfxFloat32x4 fBL = MlrGatherCurrentLuma(iPxPos + FfxInt32x2(0, 1));
+    FfxFloat32x4 fBR = MlrGatherCurrentLuma(iPxPos + FfxInt32x2(1, 1));
+    if (iPxPos.x >= iLastPx.x) { fTR = fTR.xxww; fBR = fBR.xxww; }
+    if (iPxPos.y >= iLastPx.y) { fBL = fBL.wzzw; fBR = fBR.wzzw; }
+    fSamples[0] = fTL.y;
+    fSamples[1] = fTL.w;
+    fSamples[2] = fTL.z;
+    fSamples[3] = fTR.z;
+    fSamples[4] = fTL.x;
+    fSamples[5] = fTR.y;
+    fSamples[6] = fBL.x;
+    fSamples[7] = fBL.y;
+    fSamples[8] = fBR.y;
+
     FFX_UNROLL
     for (FfxInt32 iSampleIndex = 0; iSampleIndex < iSampleCount; ++iSampleIndex) {
-        const FfxInt32x2 iPxSamplePos = ClampLoad(iPxPos, iSampleOffsets[iSampleIndex], FfxInt32x2(RenderSize()));
-        fSamples[iSampleIndex]        = LoadCurrentLuma(iPxSamplePos) * Exposure();
+        fSamples[iSampleIndex] *= Exposure();
 
         fLumaMin = ffxMin(fLumaMin, fSamples[iSampleIndex]);
         fLumaMax = ffxMax(fLumaMax, fSamples[iSampleIndex]);
@@ -258,7 +284,14 @@ void PrepareReactivity(FfxInt32x2 iPxPos)
     const FfxFloat32 fDilatedDepth = LoadDilatedDepth(iPxPos);
     const FfxFloat32 fDepthInMeters = GetViewSpaceDepthInMeters(fDilatedDepth);
 
-    const FfxFloat32 fDisocclusion = ComputeDisocclusions(fUv, fMotionVector, GetViewSpaceDepth(fDilatedDepth));
+    FfxFloat32 fDisocclusion = ComputeDisocclusions(fUv, fMotionVector, GetViewSpaceDepth(fDilatedDepth));
+
+    // Machlator: the pixel's own motion against the dilated one. Around an object that moves on its own the dilated vector
+    // is the object's also for the ground beside it: that ground's history was then read from the wrong place, and the
+    // depth test, which looks at the nearest depth, says nothing about it. From half an input pixel on it is not trusted.
+    const FfxFloat32 fMlrApart = length((LoadInputMotionVector(iPxPos) - fMotionVector) * FfxFloat32x2(RenderSize()));
+    fDisocclusion = ffxMax(fDisocclusion, smoothstep(0.5f, 2.0f, fMlrApart));
+
     const FfxFloat32 fShadingChange = ffxMax(DilateReactiveMasks(iPxPos, fUv), ComputeShadingChange(fUv));
 
     const FfxFloat32 fMotionDivergence = ComputeMotionDivergence(fUv, fMotionVector, fDilatedDepth);

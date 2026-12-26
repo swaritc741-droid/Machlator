@@ -111,7 +111,7 @@ bool format_supports_storage(VkFormat fmt) {
 }
 
 // sRGB formats and their UNORM bit-compatible twin (Metal's *_sRGB <-> plain pixel-format views). The same pairs are
-// the two-entry format list of vk::VkContext::create_image; R8 / RG8 sRGB are not paired (yet).
+// the two-entry format list of vk::VkContext::create_image.
 VkFormat srgb_to_unorm(VkFormat f) {
     switch (f) {
         case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
@@ -121,12 +121,12 @@ VkFormat srgb_to_unorm(VkFormat f) {
         case VK_FORMAT_BC3_SRGB_BLOCK: return VK_FORMAT_BC3_UNORM_BLOCK;
         case VK_FORMAT_BC7_SRGB_BLOCK: return VK_FORMAT_BC7_UNORM_BLOCK;
         case VK_FORMAT_ASTC_4x4_SRGB_BLOCK: return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;  // BC stored as ASTC (bcn)
-        case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK: return VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK;  // BC1 stored as ETC2 (bcn)
         // R8Unorm_sRGB / RG8Unorm_sRGB (MTL 11 / 31): the game views R8Unorm_sRGB textures as R8Unorm (usage 0, no
         // PixelFormatView; Metal allows sRGB <-> UNORM views without it). Until 0.1.63 the pair was missing, the image
         // was not MUTABLE_FORMAT and the view kept the sRGB format, so the shader read sRGB-decoded (darker) values
         // ("Texture view format 9 differs from image format 15", log 202839). One-way: srgb_twin of R8_UNORM /
-        // R8G8_UNORM stays themselves, so those (very common) images keep a plain single format.
+        // R8G8_UNORM stays themselves, so those (very common) images keep a plain single format, but for the
+        // textures new_texture_plain gives the sRGB format itself.
         case VK_FORMAT_R8_SRGB: return VK_FORMAT_R8_UNORM;
         case VK_FORMAT_R8G8_SRGB: return VK_FORMAT_R8G8_UNORM;
         default: return f;
@@ -142,7 +142,6 @@ VkFormat srgb_twin(VkFormat f) {
         case VK_FORMAT_BC3_UNORM_BLOCK: return VK_FORMAT_BC3_SRGB_BLOCK;
         case VK_FORMAT_BC7_UNORM_BLOCK: return VK_FORMAT_BC7_SRGB_BLOCK;
         case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: return VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
-        case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK: return VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK;
         default: return srgb_to_unorm(f);
     }
 }
@@ -168,6 +167,67 @@ VkImageUsageFlags view_usage_for(const MlrMTLTexture* t, VkFormat fmt) {
     if (!t || !t->mutable_srgb || !(t->vk_usage & VK_IMAGE_USAGE_STORAGE_BIT)) return 0;
     if (srgb_to_unorm(fmt) == fmt) return 0;  // UNORM view: storage is supported
     return t->vk_usage & ~VK_IMAGE_USAGE_STORAGE_BIT;
+}
+
+// Multisampling (2026-12-24). Up to 0.5.95 the device said it had 2 and 4 samples, and every such texture was made with one:
+// no smoothed edges, and a shader that reads single samples got the same texel for each. MACHLATOR_MSAA=0 brings that back
+// (kTranslatorAbSingleSample is the shaders' half of it).
+bool msaa_on() {
+    static const bool s_on = [] {
+        const char* v = std::getenv("MACHLATOR_MSAA");
+        const bool off = v && std::strcmp(v, "0") == 0;
+        if (off) MLR_LOGW(kTag, "Multisampling off (MACHLATOR_MSAA=0): multisampled textures are made with one sample a pixel");
+        return !off;
+    }();
+    return s_on;
+}
+
+// The sample counts (bits) every kind of attachment can have here and shaders can read. 4 is in it on every Vulkan device.
+VkSampleCountFlags ms_counts() {
+    if (!g_vk || g_vk->physical_device() == VK_NULL_HANDLE) return VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+    static const VkSampleCountFlags s_counts = [] {
+        VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+        VkPhysicalDeviceProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p12, {}};
+        vkGetPhysicalDeviceProperties2(g_vk->physical_device(), &p);
+        const VkPhysicalDeviceLimits& l = p.properties.limits;
+        const VkSampleCountFlags c = l.framebufferColorSampleCounts & l.framebufferDepthSampleCounts &
+                                     l.framebufferStencilSampleCounts & l.framebufferNoAttachmentsSampleCounts &
+                                     l.sampledImageColorSampleCounts & l.sampledImageDepthSampleCounts;
+        MLR_LOGI(kTag, "Multisampling: sample counts 0x%x (integer textures 0x%x, integer targets 0x%x)", c,
+                 c & l.sampledImageIntegerSampleCounts, c & p12.framebufferIntegerColorSampleCounts);
+        return c;
+    }();
+    return s_counts;
+}
+
+// The samples a pixel gets where the game asked for `asked`: as many, or the next larger count the device has, else its largest.
+uint32_t ms_samples(uint64_t asked) {
+    if (asked <= 1 || !msaa_on()) return 1;
+    const VkSampleCountFlags c = ms_counts();
+    for (uint32_t s = 2; s <= 8; s *= 2) {
+        if (s >= asked && (c & s)) return s;
+    }
+    for (uint32_t s = 8; s >= 2; s /= 2) {
+        if (c & s) return s;
+    }
+    return 1;
+}
+
+// The same for an image: a format may have fewer than the device (integers on some).
+uint32_t ms_image_samples(VkFormat fmt, VkImageUsageFlags usage, VkImageCreateFlags flags, uint64_t asked) {
+    const uint32_t s = ms_samples(asked);
+    if (s == 1) return 1;
+    VkImageFormatProperties p{};
+    if (vkGetPhysicalDeviceImageFormatProperties(g_vk->physical_device(), fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage,
+                                                 flags, &p) == VK_SUCCESS && (p.sampleCounts & s)) {
+        return s;
+    }
+    static std::atomic<uint32_t> s_warn{0};
+    if (s_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
+        MLR_LOGW(kTag, "Multisampling: VkFormat %d has no %u samples here (counts 0x%x, usage 0x%x): made with one",
+                 static_cast<int>(fmt), s, p.sampleCounts, usage);
+    }
+    return 1;
 }
 
 // Render-target views: a framebuffer attachment must be a single-mip 2D view (VUID-VkFramebufferCreateInfo
@@ -287,6 +347,19 @@ struct BarrierBatch {
     VkImageMemoryBarrier img[16];
     uint32_t n = 0;
     VkPipelineStageFlags src = 0, dst = 0;
+
+    void gather(const VkImageMemoryBarrier& bar, VkPipelineStageFlags s, VkPipelineStageFlags d) {
+        // Full: those already here go first. Until 0.5.82 the 17th was recorded at once, before the sixteen it came after.
+        if (n >= 16) {
+            vkCmdPipelineBarrier(cmd, src, dst, 0, 0, nullptr, 0, nullptr, n, img);
+            count_barrier(kBarImageLayout);
+            n = 0;
+            src = dst = 0;
+        }
+        img[n++] = bar;
+        src |= s;
+        dst |= d;
+    }
 };
 thread_local BarrierBatch* t_barrier_batch = nullptr;
 
@@ -302,14 +375,12 @@ public:
 
     // An image barrier of the caller's own, recorded with the gathered ones.
     void add(const VkImageMemoryBarrier& bar, VkPipelineStageFlags src, VkPipelineStageFlags dst) {
-        if (done_ || b_.n >= 16) {
+        if (done_) {
             vkCmdPipelineBarrier(b_.cmd, src, dst, 0, 0, nullptr, 0, nullptr, 1, &bar);
             count_barrier(kBarImageLayout);
             return;
         }
-        b_.img[b_.n++] = bar;
-        b_.src |= src;
-        b_.dst |= dst;
+        b_.gather(bar, src, dst);
     }
 
     // Records what was gathered and `mb` (null = none) in one call; later transitions are recorded one by one again.
@@ -368,12 +439,22 @@ void cmd_transition_image(
         bar.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     } else if (old_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
         src_stage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | g_mesh_stages.load(std::memory_order_relaxed);
         bar.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
     } else if (old_layout == VK_IMAGE_LAYOUT_GENERAL) {
         src_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         bar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                             VK_ACCESS_TRANSFER_WRITE_BIT;
+    } else if (old_layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+        // A drawable that a render pass or a blit of this command buffer wrote, or one just acquired: the submission waits
+        // for the image at COLOR_ATTACHMENT_OUTPUT (cb_submit_locked), and only a barrier that starts there comes after it.
+        src_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        bar.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    } else if (old_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        // What the image held is dropped, but what still uses it has to be over: the acquire of a drawable, an upscaler's
+        // passes and copies of an earlier frame. No memory to make visible.
+        src_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     }
     if (new_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
         dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -383,7 +464,7 @@ void cmd_transition_image(
         bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     } else if (new_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
         dst_stage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | g_mesh_stages.load(std::memory_order_relaxed);
         bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     } else if (new_layout == VK_IMAGE_LAYOUT_GENERAL) {
         dst_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
@@ -391,10 +472,8 @@ void cmd_transition_image(
                             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                             VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     }
-    if (BarrierBatch* b = t_barrier_batch; b && b->cmd == cmd && b->n < 16) {
-        b->img[b->n++] = bar;
-        b->src |= src_stage;
-        b->dst |= dst_stage;
+    if (BarrierBatch* b = t_barrier_batch; b && b->cmd == cmd) {
+        b->gather(bar, src_stage, dst_stage);
         return;
     }
     vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &bar);

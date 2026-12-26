@@ -23,7 +23,7 @@ bool AirLowering::is_compute_builtin(const std::string& s) {
         "air.thread_position_in_grid", "air.thread_position_in_threadgroup", "air.threadgroup_position_in_grid",
         "air.thread_index_in_threadgroup", "air.threads_per_threadgroup", "air.threadgroups_per_grid",
         "air.threads_per_grid", "air.thread_index_in_simdgroup", "air.simdgroup_index_in_threadgroup",
-        "air.thread_index_in_quadgroup", "air.threads_per_simdgroup"};
+        "air.thread_index_in_quadgroup", "air.threads_per_simdgroup", "air.simdgroups_per_threadgroup"};
     for (const char* n : kNames) {
         if (s == n) return true;
     }
@@ -91,6 +91,18 @@ uint32_t AirLowering::load_compute_builtin_u3(const std::string& s) {
         id = splat_x(r);
     } else if (s == "air.threads_per_simdgroup" && in_sg_lane) {
         id = splat_x(spv.const_u32(32));
+    } else if (s == "air.simdgroups_per_threadgroup") {
+        // Threads of the threadgroup / 32, rounded up. Until 2026-12-23 the parameter was not known and read as 0.
+        uint32_t c[3], xy = spv.alloc_id(), all = spv.alloc_id(), up = spv.alloc_id(), n = spv.alloc_id();
+        for (uint32_t k = 0; k < 3; ++k) {
+            c[k] = spv.alloc_id();
+            spv.emit_op(81 /* OpCompositeExtract */, {t_u32, c[k], wg_size_const, k});
+        }
+        spv.emit_op(132 /* OpIMul */, {t_u32, xy, c[0], c[1]});
+        spv.emit_op(132 /* OpIMul */, {t_u32, all, xy, c[2]});
+        spv.emit_op(128 /* OpIAdd */, {t_u32, up, all, spv.const_u32(31)});
+        spv.emit_op(194 /* OpShiftRightLogical */, {t_u32, n, up, spv.const_u32(5)});
+        id = splat_x(n);
     } else if (s == "air.thread_index_in_quadgroup" && in_sg_lane) {
         uint32_t q = spv.alloc_id();
         spv.emit_op(199 /* OpBitwiseAnd */, {t_u32, q, load_u32_builtin(in_sg_lane), spv.const_u32(3)});
@@ -168,6 +180,9 @@ void AirLowering::emit_grid_clip() {
 }
 
 void AirLowering::lower_ret(const AirInst& inst) {
+    // MLR_MESH_BEGIN
+    if (mesh_kind != MeshKind::None) return mesh_ret(inst);
+    // MLR_MESH_END
     auto coerce_to_v4f32 = [&](uint32_t val_id, uint32_t air_tid, uint32_t spv_ty = 0) -> uint32_t {
         if (spv_ty == t_v4f32) return val_id;
         uint32_t st = spv_ty ? spv_ty : map_type(air_tid);
@@ -478,18 +493,9 @@ void AirLowering::declare_stage_interface() {
         }
         out_pos = spv.add_variable(spv.type_pointer(kSpvStorageOutput, t_v4f32), kSpvStorageOutput);
         spv.add_decorate(out_pos, kSpvDecBuiltIn, {kSpvBuiltInPosition});
-        // RE Village (Mali): ground and wall pieces blink out where a G-buffer pass tests depth against the pre-pass.
-        // The game's shaders do not say [[invariant]], and Apple GPUs happen to compute one position the same way in
-        // every variant; Mali schedules each variant on its own. So every vertex position is invariant here.
-        // shortcut: all vertex shaders (a small cost where the driver would fuse more); MACHLATOR_INVARIANT_POS=0 restores
-        // the game's own flag, drop the switch once a Mali run confirms.
-        static const bool force_invariant = [] {
-            const char* v = std::getenv("MACHLATOR_INVARIANT_POS");
-            return !(v && v[0] == '0');
-        }();
         for (const auto& om : mod.output_meta) {
             // [[position, invariant]]: the same position math in every pipeline that uses it (depth pre-pass).
-            if (om.semantic == "air.position" && (om.invariant || force_invariant)) {
+            if (om.semantic == "air.position" && om.invariant) {
                 spv.add_decorate(out_pos, 18 /* Invariant */);
                 break;
             }
@@ -826,6 +832,25 @@ void AirLowering::declare_stage_interface() {
                     spv.type_pointer(kSpvStorageInput, spv.type_array(t_u32, spv.const_u32(1))), kSpvStorageInput);
                 spv.add_decorate(in_sample_mask, kSpvDecBuiltIn, {20 /* SampleMask */});
                 iface_vars.push_back(in_sample_mask);
+            } else if (pm.is_sample_id() && !pm.unused && in_sample_id == 0 &&
+                       !(translator_ab() & kTranslatorAbSingleSample)) {
+                // [[sample_id]] -> BuiltIn SampleId: the shader runs once a sample then, as in Metal. SamplePosition is
+                // what get_sample_position() of that sample is (call_get_sample_position).
+                spv.add_capability(35 /* SampleRateShading */);
+                in_sample_id = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_u32), kSpvStorageInput);
+                spv.add_decorate(in_sample_id, kSpvDecBuiltIn, {18 /* SampleId */});
+                spv.add_decorate(in_sample_id, 14 /* Flat */);
+                iface_vars.push_back(in_sample_id);
+                const bool asks_position = std::any_of(mod.insts.begin(), mod.insts.end(), [&](const AirInst& in) {
+                    return in.rec_code == 34 /* CALL */ && in.callee_val_idx < mod.values.size() &&
+                           mod.values[in.callee_val_idx].name.rfind("air.get_sample_position.", 0) == 0;
+                });
+                if (asks_position) {
+                    in_sample_pos = spv.add_variable(
+                        spv.type_pointer(kSpvStorageInput, spv.type_vector(t_f32, 2)), kSpvStorageInput);
+                    spv.add_decorate(in_sample_pos, kSpvDecBuiltIn, {19 /* SamplePosition */});
+                    iface_vars.push_back(in_sample_pos);
+                }
             } else if (is_fragment_lane_builtin(pm.semantic) && !pm.unused && in_sg_lane == 0) {
                 // Fragment [[thread_index_in_simdgroup]]: the lane of the 32-lane SIMD-group model (var_sg_lane). Read as 0
                 // until 0.4.89, so DXIL's IsHelperLane() as the shader converter writes it -- (1 << lane) & ballot(!helper)
@@ -836,6 +861,16 @@ void AirLowering::declare_stage_interface() {
                 spv.add_decorate(in_sg_lane, kSpvDecBuiltIn, {41 /* SubgroupLocalInvocationId */});
                 spv.add_decorate(in_sg_lane, 14 /* Flat */);
                 iface_vars.push_back(in_sg_lane);
+            } else if (pm.semantic == "air.barycentric_coord" && !pm.unused && fragment_barycentric()) {
+                // [[barycentric_coord]]: the weights of the triangle's three vertices, float3 or (the first two) float2.
+                uint32_t& var = in_barycentric[pm.interp_no_perspective ? 1 : 0];
+                if (var == 0) {
+                    spv.add_capability(5284 /* FragmentBarycentricKHR */);
+                    spv.add_extension("SPV_KHR_fragment_shader_barycentric");
+                    var = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_v3f32), kSpvStorageInput);
+                    spv.add_decorate(var, kSpvDecBuiltIn, {pm.interp_no_perspective ? 5287u /* BaryCoordNoPerspKHR */ : 5286u /* BaryCoordKHR */});
+                    iface_vars.push_back(var);
+                }
             } else if (pm.semantic == "air.primitive_id" && !pm.unused) {
                 // Fragment [[primitive_id]] -> BuiltIn PrimitiveId. A fragment input needs one of the capabilities Geometry,
                 // Tessellation, ...: Tessellation, which the device enables whenever the driver offers it (vk_context.cpp).
@@ -908,6 +943,9 @@ void AirLowering::declare_stage_interface() {
         uint32_t sz = spv.spec_const_u32(t_u32, 1, 2);
         wg_size_const = spv.spec_const_composite(t_v3u32, {sx, sy, sz});
         spv.add_decorate(wg_size_const, kSpvDecBuiltIn, {25 /* WorkgroupSize */});
+        // MLR_MESH_BEGIN
+        if (mesh_kind != MeshKind::None) mesh_declare();
+        // MLR_MESH_END
     }
 }
 
@@ -915,6 +953,9 @@ void AirLowering::declare_stage_interface() {
 // parameter, declared before the entry point so it is in its interface list. Not for ray tracing kernels (their
 // pipeline layout has another set 1) and not for stages other than vertex / fragment / compute.
 void AirLowering::declare_ubo_blocks() {
+    // MLR_MESH_BEGIN
+    if (mesh_kind != MeshKind::None) return;  // not in a mesh pipeline's layout
+    // MLR_MESH_END
     if (!ubo_cbuffers() || linked != nullptr) return;
     if (fn.stage != ShaderStage::Vertex && fn.stage != ShaderStage::Fragment && fn.stage != ShaderStage::Compute) return;
     for (const auto& ins : mod.insts) {
@@ -1291,9 +1332,18 @@ bool AirLowering::call_interpolate(const AirInst& inst, const std::string& cname
         spv.add_capability(52 /* InterpolationFunction */);
         raw = spv.alloc_id();
         spv.emit_op(12 /* OpExtInst */, {t_v4f32, raw, glsl_ext, 78 /* InterpolateAtOffset */, var, off});
+    } else if (const bool centroid = cname.rfind("air.interpolate_centroid_", 0) == 0;
+               !(translator_ab() & kTranslatorAbSingleSample) &&
+               (centroid || (cname.rfind("air.interpolate_sample_", 0) == 0 && inst.args.size() >= 2))) {
+        spv.add_capability(52 /* InterpolationFunction */);
+        raw = spv.alloc_id();
+        if (centroid) {
+            spv.emit_op(12 /* OpExtInst */, {t_v4f32, raw, glsl_ext, 76 /* InterpolateAtCentroid */, var});
+        } else {
+            spv.emit_op(12 /* OpExtInst */, {t_v4f32, raw, glsl_ext, 77 /* InterpolateAtSample */, var, get_val(inst.args[1])});
+        }
     } else {
-        // Center, centroid and sample: the runtime renders single-sampled (MSAA textures are created with one
-        // sample), where all three are the pixel center.
+        // The center; with one sample a pixel the centroid and the sample are there too.
         raw = spv.alloc_id();
         spv.emit_op(61 /* OpLoad */, {t_v4f32, raw, var});
     }
@@ -1564,6 +1614,9 @@ void AirLowering::bind_parameters() {
         }
         uint32_t spv_t = map_type(v.type_id);
         v.spv_type = spv_t;
+        // MLR_MESH_BEGIN
+        if (mesh_kind != MeshKind::None && mesh_bind_parameter(v, pm)) continue;
+        // MLR_MESH_END
         // A uint built-in in a `ushort` parameter ([[vertex_id]], [[instance_id]], ... may be 16-bit in Metal).
         auto load_id = [&](uint32_t var) {
             uint32_t id = spv.alloc_id();
@@ -1717,6 +1770,23 @@ void AirLowering::bind_parameters() {
                     v.spv_id = spv.const_null(spv_t);
                 }
             }
+        } else if (pm.semantic == "air.barycentric_coord" && fn.stage == ShaderStage::Fragment && !pm.unused) {
+            const uint32_t var = in_barycentric[pm.interp_no_perspective ? 1 : 0];
+            uint32_t bc = spv.alloc_id();
+            if (var != 0) {
+                spv.emit_op(61 /* OpLoad */, {t_v3f32, bc, var});
+            } else {
+                const uint32_t third = spv.const_f32(1.0f / 3.0f);
+                spv.emit_op(80 /* OpCompositeConstruct */, {t_v3f32, bc, third, third, third});
+            }
+            v.spv_id = bc;
+            if (spv_t == spv.type_vector(t_f32, 2)) {
+                v.spv_id = spv.alloc_id();
+                spv.emit_op(79 /* OpVectorShuffle */, {spv_t, v.spv_id, bc, bc, 0, 1});
+            } else if (spv_t != t_v3f32) {
+                MLR_LOGW("AIR2SPV", "%s: barycentric_coord of unexpected type: reads as 0", fn.name.c_str());
+                v.spv_id = spv.const_null(spv_t);
+            }
         } else if (pm.semantic == "air.sample_mask_in" && in_sample_mask != 0) {
             uint32_t p = spv.alloc_id();
             spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStorageInput, t_u32), p, in_sample_mask,
@@ -1729,6 +1799,8 @@ void AirLowering::bind_parameters() {
                 MLR_LOGW("AIR2SPV", "%s: sample_mask input of unexpected type: reads as 0", fn.name.c_str());
                 v.spv_id = spv.const_null(spv_t);
             }
+        } else if (pm.is_sample_id() && in_sample_id != 0) {
+            v.spv_id = load_id(in_sample_id);
         } else if ((pm.semantic == "air.patch_id" || pm.semantic == "air.primitive_id") && in_patch_id != 0) {
             v.spv_id = load_id(in_patch_id);
         } else if (pm.semantic == "air.patch_control_point_input" && tess_eval) {
@@ -1811,8 +1883,8 @@ void AirLowering::bind_parameters() {
             spv.emit_op(128 /* OpIAdd */, {t_u64, handle, idx64, spv.const_u64(kSmpGpuIdBase)});
             v.spv_id = handle;
         } else {
-            // [[sample_id]]: every texture is single-sampled here (multisampling is not implemented), so 0 is its value.
-            if (!pm.unused && (!pm.unknown.empty() || !pm.semantic.empty()) && pm.unknown != "air.sample_id") {
+            // [[sample_id]]: 0 is its value where multisampled textures are made single-sampled (kTranslatorAbSingleSample).
+            if (!pm.unused && (!pm.unknown.empty() || !pm.semantic.empty()) && !pm.is_sample_id()) {
                 MLR_LOGW("AIR2SPV", "%s: parameter %u semantic '%s' is not materialized for this stage: reads as 0",
                          fn.name.c_str(), v.param_idx, (pm.unknown.empty() ? pm.semantic : pm.unknown).c_str());
             }
@@ -1836,6 +1908,9 @@ void AirLowering::setup_grid_clip() {
     // instructions). Those chain members only read constant memory at uniform addresses, so threads outside the
     // grid may run them.
     bb0_lbl = entry_lbl;
+    // MLR_MESH_BEGIN
+    if (mesh_kind != MeshKind::None) return mesh_grid_clip();
+    // MLR_MESH_END
     if (fn.stage == ShaderStage::Compute) {
         uint32_t gaddr = spv.alloc_id();
         spv.emit_op(128 /* OpIAdd */, {t_u64, gaddr, stage_args_bda, spv.const_u64(kStageArgsGridOffset)});
@@ -1853,6 +1928,18 @@ void AirLowering::setup_grid_clip() {
         spv.emit_op(154 /* OpAny */, {t_bool, any_ge, ge});
         uint32_t outside_grid = spv.alloc_id();
         spv.emit_op(167 /* OpLogicalAnd */, {t_bool, outside_grid, has_grid, any_ge});
+        // A dispatch of whole groups has no grid, and the runtime knows it when it picks the pipeline: there the constant is
+        // 0 (compute_variant) and the driver drops the question, and with it the "inactive thread" test of every write of a
+        // kernel with a barrier. The runtime writes "no grid" into the arguments of such a dispatch as before, so both
+        // pipelines of a kernel do the same there. kTranslatorAbGridConstant, a trial.
+        if (translator_ab() & kTranslatorAbGridConstant) {
+            const uint32_t may = spv.spec_const_u32(t_u32, 1, kGridSpecId);
+            const uint32_t may_b = spv.alloc_id();
+            spv.emit_op(171 /* OpINotEqual */, {t_bool, may_b, may, spv.const_u32(0)});
+            const uint32_t both = spv.alloc_id();
+            spv.emit_op(167 /* OpLogicalAnd */, {t_bool, both, outside_grid, may_b});
+            outside_grid = both;
+        }
         // Dispatch-range guard: Adreno 8xx was observed to launch an extra row of workgroups for
         // some odd group counts (reported on Adreno 825/830 by the d2r-mobile port, issues #256/#261:
         // flickering light lists). Those workgroups would write past the game's tile buffers, so any

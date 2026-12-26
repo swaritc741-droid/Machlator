@@ -624,11 +624,6 @@ void* d_locale_ctor_string(void* self, const DarwinString* name) {
     return d_locale_ctor_name(self, std::string(name->data(), name->size()).c_str());
 }
 
-void* d_system_error_ctor(std::system_error* self, int val, const std::error_category* cat, const DarwinString* what) {
-    new (self) std::system_error(std::error_code(val, *cat), std::string(what->data(), what->size()));
-    return self;
-}
-
 // ---- Streams -----------------------------------------------------------------------------------------------------
 
 // Stream buffers whose virtual functions are the runtime's: their seekoff / seekpos return the NDK's fpos in registers.
@@ -914,11 +909,6 @@ void register_libcxx_wide_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__15ctypeIcE13classic_tableEv", &darwin_rune_types);
     reg("__ZNSt3__115__get_classnameEPKcb", &d_get_classname);
     reg("__ZNSt3__120__get_collation_nameEPKc", &d_get_collation_name);
-    for (const char* ctor : {"C1", "C2"}) {
-        reg((std::string("__ZNSt3__112system_error") + ctor +
-             "ENS_10error_codeERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE").c_str(),
-            &d_system_error_ctor);
-    }
 
     // Streams: positions, long double, deleting destructors.
     add_host_streambuf_vtable(&ndk_vt_filebuf_c[2]);

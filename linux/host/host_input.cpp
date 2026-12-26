@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 #include "frameworks/frameworks_core.hpp"
@@ -461,9 +462,11 @@ bool load_sdl(Sdl& s) {
 float axis(int16_t v) { return std::fmax(-1.0f, static_cast<float>(v) / 32767.0f); }
 
 Sdl g_sdl;
+std::mutex g_pad_mtx;  // the pad is closed on its thread, the game's threads shake it
 void* g_pad = nullptr;
 
 void rumble(int left, int right, int duration_ms) {
+    std::lock_guard lock(g_pad_mtx);
     if (g_pad && g_sdl.GameControllerRumble) {
         g_sdl.GameControllerRumble(g_pad, static_cast<uint16_t>(left * 257), static_cast<uint16_t>(right * 257),
                                    static_cast<uint32_t>(duration_ms));
@@ -485,13 +488,17 @@ void gamepad_loop() {
         g_sdl.PumpEvents();
         const auto now = std::chrono::steady_clock::now();
         if (g_pad && !g_sdl.GameControllerGetAttached(g_pad)) {
+            std::lock_guard lock(g_pad_mtx);
             g_sdl.GameControllerClose(g_pad);
             g_pad = nullptr;
         }
         if (!g_pad && now >= next_scan) {
             next_scan = now + std::chrono::seconds(1);
             for (int i = 0, n = g_sdl.NumJoysticks(); i < n && !g_pad; ++i) {
-                if (g_sdl.IsGameController(i)) g_pad = g_sdl.GameControllerOpen(i);
+                if (!g_sdl.IsGameController(i)) continue;
+                void* pad = g_sdl.GameControllerOpen(i);
+                std::lock_guard lock(g_pad_mtx);
+                g_pad = pad;
             }
         }
         fw::VirtualGamepadState st{};

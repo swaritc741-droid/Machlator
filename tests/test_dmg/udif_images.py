@@ -22,7 +22,7 @@ import zlib
 from pathlib import Path
 
 SECTOR = 512
-ZERO, RAW, IGNORE, ZLIB, BZIP2, LZFSE, LZMA = 0, 1, 2, 0x80000005, 0x80000006, 0x80000007, 0x80000008
+ZERO, RAW, IGNORE, ADC, ZLIB, BZIP2, LZFSE, LZMA = 0, 1, 2, 0x80000004, 0x80000005, 0x80000006, 0x80000007, 0x80000008
 COMMENT, END = 0x7FFFFFFE, 0xFFFFFFFF
 
 
@@ -83,6 +83,8 @@ def write_samples(folder: Path) -> None:
     mib = 1 << 20
     a, b, c, d, e, g = text(mib), text(mib), text(3 * mib), text(512), text(mib), text(mib)
     noise = rnd.randbytes(mib // 2)
+    runs = b"".join(bytes([rnd.randrange(4)]) * rnd.choice((1, 3, 4, 5, 8, 254, 255, 256, 259, 260, 700)) for _ in range(20000))
+    runs = runs[:len(runs) // SECTOR * SECTOR]
     lzma2 = {"id": lzma.FILTER_LZMA2, "preset": 6}
     arm = lzma.compress(e, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64, filters=[{"id": lzma.FILTER_X86}, lzma2])
     good = [
@@ -90,6 +92,10 @@ def write_samples(folder: Path) -> None:
         (ZLIB, g, zlib.compress(g)), (IGNORE, bytes(mib), b""), (LZMA, c, xz(c, 9, lzma.CHECK_SHA256)),
         (LZMA, d, xz(d, 0, lzma.CHECK_NONE)), (LZMA, e, arm), (LZMA, noise, xz(noise)), (LZMA, bytes(2 * mib), xz(bytes(2 * mib))),
         (LZMA, a + b, xz(a) + xz(b)),
+        # bzip2: blocks of every size, runs of equal bytes, bytes that do not pack, a single sector, two streams in one chunk.
+        (BZIP2, a, bz2.compress(a)), (BZIP2, c, bz2.compress(c, 1)), (BZIP2, bytes(2 * mib), bz2.compress(bytes(2 * mib), 5)),
+        (BZIP2, noise, bz2.compress(noise)), (BZIP2, d, bz2.compress(d)), (BZIP2, runs, bz2.compress(runs, 2)),
+        (BZIP2, a + b, bz2.compress(a) + bz2.compress(b, 3)),
     ]
     (folder / "mixed.raw").write_bytes(write_image(folder / "mixed.dmg", good))
     (folder / "no_crc.raw").write_bytes(write_image(folder / "no_crc.dmg", good[:4], crc=None))
@@ -98,13 +104,19 @@ def write_samples(folder: Path) -> None:
     flipped = bytearray(packed)
     flipped[len(flipped) // 2] ^= 0x10
     unchecked = bytearray(xz(a, 6, lzma.CHECK_NONE))
+    small = bz2.compress(a)
+    spoilt = bytearray(small)
+    spoilt[len(small) // 2] ^= 0x10
     for name, kind, data, stored in (
         ("cut_short", LZMA, a, packed[:len(packed) // 2]), ("flipped_bit", LZMA, a, bytes(flipped)),
         ("not_xz", LZMA, a, lzma.compress(a, format=lzma.FORMAT_ALONE)), ("too_little", LZMA, a, xz(a[:-SECTOR])),
         ("too_much", LZMA, a, xz(a + bytes(SECTOR))), ("no_end", LZMA, a, packed[:-12]),
         # A dictionary of 128 MiB asked for in the stream's header: refused, not tried.
         ("memory", LZMA, a, lzma.compress(a, format=lzma.FORMAT_XZ, filters=[{"id": lzma.FILTER_LZMA2, "preset": 0, "dict_size": 128 * mib}])),
-        ("bzip2", BZIP2, a, bz2.compress(a)),
+        ("adc", ADC, a, a),
+        ("bz_cut", BZIP2, a, small[:len(small) // 2]), ("bz_flipped", BZIP2, a, bytes(spoilt)), ("bz_not", BZIP2, a, packed),
+        ("bz_little", BZIP2, a, bz2.compress(a[:-SECTOR])), ("bz_much", BZIP2, a, bz2.compress(a + bytes(SECTOR))),
+        ("bz_sum", BZIP2, a, small[:-3] + bytes([small[-3] ^ 1]) + small[-2:]), ("bz_empty", BZIP2, a, bz2.compress(b"")),
     ):
         write_image(folder / f"bad_{name}.dmg", [(kind, data, stored)])
     write_image(folder / "crc_wrong.dmg", [(LZMA, a, bytes(unchecked))], crc=0x12345678)

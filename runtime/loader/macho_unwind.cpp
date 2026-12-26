@@ -1,7 +1,13 @@
 #include "macho_unwind.hpp"
 
+#include <dlfcn.h>
+#include <link.h>
+
+#include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include "../core/logger.hpp"
@@ -24,6 +30,13 @@ constexpr uint32_t kModeFrame = 0x04000000u;      // fp / lr pair on the stack, 
 constexpr uint32_t kHasLsda = 0x40000000u;
 constexpr uint32_t kPersonalityShift = 28;
 constexpr uint32_t kPersonalityMask = 0x3u;
+
+// DWARF numbers of the frame pointer, the return address and the stack pointer.
+#if defined(__x86_64__)  // tests/test_loader/unwind_test.cpp on the PC
+constexpr uint8_t kFp = 6, kLr = 16, kSp = 7;
+#else
+constexpr uint8_t kFp = 29, kLr = 30, kSp = 31;
+#endif
 
 struct Func {
     uint32_t off;   // from the image's Mach-O header
@@ -124,9 +137,75 @@ bool read_compact_table(Reader ui, std::vector<Func>& funcs, std::vector<uint32_
 std::mutex g_tables_mtx;
 std::vector<std::vector<uint8_t>*> g_tables;
 
+// --- How libunwind finds the tables ---
+// For every frame it unwinds, LLVM libunwind asks dl_iterate_phdr for the loaded module the address lies in and looks the
+// function up in that module's sorted table (.eh_frame_hdr). What __unw_add_dynamic_eh_frame_section adds goes into one
+// unsorted list instead, searched from its start for every frame after all the process's modules were asked. With the
+// 141,418 functions of Path of Exile that took most of a throw: 8,192 of them in the first 7.8 s of its start (log of
+// 2026-12-15). So the dl_iterate_phdr below, which the libunwind inside this library is linked to, shows each Mach-O image
+// as a module with such a table, before the system's own modules.
+struct ImageModule {
+    ElfW(Phdr) phdr[2];
+    dl_phdr_info info;
+};
+constexpr int kMaxImageModules = 512;
+ImageModule g_image_modules[kMaxImageModules];
+std::atomic<int> g_image_module_count{0};
+constexpr uint32_t kNoFrames = 0;  // an empty .eh_frame: what is not in the sorted table is not searched for one by one
+
+// Shows [start, start + size) with its table: `fdes` = (function's address, its frame description). False: no room.
+bool add_image_module(uintptr_t start, size_t size, std::vector<std::pair<uintptr_t, uintptr_t>>& fdes) {
+    std::lock_guard lock(g_tables_mtx);
+    const int n = g_image_module_count.load(std::memory_order_relaxed);
+    if (n >= kMaxImageModules) return false;
+    if (!std::is_sorted(fdes.begin(), fdes.end())) std::sort(fdes.begin(), fdes.end());
+    auto* hdr = new std::vector<uint8_t>();
+    const auto at = [&] { return reinterpret_cast<uintptr_t>(hdr->data()); };
+    Out out;
+    out.b.reserve(16 + fdes.size() * 16);
+    out.u8(1);     // version
+    out.u8(0x00);  // .eh_frame's address: absolute
+    out.u8(0x03);  // the number of entries: udata4
+    out.u8(0x3c);  // the entries: sdata8, relative to this header
+    out.u64(reinterpret_cast<uintptr_t>(&kNoFrames));
+    out.u32(static_cast<uint32_t>(fdes.size()));
+    *hdr = std::move(out.b);
+    const size_t head = hdr->size();
+    hdr->resize(head + fdes.size() * 16);
+    for (size_t i = 0; i < fdes.size(); ++i) {
+        const uint64_t entry[2] = {fdes[i].first - at(), fdes[i].second - at()};
+        std::memcpy(hdr->data() + head + i * 16, entry, 16);
+    }
+    g_tables.push_back(hdr);
+
+    ImageModule& m = g_image_modules[n];
+    m.phdr[0].p_type = PT_LOAD;
+    m.phdr[0].p_flags = PF_R;  // not PF_X: the CPU profiler keeps the images in a list of its own
+    m.phdr[0].p_vaddr = 0;
+    m.phdr[0].p_memsz = size;
+    m.phdr[1].p_type = PT_GNU_EH_FRAME;
+    m.phdr[1].p_flags = PF_R;
+    m.phdr[1].p_vaddr = at() - start;  // may be below: the addition wraps back
+    m.phdr[1].p_memsz = hdr->size();
+    m.info.dlpi_addr = start;
+    m.info.dlpi_name = "";
+    m.info.dlpi_phdr = m.phdr;
+    m.info.dlpi_phnum = 2;
+    g_image_module_count.store(n + 1, std::memory_order_release);
+    return true;
+}
+
+using IterateFn = int (*)(int (*)(dl_phdr_info*, size_t, void*), void*);
+
 }  // namespace
 
+int iterate_host_modules(int (*cb)(dl_phdr_info*, size_t, void*), void* data) {
+    static const auto system = reinterpret_cast<IterateFn>(::dlsym(::dlopen("libdl.so", RTLD_NOW), "dl_iterate_phdr"));
+    return system ? system(cb, data) : 0;
+}
+
 void register_image_unwind(const LoadedImage& img) {
+    iterate_host_modules([](dl_phdr_info*, size_t, void*) { return 1; }, nullptr);  // found now, not in the first throw
     const char* name = img.parsed.path.c_str();
     if (const char* slash = std::strrchr(name, '/')) name = slash + 1;
     const uintptr_t span_end = img.span_start + img.span_size;
@@ -180,6 +259,7 @@ void register_image_unwind(const LoadedImage& img) {
             }
         }
         auto* table = new std::vector<uint8_t>();
+        std::vector<std::pair<uintptr_t, uintptr_t>> fdes(funcs.size());  // by function; {0, 0}: none made
         Out out;
         out.b.reserve(funcs.size() * 48 + 256);
         // libunwind's section walk checks every FDE against the CIE it parsed last, so each group's FDEs follow
@@ -200,7 +280,7 @@ void register_image_unwind(const LoadedImage& img) {
             }
             out.u8(1);                       // code alignment factor
             out.u8(0x78);                    // data alignment factor -8
-            out.u8(30);                      // return address register: lr
+            out.u8(kLr);                     // return address register
             if (group == 0) {
                 out.u8(1);                   // augmentation data: R
                 out.u8(0x00);                // FDE addresses are absolute pointers
@@ -219,6 +299,7 @@ void register_image_unwind(const LoadedImage& img) {
                 const Func& f = funcs[i];
                 const uint32_t next = i + 1 < funcs.size() ? funcs[i + 1].off : end_off;
                 const size_t fde = out.b.size();
+                fdes[i] = {img.base + f.off, fde};
                 out.u32(0);                  // length, patched below
                 out.u32(static_cast<uint32_t>(out.b.size() - cie));
                 out.u64(img.base + f.off);
@@ -231,12 +312,12 @@ void register_image_unwind(const LoadedImage& img) {
                 }
                 uint32_t slot = 0;           // saved registers go down from the CFA in 8-byte slots
                 if ((f.enc & kModeMask) == kModeFrame) {
-                    out.b.insert(out.b.end(), {0x0c, 29, 16});              // DW_CFA_def_cfa fp, 16
-                    out.b.insert(out.b.end(), {0x80 | 30, 1, 0x80 | 29, 2});  // lr at CFA-8, fp at CFA-16
+                    out.b.insert(out.b.end(), {0x0c, kFp, 16});                 // DW_CFA_def_cfa fp, 16
+                    out.b.insert(out.b.end(), {0x80 | kLr, 1, 0x80 | kFp, 2});  // lr at CFA-8, fp at CFA-16
                     slot = 2;
                 } else {
                     out.u8(0x0c);            // DW_CFA_def_cfa sp, stack size
-                    out.u8(31);
+                    out.u8(kSp);
                     out.uleb(((f.enc >> 12) & 0xFFFu) * 16u);
                 }
                 for (uint32_t pair = 0; pair < 5; ++pair) {  // x19/x20 .. x27/x28
@@ -272,7 +353,10 @@ void register_image_unwind(const LoadedImage& img) {
                 std::lock_guard lock(g_tables_mtx);
                 g_tables.push_back(table);
             }
-            __unw_add_dynamic_eh_frame_section(reinterpret_cast<uintptr_t>(table->data()));
+            const auto first = reinterpret_cast<uintptr_t>(table->data());
+            std::erase_if(fdes, [](const auto& f) { return f.first == 0; });
+            for (auto& f : fdes) f.second += first;
+            if (!add_image_module(img.span_start, img.span_size, fdes)) __unw_add_dynamic_eh_frame_section(first);
         } else {
             delete table;
         }
@@ -305,3 +389,13 @@ void register_image_unwind(const LoadedImage& img) {
 }
 
 }  // namespace machlator::loader
+
+// The one libunwind calls (see g_image_modules). Hidden: every other library in the process keeps the system's.
+extern "C" __attribute__((visibility("hidden"))) int dl_iterate_phdr(int (*cb)(dl_phdr_info*, size_t, void*), void* data) {
+    using namespace machlator::loader;
+    for (int i = g_image_module_count.load(std::memory_order_acquire) - 1; i >= 0; --i) {
+        dl_phdr_info info = g_image_modules[i].info;
+        if (const int r = cb(&info, sizeof(info), data)) return r;
+    }
+    return iterate_host_modules(cb, data);
+}

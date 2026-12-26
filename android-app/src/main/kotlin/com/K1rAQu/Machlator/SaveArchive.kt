@@ -242,6 +242,18 @@ object SaveArchive {
 
     class BadArchive(message: String) : Exception(message)
 
+    /** What is left of [input], null when it is more than [most] bytes: a small file packed to unpack without end. */
+    fun readUpTo(input: InputStream, most: Int): ByteArray? {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(1 shl 16)
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) return out.toByteArray()
+            if (out.size() + n > most) return null
+            out.write(buf, 0, n)
+        }
+    }
+
     /**
      * Unpacks [input] into [staging] (emptied first) and checks it against its manifest. Throws [BadArchive] with a
      * reason a person can read: not a saves archive, an unsafe name, a missing file, a wrong size or checksum.
@@ -260,9 +272,7 @@ object SaveArchive {
                 val e = zip.nextEntry ?: break
                 if (++count > MAX_ENTRIES) throw BadArchive("too many entries")
                 if (e.name == MANIFEST) {
-                    manifestText = zip.readBytes().toString(Charsets.UTF_8).also {
-                        if (it.length > (64 shl 20)) throw BadArchive("manifest too large")
-                    }
+                    manifestText = (readUpTo(zip, 64 shl 20) ?: throw BadArchive("manifest too large")).toString(Charsets.UTF_8)
                     continue
                 }
                 if (e.isDirectory) {
@@ -297,7 +307,8 @@ object SaveArchive {
             val got = seen[f.rel] ?: throw BadArchive("missing file ${f.rel}")
             if (got.size != f.size || got.sha256 != f.sha256) throw BadArchive("damaged file ${f.rel}")
         }
-        for (rel in seen.keys) if (m.files.none { it.rel == rel }) throw BadArchive("file ${rel} is not in the manifest")
+        val named = m.files.mapTo(HashSet()) { it.rel }
+        for (rel in seen.keys) if (rel !in named) throw BadArchive("file ${rel} is not in the manifest")
         return m
     }
 

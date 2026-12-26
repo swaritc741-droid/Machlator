@@ -113,7 +113,10 @@ private:
 class LsfgImage {
 public:
     LsfgImage() = default;
-    LsfgImage(const Device& device, VkExtent2D extent, VkFormat format = LSFG_DEFAULT_FORMAT);
+    // written = false (Machlator): only copied into and sampled, never written by a shader. A Mali GPU keeps an image
+    // with storage usage uncompressed.
+    LsfgImage(const Device& device, VkExtent2D extent, VkFormat format = LSFG_DEFAULT_FORMAT,
+              bool written = true);
     ~LsfgImage();
 
     LsfgImage(const LsfgImage&) = delete;
@@ -334,11 +337,13 @@ public:
     }
 
     [[nodiscard]] bool Valid() const {
-        return pipeline != VK_NULL_HANDLE;
+        return !pipelines.empty();
     }
 
-    void Bind(VkCommandBuffer cmdbuf, VkDescriptorSet set) const;
-    void BindPipeline(VkCommandBuffer cmdbuf) const;
+    // The whole pass over one set of descriptors: every part of a wide shader, else the one there is (LsfgShaders::Get).
+    void Dispatch(VkCommandBuffer cmdbuf, VkDescriptorSet set, uint32_t groups_x, uint32_t groups_y) const;
+    [[nodiscard]] size_t Parts() const { return pipelines.size(); }
+    void BindPipeline(VkCommandBuffer cmdbuf, size_t part) const;
     void BindSet(VkCommandBuffer cmdbuf, VkDescriptorSet set) const;
 
 private:
@@ -347,7 +352,7 @@ private:
     VkDevice device{VK_NULL_HANDLE};
     VkDescriptorSetLayout descriptor_set_layout{VK_NULL_HANDLE};
     VkPipelineLayout pipeline_layout{VK_NULL_HANDLE};
-    VkPipeline pipeline{VK_NULL_HANDLE};
+    std::vector<VkPipeline> pipelines;
     uint32_t descriptor_count{};
 };
 

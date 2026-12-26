@@ -1,6 +1,6 @@
 // CommonCrypto digests (libSystem's CC_MD4 / CC_MD5 / CC_SHA1 / CC_SHA224 / CC_SHA256 / CC_SHA384 / CC_SHA512, the
 // one-shot forms and Init / Update / Final). Written here from the published algorithms (RFC 1320, RFC 1321,
-// FIPS 180-4); tests: tests/test_commoncrypto. The context is the caller's CC_*_CTX: our state is kept inside it and
+// FIPS 180-4); tests: tests/test_darwin. The context is the caller's CC_*_CTX: our state is kept inside it and
 // fits the size Apple's header gives it (MD4 / MD5 92 bytes, SHA1 96, SHA256 104, SHA512 208).
 //
 // First needed by Control (0.1.67 log 174258: every one of them unresolved).
@@ -9,6 +9,15 @@
 
 #include <algorithm>
 #include <cstring>
+
+#if defined(__aarch64__)
+#include <sys/auxv.h>
+
+#include "sha256_armv8.hpp"
+#ifndef HWCAP_SHA2
+#define HWCAP_SHA2 (1 << 6)
+#endif
+#endif
 
 namespace machlator::darwin::cc {
 namespace {
@@ -152,16 +161,17 @@ struct Sha256 {  // 104 bytes: exactly CC_SHA256_CTX
 };
 static_assert(sizeof(Sha256) <= 104);
 
+constexpr uint32_t kSha256[64] = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+
 void sha256_block(uint32_t* h, const uint8_t* p) {
-    static const uint32_t K[64] = {
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
     uint32_t w[64];
     for (int i = 0; i < 16; ++i) w[i] = be32(p + 4 * i);
     for (int i = 16; i < 64; ++i) {
@@ -173,7 +183,7 @@ void sha256_block(uint32_t* h, const uint8_t* p) {
     for (int i = 0; i < 64; ++i) {
         const uint32_t S1 = ror32(e, 6) ^ ror32(e, 11) ^ ror32(e, 25);
         const uint32_t ch = (e & f) ^ (~e & g);
-        const uint32_t t1 = hh + S1 + ch + K[i] + w[i];
+        const uint32_t t1 = hh + S1 + ch + kSha256[i] + w[i];
         const uint32_t S0 = ror32(a, 2) ^ ror32(a, 13) ^ ror32(a, 22);
         const uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
         const uint32_t t2 = S0 + mj;
@@ -182,8 +192,20 @@ void sha256_block(uint32_t* h, const uint8_t* p) {
     h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
 }
 
+// All that a game played from the PC reads comes through here (the HMAC of every frame, vfs/net_client.cpp).
+void sha256_blocks(uint32_t* h, const uint8_t* p, size_t blocks) {
+#if defined(__aarch64__)
+    static const bool own_instructions = (::getauxval(AT_HWCAP) & HWCAP_SHA2) != 0;
+    if (own_instructions) return sha256_blocks_armv8(h, p, blocks, kSha256);
+#endif
+    for (; blocks != 0; --blocks, p += 64) sha256_block(h, p);
+}
+void sha1_blocks(uint32_t* h, const uint8_t* p, size_t blocks) {
+    for (; blocks != 0; --blocks, p += 64) sha1_block(h, p);
+}
+
 // One update / final for the 64-byte-block, big-endian-length hashes (SHA-1, SHA-256).
-template <typename S, void (*Block)(uint32_t*, const uint8_t*)>
+template <typename S, void (*Blocks)(uint32_t*, const uint8_t*, size_t)>
 void be_update(S* s, const uint8_t* p, size_t n) {
     size_t used = s->total % 64;
     s->total += n;
@@ -192,20 +214,24 @@ void be_update(S* s, const uint8_t* p, size_t n) {
         std::memcpy(s->buf + used, p, take);
         p += take; n -= take; used += take;
         if (used < 64) return;
-        Block(s->h, s->buf);
+        Blocks(s->h, s->buf, 1);
     }
-    for (; n >= 64; p += 64, n -= 64) Block(s->h, p);
+    if (n >= 64) {
+        Blocks(s->h, p, n / 64);
+        p += n / 64 * 64;
+        n %= 64;
+    }
     std::memcpy(s->buf, p, n);
 }
-template <typename S, void (*Block)(uint32_t*, const uint8_t*)>
+template <typename S, void (*Blocks)(uint32_t*, const uint8_t*, size_t)>
 void be_final(S* s, uint8_t* out, int words) {
     const uint64_t bits = s->total * 8;
     static const uint8_t pad[64] = {0x80};
     const size_t used = s->total % 64;
-    be_update<S, Block>(s, pad, used < 56 ? 56 - used : 120 - used);
+    be_update<S, Blocks>(s, pad, used < 56 ? 56 - used : 120 - used);
     uint8_t len[8];
     put_be64(len, bits);
-    be_update<S, Block>(s, len, 8);
+    be_update<S, Blocks>(s, len, 8);
     for (int i = 0; i < words; ++i) put_be32(out + 4 * i, s->h[i]);
 }
 
@@ -298,8 +324,8 @@ int sha1_init(void* c) {
     std::memcpy(s->h, iv, sizeof(iv));
     return 1;
 }
-int sha1_update(void* c, const void* d, uint32_t n) { be_update<Sha1, sha1_block>(static_cast<Sha1*>(c), static_cast<const uint8_t*>(d), n); return 1; }
-int sha1_final(uint8_t* md, void* c) { be_final<Sha1, sha1_block>(static_cast<Sha1*>(c), md, 5); return 1; }
+int sha1_update(void* c, const void* d, uint32_t n) { be_update<Sha1, sha1_blocks>(static_cast<Sha1*>(c), static_cast<const uint8_t*>(d), n); return 1; }
+int sha1_final(uint8_t* md, void* c) { be_final<Sha1, sha1_blocks>(static_cast<Sha1*>(c), md, 5); return 1; }
 uint8_t* sha1(const void* d, uint32_t n, uint8_t* md) { Sha1 s; sha1_init(&s); sha1_update(&s, d, n); sha1_final(md, &s); return md; }
 
 int sha256_init(void* c) {
@@ -316,9 +342,9 @@ int sha224_init(void* c) {
     std::memcpy(s->h, iv, sizeof(iv));
     return 1;
 }
-int sha256_update(void* c, const void* d, uint32_t n) { be_update<Sha256, sha256_block>(static_cast<Sha256*>(c), static_cast<const uint8_t*>(d), n); return 1; }
-int sha256_final(uint8_t* md, void* c) { be_final<Sha256, sha256_block>(static_cast<Sha256*>(c), md, 8); return 1; }
-int sha224_final(uint8_t* md, void* c) { be_final<Sha256, sha256_block>(static_cast<Sha256*>(c), md, 7); return 1; }
+int sha256_update(void* c, const void* d, uint32_t n) { be_update<Sha256, sha256_blocks>(static_cast<Sha256*>(c), static_cast<const uint8_t*>(d), n); return 1; }
+int sha256_final(uint8_t* md, void* c) { be_final<Sha256, sha256_blocks>(static_cast<Sha256*>(c), md, 8); return 1; }
+int sha224_final(uint8_t* md, void* c) { be_final<Sha256, sha256_blocks>(static_cast<Sha256*>(c), md, 7); return 1; }
 uint8_t* sha256(const void* d, uint32_t n, uint8_t* md) { Sha256 s; sha256_init(&s); sha256_update(&s, d, n); sha256_final(md, &s); return md; }
 uint8_t* sha224(const void* d, uint32_t n, uint8_t* md) { Sha256 s; sha224_init(&s); sha256_update(&s, d, n); sha224_final(md, &s); return md; }
 

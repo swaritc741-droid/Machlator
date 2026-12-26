@@ -35,7 +35,7 @@ LsfgChain::LsfgChain(const Device& device, const LsfgShaders& shaders, VkExtent2
     if (descriptor_pool == VK_NULL_HANDLE) return;
 
     for (auto& image : frames) {
-        image = LsfgImage(device, extent, format);
+        image = LsfgImage(device, extent, format, /*written=*/false);
         if (!image.Valid()) return;
     }
 
@@ -102,9 +102,11 @@ void LsfgChain::DispatchShared(VkCommandBuffer cmdbuf, uint64_t frame_count) {
         }
         barriers.Build();
 
-        alpha_passes.Get(stage).BindPipeline(cmdbuf);
-        for (auto& level : alpha) {
-            level.DispatchStage(cmdbuf, frame_count, stage);
+        for (size_t part = 0; part < alpha_passes.Get(stage).Parts(); ++part) {
+            alpha_passes.Get(stage).BindPipeline(cmdbuf, part);
+            for (auto& level : alpha) {
+                level.DispatchStage(cmdbuf, frame_count, stage);
+            }
         }
     }
 

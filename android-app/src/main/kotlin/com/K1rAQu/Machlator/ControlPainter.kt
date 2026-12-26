@@ -50,11 +50,17 @@ class ControlPainter {
     private val rect = RectF()
     private val inner = RectF()
     private val path = Path()
+    private var dash: DashPathEffect? = null  // for a unit of dashUnit
+    private var dashUnit = 0f
+    private var round: CornerPathEffect? = null  // for corners of roundBy
+    private var roundBy = 0f
     private var am = 1f  // the opacity of the control being drawn
 
     companion object {
         private const val GLASS = 0xFF0C0E13.toInt()
         private const val WHITE = 0xFFFFFFFF.toInt()
+        private val ARM_X = floatArrayOf(0f, 0f, -1f, 1f)
+        private val ARM_Y = floatArrayOf(-1f, 1f, 0f, 0f)
 
         /** The arrow of a mouse pointer: its tip at ([x], [y]), [h] tall. */
         fun pointerPath(p: Path, x: Float, y: Float, h: Float) {
@@ -366,11 +372,11 @@ class ControlPainter {
         val step = (2.0 * PI / teeth).toFloat()
         path.reset()
         for (i in 0 until teeth) {
-            val a = i * step
-            val pts = arrayOf(a - step * 0.30f to ri, a - step * 0.17f to ro, a + step * 0.17f to ro, a + step * 0.30f to ri)
-            for ((j, p) in pts.withIndex()) {
-                val x = c.cx + cos(p.first) * p.second
-                val y = c.cy + sin(p.first) * p.second
+            for (j in 0..3) {
+                val a = i * step + step * (if (j == 0) -0.30f else if (j == 1) -0.17f else if (j == 2) 0.17f else 0.30f)
+                val r = if (j == 0 || j == 3) ri else ro
+                val x = c.cx + cos(a) * r
+                val y = c.cy + sin(a) * r
                 if (i == 0 && j == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
         }
@@ -439,7 +445,11 @@ class ControlPainter {
         rect.set(it.cx - it.hw, it.cy - it.hh, it.cx + it.hw, it.cy + it.hh)
         stroke.strokeWidth = hairline()
         stroke.color = rimOf(it.el, 0x8C)
-        stroke.pathEffect = DashPathEffect(floatArrayOf(1.6f * unit, 1.2f * unit), 0f)
+        if (dash == null || dashUnit != unit) {
+            dash = DashPathEffect(floatArrayOf(1.6f * unit, 1.2f * unit), 0f)
+            dashUnit = unit
+        }
+        stroke.pathEffect = dash
         canvas.drawRoundRect(rect, 2.4f * unit, 2.4f * unit, stroke)
         stroke.pathEffect = null
         fill.color = c(accentOf(it.el), 0x12)
@@ -486,8 +496,12 @@ class ControlPainter {
         val x1 = it.cx + it.hw
         val y0 = it.cy - it.hh
         val y1 = it.cy + it.hh
-        for ((x, sx) in listOf(x0 to 1f, x1 to -1f)) {
-            for ((y, sy) in listOf(y0 to 1f, y1 to -1f)) {
+        for (i in 0..1) {
+            val x = if (i == 0) x0 else x1
+            val sx = if (i == 0) 1f else -1f
+            for (j in 0..1) {
+                val y = if (j == 0) y0 else y1
+                val sy = if (j == 0) 1f else -1f
                 path.reset()
                 path.moveTo(x, y + sy * l)
                 path.lineTo(x, y + sy * r)
@@ -548,6 +562,13 @@ class ControlPainter {
         am = keep
     }
 
+    private fun armOn(d: ControlsEngine.Item, arm: Int): Boolean = when (arm) {
+        0 -> d.ny > 0.5f
+        1 -> d.ny < -0.5f
+        2 -> d.nx < -0.5f
+        else -> d.nx > 0.5f
+    }
+
     /** A d-pad: one cross; the arm (or two, on a diagonal) under the finger fills with the accent. */
     private fun drawDpad(canvas: Canvas, d: ControlsEngine.Item) {
         val el = d.el
@@ -560,17 +581,20 @@ class ControlPainter {
         path.lineTo(d.cx + a, d.cy + r); path.lineTo(d.cx - a, d.cy + r); path.lineTo(d.cx - a, d.cy + a)
         path.lineTo(d.cx - r, d.cy + a); path.lineTo(d.cx - r, d.cy - a); path.lineTo(d.cx - a, d.cy - a)
         path.close()
-        val round = CornerPathEffect(a * (if (el.console) 0.9f else 0.5f))
+        if (round == null || roundBy != a * (if (el.console) 0.9f else 0.5f)) {
+            roundBy = a * (if (el.console) 0.9f else 0.5f)
+            round = CornerPathEffect(roundBy)
+        }
         fill.pathEffect = round
         stroke.pathEffect = round
         fill.color = if (preview) c(WHITE, 0x2B) else c(GLASS, if (el.console) 0x2E else 0x73)
         canvas.drawPath(path, fill)
         fill.pathEffect = null
-        // Arms: up, down, left, right as (direction x, direction y on screen, pressed).
-        val arms = arrayOf(
-            Triple(0f, -1f, d.ny > 0.5f), Triple(0f, 1f, d.ny < -0.5f), Triple(-1f, 0f, d.nx < -0.5f), Triple(1f, 0f, d.nx > 0.5f))
-        for ((ux, uy, on) in arms) {
-            if (!on) continue
+        // Arms: up, down, left, right, each by its direction on screen.
+        for (arm in 0..3) {
+            if (!armOn(d, arm)) continue
+            val ux = ARM_X[arm]
+            val uy = ARM_Y[arm]
             fill.color = c(accent, if (el.console) 0x59 else 0xEB)
             val x0 = d.cx + ux * a
             val y0 = d.cy + uy * a
@@ -586,7 +610,10 @@ class ControlPainter {
         if (el.console) return  // the console look has no arrows
         // The arrow of each arm.
         val t = a * 0.46f
-        for ((ux, uy, on) in arms) {
+        for (arm in 0..3) {
+            val ux = ARM_X[arm]
+            val uy = ARM_Y[arm]
+            val on = armOn(d, arm)
             val mx = d.cx + ux * (r + a) / 2f
             val my = d.cy + uy * (r + a) / 2f
             path.reset()

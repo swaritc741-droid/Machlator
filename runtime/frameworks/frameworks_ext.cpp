@@ -481,9 +481,9 @@ long cf_string_max_size_for_enc(long len, uint32_t) { return len * 4 + 4; }
 // converts the UTF-16 units in range, returns how many were converted and puts the byte count in *usedBufLen. With
 // buffer NULL it only measures (maxBufLen ignored); otherwise it stops before a character that does not fit. A
 // character the encoding cannot hold becomes lossByte, or ends the conversion when lossByte is 0. Encodings: UTF-8,
-// ASCII, ISO Latin 1, UTF-16 (kCFStringEncodingUnicode in host order, with a BOM when isExternalRepresentation; BE;
-// LE). Any other is logged once and converted as UTF-8. Until the runtime audit of 2026-11-30 it copied UTF-8 bytes at
-// byte offsets whatever the encoding.
+// ASCII, ISO Latin 1, MacRoman, UTF-16 (kCFStringEncodingUnicode in host order, with a BOM when isExternalRepresentation;
+// BE; LE), UTF-32. Any other is logged once and converted as UTF-8. Until the runtime audit of 2026-11-30 it copied UTF-8
+// bytes at byte offsets whatever the encoding.
 long cf_string_get_bytes(void* s, long loc, long len, uint32_t enc, uint8_t loss_byte, bool external, uint8_t* buf,
                          long max_len, long* used) {
     const std::u16string u = cf_string_utf16(s);
@@ -496,13 +496,15 @@ long cf_string_get_bytes(void* s, long loc, long len, uint32_t enc, uint8_t loss
         loc = std::min(std::max(loc, 0L), size);
         len = std::min(std::max(len, 0L), size - loc);
     }
-    enum class Out { kUtf8, kAscii, kLatin1, kUtf16Le, kUtf16Be, kUtf32Le, kUtf32Be };
+    enum class Out { kUtf8, kAscii, kLatin1, kMacRoman, kUtf16Le, kUtf16Be, kUtf32Le, kUtf32Be };
     Out mode = Out::kUtf8;
     bool bom = false;
     switch (enc) {
         case 0x08000100: mode = Out::kUtf8; break;                     // kCFStringEncodingUTF8
         case 0x0600: mode = Out::kAscii; break;                        // kCFStringEncodingASCII
         case 0x0201: mode = Out::kLatin1; break;                       // kCFStringEncodingISOLatin1
+        // kCFStringEncodingMacRoman, what CFStringGetSystemEncoding answers; an absolute path stays UTF-8.
+        case 0: mode = !u.empty() && u[0] == u'/' ? Out::kUtf8 : Out::kMacRoman; break;
         case 0x0100: mode = Out::kUtf16Le; bom = external; break;     // kCFStringEncodingUnicode / UTF16, host order
         case 0x10000100: mode = Out::kUtf16Be; break;                  // kCFStringEncodingUTF16BE
         case 0x14000100: mode = Out::kUtf16Le; break;                  // kCFStringEncodingUTF16LE
@@ -568,6 +570,9 @@ long cf_string_get_bytes(void* s, long loc, long len, uint32_t enc, uint8_t loss
                     break;
                 case Out::kLatin1:
                     if (c < 0x100) bytes[n++] = static_cast<uint8_t>(c);
+                    break;
+                case Out::kMacRoman:
+                    if (const int b = mac_roman_byte(c); b >= 0) bytes[n++] = static_cast<uint8_t>(b);
                     break;
                 case Out::kUtf16Le:
                     bytes[n++] = static_cast<uint8_t>(c & 0xFF);
@@ -827,7 +832,7 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_fd("_NSEqualSizes", +[](double w1, double h1, double w2, double h2) -> bool { return w1 == w2 && h1 == h2; });
     reg_fd("_NSIsEmptyRect", +[](double, double, double w, double h) -> bool { return w <= 0 || h <= 0; });
     reg_fd("_NSPointInRect", +[](double px, double py, double rx, double ry, double rw, double rh) -> bool {
-        return px >= rx && px <= rx + rw && py >= ry && py <= ry + rh;
+        return px >= rx && px < rx + rw && py >= ry && py < ry + rh;  // the far edges belong to the next rectangle
     });
     // NSMouseInRect(point, rect, flipped): x in [minX, maxX); y in [minY, maxY) when flipped, else (minY, maxY].
     // SDL2's Cocoa_WindowListener mouseDown: drops a click outside the content view's frame with it: unresolved
@@ -1087,29 +1092,6 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_sec("_SecTrustSetAnchorCertificatesOnly", +[](const void*, uint8_t) -> int32_t { return 0; });
     reg_sec("_SecTrustCopyPublicKey", +[](const void*) -> void* { return nullptr; });
     reg_sec("_SecTrustEvaluate", +[](const void*, uint32_t* res) -> int32_t { if (res) *res = 5u; return 0; });
-    reg_sec("_SSLCreateContext", +[](const void*, int, int) -> void* { return reinterpret_cast<void*>(1); });
-    reg_sec("_SSLClose", +[](void*) -> int32_t { return 0; });
-    reg_sec("_SSLSetIOFuncs", +[](void*, void*, void*) -> int32_t { return 0; });
-    reg_sec("_SSLSetConnection", +[](void*, const void*) -> int32_t { return 0; });
-    reg_sec("_SSLSetPeerDomainName", +[](void*, const char*, size_t) -> int32_t { return 0; });
-    reg_sec("_SSLSetPeerID", +[](void*, const void*, size_t) -> int32_t { return 0; });
-    reg_sec("_SSLSetProtocolVersionMin", +[](void*, int) -> int32_t { return 0; });
-    reg_sec("_SSLSetProtocolVersionMax", +[](void*, int) -> int32_t { return 0; });
-    reg_sec("_SSLSetSessionOption", +[](void*, int, uint8_t) -> int32_t { return 0; });
-    reg_sec("_SSLSetALPNProtocols", +[](void*, const void*) -> int32_t { return 0; });
-    reg_sec("_SSLCopyALPNProtocols", +[](void*, void** arr) -> int32_t { if (arr) *arr = cf_array_create_mutable(nullptr, 0, nullptr); return 0; });
-    reg_sec("_SSLSetCertificate", +[](void*, const void*) -> int32_t { return 0; });
-    reg_sec("_SSLSetEnabledCiphers", +[](void*, const uint16_t*, size_t) -> int32_t { return 0; });
-    reg_sec("_SSLGetNumberSupportedCiphers", +[](void*, size_t* num) -> int32_t { if (num) *num = 1; return 0; });
-    reg_sec("_SSLGetSupportedCiphers", +[](void*, uint16_t* c, size_t* num) -> int32_t { if (c && num && *num >= 1) c[0] = 0xC02Fu; if (num) *num = 1; return 0; });
-    reg_sec("_SSLGetSessionState", +[](void*, int* st) -> int32_t { if (st) *st = 3; return 0; });
-    reg_sec("_SSLGetNegotiatedCipher", +[](void*, uint16_t* c) -> int32_t { if (c) *c = 0; return 0; });
-    reg_sec("_SSLGetNegotiatedProtocolVersion", +[](void*, int* p) -> int32_t { if (p) *p = 0; return 0; });
-    reg_sec("_SSLGetBufferedReadSize", +[](void*, size_t* sz) -> int32_t { if (sz) *sz = 0; return 0; });
-    reg_sec("_SSLCopyPeerTrust", +[](void*, void** t) -> int32_t { if (t) *t = nullptr; return -9800; });
-    reg_sec("_SSLHandshake", +[](void*) -> int32_t { return -9806; });
-    reg_sec("_SSLRead", +[](void*, void*, size_t, size_t* p) -> int32_t { if (p) *p = 0; return -9806; });
-    reg_sec("_SSLWrite", +[](void*, const void*, size_t, size_t* p) -> int32_t { if (p) *p = 0; return -9806; });
     resolver.register_host_symbol("_DNSServiceRegister", reinterpret_cast<void*>(
         +[](void** sd, uint32_t, uint32_t, const char*, const char*, const char*, const char*, uint16_t, uint16_t, const void*, void*, void*) -> int32_t {
             if (sd) *sd = nullptr;

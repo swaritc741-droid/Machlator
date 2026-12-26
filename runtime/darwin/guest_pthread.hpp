@@ -6,6 +6,8 @@
 
 #include <pthread.h>
 
+#include <cstdint>
+
 namespace machlator::darwin {
 
 pthread_t guest_pthread_self();
@@ -14,6 +16,10 @@ pthread_t guest_pthread_self();
 pthread_t guest_to_host(pthread_t t);
 // The game handle of a host thread (made for it if it has none yet).
 pthread_t guest_of_host(pthread_t host);
+// The Mach port name noted for a running thread (a game handle, or the calling thread's host value): 0 = none noted,
+// or the thread has ended.
+uint32_t guest_port(pthread_t t);
+void guest_set_port(pthread_t t, uint32_t port);
 
 }  // namespace machlator::darwin
 

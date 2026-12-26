@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 // The host's EGL and the GL functions the runtime itself calls, loaded at run time (libEGL.so.1): no EGL or GL
@@ -181,7 +182,7 @@ struct Egl {
 // The config of a pixel format: color channels of 8 bits, as a Mac gives them for any color size a game asks for, with an
 // alpha channel only if it asks for one. eglChooseConfig sorts deeper channels first, and a request for 8 bits without
 // alpha gets 10 bits a channel as its first answer; no 8-bit config: that first answer.
-inline EGLConfig choose_config(const Egl* e, bool alpha, EGLint depth, EGLint stencil, EGLint samples) {
+inline EGLConfig config_with(const Egl* e, bool alpha, EGLint depth, EGLint stencil, EGLint samples) {
     const EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
                             EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, alpha ? 8 : 0,
                             EGL_DEPTH_SIZE, depth, EGL_STENCIL_SIZE, stencil,
@@ -201,6 +202,20 @@ inline EGLConfig choose_config(const Egl* e, bool alpha, EGLint depth, EGLint st
         if (!other_alpha) other_alpha = list[i];
     }
     return other_alpha ? other_alpha : list[0];
+}
+
+// The sizes are wishes on a Mac (the depth buffer that comes closest to the size asked for is preferred) and the least a
+// config may have in EGL. Mesa's end at 24 bits of depth, 8 of stencil and the samples the GPU has: a game that asked for
+// 32 bits of depth, as Mac programs do, or for 16 samples got no context at all. So what there is no config for is asked for
+// again with 24 and 8 bits, then with half the samples, down to none.
+inline EGLConfig choose_config(const Egl* e, bool alpha, EGLint depth, EGLint stencil, EGLint samples) {
+    for (EGLint s = std::max(samples, 0);; s /= 2) {
+        if (EGLConfig c = config_with(e, alpha, depth, stencil, s)) return c;
+        if (depth > 24 || stencil > 8) {
+            if (EGLConfig c = config_with(e, alpha, std::min(depth, 24), std::min(stencil, 8), s)) return c;
+        }
+        if (s == 0) return nullptr;
+    }
 }
 
 // Framebuffer 0 is a pbuffer, which has a front buffer only. Mesa draws into that one when a game asks for GL_BACK (the

@@ -363,10 +363,10 @@ class LoadingView(ctx: Context, game: GameEntry?, store: String = "", art: Boole
     }
 
     /**
-     * The button that ends the compiling before the start, in the part the game can also do while it runs (the stages 1
-     * and 2, which come after what it would stand still for and the particle effects). It answers one tap: the tap puts a
-     * line that takes no touches in its place, until what is being compiled is finished and the next stage comes (and the
-     * runtime takes the request once as well).
+     * The button that ends the compiling before the start, in the parts the game can also do while it runs (the stages 5, 1
+     * and 2, which come after what it would stand still for). It answers one tap: the tap puts a line that takes no touches
+     * in its place, until what is being compiled is finished and the next stage comes (and the runtime takes the request
+     * once as well).
      */
     private fun offerSkip(skip: () -> Unit) {
         skipState = SkipState.OFFERED
@@ -383,12 +383,13 @@ class LoadingView(ctx: Context, game: GameEntry?, store: String = "", art: Boole
     /**
      * [stage]: what MachlatorJni.nativeGetStartupProgress reports (first 6, the shaders and pipelines the game would
      * stand still for, and 5, particle effects built ahead; then 1 other shaders, 2 other pipelines, 3 loading the game,
-     * 4 the game starts, else starting); [done] of [total] for the stages that count; [secs] since start. [skip]: what the
-     * button of the stages 1 and 2 does, null = no button (and no game after the compiling).
+     * 4 the game starts, else starting); [done] of [total] for the stages that count; [secs] since start. [most]: seconds
+     * after which the stages 5 and 1 end at the latest, 0 = with the last effect or shader. [skip]: what the button of the stages 5, 1 and 2
+     * does, null = no button (and no game after the compiling).
      */
-    fun set(stage: Int, done: Int, total: Int, secs: Long, heat: Int = 0, skip: (() -> Unit)? = null) {
+    fun set(stage: Int, done: Int, total: Int, secs: Long, heat: Int = 0, most: Int = 0, skip: (() -> Unit)? = null) {
         if (closing) return
-        val skippable = stage == 1 || stage == 2
+        val skippable = stage == 1 || stage == 2 || stage == 5
         val now = SystemClock.elapsedRealtime()
         if (skippable && skippableSince == 0L) skippableSince = now
         // Not for a compile that is over in a moment: a button that flashes by is pressed by accident.
@@ -398,7 +399,7 @@ class LoadingView(ctx: Context, game: GameEntry?, store: String = "", art: Boole
             skipState = SkipState.NONE
         }
         val ending = skippable && skipState == SkipState.TAKEN
-        val counted = (skippable || stage == 5 || stage == 6) && total > 0 && !ending
+        val counted = (skippable || stage == 6) && total > 0 && !ending
         if (stage != shownStage) {
             shownStage = stage
             stageSince = now
@@ -412,11 +413,15 @@ class LoadingView(ctx: Context, game: GameEntry?, store: String = "", art: Boole
             4 -> str(R.string.the_game_is_starting)
             else -> str(R.string.starting)
         }
-        bar.fraction = if (counted) done.toFloat() / total else -1f
+        // Whichever comes first: the last of them or the end of the time the start gives them.
+        val limited = (stage == 5 || stage == 1) && most > 0
+        val waited = (now - stageSince).toFloat()
+        val share = maxOf(done.toFloat() / total.coerceAtLeast(1), if (limited) waited / (waited + most * 1000f) else 0f)
+        bar.fraction = if (counted) share else -1f
         val time = duration(secs)
-        shareText.text = if (counted) "${done * 100L / total} %" else ""
+        shareText.text = if (counted) "${(share * 100f).toInt()} %" else ""
         // No "0 s": the first second looks exactly like the launcher's own picture of the start ([starting]).
-        detailText.text = if (stage == 5 && counted) "$done / $total" + timeLeft(done, total)
+        detailText.text = if ((stage == 5 || limited) && counted) "$done / $total" + timeLeft(done, total, most)
             else if (counted) "$done / $total · $time" else if (secs > 0) time else ""
         hintText.text = if (ending) str(R.string.the_game_starts_as_soon_as)
         else when (stage) {
@@ -424,7 +429,7 @@ class LoadingView(ctx: Context, game: GameEntry?, store: String = "", art: Boole
             1, 2, 5, 6 -> if (heat >= 2) str(R.string.the_phone_is_hot_compiling_slower)
             else if (stage == 6) str(R.string.first_what_the_game_would_stand)
             else if (stage == 5) str(R.string.done_once_so_that_fire_smoke) +
-                if (skip != null) str(R.string.five_minutes_per_start_at_most) else ""
+                if (skip != null) str(R.string.the_start_waits_only_for_a) else ""
             else if (skip == null) str(R.string.done_once_for_what_the_game)
             else str(R.string.done_once_for_a_game_without)
             3, 4 -> if (secs >= 20) str(R.string.a_large_game_takes_a_minute) else ""
@@ -436,12 +441,16 @@ class LoadingView(ctx: Context, game: GameEntry?, store: String = "", art: Boole
         if (secs >= 60) str(R.string.min_s, secs / 60, secs % 60)
         else str(R.string.s_3, secs)
 
-    /** " · about 2 min left", from the pace of this stage so far; "" in its first seconds, when that says little yet. */
-    private fun timeLeft(done: Int, total: Int): String {
+    /** " · about 2 min left", from the pace of this stage so far; "" in its first seconds, when that says little yet;
+     *  [most] seconds if the start waits no longer. */
+    private fun timeLeft(done: Int, total: Int, most: Int): String {
         val ms = SystemClock.elapsedRealtime() - stageSince
         val made = done - stageDone
-        if (ms < 5000 || made < 5) return ""
-        val secs = ms * (total - done) / made / 1000
+        val secs = when {
+            ms >= 5000 && made >= 5 -> (ms * (total - done) / made / 1000).let { if (most > 0) minOf(it, most.toLong()) else it }
+            most in 1..60 -> most.toLong()
+            else -> return ""
+        }
         val left = if (secs >= 90) str(R.string.min, (secs + 30) / 60) else duration((secs / 10 + 1) * 10)
         return str(R.string.about_left, left)
     }

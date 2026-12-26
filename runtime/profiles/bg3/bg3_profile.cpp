@@ -625,6 +625,13 @@ public:
             s << f.rdbuf();
             text += " " + s.str();
         }
+        // The launcher's switches (Debug -> Runtime switches) for the two choices a player is asked to try.
+        const auto unticked = [](const char* name) {
+            const char* v = std::getenv(name);
+            return v && std::strcmp(v, "0") == 0;
+        };
+        if (unticked("MACHLATOR_BG3_SLICES")) text += " slices";
+        if (unticked("MACHLATOR_BG3_PATCHES")) text += " all";
         const std::set<std::string> off = words_of(text);
         struct Feature {
             const char* word;

@@ -19,6 +19,8 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
+//
+// Changed for Machlator (2026-12-24): a thread sharpens four neighbouring pixels, which share their reads.
 
 #define GROUP_SIZE  8
 #define FSR_RCAS_DENOISE 1
@@ -68,13 +70,16 @@ void WriteUpscaledOutput(FFX_MIN16_U2 iPxHrPos, FfxFloat32x3 fUpscaledColor)
     }	
 #else
     #define FSR_RCAS_F 1
+    // Machlator: a thread filters four neighbouring pixels (AMD's: four that lie eight apart) and reads the twelve pixels
+    // they need between them once, instead of five for each. FsrRcasF asks for the cross around (1, 1).
+    FfxFloat32x3 fMlrUp, fMlrLeft, fMlrMiddle, fMlrRight, fMlrDown;
     FfxFloat32x4 FsrRcasLoadF(FfxInt32x2 p)
     {
-        FfxFloat32x4 fColor = LoadRCAS_Input(p);
-
-        fColor.rgb *= Exposure();
-
-        return fColor;
+        return FfxFloat32x4(p.y == 0 ? fMlrUp : p.y == 2 ? fMlrDown : p.x == 0 ? fMlrLeft : p.x == 2 ? fMlrRight : fMlrMiddle, 1.0f);
+    }
+    FfxFloat32x3 MlrLoadPixel(FfxInt32x2 p)
+    {
+        return LoadRCAS_Input(p).rgb * Exposure();
     }
     void FsrRcasInputF(inout FfxFloat32 r, inout FfxFloat32 g, inout FfxFloat32 b) {}
 
@@ -83,7 +88,7 @@ void WriteUpscaledOutput(FFX_MIN16_U2 iPxHrPos, FfxFloat32x3 fUpscaledColor)
     void CurrFilter(FFX_MIN16_U2 pos)
     {
         FfxFloat32x3 c;
-        FsrRcasF(c.r, c.g, c.b, pos, RCASConfig());
+        FsrRcasF(c.r, c.g, c.b, FfxUInt32x2(1, 1), RCASConfig());
 
         c /= Exposure();
 
@@ -95,18 +100,32 @@ void WriteUpscaledOutput(FFX_MIN16_U2 iPxHrPos, FfxFloat32x3 fUpscaledColor)
 void RCAS(FfxUInt32x3 LocalThreadId, FfxUInt32x3 WorkGroupId, FfxUInt32x3 Dtid)
 {
     // Do remapping of local xy in workgroup for a more PS-like swizzle pattern.
-    FfxUInt32x2 gxy = ffxRemapForQuad(LocalThreadId.x) + FfxUInt32x2(WorkGroupId.x << 4u, WorkGroupId.y << 4u);
+    FfxUInt32x2 gxy = ffxRemapForQuad(LocalThreadId.x) * 2u + FfxUInt32x2(WorkGroupId.x << 4u, WorkGroupId.y << 4u);
 #if FSR_RCAS_PREFER_PAIRED_VERSION
     CurrFilterPaired(FFX_MIN16_U2(gxy));
     gxy.y += 8u;
     CurrFilterPaired(FFX_MIN16_U2(gxy));
 #else
+    const FfxInt32x2 p = FfxInt32x2(gxy);
+    const FfxFloat32x3 e00 = MlrLoadPixel(p);
+    const FfxFloat32x3 e10 = MlrLoadPixel(p + FfxInt32x2(1, 0));
+    const FfxFloat32x3 e01 = MlrLoadPixel(p + FfxInt32x2(0, 1));
+    const FfxFloat32x3 e11 = MlrLoadPixel(p + FfxInt32x2(1, 1));
+
+    fMlrUp = MlrLoadPixel(p + FfxInt32x2(0, -1)); fMlrLeft = MlrLoadPixel(p + FfxInt32x2(-1, 0));
+    fMlrMiddle = e00; fMlrRight = e10; fMlrDown = e01;
     CurrFilter(FFX_MIN16_U2(gxy));
-    gxy.x += 8u;
-    CurrFilter(FFX_MIN16_U2(gxy));
-    gxy.y += 8u;
-    CurrFilter(FFX_MIN16_U2(gxy));
-    gxy.x -= 8u;
-    CurrFilter(FFX_MIN16_U2(gxy));
+
+    fMlrUp = MlrLoadPixel(p + FfxInt32x2(1, -1)); fMlrRight = MlrLoadPixel(p + FfxInt32x2(2, 0));
+    fMlrLeft = e00; fMlrMiddle = e10; fMlrDown = e11;
+    CurrFilter(FFX_MIN16_U2(gxy + FfxUInt32x2(1, 0)));
+
+    fMlrRight = MlrLoadPixel(p + FfxInt32x2(2, 1)); fMlrDown = MlrLoadPixel(p + FfxInt32x2(1, 2));
+    fMlrUp = e10; fMlrLeft = e01; fMlrMiddle = e11;
+    CurrFilter(FFX_MIN16_U2(gxy + FfxUInt32x2(1, 1)));
+
+    fMlrLeft = MlrLoadPixel(p + FfxInt32x2(-1, 1)); fMlrDown = MlrLoadPixel(p + FfxInt32x2(0, 2));
+    fMlrUp = e00; fMlrMiddle = e01; fMlrRight = e11;
+    CurrFilter(FFX_MIN16_U2(gxy + FfxUInt32x2(0, 1)));
 #endif
 }

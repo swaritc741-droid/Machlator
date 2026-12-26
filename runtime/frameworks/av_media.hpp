@@ -12,8 +12,10 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace machlator::frameworks::av {
@@ -75,6 +77,28 @@ public:
     virtual void finish(VideoFrame& frame) = 0;  // returns once the bytes are there
 };
 
+// Memory for a picture that is written whole at once: a std::vector would fill it with zeros first, 3 MB for a 1080p
+// picture (8 MB for its BGRA form) that nobody reads.
+template <typename T>
+struct Unfilled : std::allocator<T> {
+    template <typename U>
+    struct rebind {
+        using other = Unfilled<U>;
+    };
+    Unfilled() = default;
+    template <typename U>
+    Unfilled(const Unfilled<U>&) noexcept {}
+    template <typename U, typename... A>
+    void construct(U* p, A&&... a) {
+        if constexpr (sizeof...(A) == 0) {
+            ::new (static_cast<void*>(p)) U;
+        } else {
+            ::new (static_cast<void*>(p)) U(std::forward<A>(a)...);
+        }
+    }
+};
+using PictureBytes = std::vector<uint8_t, Unfilled<uint8_t>>;
+
 // One decoded picture: NV12, plane 0 luma (width x height), plane 1 interleaved CbCr (width x height / 2).
 struct VideoFrame {
     std::shared_ptr<PictureSource> source;  // null: the bytes were there from the start
@@ -82,17 +106,17 @@ struct VideoFrame {
     int named_matrix = 0;                   // the YCbCr matrix the stream itself names (0: it names none)
     bool full_range = false;    // luma 0..255 (else 16..235)
     int matrix = 709;           // YCbCr matrix: 601, 709 or 2020
-    std::vector<uint8_t> bgra;  // the same picture as 8-bit BGRA, tightly packed rows; empty until make_bgra
-    std::vector<uint8_t> i420;  // three planes (Y, Cb, Cr), tightly packed; empty until make_i420
+    PictureBytes bgra;          // the same picture as 8-bit BGRA, tightly packed rows; empty until make_bgra
+    PictureBytes i420;          // three planes (Y, Cb, Cr), tightly packed; empty until make_i420
     int width = 0;
     int height = 0;
     int64_t pts_us = 0;
     size_t y_stride = 0;
     size_t uv_stride = 0;
-    std::vector<uint8_t> data;  // luma rows, then chroma rows
+    PictureBytes data;          // luma rows, then chroma rows
     uint8_t* plane(int i) { return i == 0 ? data.data() : data.data() + y_stride * static_cast<size_t>(height); }
 };
-std::shared_ptr<VideoFrame> make_frame(int w, int h, int64_t pts_us);
+std::shared_ptr<VideoFrame> make_frame(int w, int h, int64_t pts_us);  // its bytes are not set: the caller writes them all
 void make_bgra(VideoFrame& f);  // fills f.bgra (once)
 void make_i420(VideoFrame& f);  // fills f.i420 (once)
 

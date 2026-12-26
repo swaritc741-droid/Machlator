@@ -41,5 +41,13 @@ int main() {
     assert(system.debug.empty() && system.autotune.empty() && system.ir3.empty());
     unsetenv("TU_DEBUG");
     assert(options_for("", "", false).debug.empty());
+    setenv("MACHLATOR_TURNIP_NOPREAMBLE", "1", 1);
+    assert(options_for("", "", false).ir3 == "thread64");
+    assert(turnip_options("", "", "nofp16", true, false).ir3 == "nofp16");
+    unsetenv("IR3_SHADER_DEBUG");
+    assert(options_for("", "", false).ir3 == "nopreamble");
+    assert(turnip_options("", "", "", false, false).ir3.empty());
+    setenv("MACHLATOR_TURNIP_NOPREAMBLE", "0", 1);
+    assert(options_for("", "", false).ir3.empty());
     std::puts("Turnip mode and profiling checks passed.");
 }

@@ -317,9 +317,31 @@ bool draw_spareable_locked(MlrMTLRenderCommandEncoder* enc, uint64_t vcount, uin
     } else {
         vkCmdDrawIndirect(enc->rec->cmd, buf, off, 1, sizeof(args));
     }
-    enc->cmd_buf->scratch_draws.drawn(enc->bake_image, enc->bake_level, reinterpret_cast<uint32_t*>(host));
+    enc->cmd_buf->scratch.get().drawn(enc->bake_image, enc->bake_level, reinterpret_cast<uint32_t*>(host));
     g_stat_bake_draws.fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+// A draw has been recorded. Has it given the depth buffer new contents from one side to the other, whatever was there? A
+// rectangle (or one large triangle) over the whole pass that writes the depth and compares with nothing: how a depth buffer is
+// scaled down, and how a program clears one inside a pass. From here on the pass is one that is drawn again (PassHistory).
+void note_depth_filled(MlrMTLRenderCommandEncoder* enc, uint64_t vertices, uint64_t instances) {
+    const DepthStencilValues& ds = enc->raster.ds;
+    if (__builtin_expect(!ds.depth_write || ds.depth_cmp != 7 || vertices > 6 || instances > 1, 1)) return;
+    if (!enc->pass_depth || !enc->pass_depth_kept || !enc->active_pso || !enc->active_pso->rasterization_enabled) return;
+    const VkViewport& v = enc->cur_vp;  // its height is negative as a rule (enc_set_viewport)
+    const VkRect2D& c = enc->cur_sc;
+    const float x0 = std::max(v.x, static_cast<float>(c.offset.x));
+    const float y0 = std::max(std::min(v.y, v.y + v.height), static_cast<float>(c.offset.y));
+    const float x1 = std::min(v.x + v.width, static_cast<float>(c.offset.x) + static_cast<float>(c.extent.width));
+    const float y1 = std::min(std::max(v.y, v.y + v.height), static_cast<float>(c.offset.y) + static_cast<float>(c.extent.height));
+    const uint64_t screen = g_drawable_size.load(std::memory_order_relaxed);
+    if (!stands_for_pass(x0, y0, x1, y1, enc->pass_w, enc->pass_h, static_cast<uint32_t>(screen >> 32),
+                         static_cast<uint32_t>(screen))) {
+        return;
+    }
+    enc->pass_redrawn = g_pass_history.redrawn(g_present_count.load(std::memory_order_relaxed), enc->att_hash, enc->pass_depth,
+                                               true, enc->pass_view);
 }
 
 void enc_draw_primitives_impl(
@@ -344,18 +366,16 @@ void enc_draw_primitives_impl(
     if (g_draw_bounds_check.load(std::memory_order_relaxed)) {
         draw_bounds_check(enc, prim, vstart, vcount, inst_count, base_inst, nullptr, 0, false, 0, nullptr, 0);
     }
+    const bool no_raster = enc->active_pso && !enc->active_pso->rasterization_enabled;
+    VkPipeline by_class = VK_NULL_HANDLE;
+    if (!class_pipeline(enc, prim, no_raster, by_class)) return;
     {
         RecGuard rg(enc->rec);
         if (ready) {
             bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
         }
-        // The raster state goes first: it binds the encoder's pipeline when one is pending (the first draw after
-        // setRenderPipelineState:) or the raster owner changed, and that bind must not come after the point / line
-        // variant PrimitiveClassScope binds. Until 2026-12-21 it did, here and in the three draws below (not in the
-        // indirect command buffer's): such a draw ran with the triangle pipeline and a point / line topology.
-        apply_raster_state_locked(enc);
-        PrimitiveClassScope prim_class(enc, prim, enc->active_pso && !enc->active_pso->rasterization_enabled);
-        if (!prim_class.ok) return;
+        if (!cmd_set_primitive_type(enc->rec, prim, no_raster)) return;
+        apply_raster_state_locked(enc, by_class);
         bind_vertex_buffers_locked(enc);
         if (enc->dp_pass) {
             frame_probe::dp_note_data(enc, VK_NULL_HANDLE, 0, false, 0, static_cast<int64_t>(vstart));
@@ -372,6 +392,7 @@ void enc_draw_primitives_impl(
     ++enc->prof_draws;  // added to g_total_draw_count when the pass ends (enc_end_encoding)
     enc->prof_verts += vcount * std::max<uint64_t>(1, inst_count);
     enc->prof_inst += std::max<uint64_t>(1, inst_count);
+    note_depth_filled(enc, vcount, inst_count);
     gbuf_log::note_draw(enc, 0, nullptr, vstart, 0, vcount, std::max<uint64_t>(1, inst_count), 0, base_inst);
     skin_stats::count_draw(enc, vcount * std::max<uint64_t>(1, inst_count));
     count_vertex_source(enc, vcount * std::max<uint64_t>(1, inst_count));
@@ -380,7 +401,8 @@ void enc_draw_primitives_impl(
         g_swap_draw_count.fetch_add(1, std::memory_order_relaxed);
         g_swap_depth_state[((enc->raster.ds.depth_cmp & 7) << 1) | (enc->raster.ds.depth_write ? 1 : 0)].fetch_add(
             1, std::memory_order_relaxed);
-        uint64_t sdc = g_swap_draw_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        const uint64_t sdc = g_swap_draw_log_count.load(std::memory_order_relaxed) >= 5
+                                 ? 6 : g_swap_draw_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
         if (sdc <= 5) {
             auto* vsf = enc->active_pso ? enc->active_pso->vertex_fn : nullptr;
             auto* fsf = enc->active_pso ? enc->active_pso->fragment_fn : nullptr;
@@ -617,9 +639,17 @@ void enc_draw_indexed_impl(
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
         !idx_buf || idx_buf->vk_buf.buffer == VK_NULL_HANDLE || idx_count == 0 || inst_count == 0) return;
     if (bg3fx::skip_draw(enc) || scene_detail::skip_draw(enc, idx_count * inst_count)) return;
-    if (!draw_pipeline(enc, {.kind = DrawCall::kIndexed, .prim = prim, .count = idx_count, .instances = inst_count,
-                             .base_instance = base_inst, .base_vertex = base_vertex, .indices = idx_buf, .index_type = idx_type,
-                             .indices_at = idx_off})) return;
+    const DrawCall call{.kind = DrawCall::kIndexed, .prim = prim, .count = idx_count, .instances = inst_count,
+                        .base_instance = base_inst, .base_vertex = base_vertex, .indices = idx_buf, .index_type = idx_type,
+                        .indices_at = idx_off};
+    if (draw_merge::on() && draw_merge::join(enc, call)) {
+        ++enc->prof_draws;
+        enc->prof_verts += idx_count;
+        ++enc->prof_inst;
+        count_vertex_source(enc, idx_count);
+        return;
+    }
+    if (!draw_pipeline(enc, call)) return;
     bool ready = ensure_bindless_infra();
     PushConstantsData pc{};
     if (ready) {
@@ -632,22 +662,27 @@ void enc_draw_indexed_impl(
         draw_bounds_check(enc, prim, 0, idx_count, inst_count, base_inst, idx_buf, idx_off,
                           vk_it == VK_INDEX_TYPE_UINT16, base_vertex, nullptr, 0);
     }
+    const bool no_raster = enc->active_pso && !enc->active_pso->rasterization_enabled;
+    VkPipeline by_class = VK_NULL_HANDLE;
+    if (!class_pipeline(enc, prim, no_raster, by_class)) return;
+    draw_merge::First run;  // of merged draws, with this one as its first
+    if (draw_merge::on() && ready) run = draw_merge::begin(enc, call, by_class);
     {
         RecGuard rg(enc->rec);
         if (ready) {
             bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
         }
-        const bool no_raster = enc->active_pso && !enc->active_pso->rasterization_enabled;
-        apply_raster_state_locked(enc);  // before the scope: see enc_draw_primitives_impl
-        PrimitiveClassScope prim_class(enc, prim, no_raster);
-        if (!prim_class.ok) return;
+        if (!cmd_set_primitive_type(enc->rec, prim, no_raster)) return;
+        apply_raster_state_locked(enc, by_class);
         bind_index_buffer_locked(enc, idx_buf->vk_buf.buffer, idx_off, vk_it);
         bind_vertex_buffers_locked(enc);
         if (enc->dp_pass) {
             frame_probe::dp_note_data(enc, idx_buf->vk_buf.buffer, idx_off, vk_it == VK_INDEX_TYPE_UINT16, idx_count, base_vertex);
             frame_probe::dp_draw_begin(enc, "drawIndexed", idx_count * std::max<uint64_t>(1, inst_count));
         }
-        if (__builtin_expect(g_split_threshold != 0 && idx_count > g_split_threshold, 0)) {
+        if (__builtin_expect(run.host != nullptr, 0)) {
+            draw_merge::record_locked(enc, run, call);
+        } else if (__builtin_expect(g_split_threshold != 0 && idx_count > g_split_threshold, 0)) {
             draw_indexed_split_locked(enc, prim, no_raster, static_cast<uint32_t>(idx_count),
                                       static_cast<uint32_t>(std::max<uint64_t>(1, inst_count)),
                                       static_cast<int32_t>(base_vertex), static_cast<uint32_t>(base_inst));
@@ -671,6 +706,7 @@ void enc_draw_indexed_impl(
     ++enc->prof_draws;  // added to g_total_draw_count when the pass ends (enc_end_encoding)
     enc->prof_verts += (idx_count - thinned) * std::max<uint64_t>(1, inst_count);
     enc->prof_inst += std::max<uint64_t>(1, inst_count);
+    note_depth_filled(enc, idx_count, inst_count);
     gbuf_log::note_draw(enc, 2, idx_buf, idx_off, 0, idx_count, std::max<uint64_t>(1, inst_count), base_vertex, base_inst);
     skin_stats::count_draw(enc, idx_count * std::max<uint64_t>(1, inst_count));
     geo_stats::count_indexed(enc, idx_buf, idx_off, idx_count, inst_count);
@@ -680,7 +716,8 @@ void enc_draw_indexed_impl(
         g_swap_draw_count.fetch_add(1, std::memory_order_relaxed);
         g_swap_depth_state[((enc->raster.ds.depth_cmp & 7) << 1) | (enc->raster.ds.depth_write ? 1 : 0)].fetch_add(
             1, std::memory_order_relaxed);
-        uint64_t sdc = g_swap_draw_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        const uint64_t sdc = g_swap_draw_log_count.load(std::memory_order_relaxed) >= 5
+                                 ? 6 : g_swap_draw_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
         if (sdc <= 5) {
             auto* vsf = enc->active_pso ? enc->active_pso->vertex_fn : nullptr;
             auto* fsf = enc->active_pso ? enc->active_pso->fragment_fn : nullptr;
@@ -732,26 +769,23 @@ void enc_draw_indexed_impl(
 // (leave_out_empty_indirect_draws): Resident Evil Village ran for up to 14 minutes with plain indirect draws and lost
 // the GPU in an indexed indirect draw in every run with the counted ones that reached its world, with the same driver
 // file; whether the counted draw is the cause is not proven, but nobody else is known to need it.
-// MACHLATOR_INDIRECT_COUNT=1: counted for this game too; MACHLATOR_INDIRECT_PLAIN=1: plain for every game.
 std::atomic<bool> g_leave_out_empty_indirect{false};
 
 bool skip_empty_indirect() {
     static const bool s_on = [] {
-        const auto set = [](const char* name) {
-            const char* v = std::getenv(name);
-            return v && v[0] == '1';
-        };
-        const bool plain = set("MACHLATOR_INDIRECT_PLAIN");
-        const bool asked = g_leave_out_empty_indirect.load(std::memory_order_acquire) || set("MACHLATOR_INDIRECT_COUNT");
-        const bool on = asked && !plain && g_vk->is_mesa_turnip() && g_vk->has_draw_indirect_count();
+        const bool asked = g_leave_out_empty_indirect.load(std::memory_order_acquire);
+        const bool on = asked && g_vk->is_mesa_turnip() && g_vk->has_draw_indirect_count();
         MLR_LOGI(kTag, "Indirect draws without vertices: %s",
                  on ? "left out by the GPU (the vertex count is the draw count)"
-                 : plain ? "drawn as they are (MACHLATOR_INDIRECT_PLAIN=1)"
-                 : !asked ? "drawn as they are (the usual way; MACHLATOR_INDIRECT_COUNT=1 leaves them out)"
+                 : !asked ? "drawn as they are (the usual way)"
                           : "drawn as they are (not Turnip, or no drawIndirectCount)");
         return on;
     }();
     return s_on;
+}
+
+namespace icb {
+bool put_off_ranges(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuffer* args, uint64_t args_at);  // metal_runtime_icb.inl
 }
 
 // drawPrimitives:indirectBuffer:indirectBufferOffset:
@@ -760,6 +794,7 @@ void enc_draw_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuf
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
         !ibuf || ibuf->vk_buf.buffer == VK_NULL_HANDLE) return;
     if (scene_detail::skip_draw(enc, 0)) return;
+    if (enc->active_pso && !enc->active_pso->rasterization_enabled && icb::put_off_ranges(enc, prim, ibuf, ioff)) return;
     if (!draw_pipeline(enc, {.kind = DrawCall::kIndirect, .prim = prim, .args = ibuf, .args_at = ioff})) return;
     bool ready = ensure_bindless_infra();
     PushConstantsData pc{};
@@ -770,13 +805,15 @@ void enc_draw_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuf
     if (g_draw_bounds_check.load(std::memory_order_relaxed)) {
         draw_bounds_check(enc, prim, 0, UINT64_MAX, UINT64_MAX, 0, nullptr, 0, false, 0, ibuf, ioff);
     }
+    const bool no_raster = enc->active_pso && !enc->active_pso->rasterization_enabled;
+    VkPipeline by_class = VK_NULL_HANDLE;
+    if (!class_pipeline(enc, prim, no_raster, by_class)) return;
     RecGuard rg(enc->rec);
     if (ready) {
         bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
     }
-    apply_raster_state_locked(enc);  // before the scope: see enc_draw_primitives_impl
-    PrimitiveClassScope prim_class(enc, prim, enc->active_pso && !enc->active_pso->rasterization_enabled);
-    if (!prim_class.ok) return;
+    if (!cmd_set_primitive_type(enc->rec, prim, no_raster)) return;
+    apply_raster_state_locked(enc, by_class);
     bind_vertex_buffers_locked(enc);
     if (enc->dp_pass) frame_probe::dp_draw_begin(enc, "drawIndirect", 0);
     if (skip_empty_indirect()) {
@@ -788,6 +825,7 @@ void enc_draw_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuf
     draw_breadcrumb_locked(enc, "drawIndirect", 0, 0, 0, 0, nullptr, 0, 0, ibuf->vk_buf.device_address + ioff);
     ++enc->prof_draws;
     ++enc->prof_indirect;
+    if (g_perf_diag && batch_counts::wanted()) batch_counts::note(enc->cmd_buf, ibuf->vk_buf.buffer, ioff, 0, enc->active_sig.color_count());
     gbuf_log::note_draw(enc, 3, ibuf, ioff, 0, 0, 0, 0, 0);
 }
 
@@ -812,13 +850,15 @@ void enc_draw_indexed_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, u
         draw_bounds_check(enc, prim, 0, UINT64_MAX, UINT64_MAX, 0, ibuf, ioff, vk_it == VK_INDEX_TYPE_UINT16, 0,
                           indbuf, indoff);
     }
+    const bool no_raster = enc->active_pso && !enc->active_pso->rasterization_enabled;
+    VkPipeline by_class = VK_NULL_HANDLE;
+    if (!class_pipeline(enc, prim, no_raster, by_class)) return;
     RecGuard rg(enc->rec);
     if (ready) {
         bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
     }
-    apply_raster_state_locked(enc);  // before the scope: see enc_draw_primitives_impl
-    PrimitiveClassScope prim_class(enc, prim, enc->active_pso && !enc->active_pso->rasterization_enabled);
-    if (!prim_class.ok) return;
+    if (!cmd_set_primitive_type(enc->rec, prim, no_raster)) return;
+    apply_raster_state_locked(enc, by_class);
     bind_index_buffer_locked(enc, ibuf->vk_buf.buffer, ioff, vk_it);
     bind_vertex_buffers_locked(enc);
     if (enc->dp_pass) {
@@ -846,6 +886,7 @@ void enc_draw_indexed_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, u
                            vk_it == VK_INDEX_TYPE_UINT16 ? 2u : 4u, indbuf->vk_buf.device_address + indoff);
     ++enc->prof_draws;
     ++enc->prof_indirect;
+    if (g_perf_diag && batch_counts::wanted()) batch_counts::note(enc->cmd_buf, indbuf->vk_buf.buffer, indoff, 0, enc->active_sig.color_count());
     gbuf_log::note_draw(enc, 4, ibuf, ioff, indoff, 0, 0, 0, 0);
 }
 
@@ -859,18 +900,17 @@ void enc_draw_indexed_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, u
 // draws of all of them), the pool's reset range exhausted, no pool -- is still written "visible" (Boolean 1,
 // Counting 65536 samples): it only costs culling, never a missing object. So is one a draw was left out of
 // (vis_draw_left_out).
-MlrMTLRenderCommandEncoder* vis_owner(MlrMTLRenderCommandEncoder* enc) {
-    return enc->parallel_child && enc->parallel_root ? enc->parallel_root : enc;
-}
+// With MACHLATOR_VIS_MARK the draws under a slot write it themselves where they can (metal_runtime_rec_vis_mark.inl).
 
 // Ends the query active in enc->rec->cmd (inside the pass), under enc->rec's recording lock.
 void vis_end_active_locked(MlrMTLRenderCommandEncoder* enc) {
     if (!enc->vis_active) return;
     MlrMTLRenderCommandEncoder* owner = vis_owner(enc);
-    if (enc->rec && enc->rec->cmd != VK_NULL_HANDLE && owner->vis_pool) {
+    if (enc->rec && enc->rec->cmd != VK_NULL_HANDLE && owner->vis_pool && enc->vis_how == vis_mark::kQuery) {
         vkCmdEndQuery(enc->rec->cmd, owner->vis_pool->pool, enc->vis_active - 1);
     }
     enc->vis_active = 0;
+    enc->vis_how = vis_mark::kQuery;
 }
 
 // Diagnostics (2026-12-07, Palworld: a run had no "Occlusion queries" line at all; nothing said whether the game asked
@@ -953,21 +993,21 @@ void enc_set_visibility_result_mode(MlrMTLRenderCommandEncoder* enc, objc::SEL, 
         const bool shared_target = enc->parallel_child && enc->rec == enc->cmd_buf;
         if (owner->vis_pool && i < owner->vis_reset && !shared_target) q = owner->vis_base + i;
     }
+    const bool by_draws = q != kVisNoQuery && vis_mark::on() && vis_mark::slot_address(owner->vis_pool, q) != 0;
     if (q != kVisNoQuery) {
-        const VkQueryControlFlags fl =
-            mode == 2 /* Counting */ && g_vk->occlusion_precise_enabled() ? VK_QUERY_CONTROL_PRECISE_BIT : 0;
-        vkCmdBeginQuery(enc->rec->cmd, owner->vis_pool->pool, q, fl);
         enc->vis_active = q + 1;
         enc->vis_active_off = offset;
         enc->vis_active_mode = static_cast<uint32_t>(mode);
         enc->vis_lacks_draw = false;
+        enc->vis_how = by_draws ? vis_mark::kUndecided : vis_mark::kQuery;
+        if (!by_draws) vis_mark::begin_query_locked(enc);
         vis_stats::begun.fetch_add(1, std::memory_order_relaxed);
     } else {
         vis_stats::no_query.fetch_add(1, std::memory_order_relaxed);
     }
     std::lock_guard lock(g_vis_mtx);
     if (!owner->vis_slots) owner->vis_slots = new std::vector<VisQuery>();
-    owner->vis_slots->push_back({offset, static_cast<uint32_t>(mode), q});
+    owner->vis_slots->push_back({offset, static_cast<uint32_t>(mode), q, by_draws});
 }
 
 std::atomic<uint64_t> g_vis_stat_passes{0}, g_vis_stat_copied{0}, g_vis_stat_visible{0};
@@ -994,6 +1034,8 @@ void resolve_visibility_results_locked(MlrMTLRenderCommandEncoder* enc) {
             VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
             mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            // What the pass's draws marked is copied like the queries' results.
+            if (p && p->marks.buffer != VK_NULL_HANDLE) mb.dstAccessMask |= VK_ACCESS_TRANSFER_READ_BIT;
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb,
                                  0, nullptr, 0, nullptr);
         }
@@ -1004,12 +1046,13 @@ void resolve_visibility_results_locked(MlrMTLRenderCommandEncoder* enc) {
             while (j < s.size() && s[j].offset == s[i].offset) ++j;
             const uint64_t off = s[i].offset;
             if (off + 8 <= b->vk_buf.size && (off & 3) == 0) {
-                // Read back at completion (diagnostics): at most 4096 slots a command buffer.
+                // Read back at completion (diagnostics): at most 4096 slots a command buffer. Neighbours in the same
+                // buffer share one reference (vis_check_on_complete).
                 if (enc->cmd_buf) {
                     auto*& vc = enc->cmd_buf->vis_check;
                     if (!vc) vc = new std::vector<std::pair<MlrMTLBuffer*, uint64_t>>();
                     if (vc->size() < 4096) {
-                        objc::retain_object(b);
+                        if (vc->empty() || vc->back().first != b) objc::retain_object(b);
                         vc->push_back({b, off});
                     }
                 }
@@ -1027,16 +1070,17 @@ void resolve_visibility_results_locked(MlrMTLRenderCommandEncoder* enc) {
         // Runs of consecutive queries into consecutive slots (UE4 hands out slots in order) take one copy each.
         std::sort(single.begin(), single.end(), [](const VisQuery& x, const VisQuery& y) { return x.query < y.query; });
         for (size_t i = 0; i < single.size();) {
-            size_t j = i + 1;
-            while (j < single.size() && single[j].query == single[j - 1].query + 1 &&
-                   single[j].offset == single[j - 1].offset + 8) {
-                ++j;
+            const size_t n = vis_run(single, i);
+            if (single[i].marked) {
+                const VkBufferCopy bc{VkDeviceSize{8} * single[i].query, single[i].offset, VkDeviceSize{8} * n};
+                vkCmdCopyBuffer(cmd, p->marks.buffer, b->vk_buf.buffer, 1, &bc);
+            } else {
+                vkCmdCopyQueryPoolResults(cmd, p->pool, single[i].query, static_cast<uint32_t>(n), b->vk_buf.buffer,
+                                          single[i].offset, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
             }
-            vkCmdCopyQueryPoolResults(cmd, p->pool, single[i].query, static_cast<uint32_t>(j - i), b->vk_buf.buffer,
-                                      single[i].offset, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-            copied += static_cast<uint32_t>(j - i);
+            copied += static_cast<uint32_t>(n);
             ++copies;
-            i = j;
+            i += n;
         }
         if (copied || visible) {
             VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -1084,7 +1128,8 @@ void vis_check_on_complete(MlrMTLCommandBuffer* cb, bool read) {
     if (!vc) return;
     cb->vis_check = nullptr;
     uint64_t zero = 0, nonzero = 0, unmapped = 0;
-    for (const auto& [b, off] : *vc) {
+    for (size_t i = 0; i < vc->size(); ++i) {
+        const auto& [b, off] = (*vc)[i];
         if (read) {
             const auto* base = static_cast<const uint8_t*>(b->vk_buf.mapped);
             if (!base) {
@@ -1095,7 +1140,7 @@ void vis_check_on_complete(MlrMTLCommandBuffer* cb, bool read) {
                 ++(v ? nonzero : zero);
             }
         }
-        objc::release_object(b);
+        if (i + 1 == vc->size() || (*vc)[i + 1].first != b) objc::release_object(b);
     }
     delete vc;
     vis_stats::read_zero.fetch_add(zero, std::memory_order_relaxed);
@@ -1106,6 +1151,8 @@ void vis_check_on_complete(MlrMTLCommandBuffer* cb, bool read) {
 // One line per perf window (10 s): what happened to the game's occlusion queries. Printed also when there were none,
 // so a log says "the game asked for no occlusion query" in words.
 void vis_stats_line(double secs) {
+    vis_mark::stats_line(secs);
+    draw_merge::stats_line(secs);
     using namespace vis_stats;
     static uint64_t p_calls = 0, p_bool = 0, p_count = 0, p_dis = 0, p_nobuf = 0, p_out = 0, p_begun = 0, p_noq = 0,
                     p_lacking = 0, p_copied = 0, p_visible = 0, p_zero = 0, p_nonzero = 0, p_unmapped = 0, p_frames = 0;
@@ -1143,6 +1190,7 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
     const bg3fx::PassEnd bg3_end{enc};
     if (enc && enc->cmd_buf && enc->in_render_pass) {
         record_postponed(enc);
+        icb::drop_put_off(enc);  // no batch needed them
         flush_vertex_source(enc);
         std::string pass_desc;
         // R10: only an encoder that has an entry (pass_traced) takes g_trace_mtx; all of them with legacy_record_paths.
@@ -1182,15 +1230,21 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
         // touches its own command buffer and ends in recording mode.
         auto end_pass = [&]() {
             vis_end_active_locked(enc);  // inside the pass that began it
-            vkCmdEndRenderPass(enc->cmd_buf->cmd);
-            for (uint32_t i = 0; i < enc->shadow3d_n; ++i) shadow3d::store(enc->cmd_buf->cmd, enc->shadow3d[i]);
+            pass_join::end_or_leave_open_locked(enc);
+            if (mesh_fallback::active()) mesh_fallback::pass_ended_locked(enc);
+            const bool left_more = enc->shadow3d_n != 0 || enc->resolve_n != 0 || enc->cpu_fill_n != 0 || enc->vis_buf;
+            shadow3d::store(enc->cmd_buf->cmd, enc->shadow3d, enc->shadow3d_n);
             enc->shadow3d_n = 0;
             for (uint32_t i = 0; i < enc->resolve_n; ++i) msaa_resolve::store(enc->cmd_buf, enc->resolves[i]);
             enc->resolve_n = 0;
-            sync_test::full_barrier(enc->cmd_buf->cmd, sync_test::kRpEnd);
+            for (uint32_t i = 0; i < enc->cpu_fill_n; ++i) tex_cpu_copy_fill_locked(enc->cmd_buf, enc->cpu_fill[i]);
+            enc->cpu_fill_n = 0;
+            if (g_perf_diag) batch_counts::copy_locked(enc->cmd_buf);
+            if (!enc->cmd_buf->cmd.left_open) sync_test::full_barrier(enc->cmd_buf->cmd, sync_test::kRpEnd);
             resolve_visibility_results_locked(enc);
             enc->cmd_buf->enc_since_rp = 0;
             enc->cmd_buf->last_rp_att_hash = enc->att_hash;
+            if (pass_overlap::on()) pass_overlap::pass_ended_locked(enc, left_more);
             if (bc_wanted(enc->cmd_buf)) {
                 if (g_bc_forensic) {
                     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -1290,7 +1344,8 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
     }
 }
 
-// MACHLATOR_SERIAL_COMPUTE=1: every compute encoder is a serial one, as up to 0.5.3 (to compare).
+// MACHLATOR_SERIAL_COMPUTE=1: every compute encoder is a serial one, as up to 0.5.3, and ends with a barrier of its own, as up
+// to 0.6.5 (to compare).
 bool concurrent_compute() {
     static const bool s_on = [] {
         const char* v = std::getenv("MACHLATOR_SERIAL_COMPUTE");
@@ -1302,14 +1357,13 @@ bool concurrent_compute() {
     return s_on;
 }
 void* make_compute_encoder(MlrMTLCommandBuffer* cb, uint64_t dispatch_type) {
-    auto* enc = static_cast<MlrMTLComputeCommandEncoder*>(objc::alloc_object(g_cls_compute_enc, sizeof(MlrMTLComputeCommandEncoder)));
-    enc->cmd_buf = cb;
+    MlrMTLComputeCommandEncoder* const enc = new_compute_encoder(cb);
     enc->concurrent = dispatch_type == 1 && concurrent_compute();
-    enc->barrier_due = true;  // the object is calloc'ed
+    enc->barrier_due = true;  // the state is a block of zeros
     hot_add(dispatch_type == 1 ? kHotComputeEncConcurrent : kHotComputeEncSerial);
     if (cb) ++cb->enc_since_rp;  // render pass statistics
     note_other_work(cb);
-    return adopt_cb_transient(cb, enc);
+    return adopt_cb_transient(cb, enc->obj);  // the object: what a program gets
 }
 void* cb_compute_encoder(MlrMTLCommandBuffer* cb, objc::SEL) { return make_compute_encoder(cb, 0); }
 void* cb_compute_encoder_type(MlrMTLCommandBuffer* cb, objc::SEL, uint64_t type) { return make_compute_encoder(cb, type); }
@@ -1358,7 +1412,10 @@ VkPipeline cenc_prepare_dispatch_args(MlrMTLComputeCommandEncoder* enc, MTLSize 
         trace_cb(enc->cmd_buf, trace_fn_tag(enc->active_pso->fn));
     }
     bool left_out = false;
-    VkPipeline pipe = compute_variant(enc->active_pso, tg, &left_out);
+    // No grid (a dispatch of whole groups; the kernel's arguments say so below): with the trial on, the kernel's pipeline
+    // without the question "am I outside the grid".
+    const bool grid_free = grid[0] == 0 && (translator_ab() & kTranslatorAbGridConstant) != 0;
+    VkPipeline pipe = compute_variant(enc->active_pso, tg, &left_out, enc->threadgroup_words, grid_free);
     if (left_out) return VK_NULL_HANDLE;
     if (pipe == VK_NULL_HANDLE) {
         if (s_drop_warn.fetch_add(1, std::memory_order_relaxed) < 32) {
@@ -1413,6 +1470,9 @@ VkPipeline cenc_prepare_dispatch_args(MlrMTLComputeCommandEncoder* enc, MTLSize 
 
 bool cenc_dispatch_prologue_locked(MlrMTLComputeCommandEncoder* enc, VkPipeline pipe, const PushConstantsData& pc,
                                    bool indirect) MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
+    // Behind another compute encoder: on as if that one had not ended (metal_runtime_compute_run.hpp).
+    const bool went_on = std::exchange(enc->cmd_buf->cmd.owes, false);
+    if (went_on) enc->cmd_buf->compute_finish_pending = true;
     // A blit encoder that was never ended may have left an uploaded image in TRANSFER_DST: the dispatch may sample it.
     upload_run_close_locked(enc->cmd_buf);
     VkCommandBuffer cmd = enc->cmd_buf->cmd;
@@ -1452,7 +1512,13 @@ bool cenc_dispatch_prologue_locked(MlrMTLComputeCommandEncoder* enc, VkPipeline 
     // them out.
     MlrMTLCommandBuffer* const cb = enc->cmd_buf;
     sync_test::full_barrier(cmd, sync_test::kDispatch);
-    if (enc->concurrent && !enc->barrier_due && cb->compute_finish_pending && (!indirect || enc->indirect_ready)) {
+    const compute_run::Before before = compute_run::before({.after_dispatches = cb->compute_finish_pending,
+                                                            .went_on = went_on,
+                                                            .concurrent = enc->concurrent,
+                                                            .barrier_due = enc->barrier_due,
+                                                            .indirect = indirect,
+                                                            .indirect_ready = enc->indirect_ready});
+    if (before == compute_run::Before::kNothing) {
         hot_add(kHotCcBarriersSkipped);
         return true;
     }
@@ -1461,10 +1527,11 @@ bool cenc_dispatch_prologue_locked(MlrMTLComputeCommandEncoder* enc, VkPipeline 
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     VkPipelineStageFlags src_stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    if (!enc->cmd_buf->compute_finish_pending) {
+    if (before == compute_run::Before::kAll) {
         // Vertex-shader storage writes of an earlier render pass as well (R7, docs/runtime-audit.md).
         src_stages |= VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+                      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                      g_mesh_stages.load(std::memory_order_relaxed);
         mb.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         // Host writes made before the submission are visible to it without this. The barrier stays for what the CPU
         // writes later: a command buffer may wait for a shared event the game signals after writing its data. On
@@ -1491,7 +1558,7 @@ bool cenc_dispatch_prologue_locked(MlrMTLComputeCommandEncoder* enc, VkPipeline 
         mb.dstAccessMask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
     }
     vkCmdPipelineBarrier(cmd, src_stages, dst_stages, 0, 1, &mb, 0, nullptr, 0, nullptr);
-    count_barrier(enc->cmd_buf->compute_finish_pending ? kBarDispatchCc : kBarDispatchFull);
+    count_barrier(before == compute_run::Before::kAll ? kBarDispatchFull : kBarDispatchCc);
     return true;
 }
 
@@ -1526,8 +1593,9 @@ void cb_host_barrier_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_vk_cm
 // Game dispatches do not end with cenc_finish_dispatch: its broad destination (indirect arguments, the host, copies)
 // costs a UCHE clean on Turnip after every dispatch, while a serial compute encoder's next dispatch only needs
 // compute -> compute ordering (cenc_dispatch_prologue_locked). A dispatch marks the command buffer instead, and the full
-// barrier is recorded once before the next non-compute command: at the compute encoder's endEncoding, and (in case
-// an encoder was never ended) when a render / blit encoder starts and at commit. Blit-encoder buffer copies are
+// barrier is recorded once before the next non-compute command: the compute encoder's endEncoding owes it (CmdHandle::owes,
+// metal_runtime_compute_run.hpp), and (in case an encoder was never ended) a render / blit encoder's start and the commit
+// record it. Blit-encoder buffer copies are
 // deferred the same way (xfer_pending, xfer_begin_locked); when both are pending one barrier covers them.
 // Caller holds g_vk_cmd_mtx (or the target's RecGuard).
 //
@@ -1601,12 +1669,13 @@ void upload_run_close_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_vk_c
 }
 
 void flush_compute_writes_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
+    if (cb && std::exchange(cb->cmd.owes, false)) cb->compute_finish_pending = true;
     upload_run_close_locked(cb);
     if (!cb || (!cb->compute_finish_pending && !cb->xfer_pending)) return;
     const bool compute = cb->compute_finish_pending, xfer = cb->xfer_pending;
     cb->compute_finish_pending = false;
     cb->xfer_pending = false;
-    cb->xfer_n = 0;
+    if (XferRanges* x = cb->xfer.peek()) x->clear();
     if (cb->cmd == VK_NULL_HANDLE) return;
     if (!xfer) {
         cenc_finish_dispatch(cb->cmd);
@@ -1628,7 +1697,7 @@ void flush_compute_writes_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_
 // Callers that record other transfer work (image copies, mipmaps) flush first. Caller holds g_vk_cmd_mtx.
 void xfer_begin_locked(MlrMTLCommandBuffer* cb, uint64_t rd_b, uint64_t rd_e, uint64_t wr_b, uint64_t wr_e)
     MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
-    constexpr uint8_t kSlots = static_cast<uint8_t>(sizeof(cb->xfer_ranges) / sizeof(cb->xfer_ranges[0]));
+    const XferRanges::Range rd{rd_b, rd_e}, wr{wr_b, wr_e};
     readback_run_close_locked(cb);
     sync_test::full_barrier(cb->cmd, sync_test::kBlit);
     if (!cb->xfer_pending) {
@@ -1639,41 +1708,32 @@ void xfer_begin_locked(MlrMTLCommandBuffer* cb, uint64_t rd_b, uint64_t rd_e, ui
                              nullptr, 0, nullptr);
         count_barrier(kBarXferIn);
         cb->xfer_pending = true;
-        cb->xfer_n = 0;
+        if (XferRanges* x = cb->xfer.peek()) x->clear();
+    } else if (const XferRanges* x = cb->xfer.peek(); !x || x->takes(rd, wr)) {  // no table yet: an empty one
+        hot_add(kHotXferBarriersSkipped);
     } else {
-        bool hazard = cb->xfer_n + 2 > kSlots;
-        for (uint8_t i = 0; i < cb->xfer_n && !hazard; ++i) {
-            const auto& r = cb->xfer_ranges[i];
-            if (wr_b < wr_e && wr_b < r.end && r.begin < wr_e) hazard = true;               // WAW / WAR
-            if (r.write && rd_b < rd_e && rd_b < r.end && r.begin < rd_e) hazard = true;  // RAW
-        }
-        if (hazard) {
-            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-            vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0,
-                                 nullptr, 0, nullptr);
-            count_barrier(kBarXferBetween);
-            cb->xfer_n = 0;
-        } else {
-            hot_add(kHotXferBarriersSkipped);
-        }
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0,
+                             nullptr, 0, nullptr);
+        count_barrier(kBarXferBetween);
+        if (XferRanges* x = cb->xfer.peek()) x->clear();
     }
-    if (rd_b < rd_e) cb->xfer_ranges[cb->xfer_n++] = {rd_b, rd_e, false};
-    if (wr_b < wr_e) cb->xfer_ranges[cb->xfer_n++] = {wr_b, wr_e, true};
+    cb->xfer.get().add(rd, wr);
 }
 
 // GPU address range of `size` bytes at `off` in a buffer; unknown address -> the whole address space (conflicts with
 // everything).
 void xfer_range(const vk::VkAllocatedBuffer& b, uint64_t off, uint64_t size, uint64_t& begin, uint64_t& end) {
-    if (b.alias_addr != 0) {  // a sparse heap's buffer: its neighbours reach the same bytes at other addresses
-        begin = b.alias_addr + off;
-        end = begin + size;
-        return;
-    }
-    if (b.device_address == 0) {
+    if (b.device_address == 0 || b.alias_addr == vk::kAliasUnknown) {
         begin = 0;
         end = ~0ULL;
+        return;
+    }
+    if (b.alias_addr != 0) {  // of a sparse heap or over the program's memory: others reach the same bytes at other addresses
+        begin = b.alias_addr + off;
+        end = begin + size;
         return;
     }
     begin = b.device_address + off;
@@ -1761,12 +1821,13 @@ void log_video_sized_upload(const char* how, const MlrMTLTexture* t, uint64_t w,
 }
 
 // Ends the current primary VkCommandBuffer on `cb` (must be outside a render pass, caller holds
-// g_vk_cmd_mtx) and starts a fresh one so cb_commit can submit heavy compute dispatches as separate
-// queue submissions without tripping Adreno's per-IB 2s hangcheck (TDR).
+// g_vk_cmd_mtx) and starts a fresh one. False: no new one could be had, nothing changed.
+// `alone`: what follows goes into another vkQueueSubmit. Else (a wait for an MTLEvent, mtl_events) only where the wait asks
+// for it, and work of other command buffers may come in between. `unit`: what the GPU profile calls that.
 // Runs under RecGuard(cb) (shared mode): the fresh buffer comes from cb's own pool.
-void split_cmd_buf_after_heavy_compute_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
+bool start_next_chunk_locked(MlrMTLCommandBuffer* cb, bool alone, const char* unit) MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
     if (!cb || cb->cmd == VK_NULL_HANDLE || !g_vk || g_vk->device() == VK_NULL_HANDLE || cb->pool == VK_NULL_HANDLE) {
-        return;
+        return false;
     }
     VkCommandBuffer fresh = VK_NULL_HANDLE;
     VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -1774,15 +1835,18 @@ void split_cmd_buf_after_heavy_compute_locked(MlrMTLCommandBuffer* cb) MLR_REQUI
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cbai.commandBufferCount = 1;
     if (vkAllocateCommandBuffers(g_vk->device(), &cbai, &fresh) != VK_SUCCESS || fresh == VK_NULL_HANDLE) {
-        return;
+        return false;
     }
     hot_add(kHotCmdBufAllocs);
     upload_run_close_locked(cb);  // an uploaded image returns to its home layout inside the chunk that moved it
     vkEndCommandBuffer(cb->cmd);
     {
         std::lock_guard hlock(g_cmd_book_mtx);
-        g_cmd_handles[cb].prior_cmds.push_back(cb->cmd);
+        CmdOwnedHandles& h = g_cmd_handles[cb];
+        h.prior_cmds.push_back(cb->cmd);
+        h.prior_alone.push_back(alone ? 1 : 0);
     }
+    ++cb->chunk_n;
     cb->cmd = fresh;
     cb->raster_owner = nullptr;
     cb->graphics_desc_bound = false;
@@ -1792,7 +1856,7 @@ void split_cmd_buf_after_heavy_compute_locked(MlrMTLCommandBuffer* cb) MLR_REQUI
     cb->cur_prim_restart = -1;
     cb->compute_finish_pending = false;  // the full barrier below orders the ended chunk before everything
     cb->xfer_pending = false;
-    cb->xfer_n = 0;
+    if (XferRanges* x = cb->xfer.peek()) x->clear();
 
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -1803,6 +1867,13 @@ void split_cmd_buf_after_heavy_compute_locked(MlrMTLCommandBuffer* cb) MLR_REQUI
     vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb,
                          0, nullptr, 0, nullptr);
     count_barrier(kBarCbStart);
+    if (!alone) breadcrumb(cb, cb->cmd, unit);  // the time up to here belongs to whatever ran in between
+    return true;
+}
+// So that cb_commit can submit heavy compute dispatches as separate queue submissions without tripping Adreno's per-IB 2s
+// hangcheck (TDR).
+void split_cmd_buf_after_heavy_compute_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
+    start_next_chunk_locked(cb, /*alone=*/true);
 }
 
 // A compute shader whose dispatches a game's profile checks first (set_dispatch_guard); false = this dispatch is skipped.
@@ -1901,10 +1972,7 @@ void rbt_dispatch(const MlrMTLComputeCommandEncoder* enc, uint64_t gx, uint64_t 
     // The kernels of the first traced frame go to the shader dump folder (.spv + .air.bc, once each): Death Stranding's
     // pyramid kernels (cs:95f58d39b2f7 level 0, cs:7b1641cd6610 levels 1-6, 0.4.31 log 221815) run and leave zeros.
     if (enc && enc->active_pso && enc->active_pso->fn && rb_trace::first_window()) {
-        {
-            std::lock_guard lock(g_dump_mtx);
-            dump_function_locked(enc->active_pso->fn, "readback trace: dispatched in the traced frame");
-        }
+        dump_function_later(enc->active_pso->fn, "readback trace: dispatched in the traced frame");
         // The kernel's argument table now (encode time), again at commit and at completion (rb_trace::resolve_args).
         const uint64_t ab = enc->cs_args.buffers[16];
         rb_trace::add("  args at encode: " + rb_trace::describe_args(ab));
@@ -2008,7 +2076,7 @@ void cenc_dispatch(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, 
     vkCmdDispatch(enc->cmd_buf->cmd, gx, gy, gz);
     group_parts::others_locked(enc, pipe, [=](VkCommandBuffer cmd) { vkCmdDispatch(cmd, gx, gy, gz); });
     if (enc->active_pso) {
-        cull_watch::note_dispatch(gbuf_log::fn_hash8(enc->active_pso->fn), enc->cmd_buf, enc->cs_args.buffers[16], gx, gy, gz);
+        if (g_perf_diag) cull_watch::note_dispatch(gbuf_log::fn_hash8(enc->active_pso->fn), enc->cmd_buf, enc->cs_args.buffers[16], gx, gy, gz);
     }
     if (rbt) rbt_dispatch(enc, gx, gy, gz, tg, "ran");
     if (rb_trace::g_any_level_kernel.load(std::memory_order_relaxed) && enc->active_pso) {
@@ -2091,7 +2159,7 @@ void cenc_dispatch_threads(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize 
     vkCmdDispatch(enc->cmd_buf->cmd, gx, gy, gz);
     group_parts::others_locked(enc, pipe, [=](VkCommandBuffer cmd) { vkCmdDispatch(cmd, gx, gy, gz); });
     if (enc->active_pso) {
-        cull_watch::note_dispatch(gbuf_log::fn_hash8(enc->active_pso->fn), enc->cmd_buf, enc->cs_args.buffers[16], gx, gy, gz);
+        if (g_perf_diag) cull_watch::note_dispatch(gbuf_log::fn_hash8(enc->active_pso->fn), enc->cmd_buf, enc->cs_args.buffers[16], gx, gy, gz);
     }
     if (rbt) rbt_dispatch(enc, threads.width, threads.height, threads.depth, tg, "threads ran (groups = threads)");
     if (rb_trace::g_any_level_kernel.load(std::memory_order_relaxed) && enc->active_pso) {
@@ -2128,18 +2196,16 @@ void cenc_end_encoding(MlrMTLComputeCommandEncoder* enc, objc::SEL) {
     const bg3fx::ComputeEnd bg3_end{enc};
     ui_audit::on_compute_end(enc);  // interface audit (returns at once outside its frames)
     if (enc->probe_ndisp == 0) {  // only this command buffer: recording mode
-        RecGuard rg(enc->cmd_buf);
-        // RE Village runs one dispatch per compute encoder (~630 a frame): flushing here costs a compute -> ALL_COMMANDS
-        // barrier and the next encoder's first dispatch then a full one (fragment / transfer / host sources too). With
-        // only dispatches pending, leave the flag set: the next dispatch takes the narrow compute -> compute barrier,
-        // and every non-compute command (render / blit encoder start, commit) flushes as before.
-        // shortcut: MACHLATOR_CS_FINISH_DEFER=0 turns it off; drop the switch once a Mali run confirms the gain.
-        static const bool defer = [] {
-            const char* v = std::getenv("MACHLATOR_CS_FINISH_DEFER");
-            return !(v && v[0] == '0');
-        }();
-        if (defer && enc->cmd_buf->compute_finish_pending && !enc->cmd_buf->xfer_pending && !g_bc_forensic) return;
-        flush_compute_writes_locked(enc->cmd_buf);
+        MlrMTLCommandBuffer* const cb = enc->cmd_buf;
+        RecGuard rg(cb);
+        if (cb->cmd.owes) return;  // no dispatch in it, and nothing recorded since the encoder before
+        if (concurrent_compute() && cb->compute_finish_pending && !cb->xfer_pending && cb->cmd != VK_NULL_HANDLE) {
+            // Nothing is open beside it: a dispatch closes the runs of copies, and a copy ends the run of dispatches.
+            cb->compute_finish_pending = false;
+            cb->cmd.owes = true;
+            return;
+        }
+        flush_compute_writes_locked(cb);
         return;
     }
     ExclusiveRec lock(g_vk_cmd_mtx, kExProbeCompute);  // frame probe snapshot: shared probe state

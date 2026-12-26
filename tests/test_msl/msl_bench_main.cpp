@@ -2,6 +2,8 @@
 // through MSL -> AirModule -> SPIR-V (compile_msl_to_spirv); one TSV line per entry point on stdout:
 //   <file stem>\t<entry>\t<vs|fs|cs|?>\t<ok|fail>\t<reason>
 // and <out_dir>/<stem>.<entry>.spv for every module produced. run_msl_bench.py builds it and runs spirv-val.
+//   --link <vertex.spv> <fragment.spv> <out.spv>: the vertex module as a pipeline with that fragment module has it
+// (varying_link.hpp).
 
 #include <algorithm>
 #include <cstdarg>
@@ -16,6 +18,7 @@
 
 #include "core/logger.hpp"
 #include "graphics/metal/msl_to_air.hpp"
+#include "graphics/metal/shader_facts.hpp"
 
 // Host stub for the runtime logger: diagnostics go to stderr only when MLR_CORPUS_VERBOSE is set.
 namespace machlator {
@@ -50,7 +53,27 @@ static std::string one_line(std::string s) {
     return s;
 }
 
+static std::vector<uint32_t> read_words(const char* path) {
+    std::ifstream f(path, std::ios::binary);
+    const std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    std::vector<uint32_t> words(all.size() / 4);
+    std::copy_n(all.data(), words.size() * 4, reinterpret_cast<char*>(words.data()));
+    return words;
+}
+
+static int link(char** argv) {
+    std::vector<uint32_t> vs = read_words(argv[2]);
+    const std::vector<uint32_t> fs = read_words(argv[3]);
+    const ShaderFacts v = read_shader_facts(vs, ShaderStage::Vertex, true), f = read_shader_facts(fs, ShaderStage::Fragment, true);
+    const VaryingLink l = link_varyings(v.vert_output_mask, v.varying_tags, f.frag_input_mask, f.varying_tags, f.frag_input_int_mask);
+    const uint32_t moved = move_varying_outputs(vs, l), added = fill_varying_outputs(vs, l);
+    std::ofstream(argv[4], std::ios::binary).write(reinterpret_cast<const char*>(vs.data()), static_cast<std::streamsize>(vs.size() * 4));
+    std::printf("moved %u added %u key %s\n", moved, added, l.key().c_str());
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 5 && std::string(argv[1]) == "--link") return link(argv);
     if (argc < 3) {
         std::fprintf(stderr, "usage: %s <src_dir> <out_dir> [name_filter]\n", argv[0]);
         return 2;

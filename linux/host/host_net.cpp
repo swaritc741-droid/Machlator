@@ -251,7 +251,9 @@ void linux_host_http(const HostHttpRequest& req, HostHttpResponse& resp) {
     if (method == "HEAD") {
         c.easy_setopt(easy, kCurlOptNoBody, 1L);
     } else if (method != "GET") {
-        c.easy_setopt(easy, kCurlOptCustomRequest, method.c_str());
+        // Not for POST, which the body's option makes: a method named here is sent again after a redirect too, and a 302 or
+        // 303 asks for a GET there.
+        if (method != "POST") c.easy_setopt(easy, kCurlOptCustomRequest, method.c_str());
         if (!req.body.empty() || method == "POST" || method == "PUT" || method == "PATCH") {
             static const char kEmpty = 0;
             const void* data = req.body.empty() ? static_cast<const void*>(&kEmpty)

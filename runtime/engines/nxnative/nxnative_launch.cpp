@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <map>
 #include <sstream>
 #include <system_error>
@@ -329,6 +330,17 @@ LaunchPlan plan_launch(const std::string& contents, const std::string& home,
     for (const auto& [key, value] : setting_defaults(read_text(dm + "/launcher.json"))) {
         if (vars.set(key, value)) ++p.from_defaults;
     }
+
+    // MetalFX's scaler is made with a Metal 4 compiler. This runtime's makes nothing else (offer_metal4_scaler), so the
+    // program is told to build its pipelines without one, which is what it does anyway where there is none.
+    const auto says = [&](const char* key, std::initializer_list<const char*> on) {
+        const std::string* v = vars.find(key);
+        return v && std::any_of(on.begin(), on.end(), [&](const char* s) { return *v == s; });
+    };
+    p.metalfx = (says("DM_PRESENT_UPSCALE", {"metalfx", "1"}) || says("DM_UPSCALER", {"metalfx"})) &&
+                !says("MACHLATOR_METAL4_SCALER", {"0"});
+    if (p.metalfx) vars.replace("DM_PSO_MTL4", "0");
+    p.dlss = !says("MACHLATOR_METAL4_DLSS", {"0"});
 
     vars.set("DM_ROOT", sup);
     vars.set("DM_ROMFS", romfs);

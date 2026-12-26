@@ -1,5 +1,5 @@
 #!/bin/sh
-# FSR 4 Lite on the PC's software Vulkan (Mesa's lavapipe). In Linux or WSL: sh tests/test_fsr4lite/run_fsr4lite_test.sh [quick]
+# FSR 4 Lite on the PC's software Vulkan (Mesa's lavapipe). In Linux or WSL: sh tests/test_fsr4lite/run_fsr4lite_test.sh [quick | bad | npu]
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 eng=$here/../../runtime/third_party/fsr4lite

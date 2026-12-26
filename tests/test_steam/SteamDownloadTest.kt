@@ -117,12 +117,18 @@ fun test(args: Array<String>) {
     val linux = game.depots.first { it.os == "linux" }
     val steam = dl.plan(game, File(work, "linux"), File(work, "linux.journal"), servers, only = listOf(linux))
     val plan = steam.plan
-    val dl2 = StoreDownload(steam) { println(it) }
+    // Stopped by the chunks that came, not by the progress: that is told every two seconds, and on a fast line the whole
+    // depot is there before (2026-12-24).
+    val third = plan.files.sumOf { it.chunks.size } / 3
+    val came = java.util.concurrent.atomic.AtomicInteger()
+    val counted = object : StoreDownload.Source by steam {
+        override fun fetch(item: StoreDownload.Item, chunk: StoreDownload.Chunk, server: Int, dest: ByteArray): Int =
+            steam.fetch(item, chunk, server, dest).also { came.incrementAndGet() }
+    }
+    val dl2 = StoreDownload(counted) { println(it) }
     println("linux plan: ${plan.files.size} files, ${plan.bytes} bytes, ${plan.files.sumOf { it.chunks.size }} chunks")
-    var calls = 0
-    var stopAt = 0L
-    val first = dl2.run(plan, 4, { done, total, _ -> calls++; if (done > total / 3 && stopAt == 0L) stopAt = done }, { stopAt != 0L })
-    check("the download stops when asked", first == StoreDownload.Outcome.PAUSED, "$first at $stopAt of ${plan.bytes}")
+    val first = dl2.run(plan, 4, { _, _, _ -> }, { came.get() >= third })
+    check("the download stops when asked", first == StoreDownload.Outcome.PAUSED, "$first after ${came.get()} chunks")
     val journal = dl2.readJournal(plan)
     val left1 = dl2.remaining(plan, journal)
     check("the journal holds a part", left1 in 1 until plan.bytes, "$left1 left")

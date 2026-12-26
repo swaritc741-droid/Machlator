@@ -81,6 +81,7 @@ jobs:
       - name: Build the three APKs
         env:
           MACHLATOR_FULL_SPEED: "1"
+          MACHLATOR_PINNED_KOTLIN: "1"  # the version tools/toolchain.py names, not the one this machine came with
         run: python3 tools/build_apk.py --keep-version --ludashi --pubg --accept-licenses
 
       - name: Same key as the latest release

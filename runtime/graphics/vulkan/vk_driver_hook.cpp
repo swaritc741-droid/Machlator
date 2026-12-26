@@ -22,10 +22,10 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "driver_heap.hpp"
-#include "turnip_patch.hpp"
 #include "vk_driver_hook_abi.hpp"
 #include "vk_unique_dlopen.hpp"
 
@@ -81,12 +81,20 @@ struct KgslDrawctxtCreate {
     unsigned int drawctxt_id;
 };
 constexpr unsigned int kIoctlDrawctxtCreate = _IOWR(0x09, 0x13, KgslDrawctxtCreate);
+struct KgslDrawctxtDestroy {
+    unsigned int drawctxt_id;
+};
+constexpr unsigned int kIoctlDrawctxtDestroy = _IOW(0x09, 0x14, KgslDrawctxtDestroy);
 constexpr unsigned int kKgslContextFaultInfo = 0x40000000u;
+constexpr unsigned int kKgslContextInvalidateOnFault = 0x10000000u;
 
 using IoctlFn = int (*)(int, int, ...);
 IoctlFn g_real_ioctl = nullptr;
 VkHookKgslContext g_kgsl_ctx[kVkHookMaxKgslContexts];
 int g_kgsl_ctx_count = 0;
+// Refused kernel calls (kgsl_state.hpp), for the report of a lost device.
+kgsl::Refusals g_refused_submits{}, g_refused_memory{};
+int g_ioctl_seen = 0;
 
 // ---- Chip id seen by a Turnip build (MACHLATOR_TURNIP_CHIP_ID=0x...) -------------------------------------------------
 // A Turnip without an entry for the phone's GPU refuses it ("device (chip_id = 44030000, ...) is unsupported": BioSensor
@@ -117,7 +125,61 @@ void read_chip_id_override() {
     g_chip_id_override = static_cast<unsigned int>(id);
 }
 
-int driver_ioctl(int fd, int request, void* arg) {
+// ---- A GPU fault the kernel got over (kgsl_state.hpp) -------------------------------------------------------------------
+// MACHLATOR_GPU_FAULT_GO_ON=0: every fault ends the run as before, and the context is made to end with its first one, so
+// that the kernel hands out its fault report with the address.
+bool g_fault_go_on = true;
+kgsl::Survived g_survived{};
+
+void read_fault_go_on() {
+    const char* v = getenv("MACHLATOR_GPU_FAULT_GO_ON");
+    g_fault_go_on = !(v && strcmp(v, "0") == 0);
+}
+
+int64_t now_ns() {
+    timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * 1'000'000'000LL + now.tv_nsec;
+}
+int kernel(int fd, unsigned long request, void* arg) { return g_real_ioctl(fd, static_cast<int>(request), arg); }
+
+// Made by the driver through this hook, so with fault info.
+bool context_is_ours(unsigned int id) {
+    int n = __atomic_load_n(&g_kgsl_ctx_count, __ATOMIC_ACQUIRE);
+    if (n > kVkHookMaxKgslContexts) n = kVkHookMaxKgslContexts;
+    for (int i = 0; i < n; ++i) {
+        if (__atomic_load_n(&g_kgsl_ctx[i].id, __ATOMIC_ACQUIRE) == id) return true;
+    }
+    return false;
+}
+
+int reset_status(int fd, int request, KgslDeviceGetProperty* p) {
+    auto* stat = static_cast<uint32_t*>(p->value);
+    const uint32_t id = *stat;
+    const int r = g_real_ioctl(fd, request, p);
+    if (r == 0 && context_is_ours(id) && kgsl::survive_reset(kernel, g_survived, now_ns(), fd, id, *stat)) {
+        *stat = kgsl::kResetNone;
+    }
+    return r;
+}
+
+// The runtime's look at what the calling thread allocates (mlr_vkhook_watch_alloc).
+kgsl::AllocWatches g_alloc_watches{};
+
+int driver_ioctl_inner(int fd, int request, void* arg) {
+    const bool by_id = static_cast<unsigned int>(request) == static_cast<unsigned int>(kgsl::kGpumemAllocId);
+    if ((by_id || static_cast<unsigned int>(request) == static_cast<unsigned int>(kgsl::kGpuobjAlloc)) && arg) {
+        if (kgsl::AllocWatch* w = kgsl::find_watch(g_alloc_watches, gettid())) {
+            return by_id ? kgsl::watched_alloc(kernel, *w, fd, kgsl::kGpumemAllocId, *static_cast<kgsl::GpumemAllocId*>(arg))
+                         : kgsl::watched_alloc(kernel, *w, fd, kgsl::kGpuobjAlloc, *static_cast<kgsl::GpuobjAlloc*>(arg));
+        }
+    }
+    if (g_fault_go_on && static_cast<unsigned int>(request) == kIoctlDeviceGetProperty && arg) {
+        auto* p = static_cast<KgslDeviceGetProperty*>(arg);
+        if (p->type == kgsl::kPropGpuResetStat && p->value && p->sizebytes == sizeof(uint32_t)) {
+            return reset_status(fd, request, p);
+        }
+    }
     if (g_chip_id_override && static_cast<unsigned int>(request) == kIoctlDeviceGetProperty && arg) {
         auto* p = static_cast<KgslDeviceGetProperty*>(arg);
         const int r = g_real_ioctl(fd, request, arg);
@@ -133,10 +195,19 @@ int driver_ioctl(int fd, int request, void* arg) {
         }
         return r;
     }
+    if (static_cast<unsigned int>(request) == kIoctlDrawctxtDestroy && arg) {
+        // The kernel gives its number to the next one (VkContext tries things out on a device of its own first).
+        const unsigned int gone = static_cast<KgslDrawctxtDestroy*>(arg)->drawctxt_id;
+        for (VkHookKgslContext& k : g_kgsl_ctx) {
+            unsigned int id = gone;
+            if (gone != 0 && k.fd == fd) __atomic_compare_exchange_n(&k.id, &id, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        }
+        return g_real_ioctl(fd, request, arg);
+    }
     if (static_cast<unsigned int>(request) != kIoctlDrawctxtCreate || !arg) return g_real_ioctl(fd, request, arg);
     auto* c = static_cast<KgslDrawctxtCreate*>(arg);
     const unsigned int want = c->flags;
-    c->flags = want | kKgslContextFaultInfo;
+    c->flags = want | kKgslContextFaultInfo | (g_fault_go_on ? 0u : kKgslContextInvalidateOnFault);
     int r = g_real_ioctl(fd, request, arg);
     const bool with_info = r == 0;
     if (r != 0 && errno != EINTR && errno != EAGAIN) {  // an older kernel without the flag: the driver's own request
@@ -152,6 +223,37 @@ int driver_ioctl(int fd, int request, void* arg) {
             __atomic_store_n(&g_kgsl_ctx[i].id, c->drawctxt_id, __ATOMIC_RELEASE);
         }
     }
+    return r;
+}
+
+bool g_answer_polls = false;  // kgsl::poll_of; Turnip only
+
+int driver_ioctl(int fd, int request, void* arg) {
+    if (g_answer_polls) {
+        const auto req = static_cast<unsigned long>(static_cast<unsigned int>(request));
+        const kgsl::Poll p = kgsl::poll_of(kernel, fd, req, arg);
+        if (p == kgsl::Poll::kDone) return 0;
+        if (p == kgsl::Poll::kPending) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+    }
+    const int r = driver_ioctl_inner(fd, request, arg);
+    if (r >= 0) return r;
+    const int err = errno;  // the driver reads it after us
+    if (err == EPROTO && g_fault_go_on) {
+        const auto req = static_cast<unsigned long>(static_cast<unsigned int>(request));
+        if (context_is_ours(kgsl::call_context(req, arg).id) &&
+            kgsl::survive_call(kernel, g_survived, now_ns(), fd, req, arg)) {
+            return 0;
+        }
+    }
+    const kgsl::Call call = kgsl::call_of(static_cast<unsigned int>(request));
+    if (call != kgsl::Call::kOther && !kgsl::repeated(err)) {
+        kgsl::note_refusal(call == kgsl::Call::kSubmit ? g_refused_submits : g_refused_memory,
+                           static_cast<unsigned int>(request), err);
+    }
+    errno = err;
     return r;
 }
 
@@ -241,6 +343,7 @@ void redirect_driver_ioctl(const DriverImage& im) {
         g_real_ioctl = reinterpret_cast<IoctlFn>(cur);
         if (write_slot(im, slot, reinterpret_cast<void*>(&driver_ioctl))) ++patched;
     });
+    g_ioctl_seen = patched;
     note(patched ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, "KGSL fault report: %s",
          patched ? "on (contexts are created with fault info)" : "off (the driver's ioctl import was not found)");
 }
@@ -270,16 +373,22 @@ bool system_library(const char* name) {
     return false;
 }
 
+// Turnip is one library over the system's; Qualcomm's driver brings others, the first of which is returned.
+const char* foreign_library(const DriverImage& im) {
+    for (const auto* d = im.dynamic; d->d_tag != DT_NULL; ++d) {
+        if (d->d_tag == DT_NEEDED && !system_library(im.strtab + d->d_un.d_val)) return im.strtab + d->d_un.d_val;
+    }
+    return nullptr;
+}
+
 void redirect_driver_heap(const DriverImage& im) {
     if (im.packed) {
         note(ANDROID_LOG_WARN, "driver heap: off, the driver's relocations are packed");
         return;
     }
-    for (const auto* d = im.dynamic; d->d_tag != DT_NULL; ++d) {
-        if (d->d_tag == DT_NEEDED && !system_library(im.strtab + d->d_un.d_val)) {
-            note(ANDROID_LOG_INFO, "driver heap: off, only for Turnip (this driver needs %s)", im.strtab + d->d_un.d_val);
-            return;
-        }
+    if (const char* other = foreign_library(im)) {
+        note(ANDROID_LOG_INFO, "driver heap: off, only for Turnip (this driver needs %s)", other);
+        return;
     }
     // Both ends of a block's life must come here, so every import is either known below or has no block to pass on.
     struct Import {
@@ -321,35 +430,24 @@ void redirect_driver_heap(const DriverImage& im) {
         note(ANDROID_LOG_WARN, "driver heap: off, no address space for it");
         return;
     }
-    // The freeing side first: should a later slot fail, a block still finds its way back.
+    // The freeing side first: should a later slot fail, a block still finds its way back. realloc stands between the two: it
+    // takes blocks, and makes one when it is given none.
+    const auto pass_of = [](const char* name) {
+        return strcmp(name, "malloc") == 0 || strcmp(name, "calloc") == 0 ? 2 : strcmp(name, "realloc") == 0 ? 1 : 0;
+    };
     int done = 0;
-    for (int pass = 0; pass < 2; ++pass) {
+    for (int pass = 0; pass < 3; ++pass) {
         for (const Import& i : kImports) {
-            const bool makes = strcmp(i.name, "malloc") == 0 || strcmp(i.name, "calloc") == 0;
-            if (makes != (pass == 1)) continue;
-            if (freeing < 0) continue;  // a slot of free() was not written: no block may come from the new heap
+            if (pass_of(i.name) != pass) continue;
+            if (freeing < 0) continue;  // a slot that takes blocks was not written: none may come from the new heap
             each_import_slot(im, i.name, [&](void** slot, uint32_t, int64_t) {
                 if (write_slot(im, slot, i.to)) ++done;
-                else if (pass == 0) freeing = -1;
+                else if (pass < 2) freeing = -1;
             });
         }
     }
     note(freeing < 0 ? ANDROID_LOG_WARN : ANDROID_LOG_INFO, "driver heap: %s (%d of %d import slots)",
          freeing < 0 ? "off, an import could not be redirected" : "on", done, slots);
-}
-
-// turnip_patch.hpp: how the pixel waves of this run share registers.
-void patch_driver_copy(unsigned char* buf, size_t size) {
-    const auto mode = static_cast<turnip_patch::Waves>(g_params.pixel_waves);
-    int seen = 0;
-    const int n = turnip_patch::apply(buf, size, mode, &seen);
-    if (n == 0) {
-        note(ANDROID_LOG_WARN, "pixel waves: as the driver has them, its code is not the expected one (%d places)", seen);
-        return;
-    }
-    note(ANDROID_LOG_INFO, "pixel waves: %s (%d of %d places)",
-         mode == turnip_patch::Waves::kOneWave ? "one at a time, no shared registers" : "no shared input and output registers",
-         n, seen);
 }
 
 void* load_custom_driver(const char* requested, int flags, android_namespace_t* parent) {
@@ -373,7 +471,7 @@ void* load_custom_driver(const char* requested, int flags, android_namespace_t* 
     snprintf(path, sizeof(path), "%s/%s", g_driver_dir, g_driver_lib);
     char err[512];
     void* h = unique_dlopen::load_private_copy(path, nullptr, "drv", driver_ns, flags, g_params.real_dlopen_ext,
-                                               err, sizeof(err), g_params.pixel_waves ? &patch_driver_copy : nullptr);
+                                               err, sizeof(err));
     if (!h) {
         note(ANDROID_LOG_ERROR, "custom HAL for '%s' failed: %s", requested, err);
         return nullptr;
@@ -386,6 +484,8 @@ void* load_custom_driver(const char* requested, int flags, android_namespace_t* 
         return h;
     }
     read_chip_id_override();
+    read_fault_go_on();
+    g_answer_polls = !foreign_library(im);
     redirect_driver_ioctl(im);
     if (g_params.driver_heap) redirect_driver_heap(im);
     return h;
@@ -448,12 +548,31 @@ __attribute__((visibility("default"))) const char* mlr_vkhook_status(int* hal_lo
 __attribute__((visibility("default"))) int mlr_vkhook_kgsl_contexts(VkHookKgslContext* out, int max) {
     int n = __atomic_load_n(&g_kgsl_ctx_count, __ATOMIC_ACQUIRE);
     if (n > kVkHookMaxKgslContexts) n = kVkHookMaxKgslContexts;
-    if (n > max) n = max;
-    for (int i = 0; i < n; ++i) {
-        out[i].id = __atomic_load_n(&g_kgsl_ctx[i].id, __ATOMIC_ACQUIRE);
-        out[i].fd = g_kgsl_ctx[i].fd;
+    int got = 0;
+    for (int i = 0; i < n && got < max; ++i) {
+        const unsigned int id = __atomic_load_n(&g_kgsl_ctx[i].id, __ATOMIC_ACQUIRE);
+        if (id == 0) continue;  // counted, its thread has not filled it in yet
+        out[got].id = id;
+        out[got++].fd = g_kgsl_ctx[i].fd;
     }
-    return n;
+    return got;
+}
+
+__attribute__((visibility("default"))) int mlr_vkhook_kgsl_refusals(kgsl::Refusals* submits, kgsl::Refusals* memory) {
+    if (!g_ioctl_seen) return 0;
+    if (submits) *submits = kgsl::read_refusals(g_refused_submits);
+    if (memory) *memory = kgsl::read_refusals(g_refused_memory);
+    return 1;
+}
+
+__attribute__((visibility("default"))) int mlr_vkhook_watch_alloc(kgsl::AllocWatch* watch) {
+    if (!g_ioctl_seen) return 0;
+    kgsl::clear_watch(g_alloc_watches, gettid());
+    return !watch || kgsl::set_watch(g_alloc_watches, gettid(), watch) ? 1 : 0;
+}
+
+__attribute__((visibility("default"))) uint64_t mlr_vkhook_faults_survived(void) {
+    return __atomic_load_n(&g_survived.count, __ATOMIC_ACQUIRE);
 }
 
 __attribute__((visibility("default"))) int mlr_vkhook_heap_stats(VkHookHeapStats* out) {
@@ -462,6 +581,11 @@ __attribute__((visibility("default"))) int mlr_vkhook_heap_stats(VkHookHeapStats
     *out = {s.pages_live * driver_heap::kUnit, s.pages_peak * driver_heap::kUnit, s.units_cut * driver_heap::kUnit, s.heaps};
     return 1;
 }
+
+__attribute__((visibility("default"))) uint64_t mlr_vkhook_heap_trim(void) { return driver_heap::trim(); }
+
+// Every ten seconds or so: free pages nobody took since the last call give their memory back (driver_heap::settle).
+__attribute__((visibility("default"))) uint64_t mlr_vkhook_heap_settle(void) { return driver_heap::settle(); }
 
 // libvndksupport: void* android_load_sphal_library(const char* name, int flag)
 __attribute__((visibility("default"))) void* android_load_sphal_library(const char* filename, int flags) {

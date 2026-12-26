@@ -22,7 +22,7 @@
 // with the encoder's pipeline, buffers and state, as the inherit flags ask. Vulkan has no index address per draw: an
 // indexed command is drawn from the index buffer the CPU bound for its index size (first index = its offset there).
 // The unpack shader keeps the address of a command outside that buffer in the header; the next execution reads it,
-// looks up the MTLBuffer holding it (g_buf_ranges; in a placement heap the whole-heap buffer) and binds that one, so
+// looks up the MTLBuffer holding it (g_buf_cover; in a placement heap the whole-heap buffer) and binds that one, so
 // the first execution after a new index buffer draws nothing of the commands that use it.
 //
 // Ordering: the writes of the game's shaders reach the unpack through a barrier vertex -> vertex, its results reach
@@ -32,10 +32,17 @@
 // the command processor, cache flush). Metal guarantees the order; nothing else in Vulkan gives it without ending the
 // pass.
 //
+// The batches of that engine need none of it (since 0.5.89): the game's own tables say what each one draws, so it is one
+// vkCmdDrawIndexedIndirectCount (metal_runtime_icb_batches.hpp, draw_batch). The game's two encoding draws and the barriers
+// after them are left out as long as every batch can be drawn so, and recorded before the first one that cannot
+// (PutOffEncoding). Where draws without indices may stop the GPU (skip_empty_indirect), shaders/icb_check.vert goes through a
+// group's draws first.
+//
 // Not done: commands encoded by the CPU (indirectRenderCommandAtIndex: answers nil), compute ICBs, per-command
 // pipeline / buffer state (inherit flags off: the encoder's state is used, logged), primitive types per command (the
 // encoder's pipeline decides: points with rasterization off, else the type of the first command seen, else
 // triangles), more than one index buffer per index size at a time.
+namespace {
 namespace icb {
 
 constexpr uint64_t kTypeDraw = 1, kTypeDrawIndexed = 2;
@@ -56,6 +63,8 @@ struct Header {
     uint64_t miss_addr[2];
 };
 
+using Slot = BufferAt;
+
 struct Icb : objc::ObjcObject {
     void* device = nullptr;
     void* label = nullptr;
@@ -63,8 +72,10 @@ struct Icb : objc::ObjcObject {
     bool inherit_buffers = false, inherit_pso = false;
     vk::VkAllocatedBuffer buf{};
     VkDeviceSize rec_off = 0, draw_off = 0, i16_off = 0, i32_off = 0, count_off = 0;
-    std::mutex mtx;               // slot_addr, prim
+    std::mutex mtx;               // slot_addr, slot, slot_gen, prim
     uint64_t slot_addr[2] = {0, 0};  // an address inside the index buffer bound for 16- / 32-bit indices (0 = none)
+    Slot slot[2];                    // what holds them, as of g_buf_cover_gen == slot_gen
+    uint64_t slot_gen = 0;
     uint64_t prim = UINT64_MAX;      // MTLPrimitiveType of the first command seen (UINT64_MAX = none yet)
     ~Icb();
 };
@@ -90,6 +101,9 @@ Icb::~Icb() {
 static const uint32_t kUnpackSpv[] = {
 #include "shaders/icb_unpack.spv.inc"
 };
+static const uint32_t kCheckSpv[] = {
+#include "shaders/icb_check.spv.inc"
+};
 
 // The push constants of icb_unpack.vert (std430 push constant block).
 struct UnpackPush {
@@ -99,25 +113,40 @@ struct UnpackPush {
 static_assert(sizeof(UnpackPush) == 104, "icb_unpack.vert push constants");
 static_assert(sizeof(UnpackPush) <= sizeof(PushConstantsData), "the shared layout's push range holds it");
 
-// The unpack pipeline of each render pass signature (made with the shared pipeline layout, so the game's descriptor
-// set stays bound; its push constants are pushed again after the unpack).
-std::mutex g_pipe_mtx;
-VkShaderModule g_module = VK_NULL_HANDLE;
-std::map<std::array<uint32_t, kMaxColorAttachments + 1>, VkPipeline> g_pipes;
+// The push constants of icb_check.vert.
+struct CheckPush {
+    uint64_t heads, args;
+    uint32_t most, pad;
+};
+static_assert(sizeof(CheckPush) == 24 && sizeof(CheckPush) <= sizeof(PushConstantsData));
 
-VkPipeline unpack_pipeline(const RtSignature& sig) {
+// A vertex shader of our own, run without rasterization inside the game's render passes: a pipeline for each render pass
+// signature (made with the shared pipeline layout, so the game's descriptor set stays bound; its push constants are pushed
+// again afterwards).
+struct VertexTool {
+    const char* name;
+    const uint32_t* code;
+    size_t bytes;
+    VkShaderModule module = VK_NULL_HANDLE;
+    std::map<std::array<uint32_t, kMaxColorAttachments + 1>, VkPipeline> pipes;
+};
+std::mutex g_pipe_mtx;  // guards both
+VertexTool g_unpack{"icb_unpack", kUnpackSpv, sizeof(kUnpackSpv), VK_NULL_HANDLE, {}};
+VertexTool g_check{"icb_check", kCheckSpv, sizeof(kCheckSpv), VK_NULL_HANDLE, {}};
+
+VkPipeline tool_pipeline(VertexTool& tool, const RtSignature& sig) {
     const auto key = sig.key();
     std::lock_guard lock(g_pipe_mtx);
-    if (auto it = g_pipes.find(key); it != g_pipes.end()) return it->second;
+    if (auto it = tool.pipes.find(key); it != tool.pipes.end()) return it->second;
     VkDevice dev = g_vk->device();
-    if (g_module == VK_NULL_HANDLE) {
+    if (tool.module == VK_NULL_HANDLE) {
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        smci.codeSize = sizeof(kUnpackSpv);
-        smci.pCode = kUnpackSpv;
-        if (vkCreateShaderModule(dev, &smci, nullptr, &g_module) != VK_SUCCESS) {
-            MLR_LOGE(kTag, "Indirect command buffers: vkCreateShaderModule (icb_unpack) failed: executions draw nothing");
-            g_module = VK_NULL_HANDLE;
-            g_pipes[key] = VK_NULL_HANDLE;
+        smci.codeSize = tool.bytes;
+        smci.pCode = tool.code;
+        if (vkCreateShaderModule(dev, &smci, nullptr, &tool.module) != VK_SUCCESS) {
+            MLR_LOGE(kTag, "Indirect command buffers: vkCreateShaderModule (%s) failed", tool.name);
+            tool.module = VK_NULL_HANDLE;
+            tool.pipes[key] = VK_NULL_HANDLE;
             return VK_NULL_HANDLE;
         }
     }
@@ -126,7 +155,7 @@ VkPipeline unpack_pipeline(const RtSignature& sig) {
     if (rp != VK_NULL_HANDLE) {
         VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         st.stage = VK_SHADER_STAGE_VERTEX_BIT;
-        st.module = g_module;
+        st.module = tool.module;
         st.pName = "main";
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -141,7 +170,7 @@ VkPipeline unpack_pipeline(const RtSignature& sig) {
         rs.lineWidth = 1.0f;
         // Ignored with rasterization off; given anyway for drivers that read them.
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(sig.samples);
         VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         VkPipelineColorBlendAttachmentState cba[kMaxColorAttachments]{};
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
@@ -167,25 +196,232 @@ VkPipeline unpack_pipeline(const RtSignature& sig) {
         gp.subpass = 0;
         if (vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gp, nullptr, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
     }
-    MLR_LOGI(kTag, "Indirect command buffers: unpack pipeline for a pass of %u colour attachment(s)%s: %s",
-             sig.color_count(), vk_format_has_depth(sig.ds) ? " + depth" : "", pipe ? "made" : "FAILED (executions in such passes draw nothing)");
-    g_pipes[key] = pipe;
+    MLR_LOGI(kTag, "Indirect command buffers: %s pipeline for a pass of %u colour attachment(s)%s: %s", tool.name,
+             sig.color_count(), vk_format_has_depth(sig.ds) ? " + depth" : "", pipe ? "made" : "FAILED");
+    tool.pipes[key] = pipe;
     return pipe;
 }
+// One of them was drawn with: the next draw sends everything it replaced again. The pipeline and the dynamic state (a changed
+// raster owner resends them all, the buffer bindings included), push constants, topology.
+void tool_used(MlrMTLCommandBuffer* rec) {
+    rec->raster_owner = nullptr;
+    rec->pc_known = 0;
+    rec->cur_prim_topology = -1;
+    rec->cur_prim_restart = -1;
+}
 
-// The MTLBuffer holding GPU address `addr`: its Vulkan buffer, start and size. False when no live buffer holds it.
-struct Slot {
-    VkBuffer buf = VK_NULL_HANDLE;
-    uint64_t base = 0, size = 0;
-};
+// The MTLBuffer holding GPU address `addr`: its Vulkan buffer, start and size. False when no live buffer holds it. Of
+// several the one that reaches furthest, i.e. the buffer over a whole placement heap: until 0.5.82 only the nearest start
+// below the address was asked, which missed an address between two buffers of the heap, and took the slot from one buffer
+// to the next where the heap's holds the indices of all commands.
 bool buffer_at(uint64_t addr, Slot& s) {
     if (addr == 0) return false;
     std::lock_guard lock(g_buf_range_mtx);
-    auto it = g_buf_ranges.upper_bound(addr);
-    if (it == g_buf_ranges.begin()) return false;
-    --it;
-    if (addr >= it->first + it->second.size || !it->second.vkb || it->second.vkb->buffer == VK_NULL_HANDLE) return false;
-    s = {it->second.vkb->buffer, it->first, it->second.size};
+    const auto f = g_buf_cover.find(addr);
+    if (!f.buffer || f.buffer->vk_buf.buffer == VK_NULL_HANDLE) return false;
+    s = {f.buffer->vk_buf.buffer, f.base, f.size};
+    return true;
+}
+
+// --- Batches from the game's own tables (metal_runtime_icb_batches.hpp) ---
+
+static_assert(sizeof(VkDrawIndexedIndirectCommand) == kBatchArgsStride);
+constexpr uint32_t kRangesAt = 23, kHeadsAt = 24, kArgsAt = 23;  // vertex buffers of encodeEncodeICBs, and of encodeICB
+constexpr uint32_t kMostBatchDraws = 65535;  // the engine's second command buffer
+
+// Batches drawn from the tables / empty ones / drawn through the command buffer; groups whose encoding draws were put off,
+// and those that needed them after all.
+std::atomic<uint64_t> g_batches{0}, g_batches_empty{0}, g_batches_unpacked{0}, g_put_off{0}, g_put_off_done{0};
+std::atomic<bool> g_may_put_off{true};
+
+// The game's encoding draws of a group of batches, not recorded yet.
+struct PutOffEncoding {
+    PostponedDraw ranges;                   // encodeEncodeICBs
+    std::optional<PostponedDraw> commands;  // the command buffer that runs encodeICB; `args`: where its range is
+    Icb* icb = nullptr;                     // ... held
+    bool barrier_due = true;                // the game's barrier after the last of the two has not come yet
+    PutOffEncoding(const MlrMTLRenderCommandEncoder& e, const DrawCall& c) : ranges(e, c) {}
+    ~PutOffEncoding() {
+        if (icb) objc::release_object(icb);
+    }
+};
+
+void drop_put_off(MlrMTLRenderCommandEncoder* enc) { delete std::exchange(enc->icb_work, nullptr); }
+
+bool vertex_function_is(const MlrMTLRenderCommandEncoder* enc, const char* name) {
+    return enc->active_pso && !enc->active_pso->rasterization_enabled &&
+           std::strcmp(fn_name_or(enc->active_pso->vertex_fn, ""), name) == 0;
+}
+
+// The table at a GPU address, as far as its buffer goes.
+BatchTable table_at(uint64_t addr) {
+    if (addr == 0) return {};
+    std::lock_guard lock(g_buf_range_mtx);
+    const auto f = g_buf_cover.find(addr);
+    if (!f.buffer || !f.buffer->vk_buf.mapped) return {};
+    const uint64_t at = addr - f.base;
+    return {static_cast<const uint8_t*>(f.buffer->vk_buf.mapped) + at, f.size - at};
+}
+
+// Where empty draws may stop the GPU (skip_empty_indirect), a batch is drawn from the tables only after icb_check.vert has
+// run over its group: one draw and one barrier a group. `count`, at `count_at`: the arguments of the game's own first
+// encoding draw, a vertex a batch.
+void check_batches(MlrMTLRenderCommandEncoder* enc, uint64_t heads, uint64_t args, const MlrMTLBuffer* count, uint64_t count_at) {
+    if (!heads || !args || !count || count->vk_buf.buffer == VK_NULL_HANDLE) return;
+    const VkPipeline pipe = tool_pipeline(g_check, enc->active_sig);
+    if (pipe == VK_NULL_HANDLE) return;
+    const CheckPush push{heads, args, kMostBatchDraws, 0};
+    RecGuard rg(enc->rec);
+    pass_join::writes_locked(enc);  // it reads tables and writes the counts
+    pass_overlap::wait_locked(enc);
+    VkCommandBuffer cmd = enc->rec->cmd;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdPushConstants(cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, 0, sizeof(push), &push);
+    vkCmdDrawIndirect(cmd, count->vk_buf.buffer, count_at, 1, 16);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &mb, 0, nullptr, 0,
+                         nullptr);
+    g_barriers.fetch_add(1, std::memory_order_relaxed);
+    tool_used(enc->rec);
+    enc->icb_checked = true;
+}
+
+void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf, uint64_t range_off, uint64_t loc, uint64_t len);
+void render_memory_barrier(MlrMTLRenderCommandEncoder* enc, uint64_t scope, uint64_t after, uint64_t before);
+
+// A group of batches begins: its first encoding draw. True: put off.
+bool put_off_ranges(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuffer* args, uint64_t args_at) {
+    if (enc->draw_pc || !vertex_function_is(enc, "encodeEncodeICBs")) return false;
+    drop_put_off(enc);  // the last group's: no batch needed it
+    enc->icb_tables = {};
+    enc->icb_checked = false;
+    enc->icb_tables.ranges = enc->vs_args.buffers[kRangesAt];
+    enc->icb_tables.heads = table_at(enc->vs_args.buffers[kHeadsAt]);
+    enc->icb_tables.heads_at = enc->vs_args.buffers[kHeadsAt];
+    if (!enc->icb_tables.ranges || !enc->icb_tables.heads.host || !g_may_put_off.load(std::memory_order_relaxed)) return false;
+    enc->icb_work = new PutOffEncoding(*enc, {.kind = DrawCall::kIndirect, .prim = prim, .args = args, .args_at = args_at});
+    if (ensure_bindless_infra()) resolve_draw_push_constants(enc, enc->icb_work->ranges.pc);
+    if (enc->prof_calls) --enc->prof_calls;  // not a draw that is missing
+    g_put_off.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+// The encoding draws that were put off, and the barriers after them, before the batch that needs them.
+void record_put_off(MlrMTLRenderCommandEncoder* enc) {
+    const std::unique_ptr<PutOffEncoding> work(std::exchange(enc->icb_work, nullptr));
+    if (!work) return;
+    g_put_off_done.fetch_add(1, std::memory_order_relaxed);
+    const OwnDrawState own(*enc);
+    work->ranges.put_into(enc);
+    enc_draw_indirect(enc, work->ranges.call.prim, work->ranges.call.args, work->ranges.call.args_at);
+    render_memory_barrier(enc, 1, 1, 1);
+    if (!work->commands) return;
+    work->commands->put_into(enc);
+    execute(enc, work->icb, work->commands->call.args, work->commands->call.args_at, 0, 0);
+    render_memory_barrier(enc, 1, 1, 1);
+}
+
+// The group's second encoding draw: the first command buffer runs. True: put off, too.
+bool put_off_commands(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf, uint64_t range_off) {
+    if (enc->draw_pc || !vertex_function_is(enc, "encodeICB")) return false;
+    enc->icb_tables.args = table_at(enc->vs_args.buffers[kArgsAt]);
+    PutOffEncoding* work = enc->icb_work;
+    if (!work) return false;
+    if (work->commands || !range_buf || !enc->icb_tables.args.host) {
+        record_put_off(enc);
+        return false;
+    }
+    work->commands.emplace(*enc, DrawCall{.kind = DrawCall::kIndirect, .args = range_buf, .args_at = range_off});
+    if (ensure_bindless_infra()) resolve_draw_push_constants(enc, work->commands->pc);
+    objc::retain_object(icb);
+    work->icb = icb;
+    work->barrier_due = true;
+    if (skip_empty_indirect()) {
+        check_batches(enc, enc->icb_tables.heads_at, enc->vs_args.buffers[kArgsAt], work->ranges.call.args, work->ranges.call.args_at);
+    }
+    return true;
+}
+
+// Where [addr, addr + len) lies; `last`: where the last batch's did.
+bool find_at(uint64_t addr, uint64_t len, BufferAt& last) {
+    if (last.holds(addr, len)) return true;
+    return buffer_at(addr, last) && last.holds(addr, len);
+}
+
+// Draws the batch whose range lies at `range`. False: from the command buffer, then.
+bool draw_batch(MlrMTLRenderCommandEncoder* enc, Icb* icb, uint64_t range) {
+    BatchHead head;
+    BatchArgs args;
+    const BatchFound found = find_batch(enc->icb_tables, range, icb->max, head, args);
+    if (found == BatchFound::kNo) return false;
+    if (found == BatchFound::kEmpty) {
+        g_batches_empty.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (head.max_draws > kMostBatchDraws || (skip_empty_indirect() && !enc->icb_checked)) return false;
+    const bool counted = head.counter != 0;
+    if (counted ? !g_vk->has_draw_indirect_count() : head.max_draws > 1 && !g_vk->has_multi_draw_indirect()) return false;
+    const uint64_t gen = g_buf_cover_gen.load(std::memory_order_acquire);
+    if (enc->icb_at_gen != gen) {
+        for (BufferAt& at : enc->icb_at) at = {};
+        enc->icb_at_gen = gen;
+    }
+    BufferAt& indices = enc->icb_at[0];
+    BufferAt& list = enc->icb_at[1];
+    BufferAt& counter = enc->icb_at[2];
+    if (!find_at(args.indices, args.index_type == 0 ? 2 : 4, indices) ||
+        !find_at(args.args, uint64_t{head.max_draws} * kBatchArgsStride, list) || (counted && !find_at(head.counter, 4, counter))) {
+        return false;
+    }
+    const uint64_t nth = g_batches.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (nth <= 4 || (nth & (nth - 1)) == 0) {
+        MLR_LOGI(kTag, "Batch of indexed draws #%llu, from the game's own tables: up to %u draws%s, MTLPrimitiveType %u, %u-bit "
+                 "indices at 0x%llx, arguments at 0x%llx | so far: %llu empty, %llu through the command buffer; the game's "
+                 "encoding draws left out for %llu groups, recorded after all for %llu",
+                 static_cast<unsigned long long>(nth), head.max_draws, counted ? ", counted by the GPU" : "", args.primitive,
+                 args.index_type == 0 ? 16u : 32u, static_cast<unsigned long long>(args.indices),
+                 static_cast<unsigned long long>(args.args),
+                 static_cast<unsigned long long>(g_batches_empty.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_batches_unpacked.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_put_off.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_put_off_done.load(std::memory_order_relaxed)));
+    }
+    if (scene_detail::skip_draw(enc, 0)) return true;
+    // Never put off: PostponedDraw knows no such call.
+    if (!draw_pipeline(enc, {.kind = DrawCall::kDirect, .prim = 0})) return true;
+    const bool ready = ensure_bindless_infra();
+    PushConstantsData pc{};
+    if (ready) resolve_draw_push_constants(enc, pc);
+    if (probe_log_draw(enc, "drawBatch")) return true;  // machlator_skip_passes
+    const bool no_raster = enc->active_pso && !enc->active_pso->rasterization_enabled;
+    const uint64_t prim = no_raster ? 0 : args.primitive;
+    VkPipeline by_class = VK_NULL_HANDLE;
+    if (!class_pipeline(enc, prim, no_raster, by_class)) return true;
+
+    RecGuard rg(enc->rec);
+    if (ready) bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
+    if (!cmd_set_primitive_type(enc->rec, prim, no_raster)) return true;
+    apply_raster_state_locked(enc, by_class);
+    bind_index_buffer_locked(enc, indices.buf, args.indices - indices.base,
+                             args.index_type == 0 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+    bind_vertex_buffers_locked(enc);
+    if (enc->dp_pass) frame_probe::dp_draw_begin(enc, "drawBatch", 0);
+    const VkDeviceSize at = args.args - list.base;
+    if (counted) {
+        vkCmdDrawIndexedIndirectCount(enc->rec->cmd, list.buf, at, counter.buf, head.counter - counter.base, head.max_draws,
+                                      kBatchArgsStride);
+        if (batch_counts::wanted()) {
+            batch_counts::note(enc->cmd_buf, counter.buf, head.counter - counter.base, head.max_draws, enc->active_sig.color_count());
+        }
+    } else {
+        vkCmdDrawIndexedIndirect(enc->rec->cmd, list.buf, at, head.max_draws, kBatchArgsStride);
+    }
+    frame_probe::dp_draw_end(enc);
+    draw_breadcrumb_locked(enc, "drawBatch", 0, head.max_draws, 0, 0, nullptr, 0, 0, args.args);
+    ++enc->prof_draws;
+    ++enc->prof_indirect;
     return true;
 }
 
@@ -193,14 +429,25 @@ bool buffer_at(uint64_t addr, Slot& s) {
 void index_slots(Icb* icb, Slot (&slots)[2]) {
     auto* h = static_cast<volatile Header*>(icb->buf.mapped);
     std::lock_guard lock(icb->mtx);
+    const uint64_t gen = g_buf_cover_gen.load(std::memory_order_acquire);
+    if (icb->slot_gen != gen) {
+        for (int t = 0; t < 2; ++t) {
+            if (!buffer_at(icb->slot_addr[t], icb->slot[t])) {
+                icb->slot[t] = {};
+                icb->slot_addr[t] = 0;
+            }
+        }
+        icb->slot_gen = gen;
+    }
     for (int t = 0; t < 2; ++t) {
         const uint32_t missed = h ? h->miss_n[t] : 0;
         const uint64_t addr = h ? h->miss_addr[t] : 0;
         if (missed != 0 && addr != 0) {
             g_misses.fetch_add(missed, std::memory_order_relaxed);
             h->miss_n[t] = 0;
-            Slot cur{}, now{};
-            const bool inside = buffer_at(icb->slot_addr[t], cur) && addr >= cur.base && addr - cur.base < cur.size;
+            const Slot& cur = icb->slot[t];
+            Slot now{};
+            const bool inside = cur.buf != VK_NULL_HANDLE && addr >= cur.base && addr - cur.base < cur.size;
             if (!inside && buffer_at(addr, now)) {
                 const uint64_t n = g_slot_changes.fetch_add(1, std::memory_order_relaxed) + 1;
                 if (n <= 16 || (n & (n - 1)) == 0) {
@@ -211,6 +458,7 @@ void index_slots(Icb* icb, Slot (&slots)[2]) {
                              static_cast<unsigned long long>(n));
                 }
                 icb->slot_addr[t] = addr;
+                icb->slot[t] = now;
             } else if (!inside) {
                 static std::atomic<uint32_t> s_warn{0};
                 if (s_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -220,10 +468,7 @@ void index_slots(Icb* icb, Slot (&slots)[2]) {
                 }
             }
         }
-        if (!buffer_at(icb->slot_addr[t], slots[t])) {
-            slots[t] = {};
-            icb->slot_addr[t] = 0;
-        }
+        slots[t] = icb->slot[t];
     }
 }
 
@@ -253,13 +498,24 @@ uint64_t draw_prim(Icb* icb, uint64_t loc_hint) {
 // indirectBufferOffset: (the range at range_buf + range_off).
 void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf, uint64_t range_off, uint64_t loc,
              uint64_t len) {
-    const uint64_t nth = g_execs.fetch_add(1, std::memory_order_relaxed) + 1;
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass || !icb ||
         icb->buf.buffer == VK_NULL_HANDLE || !icb->buf.mapped) {
         return;
     }
     if (range_buf && range_buf->vk_buf.device_address == 0) return;
     if (!range_buf && (len == 0 || loc >= icb->max)) return;
+    if (put_off_commands(enc, icb, range_buf, range_off)) return;
+    if (range_buf && (icb->types & kTypeDrawIndexed)) {
+        if (draw_batch(enc, icb, range_buf->vk_buf.device_address + range_off)) return;
+        record_put_off(enc);
+        if (!enc->icb_tables.ready() && g_put_off.load(std::memory_order_relaxed) != 0 &&
+            g_may_put_off.exchange(false, std::memory_order_relaxed)) {
+            MLR_LOGW(kTag, "Batches of indexed draws: one is drawn in another encoder than its group was encoded in. From now on "
+                     "the game's encoding draws are always recorded");
+        }
+        g_batches_unpacked.fetch_add(1, std::memory_order_relaxed);
+    }
+    const uint64_t nth = g_execs.fetch_add(1, std::memory_order_relaxed) + 1;
     if (nth == 1 && !(icb->inherit_buffers && icb->inherit_pso)) {
         MLR_LOGW(kTag, "Indirect command buffer %p: inheritBuffers %d inheritPipelineState %d: commands that set their "
                  "own buffers or pipeline are not done, the encoder's are used", static_cast<void*>(icb),
@@ -267,7 +523,7 @@ void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf,
     }
     // The encoder's pipeline must be there now: these draws are never put off (point list class: order 0).
     if (!draw_pipeline(enc, {.kind = DrawCall::kDirect, .prim = 0})) return;
-    const VkPipeline unpack = unpack_pipeline(enc->active_sig);
+    const VkPipeline unpack = tool_pipeline(g_unpack, enc->active_sig);
     if (unpack == VK_NULL_HANDLE) return;
     const bool ready = ensure_bindless_infra();
     PushConstantsData pc{};
@@ -298,9 +554,13 @@ void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf,
     up.loc = static_cast<uint32_t>(std::min<uint64_t>(loc, UINT32_MAX));
     up.len = static_cast<uint32_t>(std::min<uint64_t>(len, UINT32_MAX));
     up.zero_tail = counted ? 0u : 1u;
+    VkPipeline by_class = VK_NULL_HANDLE;
+    if (!class_pipeline(enc, prim, no_raster, by_class)) return;
 
     RecGuard rg(enc->rec);
     MlrMTLCommandBuffer* rec = enc->rec;
+    pass_join::writes_locked(enc);  // the unpack writes its lists
+    pass_overlap::wait_locked(enc);
     VkCommandBuffer cmd = rec->cmd;
     // The game's shader writes (records, ranges) and the previous execution's indirect reads -> the unpack.
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -310,28 +570,20 @@ void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf,
                          VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, unpack);
     vkCmdPushConstants(cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, 0, sizeof(up), &up);
-    vkCmdDraw(cmd, static_cast<uint32_t>(icb->max), 1, 0, 0);
+    // One vertex a command (the first also writes the count). A range known here needs no more of them than it has
+    // commands, unless the rest of the output arrays has to be cleared (zero_tail).
+    const uint64_t unpacked = counted && !range_buf ? std::min(len, icb->max - loc) : icb->max;
+    vkCmdDraw(cmd, static_cast<uint32_t>(unpacked), 1, 0, 0);
     // The unpack's results -> the indirect draws (see the head of this part).
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &mb, 0,
                          nullptr, 0, nullptr);
     g_barriers.fetch_add(2, std::memory_order_relaxed);
-    // Everything the unpack replaced is sent again: the encoder's pipeline and dynamic state (a changed raster owner
-    // resends them all, the buffer bindings included), push constants, topology. The raster state goes first, so a
-    // point / line variant PrimitiveClassScope binds stays bound for the draws.
-    rec->raster_owner = nullptr;
-    rec->pc_known = 0;
-    rec->cur_prim_topology = -1;
-    rec->cur_prim_restart = -1;
-    if (enc->bound_pipeline == VK_NULL_HANDLE) {
-        const VkPipeline p = draw_fallback_pipeline(enc, enc->active_pso);
-        if (p != VK_NULL_HANDLE) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
-    }
+    tool_used(rec);
     if (ready) bind_graphics_push_and_desc_locked(rec, pc, enc);
-    apply_raster_state_locked(enc);
-    PrimitiveClassScope prim_class(enc, prim, no_raster);
-    if (!prim_class.ok) return;
+    if (!cmd_set_primitive_type(rec, prim, no_raster)) return;
+    apply_raster_state_locked(enc, by_class);
     bind_vertex_buffers_locked(enc);
     const VkBuffer b = icb->buf.buffer;
     const uint32_t max = static_cast<uint32_t>(icb->max);
@@ -387,15 +639,23 @@ void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf,
 }
 
 // -[MTLRenderCommandEncoder memoryBarrierWithScope:afterStages:beforeStages:] (and ...WithResources:): a barrier inside
-// the pass, only in processes that made an ICB (the executions above have barriers of their own; other games ran
+// the pass, only in processes that made an ICB or a mesh pipeline (the executions above have barriers of their own; other games ran
 // without this one so far, and it stays so for them). MTLRenderStages: Vertex 1, Fragment 2, Tile 4, Object 8, Mesh
 // 16; MTLBarrierScope: Buffers 1, Textures 2, RenderTargets 4.
 void render_memory_barrier(MlrMTLRenderCommandEncoder* enc, uint64_t scope, uint64_t after, uint64_t before) {
-    if (g_made.load(std::memory_order_relaxed) == 0) return;
+    if (enc) ++enc->draw_seq;  // no draw behind it joins a run in front of it (draw_merge)
+    if (mesh_fallback::barrier(enc, after, before)) return;
+    const VkPipelineStageFlags mesh = g_mesh_stages.load(std::memory_order_relaxed);
+    if (g_made.load(std::memory_order_relaxed) == 0 && mesh == 0 && !mesh_fallback::active()) return;
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass) return;
+    // The barrier after an encoding draw that has been put off: recorded with it, if ever.
+    if (enc->icb_work && !enc->rec->vertex_writes && std::exchange(enc->icb_work->barrier_due, false)) return;
+    record_postponed(enc);  // the draws put off so far are among those the barrier follows
     VkPipelineStageFlags src = 0, dst = 0;
     VkAccessFlags sa = VK_ACCESS_SHADER_WRITE_BIT, da = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     if (after & (1 | 8 | 16)) src |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+    if (after & (8 | 16)) src |= mesh;
+    if (before & (8 | 16)) dst |= mesh;
     if (after & (2 | 4)) src |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
     if (before & (1 | 8 | 16)) {
         dst |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
@@ -420,6 +680,7 @@ void render_memory_barrier(MlrMTLRenderCommandEncoder* enc, uint64_t scope, uint
     mb.dstAccessMask = da;
     RecGuard rg(enc->rec);
     vkCmdPipelineBarrier(enc->rec->cmd, src, dst, fl, 1, &mb, 0, nullptr, 0, nullptr);
+    if ((src & VK_PIPELINE_STAGE_VERTEX_SHADER_BIT) && (dst & VK_PIPELINE_STAGE_VERTEX_SHADER_BIT)) enc->rec->vertex_writes = false;
     g_barriers.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -556,23 +817,23 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
                           reinterpret_cast<IMP>(&new_icb));
 
     objc::register_method(g_cls_render_enc, "executeCommandsInBuffer:withRange:",
-        reinterpret_cast<IMP>(+[](MlrMTLRenderCommandEncoder* enc, SEL, Icb* icb, NSRange r) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, SEL, Icb* icb, NSRange r) {
             execute(enc, icb, nullptr, 0, r.location, r.length);
         }));
     objc::register_method(g_cls_render_enc, "executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:",
-        reinterpret_cast<IMP>(+[](MlrMTLRenderCommandEncoder* enc, SEL, Icb* icb, MlrMTLBuffer* rb, uint64_t off) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, SEL, Icb* icb, MlrMTLBuffer* rb, uint64_t off) {
             execute(enc, icb, rb, off, 0, 0);
         }));
     objc::register_method(g_cls_render_enc, "memoryBarrierWithScope:afterStages:beforeStages:",
-        reinterpret_cast<IMP>(+[](MlrMTLRenderCommandEncoder* enc, SEL, uint64_t scope, uint64_t after, uint64_t before) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, SEL, uint64_t scope, uint64_t after, uint64_t before) {
             render_memory_barrier(enc, scope, after, before);
         }));
     objc::register_method(g_cls_render_enc, "memoryBarrierWithResources:count:afterStages:beforeStages:",
-        reinterpret_cast<IMP>(+[](MlrMTLRenderCommandEncoder* enc, SEL, const void*, uint64_t, uint64_t after, uint64_t before) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, SEL, const void*, uint64_t, uint64_t after, uint64_t before) {
             render_memory_barrier(enc, 1 | 2, after, before);
         }));
     for (const char* sel : {"executeCommandsInBuffer:withRange:", "executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:"}) {
-        objc::register_method(g_cls_compute_enc, sel, reinterpret_cast<IMP>(+[](void*, SEL s, void* icb) {
+        objc::register_method(g_cls_compute_enc, sel, MLR_ENC_IMP(+[](void*, SEL s, void* icb) {
             static std::atomic<uint32_t> n{0};
             if (n.fetch_add(1, std::memory_order_relaxed) < 8) {
                 MLR_LOGW(kTag, "-[MTLComputeCommandEncoder %s] (ICB %p): compute indirect command buffers are not done "
@@ -583,3 +844,4 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
 }
 
 }  // namespace icb
+}  // namespace

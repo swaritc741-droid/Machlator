@@ -48,11 +48,17 @@ struct RtCallable {
 };
 
 uint32_t rt_merge_type(AirModule& dst, const AirModule& src, uint32_t tid, std::vector<uint32_t>& map) {
+    constexpr uint32_t kInWork = UINT32_MAX - 1;
     if (tid >= src.types.size()) return 0;
     if (map[tid] != UINT32_MAX) return map[tid];
     AirType t = src.types[tid];
+    if (t.kind != AirType::Pointer) map[tid] = kInWork;
     for (uint32_t& e : t.elems) e = rt_merge_type(dst, src, e, map);
-    if (t.kind == AirType::Pointer && !t.is_opaque_ptr) t.pointee = rt_merge_type(dst, src, t.pointee, map);
+    if (t.kind == AirType::Pointer && !t.is_opaque_ptr) {
+        // A pointer to the struct it is a member of (a list's `Node* next`) has no end: it goes without its pointee.
+        if (t.pointee < map.size() && map[t.pointee] == kInWork) t.is_opaque_ptr = true;
+        else t.pointee = rt_merge_type(dst, src, t.pointee, map);
+    }
     // Struct names do not take part: the lowering never looks at them, and the same payload struct carries a
     // different name in the kernel's module and in a hit function's.
     for (uint32_t i = 0; i < dst.types.size(); ++i) {
@@ -146,6 +152,12 @@ bool rt_import(AirModule& k, const MetallibFunction& fn, RtCallable& c,
         err = "linked function " + fn.name + ": " + err;
         return false;
     }
+    // What it calls in its own module (Metal Shader Converter's hull function and tessellator: Assassin's Creed Shadows'
+    // ground) becomes part of its body: only the body is copied.
+    if (!inline_module_functions(c.mod, fn, err)) {
+        err = "linked function " + fn.name + ": " + err;
+        return false;
+    }
     const AirModule& s = c.mod;
     c.name = fn.name;
     c.is_intersection = s.named_md.count("air.intersection") != 0;
@@ -186,6 +198,13 @@ bool rt_import(AirModule& k, const MetallibFunction& fn, RtCallable& c,
             nv.init_id = c.value_map[sv.init_id - 1] + 1;
         }
     }
+    // Its function constants, and the globals its static initializer fills.
+    const auto to_k = [&](uint32_t g) { return g < c.first_local ? c.value_map[g] : g; };
+    for (uint32_t g : s.fc_globals) k.fc_globals.insert(to_k(g));
+    for (uint32_t g : s.fc_defined) k.fc_defined.insert(to_k(g));
+    for (const auto& [g, words] : s.global_init_words) k.global_init_words[to_k(g)] = words;
+    for (const auto& [g, patches] : s.global_init_patches) k.global_init_patches[to_k(g)] = patches;
+    for (const auto& [g, from] : s.global_init_alias) k.global_init_alias[to_k(g)] = to_k(from);
     if (s.entry_fn_val_idx >= c.first_local) {
         err = "linked function " + fn.name + ": no function value";
         return false;
@@ -1046,7 +1065,9 @@ bool inline_module_functions(AirModule& k, const MetallibFunction& fn, std::stri
     };
     if (std::none_of(k.insts.begin(), k.insts.end(), is_own_call)) return true;
 
-    constexpr size_t kMaxValues = 1u << 20;  // a module that inlines without end (a function that calls itself)
+    // A module that inlines without end (a function that calls itself). A value takes about a kilobyte by the end of a
+    // translation; the largest real function has 2014 instructions with its calls inlined (496 functions of six games).
+    constexpr size_t kMaxValues = 1u << 18;
     std::unordered_map<uint32_t, RtCallable> bodies;  // by function value
     std::unordered_map<uint32_t, uint32_t> renamed;   // value of an inlined call -> the value it returned
     const std::vector<RtCallable> no_linked;
@@ -1253,7 +1274,8 @@ void canonical_reads(AirModule& m) {
     for (AirInst& in : m.insts) {
         const bool call = in.rec_code == 34 && in.callee_val_idx < m.values.size();
         if (!call || in.args.size() < 5 || !samplers.contains(in.args[1])) {
-            for (const uint32_t a : in.args) all = all && !samplers.contains(a);
+            // A block with the sampler's number is no use of it (18 of Zelda's upscaling kernels were refused for that).
+            for (size_t i = 0; i < in.args.size(); ++i) all = all && (in.names_block(i) || !samplers.contains(in.args[i]));
             if (in.explicit_type < m.types.size() && m.types[in.explicit_type].kind == AirType::Pointer) {
                 for (const auto& [from, bb] : in.phi_incoming) all = all && !samplers.contains(static_cast<uint32_t>(from));
             }

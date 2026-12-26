@@ -179,6 +179,8 @@ extern "C" void* darwin_fts_open(char* const* argv, int options, void* compare) 
 extern "C" void* darwin_fts_read(void* walk) {
     auto* w = static_cast<Walk*>(walk);
     if (!w) return nullptr;
+    // What fts_children gave goes on as the folder's contents, with what the program noted in it (fts_set, fts_number).
+    auto listed = std::move(w->listed);
     w->listed.clear();
     if (Node* n = w->current) {
         Entry& e = *n->e;
@@ -196,7 +198,9 @@ extern "C" void* darwin_fts_read(void* walk) {
             const bool other_disk = (w->options & kXDev) && e.level > 0 && e.dev != w->stack.front().children.front()->e->dev;
             Folder in;
             in.self = n;
-            if (instr != kSkip && !other_disk && !list_folder(*w, *n, in.children)) {
+            if (instr != kSkip && !other_disk && !listed.empty()) {
+                in.children = std::move(listed);
+            } else if (instr != kSkip && !other_disk && !list_folder(*w, *n, in.children)) {
                 e.info = kDNR;  // cannot be read: comes once more, with the reason
                 e.err = *darwin_errno_ptr();
                 return &e;

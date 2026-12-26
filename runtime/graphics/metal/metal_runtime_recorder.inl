@@ -4,7 +4,8 @@
 // A phone's own recorder takes its picture from the compositor at its own beat: frames that frame generation put between
 // the game's are missed or doubled, and the video seems to stutter where the game did not. Here every picture that goes to
 // the screen, generated or not, passes present_image_now() on the pacer's thread; right before it is shown the GPU copies
-// it in the video's size and turns it into NV12 in a buffer, and the file gets the moment it was shown.
+// it in the video's size and turns it into NV12 in a buffer, and the file gets the refresh of the screen it was shown at
+// (media::ScreenBeat; the moment of the hand-over until 2026-12-24: uneven, and the video stuttered where the screen did not).
 //
 //   pacer (copy_locked): takes a free buffer, submits a blit and a dispatch, goes on. Never waits; no free buffer = the
 //       frame is missing in the file only.
@@ -31,8 +32,9 @@ constexpr uint32_t kHudSlots = 6;  // cards at once: the newest and those pictur
 
 struct Shot {
     uint32_t image = 0;  // the encoder's image, or the NV12 buffer
-    int64_t shown_ns = 0;
+    int64_t shown_ns = 0;  // the refresh of the screen it belongs to
     int hud = -1;  // the card it shows
+    int64_t handed_ns = 0;  // when it was handed to the screen
 };
 
 struct Target {
@@ -102,6 +104,7 @@ std::atomic<bool> g_on{false};
 bool g_stop = false;
 RecordingState g_state;
 std::atomic<uint64_t> g_frames{0}, g_missed{0};
+media::ScreenBeat g_beat;  // g_mtx
 // Where the encoder's images were when a picture found none: waiting for the GPU's copy (summed over the missed ones). g_mtx.
 uint64_t g_missed_copying = 0;
 std::atomic<int64_t> g_began_ns{0};
@@ -112,6 +115,13 @@ void note_shown(int64_t at) {
     if (step <= 0 || step > 200'000'000) return;
     const int64_t s = g_step_ns.load(std::memory_order_relaxed);
     g_step_ns.store(s + (step - s) / 16, std::memory_order_relaxed);
+}
+
+// A refresh of the screen. What the swapchain reports (16.63 ms) rather than the mode's round number, as the pacer of the
+// generated frames has it (vsync_ns).
+int64_t screen_period_ns() {
+    const int64_t mode = framegen::display_period_ns(), seen = g_vk->refresh_cycle_ns();
+    return seen > 0 && std::llabs(seen - mode) * 33 < mode ? seen : mode;
 }
 
 // The card over image `i` (COLOR_ATTACHMENT layout, done_layout() afterwards). Only the card's own pixels are touched.
@@ -306,7 +316,7 @@ bool make_hud(Target& t) {
         gp.pDynamicState = &ds;
         gp.layout = t.hud_layout;
         gp.renderPass = t.hud_pass;
-        if (vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gp, nullptr, &t.hud_pipe) != VK_SUCCESS) {
+        if (vkCreateGraphicsPipelines(dev, g_vk->pipeline_cache(), 1, &gp, nullptr, &t.hud_pipe) != VK_SUCCESS) {
             t.hud_pipe = VK_NULL_HANDLE;
             ok = false;
         }
@@ -334,10 +344,13 @@ void make_nv12(VkCommandBuffer cmd, const Target& t, uint32_t i) {
 }
 
 // The swapchain image about to be shown into the next free encoder image or buffer. The caller holds g_swapchain_op_mtx and the queue
-// mutex, and the image belongs to the swapchain in use. `gpu_done`: the frame is finished on the GPU.
-void copy_locked(uint32_t image_index, int64_t shown_ns, bool gpu_done) {
+// mutex, and the image belongs to the swapchain in use. `at`: now. `gpu_done`: the frame is finished on the GPU.
+void copy_locked(uint32_t image_index, int64_t at, bool gpu_done) {
     std::unique_lock lk(g_mtx);
     if (!g_on.load(std::memory_order_relaxed) || image_index >= g_vk->swapchain_images().size()) return;
+    const bool queue_shows_all = g_vk->present_mode() == VK_PRESENT_MODE_FIFO_KHR;
+    const int64_t shown_ns = g_beat.place(at, screen_period_ns(), queue_shows_all);
+    if (shown_ns < 0) return;  // more pictures than the screen has refreshes: it does not show this one either
     if (g_free.empty()) {
         g_missed.fetch_add(1, std::memory_order_relaxed);
         g_missed_copying += g_shots.size();
@@ -419,7 +432,7 @@ void copy_locked(uint32_t image_index, int64_t shown_ns, bool gpu_done) {
     si.pCommandBuffers = &cmd;
     if (vkQueueSubmit(g_vk->graphics_queue(), 1, &si, t.copied[i]) != VK_SUCCESS) return;
     g_free.erase(g_free.begin());
-    g_shots.push_back({i, shown_ns, hud});
+    g_shots.push_back({i, shown_ns, hud, at});
     g_frames.fetch_add(1, std::memory_order_relaxed);
     lk.unlock();
     g_cv.notify_one();
@@ -518,7 +531,7 @@ bool make_nv12_target(Target& t, uint32_t fps) {
     VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, cs, "main", nullptr};
     cp.layout = t.nv12_layout;
-    const bool ok = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cp, nullptr, &t.nv12_pipe) == VK_SUCCESS;
+    const bool ok = vkCreateComputePipelines(dev, g_vk->pipeline_cache(), 1, &cp, nullptr, &t.nv12_pipe) == VK_SUCCESS;
     vkDestroyShaderModule(dev, cs, nullptr);
     if (!ok) {
         t.nv12_pipe = VK_NULL_HANDLE;
@@ -659,8 +672,8 @@ std::string pump_nv12() {
         if (w == VK_TIMEOUT) return "";
         if (w != VK_SUCCESS) return "the GPU was lost";
         g_waits.ready_ns = mono_now_ns();
-        g_waits.copy_ns += g_waits.ready_ns - shot.shown_ns;
-        g_waits.copy_max = std::max(g_waits.copy_max, g_waits.ready_ns - shot.shown_ns);
+        g_waits.copy_ns += g_waits.ready_ns - shot.handed_ns;
+        g_waits.copy_max = std::max(g_waits.copy_max, g_waits.ready_ns - shot.handed_ns);
         ++g_waits.copies;
     }
     const auto given = media::recorder::give_frame(static_cast<const uint8_t*>(t.planes[shot.image].mapped), t.row, shot.shown_ns);
@@ -710,8 +723,8 @@ std::string pump(uint32_t& held) {
             }
             if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return "the encoder took no more pictures";
             media::recorder::frame_sent(from, to, shot.shown_ns);
-            g_waits.copy_ns += from - shot.shown_ns;
-            g_waits.copy_max = std::max(g_waits.copy_max, from - shot.shown_ns);
+            g_waits.copy_ns += from - shot.handed_ns;
+            g_waits.copy_max = std::max(g_waits.copy_max, from - shot.handed_ns);
             ++g_waits.copies;
             g_waits.sent[shot.image] = to;
             --held;
@@ -785,7 +798,8 @@ void thread_main(RecordOptions options) {
         f.width = t.ext.width;
         f.height = t.ext.height;
         f.turn = static_cast<int>(((4 - t.rotation) & 3) * 90);
-        f.fps = static_cast<uint32_t>(std::lround(1e9 / static_cast<double>(std::max<int64_t>(g_step_ns.load(), 4'000'000))));
+        // The game's speed, no more than the screen shows.
+        f.fps = static_cast<uint32_t>(std::lround(1e9 / static_cast<double>(std::max<int64_t>(g_step_ns.load(), std::max<int64_t>(screen_period_ns(), 4'000'000)))));
         ANativeWindow* window = nullptr;
         opened = media::recorder::open(f, &window, &why);
         if (opened && window) why = make_target(t, window, like);
@@ -800,6 +814,7 @@ void thread_main(RecordOptions options) {
             g_shots.clear();
             g_hud_now = -1;
             g_missed_copying = 0;
+            g_beat = media::ScreenBeat{};
             g_waits = Waits{};
             g_state.phase = RecordingState::kRecording;
             g_state.width = (t.rotation & 1) ? t.ext.height : t.ext.width;
@@ -854,6 +869,18 @@ void thread_main(RecordOptions options) {
     MLR_LOGI(kTag, "Recorder: %llu pictures copied, %llu left out (no free encoder image)%s%s",
              static_cast<unsigned long long>(g_frames.load()), static_cast<unsigned long long>(g_missed.load()),
              why.empty() ? "" : ", ended by: ", why.c_str());
+    if (opened) {
+        media::ScreenBeat beat;
+        {
+            std::lock_guard lk(g_mtx);
+            beat = g_beat;
+        }
+        MLR_LOGI(kTag, "Recorder beat: refresh %.2f ms | refreshes from picture to picture 1: %llu, 2: %llu, 3: %llu, 4+: %llu | %llu "
+                 "pictures more than the screen has refreshes, not in the file", static_cast<double>(screen_period_ns()) / 1e6,
+                 static_cast<unsigned long long>(beat.steps[0]), static_cast<unsigned long long>(beat.steps[1]),
+                 static_cast<unsigned long long>(beat.steps[2]), static_cast<unsigned long long>(beat.steps[3]),
+                 static_cast<unsigned long long>(beat.beyond));
+    }
     if (g_waits.copies && opened) {
         const double ms = 1e-6;
         const uint64_t missed = g_missed.load();

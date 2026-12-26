@@ -182,8 +182,11 @@ struct UserSlots {
 
 UserSlots read_user_slots(const std::string& path) {
     UserSlots s;
-    std::ifstream in(path, std::ios::binary);
-    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    const std::streamoff size = in ? static_cast<std::streamoff>(in.tellg()) : 0;
+    std::string data(size > 0 ? static_cast<size_t>(size) : 0, '\0');
+    in.seekg(0);
+    if (!data.empty() && !in.read(data.data(), size)) return s;
     const std::string marker = std::string("InterfaceMapBaseI11IClientUserE") + '\0';
     size_t at = data.find(marker);
     if (at == std::string::npos) return s;
@@ -347,19 +350,23 @@ int run_host(const std::string& lib_dir, const std::string& home, const std::str
     // 5. Sign in with the launcher's session: cached credentials when the client kept some, else the refresh token.
     status("signing_in");
     const bool cached = vcall<bool>(cuser, slots.b_has_cached, account.c_str());
+    // Hands over the token, which is not needed after that in this process.
+    const auto use_token = [&] {
+        vcall<void>(cuser, slots.set_login_info, account.c_str(), "", true);
+        vcall<void>(cuser, slots.set_login_token, token.c_str(), account.c_str());
+        std::fill(token.begin(), token.end(), '\0');
+        token.clear();
+    };
     if (cached) {
         vcall<void>(cuser, slots.set_account_cached, account.c_str(), true);
     } else {
-        vcall<void>(cuser, slots.set_login_info, account.c_str(), "", true);
-        vcall<void>(cuser, slots.set_login_token, token.c_str(), account.c_str());
+        use_token();
     }
-    // The token is not needed any more in this process.
-    std::fill(token.begin(), token.end(), '\0');
     vcall<int>(cuser, slots.log_on, steam_id);
     logf("logon started (%s)", cached ? "cached credentials" : "refresh token");
 
     int refused = 0;
-    const auto start = std::chrono::steady_clock::now();
+    auto start = std::chrono::steady_clock::now();
     bool logged_on = false;
     while (!g_stop.load()) {
         CallbackMsg msg {};
@@ -376,10 +383,20 @@ int run_host(const std::string& lib_dir, const std::string& home, const std::str
             free_callback(pipe);
         }
         if (b_logged_on(pipe, user)) { logged_on = true; break; }
+        if (refused && !token.empty()) {
+            // The credentials the client kept are no longer good (a changed password, "sign out everywhere"); the
+            // launcher's own session may be. Once: use_token empties the token.
+            logf("cached credentials refused (EResult %d): trying the refresh token", refused);
+            refused = 0;
+            use_token();
+            vcall<int>(cuser, slots.log_on, steam_id);
+            start = std::chrono::steady_clock::now();
+        }
         if (refused) break;
         if (std::chrono::steady_clock::now() - start > std::chrono::seconds(45)) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
+    std::fill(token.begin(), token.end(), '\0');
     if (g_stop.load()) { status("stopped"); return 0; }
     check(logged_on, "LOGON", "%s", logged_on ? "logged on" :
           refused ? ("refused, EResult " + std::to_string(refused)).c_str() : "no answer in 45 s");

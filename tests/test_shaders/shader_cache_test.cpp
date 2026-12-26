@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/logger.hpp"
+#include "graphics/metal/constexpr_sampler.hpp"
 #include "graphics/metal/metal_shaders.hpp"
 #include "graphics/metal/msl_to_air.hpp"
 #include "graphics/metal/shader_facts.hpp"
@@ -57,6 +58,21 @@ vertex Out vs(uint id [[vertex_id]]) {
 }
 struct In { float4 color3 [[user(color3)]]; float4 h [[user(auto_h0)]]; float4 e [[user(auto_s_pfaagjon_dlikgffd0)]]; };
 fragment float4 fs(In in [[stage_in]]) { return in.color3 * in.h + in.e; }
+)";
+
+// Two sampler states written in the shader: the words name the slots constexpr_samplers.txt gives them.
+const char kSampled[] = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct In { float4 position [[position]]; float2 uv [[user(locn0)]]; };
+fragment float4 soft_one(In in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(filter::linear, address::repeat);
+    return t.sample(s, in.uv);
+}
+fragment float4 hard_one(In in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(filter::nearest, address::clamp_to_edge);
+    return t.sample(s, in.uv);
+}
 )";
 
 struct Made {
@@ -125,12 +141,34 @@ int main(int argc, char** argv) {
         io.put('\x55');
     }
     const Made healed = make(f[2]);
-    check(healed.ok && healed.words == one.words, "damaged words: translated again");
-    const Made first = make(f[0]);
     back.clear();
-    check(first.ok && first.words == one.words && read_cached_spirv(entry(0), back) && back == one.words, "and written again by their own function");
-    check(make(f[1]).words == one.words && make(f[2]).words == one.words, "the others read them");
-    fs::remove(entry(0));
+    check(healed.ok && healed.words == one.words && healed.info.cache_path == entry(2) && read_cached_spirv(entry(2), back) &&
+          back == one.words, "damaged words: translated again, into a file of its own");
+    get_shader_disk_cache_stats(hits, stores);
+    const Made kept = make(f[2]);
+    get_shader_disk_cache_stats(hits2, stores2);
+    check(kept.ok && kept.words == one.words && hits2 == hits + 1 && stores2 == stores, "and found there from then on");
+    bool all_read = true;
+    for (int i : {0, 1, 0, 1, 2}) {
+        const Made m = make(f[static_cast<size_t>(i)]);
+        back.clear();
+        all_read = all_read && m.ok && m.words == one.words && read_cached_spirv(m.info.cache_path, back) && back == one.words;
+    }
+    check(all_read, "the others get them as well");
+    get_shader_disk_cache_stats(hits, stores);
+    for (int i : {0, 1, 2}) make(f[static_cast<size_t>(i)]);
+    get_shader_disk_cache_stats(hits2, stores2);
+    check(hits2 == hits + 3 && stores2 == stores, "and nothing is translated any more");
+    // There and not to be opened (here a link to itself; on a phone, no descriptor left): it is not this one's to delete.
+    const std::string shared = make(f[1]).info.cache_path;
+    fs::rename(shared, shared + ".away");
+    std::error_code no_links;  // a Windows account without the right to make them
+    fs::create_symlink(shared, shared, no_links);
+    const Made meanwhile = no_links ? one : make(f[1]);
+    check(meanwhile.ok && meanwhile.words == one.words && (no_links || fs::is_symlink(fs::symlink_status(shared))), "words that cannot be opened: translated again, nothing deleted");
+    fs::rename(shared + ".away", shared);
+    check(make(f[0]).info.cache_path == shared && read_cached_spirv(shared, back) && back == one.words, "and there for the others afterwards");
+    fs::remove(make(f[1]).info.cache_path);
     const Made alone = make(f[1]);
     check(alone.ok && alone.words == one.words && size_of(alone.info.cache_path) > one.words.size() * 4, "words that are gone: the function gets them itself");
 
@@ -160,12 +198,98 @@ int main(int argc, char** argv) {
         if (ff.frag_input_mask >> i & 1u) meet = meet && ff.varying_tags[i] == after.varying_tags[i];
     }
     check(meet, "and it is the one of its name");
+    // The list of the samplers in shaders: a cache without it, or with a damaged one, is emptied at the next start.
+    std::vector<msl::MslEntryPoint> sampled;
+    check(msl::list_msl_entry_points(kSampled, {}, sampled, err) && sampled.size() == 2, "two shaders with samplers of their own compile");
+    MetallibFunction sf[2];
+    for (size_t i = 0; i < 2 && i < sampled.size(); ++i) msl::make_msl_function(kSampled, {}, sampled[i], sf[i]);
+    const auto was_kept = [&](const MetallibFunction& fn) {
+        uint64_t h = 0, s = 0, h2 = 0, s2 = 0;
+        init_shader_disk_cache(argv[1], "test");
+        get_shader_disk_cache_stats(h, s);
+        const Made m = make(fn);
+        get_shader_disk_cache_stats(h2, s2);
+        return m.ok && h2 == h + 1;
+    };
+    const auto slot_of = [](size_t i) {
+        uint64_t bits = 0;
+        uint32_t slot = 0;
+        return constexpr_sampler_at(i, bits, slot) ? std::pair(bits, slot) : std::pair<uint64_t, uint32_t>();
+    };
+    const Made soft = make(sf[0]), hard = make(sf[1]);
+    const auto a = slot_of(0), b = slot_of(1);
+    check(soft.ok && hard.ok && soft.words != hard.words && constexpr_sampler_count() == 2 && a.second != b.second, "each has a slot");
+    check(was_kept(sf[0]) && was_kept(sf[1]) && was_kept(f[1]) && slot_of(0) == a && slot_of(1) == b, "the next start knows them and keeps the cache");
+    const std::string list = dir + "/constexpr_samplers.txt";
+    fs::remove(list);
+    check(!was_kept(sf[1]) && slot_of(0) == std::pair(b.first, a.second), "the list is gone: so is the cache, for the slots are given anew");
+    check(was_kept(sf[1]) && !was_kept(sf[0]) && was_kept(sf[0]), "which is kept from then on");
+    for (const char* what : {"zeros", "a line less", "nothing"}) {
+        std::ifstream in(list, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        if (what[0] == 'z') text.assign(text.size(), '\0');
+        if (what[0] == 'a') text.resize(text.size() - 21);
+        if (what[0] == 'n') text.clear();
+        std::ofstream(list, std::ios::binary).write(text.data(), static_cast<std::streamsize>(text.size()));
+        const bool kept_it = was_kept(sf[0]);
+        check(!kept_it && was_kept(sf[0]) && constexpr_sampler_count() == 1, (std::string("the list holds ") + what + ": the cache is emptied, once").c_str());
+        make(sf[1]);
+    }
     const auto save = [&](const char* file, const std::vector<uint32_t>& words) {
         std::ofstream(fs::path(argv[1]) / file, std::ios::binary)
             .write(reinterpret_cast<const char*>(words.data()), static_cast<std::streamsize>(words.size() * 4));
     };
     save("pair_vs.spv", vs.words);  // for spirv-val
     save("pair_fs.spv", ps.words);
+
+    // Another run, whose app has another compiler for Metal source, or another translator: the numbers beside the cache.
+    const fs::path at(dir);
+    const auto put = [&](const char* file, const std::string& text) { std::ofstream(at / file, std::ios::binary) << text; };
+    const auto there = [&](const char* file) { return fs::exists(at / file); };
+    const auto count = [&] {
+        size_t n = 0;
+        for (const auto& e : fs::directory_iterator(at)) n += e.path().extension() == ".spv";
+        return n;
+    };
+    const auto fill = [&] {
+        for (MetallibFunction& one_of : f) make(one_of);
+        // The entry of a compiled library's function: the same without the mark that it was made from source.
+        fs::copy_file(entry(3), at / "fs_00000000000000aa.spv", fs::copy_options::overwrite_existing);
+        std::fstream io(at / "fs_00000000000000aa.spv", std::ios::in | std::ios::out | std::ios::binary);
+        io.seekg(28);
+        const int flags = io.get();
+        io.seekp(28);
+        io.put(static_cast<char>(flags & ~4));
+        put("msl_sources.idx", std::string(100, 'k'));
+        put("functions.aa.k6.idx", "x");
+        put("vk_pipeline_cache.aa.bin", "x");
+        put("vk_pipeline_cache.aa.warmed.v2.txt", "x");
+        put("pretranslated.txt", "x");
+        return (flags & 4) != 0;
+    };
+    check(fill() && count() >= 5, "an entry says that its function was made from source");
+    init_shader_disk_cache(argv[1], "test");
+    check(count() >= 5 && there("functions.aa.k6.idx") && there("vk_pipeline_cache.aa.warmed.v2.txt"), "the same app: all stays");
+    put("translator_msl.id", "0123456789abcdef\n");
+    init_shader_disk_cache(argv[1], "test");
+    check(count() == 1 && there("fs_00000000000000aa.spv") && there("vk_pipeline_cache.aa.bin") && there("pretranslated.txt"),
+          "another compiler for Metal source: what compiled libraries gave stays");
+    check(!there("functions.aa.k6.idx") && !there("vk_pipeline_cache.aa.warmed.v2.txt"), "no list names what is gone");
+    fill();
+    init_shader_disk_cache(argv[1], "test");
+    check(count() >= 5, "which happens once");
+    put("translator.id", "0123456789abcdef\n");
+    init_shader_disk_cache(argv[1], "test");
+    check(count() == 0 && !there("functions.aa.k6.idx") && !there("pretranslated.txt") && there("vk_pipeline_cache.aa.bin") &&
+              there("msl_sources.idx"), "another translator: every shader goes, what is known of the sources stays");
+    for (const auto& e : fs::directory_iterator(at)) {
+        if (e.path().extension() == ".idx") fs::remove(e.path());
+    }
+    put("fs_00000000000000aa.spv", "");
+    put("translator_msl.id", "0123456789abcdef\n");
+    init_shader_disk_cache(argv[1], "test");
+    check(count() == 0, "an entry that cannot be read goes with them");
     std::printf(g_failed ? "%d FAILED\n" : "all passed\n", g_failed);
     return g_failed ? 1 : 0;
 }

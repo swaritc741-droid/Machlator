@@ -52,6 +52,9 @@ struct LoadedImage {
     std::vector<BindSite> flat_bind_sites;  // until rebind_flat_imports
     TlsTemplate tls_template{};
     ImageMemoryStats memory{};
+    // The part of __text that is read from the file when it is first used (lazy_code.hpp); empty = all of it was copied.
+    // Its protection is its own: nothing here changes it with the segment's.
+    uintptr_t lazy_lo = 0, lazy_hi = 0;
 
     ~LoadedImage();
     LoadedImage() = default;

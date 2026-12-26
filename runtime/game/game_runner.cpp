@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <csetjmp>
 #include <csignal>
 #include <cstdio>
@@ -54,12 +55,15 @@
 #include "../core/logger.hpp"
 #include "../core/memory_fault_hook.hpp"
 #include "../core/trampoline_pool.hpp"
+#include "../darwin/cold_memory.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/playfab_party_stub.hpp"
 #include "../darwin/darwin_crt.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
 #include "../darwin/darwin_sync.hpp"
 #include "../darwin/libcxx_bridge.hpp"
+#include "../darwin/freed_memory.hpp"
+#include "../darwin/signal_registers.hpp"
 #include "../darwin/thread_placement.hpp"
 #include "../darwin/thread_policy.hpp"
 #include "../frameworks/darwin_compat_shims.hpp"
@@ -70,6 +74,7 @@
 #include "../frameworks/steam_cloud.hpp"
 #include "../graphics/gl/gl_api.hpp"
 #include "../graphics/metal/metal_api.hpp"
+#include "../graphics/metal/metal_runtime_program.hpp"
 #include "../graphics/metal/metal_runtime_particles.hpp"
 #include "../graphics/metal/metal_shaders.hpp"
 #include "../graphics/framegen/lsfg_host.hpp"
@@ -79,7 +84,9 @@
 #include "../graphics/metal/spirv_relaxed.hpp"
 #include "../graphics/vulkan/vk_context.hpp"
 #include "../loader/dyld_compat.hpp"
+#include "../loader/lazy_code.hpp"
 #include "../loader/macho_functions.hpp"
+#include "../loader/macho_unwind.hpp"
 #include "../loader/symbol_resolver.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "../vfs/net_vfs.hpp"
@@ -89,7 +96,7 @@ extern "C" uint64_t darwin_reported_memory_override();       // darwin_sysctl_en
 
 extern "C" void darwin_set_qos_mapping_enabled(bool enabled);  // darwin_threads.cpp
 extern "C" void darwin_set_epic_exchange_code(const char* code);  // darwin_sysctl_env.cpp (eos_login)
-extern "C" void darwin_set_program_args(int argc, char** argv, char** envp);  // darwin_sysctl_env.cpp
+extern "C" void darwin_set_program_args(int argc, char** argv);  // darwin_sysctl_env.cpp
 
 // Calls fn(arg) with the stack pointer at stack_top (16-byte aligned) and returns on the caller's stack. An ordinary
 // out-of-line call for the compiler (every caller-saved register, v0-v31 included, is clobbered as by any call;
@@ -254,7 +261,7 @@ int collect_host_module(dl_phdr_info* info, size_t, void* data) {
 void snapshot_host_modules() {
     g_host_module_count.store(0, std::memory_order_release);  // a crash meanwhile sees no host names, not torn ones
     int n = 0;
-    dl_iterate_phdr(&collect_host_module, &n);
+    loader::iterate_host_modules(&collect_host_module, &n);
     g_host_module_count.store(n, std::memory_order_release);
 }
 
@@ -293,6 +300,7 @@ void start_heap_check() {
     const bool ok = core::heap_guard::start(
         &emit_crash_line, [](uintptr_t a, const char* prefix) { describe_addr(a & g_va_mask, prefix); });
     if (ok) {
+        darwin::zone_blocks_off();
         MLR_LOGW(kTag, "Heap check on (MACHLATOR_HEAP_GUARD=1): blocks of up to %zu bytes of the runtime and the game are "
                  "watched, a damaged one is reported as [HEAP CHECK #n]. Slower, more memory",
                  core::heap_guard::kMostBytes);
@@ -351,6 +359,16 @@ bool crash_probe_text(uintptr_t p, char* out, size_t out_size) {
     return false;
 }
 
+// Where the private value begins in a text that holds one of the store's arguments about the player: the one-time sign-in
+// code, the name and the number of the account (players attach their logs to public issues). Null: none in it.
+// Async-signal-safe.
+const char* private_value(const char* text) {
+    for (const char* key : {"PASSWORD=", "epicusername=", "epicuserid="}) {
+        if (const char* at = std::strstr(text, key)) return at + std::strlen(key);
+    }
+    return nullptr;
+}
+
 // Memory behind the general registers that hold readable pointers: 8 words each, and for every word that points into
 // a Mach-O image (a vtable: the object's class) or at a text (an object's name) what it points at. A null field
 // dereferenced by the game (Frostpunk 2, 0.1.78: SIGSEGV at 0x58 reading [x2 + 0x58] with x2 = [x1 + 0x30] in the
@@ -378,7 +396,7 @@ void dump_register_memory(const ucontext_t* uc) {
         char line[320];
         {
             char own[64];
-            if (crash_probe_text(v, own, sizeof(own)) && std::strstr(own, "PASSWORD=")) {
+            if (crash_probe_text(v, own, sizeof(own)) && private_value(own)) {
                 std::snprintf(line, sizeof(line), "  [x%d] 0x%llx: (a text with a secret, not shown)\n", r,
                               static_cast<unsigned long long>(v));
                 emit_crash_line(line);
@@ -408,8 +426,8 @@ void dump_register_memory(const ucontext_t* uc) {
             if (crash_probe_text(w, text, sizeof(text))) {
                 // Secrets among the game's arguments (the store's one-time sign-in code, -AUTH_PASSWORD=...: the
                 // 0.1.87 crash report showed it through argv) stay out of the log.
-                if (const char* eq = std::strstr(text, "PASSWORD=")) {
-                    const size_t at = static_cast<size_t>(eq - text) + 9;
+                if (const char* value = private_value(text)) {
+                    const size_t at = static_cast<size_t>(value - text);
                     std::snprintf(text + at, sizeof(text) - at, "<hidden>");
                 }
                 std::snprintf(line, sizeof(line), "      +0x%02x -> \"%s\"\n", i * 8, text);
@@ -492,7 +510,7 @@ void dump_register_texts(const ucontext_t* uc) {
         }
         if (chars < 8) continue;  // a few bytes that happen to be printable
         line[n] = '\0';
-        if (std::strstr(line, "PASSWORD=")) continue;  // the store's sign-in secret stays out of the log
+        if (private_value(line)) continue;  // the store's sign-in secret and the player's name stay out of the log
         if (!header) {
             emit_crash_line("  Texts at the registers (a game's assert message is usually among them):\n");
             header = true;
@@ -514,16 +532,6 @@ struct sigaction g_prev_actions[NSIG];
 bool g_prev_saved[NSIG] = {};
 std::atomic<pid_t> g_crash_tid{0};      // thread writing the report; 0 = none yet
 std::atomic<bool> g_crash_report_done{false};
-
-// A finished report lets its thread write another one (report_fault, the trace path): a guest's own signals are not
-// crashes and can come one after the other on one thread - No Man's Sky's HttpClient probes with SIGILL, the game
-// then takes a SIGSEGV, each wants its own report. Nothing is released while a report is being written, so a report
-// that faults into itself still stops at the first line.
-void release_report_gate() {
-    if (!g_crash_report_done.load(std::memory_order_acquire)) return;
-    pid_t self = static_cast<pid_t>(gettid());
-    g_crash_tid.compare_exchange_strong(self, 0, std::memory_order_acq_rel);
-}
 
 bool is_real_handler(const struct sigaction& sa) {
     return (sa.sa_flags & SA_SIGINFO) ? sa.sa_sigaction != nullptr
@@ -587,6 +595,7 @@ void write_fault_report(int sig, void* info_raw, void* uctx_raw, const char* fol
         errno = saved_errno;
         return;
     }
+    g_crash_report_done.store(false, std::memory_order_release);
 #if defined(__aarch64__)
     uintptr_t pc = uc ? static_cast<uintptr_t>(uc->uc_mcontext.pc) : 0;
     uintptr_t lr = uc ? static_cast<uintptr_t>(uc->uc_mcontext.regs[30]) : 0;
@@ -690,17 +699,53 @@ void write_fault_report(int sig, void* info_raw, void* uctx_raw, const char* fol
     int fd = get_log_file_fd();
     if (fd >= 0) ::fsync(fd);
     g_crash_report_done.store(true, std::memory_order_release);
+    // A guest's own signals are not crashes and can come one after the other, on any thread - No Man's Sky's HttpClient
+    // probes with SIGILL, the game then takes a SIGSEGV -, each wants its own report, and so does a crash after them.
+    // Released only here: a report that faults into itself still stops at the first line.
+    if (follow_up) g_crash_tid.store(0, std::memory_order_release);
     errno = saved_errno;
 }
 
 // The runtime's own handler for the fatal signals in kCrashSignals: two fault kinds that are not crashes go first (a
 // call into an unresolved import's data slot, a fault in JIT code the guest turns into an exception), then
 // report_fault writes the report, and the signal goes on to the action before ours (debuggerd: the tombstone).
+// Was the access that faulted a write? From what the kernel wrote into the signal frame; false where it cannot be told.
+bool fault_was_write(void* uctx_raw) {
+    auto* uc = static_cast<ucontext_t*>(uctx_raw);
+    if (!uc) return false;
+#if defined(__aarch64__)
+    // ESR_EL1: class 0x24 / 0x25 is a data abort, whose bit 6 says "write"; an instruction abort (0x20 / 0x21) never is.
+    if (const uint8_t* rec = darwin::find_frame_record(uc->uc_mcontext, darwin::kFrameEsr, 16)) {
+        uint64_t esr = 0;
+        std::memcpy(&esr, rec + 8, 8);
+        const uint32_t cls = static_cast<uint32_t>(esr >> 26) & 0x3f;
+        return (cls == 0x24 || cls == 0x25) && (esr & 0x40) != 0;
+    }
+    return false;
+#elif defined(__x86_64__)
+    return (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0;
+#else
+    return false;
+#endif
+}
+
 void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
     const int saved_errno = errno;
+    // Code of the game that is read from its file when it is first used (loader/lazy_code.hpp): there now, the
+    // access runs again.
+    if (sig == SIGSEGV && info && info->si_code == SEGV_ACCERR &&
+        loader::lazy_code::on_fault(info->si_addr, fault_was_write(uctx_raw))) {
+        errno = saved_errno;
+        return;
+    }
     // Memory the runtime backs at its first touch (sparse placement heaps): backed now, the access runs again.
     if (sig == SIGSEGV && info && info->si_code == SEGV_ACCERR) {
         if (auto hook = core::g_memory_fault_hook.load(std::memory_order_acquire); hook && hook(info->si_addr)) {
+            errno = saved_errno;
+            return;
+        }
+        // Memory on its way to storage (cold_memory.hpp): the write waited.
+        if (darwin::cold::on_fault(info->si_addr)) {
             errno = saved_errno;
             return;
         }
@@ -731,6 +776,10 @@ void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
     if (darwin::guest_fault_dispatch(sig, info, uctx_raw)) {
         errno = saved_errno;
         return;
+    }
+    if (sig == SIGSEGV && info && loader::lazy_code::failed_at(info->si_addr)) {
+        emit_crash_line("\n[MACHLATOR_LAZY_CODE=1] The game's code at the address of this fault could not be read from the game's "
+                        "file: a read error of the storage, or the file was changed while the game ran.\n");
     }
     write_fault_report(sig, info, uctx_raw, nullptr);
     if (sig == SIGALRM) _exit(128 + sig);  // the test timer ends the run quietly, as before
@@ -785,9 +834,11 @@ constexpr int64_t kStallNs = 2'500'000'000LL;
 constexpr int kMaxStallDumps = 3;
 constexpr int kMaxSampleFrames = 24;
 
+constexpr pid_t kSampleDone = INT_MAX;
 struct ThreadSample {
-    std::atomic<int> state{0};  // 0 idle, 1 requested, 2 captured
-    std::atomic<pid_t> tid{0};
+    // 0 idle; a thread's id: asked; the same negative: its handler is writing; kSampleDone. In one word, so that a thread
+    // that answers after the wait has ended cannot write into the sample of the next one.
+    std::atomic<pid_t> state{0};
     int count = 0;
     uintptr_t frames[kMaxSampleFrames]{};
 };
@@ -805,8 +856,9 @@ bool probe_read16(uintptr_t addr, uintptr_t out[2]) {
 
 void sample_handler(int, siginfo_t*, void* uctx_raw) {
     const int saved_errno = errno;
-    if (g_sample.state.load(std::memory_order_acquire) == 1 &&
-        g_sample.tid.load(std::memory_order_acquire) == static_cast<pid_t>(syscall(SYS_gettid))) {
+    const pid_t me = static_cast<pid_t>(syscall(SYS_gettid));
+    pid_t asked = me;
+    if (g_sample.state.compare_exchange_strong(asked, -me, std::memory_order_acq_rel)) {
 #if defined(__aarch64__)
         auto* uc = static_cast<ucontext_t*>(uctx_raw);
         int n = 0;
@@ -828,7 +880,7 @@ void sample_handler(int, siginfo_t*, void* uctx_raw) {
         (void)uctx_raw;
         g_sample.count = 0;
 #endif
-        g_sample.state.store(2, std::memory_order_release);
+        g_sample.state.store(kSampleDone, std::memory_order_release);
     }
     errno = saved_errno;
 }
@@ -873,23 +925,21 @@ std::string thread_name(pid_t tid) {
 
 // Interrupts one thread and waits up to `wait_ms` for its call chain (g_sample).
 bool capture_thread(pid_t tid, int wait_ms) {
+    for (int i = 0; i < wait_ms && g_sample.state.load(std::memory_order_acquire) < 0; ++i) usleep(1000);
+    if (g_sample.state.load(std::memory_order_acquire) < 0) return false;  // a late handler still writes
     // Drain stale bytes a late handler might have left in the probe pipe.
     uintptr_t junk[2];
     while (::read(g_probe_pipe[0], junk, sizeof(junk)) > 0) {}
     g_sample.count = 0;
-    g_sample.tid.store(tid, std::memory_order_release);
-    g_sample.state.store(1, std::memory_order_release);
+    g_sample.state.store(tid, std::memory_order_release);
     if (syscall(SYS_tgkill, getpid(), tid, sample_signal()) != 0) {
         g_sample.state.store(0, std::memory_order_release);
         return false;
     }
-    bool captured = false;
-    for (int i = 0; i < wait_ms && !captured; ++i) {
-        captured = g_sample.state.load(std::memory_order_acquire) == 2;
-        if (!captured) usleep(1000);
-    }
-    g_sample.state.store(0, std::memory_order_release);
-    return captured;
+    for (int i = 0; i < wait_ms && g_sample.state.load(std::memory_order_acquire) != kSampleDone; ++i) usleep(1000);
+    pid_t asked = tid;
+    if (g_sample.state.compare_exchange_strong(asked, 0, std::memory_order_acq_rel)) return false;  // no answer: taken back
+    return asked == kSampleDone;
 }
 
 // What the kernel counts for a thread (/proc/self/task/<tid>/stat, schedstat, wchan).
@@ -1099,8 +1149,14 @@ void stall_sampler_main(bool short_pauses) {
     const int64_t started = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now().time_since_epoch())
                                 .count();
+    // While frames come, the next look is due when the last one of them would be a stall, or at the end of the slow
+    // stretch's window: a wake-up every 2.5 s, where it was four a second until 0.5.89, and a stall is seen the moment it is one.
+    constexpr int64_t kPollNs = 250'000'000, kAwayPollNs = 1'000'000'000, kLeastNs = 1'000'000;
+    int64_t sleep_ns = kPollNs;
     while (dumps < kMaxStallDumps || in_stall || slow_dumps < 3) {
-        usleep(pauses && pauses->active() ? PauseWatch::kPollUs : 250 * 1000);
+        if (pauses && pauses->active()) sleep_ns = PauseWatch::kPollUs * int64_t{1000};
+        std::this_thread::sleep_for(std::chrono::nanoseconds(sleep_ns));
+        sleep_ns = kPollNs;
         gfx::metal::MetalPerfStats ps;
         gfx::metal::get_perf_stats(ps);
         const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1154,6 +1210,10 @@ void stall_sampler_main(bool short_pauses) {
                      static_cast<unsigned long long>(ps.total_frames - 1),
                      static_cast<unsigned long long>(ps.total_frames));
         }
+        if (!in_stall || ps.surface_lost) {
+            const int64_t next = ps.surface_lost ? now + kAwayPollNs : ps.last_present_ns + kStallNs;
+            sleep_ns = std::max(kLeastNs, std::min(next, window_from + kSlowWindowNs) - now);  // both lie ahead here
+        }
     }
     MLR_LOGI(kTag, "Frame-stall sampler finished (%d dumps)", dumps);
 }
@@ -1165,7 +1225,11 @@ void start_stall_sampler(bool short_pauses) {
     }
     struct sigaction sa{};
     sa.sa_sigaction = &sample_handler;
-    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    // SA_ONSTACK is a must for a signal that interrupts a game's thread at any instruction: code built for macOS keeps
+    // values in the 128 bytes below sp, which macOS leaves alone, while Linux puts the signal's frame right there on
+    // arm64. Without the flag (up to 0.5.81) a sample could change two registers of the game: Zelda's sound thread got its
+    // frame pointer as a sample count and crashed 13 ms later (2026-12-23).
+    sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     if (sigaction(sample_signal(), &sa, nullptr) != 0) {
         MLR_LOGW(kTag, "Frame-stall sampler disabled: sigaction(%d) failed (errno=%d)", sample_signal(), errno);
@@ -1751,8 +1815,8 @@ int spawn_prepare(const std::string& host, const std::vector<std::string>& argv)
     const std::string file = std::string(g_crash_dump_dir) + "/machlator_relaunch";
     const std::string tmp = file + ".tmp";
     FILE* f = std::fopen(tmp.c_str(), "wb");
-    const bool ok = f && std::fwrite(text.data(), 1, text.size(), f) == text.size();
-    if (f) std::fclose(f);
+    bool ok = f && std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    if (f && std::fclose(f) != 0) ok = false;  // a full disk shows here
     if (!ok || std::rename(tmp.c_str(), file.c_str()) != 0) {
         MLR_LOGE(kTag, "spawn('%s'): %s could not be written (errno %d)", target.c_str(), file.c_str(), errno);
         return darwin::kDarwinEIO;
@@ -1954,6 +2018,10 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
             MLR_LOGI(kTag, "The player's variable: %s=%s", k.c_str(), v.c_str());
         }
         if (const char* v = std::getenv("MACHLATOR_HEAP_GUARD"); v && std::strcmp(v, "1") == 0) start_heap_check();
+        // The shader audit also names the static initializers the translator could not work out (air_decode.cpp).
+        if (const char* v = std::getenv("MACHLATOR_SHADER_AUDIT"); v && *v && std::strcmp(v, "0") != 0) {
+            setenv("MACHLATOR_AIR_STATIC_INIT_TRACE", "1", 0);
+        }
     }
 
     darwin::set_path_mappings(cfg.game_root, cfg.data_dir);
@@ -2042,53 +2110,12 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
              on_off(RunnerConfig::kExpParallelInline), cpu_text);
 }
 
-// A Mesa Turnip driver, recognised by its folder / library name like the launcher does (DriverStore.isMesa).
-bool is_turnip_driver(const RunnerConfig& cfg) {
-    std::string drv = cfg.vk_driver_dir + "/" + cfg.vk_driver_lib;
-    for (char& c : drv) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return !cfg.vk_driver_lib.empty() &&
-           (drv.find("freedreno") != std::string::npos || drv.find("turnip") != std::string::npos);
-}
-
-// The launcher's switch "MACHLATOR_TURNIP_NO_SCALAR_ALU" (configure_driver).
-bool no_scalar_alu_wanted() {
-    const char* v = std::getenv("MACHLATOR_TURNIP_NO_SCALAR_ALU");
-    return v && std::strcmp(v, "1") == 0;
-}
-
-// Whether the file holds `text` (read in 1 MiB pieces that overlap by the text's length; false if it cannot be read).
-bool file_contains(const std::string& path, const std::string& text) {
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f || text.empty()) {
-        if (f) std::fclose(f);
-        return false;
-    }
-    std::vector<char> buf((1u << 20) + text.size());
-    size_t keep = 0;
-    bool found = false;
-    for (;;) {
-        const size_t got = std::fread(buf.data() + keep, 1, buf.size() - keep, f);
-        if (got == 0) break;
-        const size_t have = keep + got;
-        if (std::search(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(have), text.begin(), text.end()) !=
-            buf.begin() + static_cast<std::ptrdiff_t>(have)) {
-            found = true;
-            break;
-        }
-        keep = std::min(have, text.size() - 1);
-        std::memmove(buf.data(), buf.data() + have - keep, keep);
-    }
-    std::fclose(f);
-    return found;
-}
-
 // What changes the code Turnip's compiler makes beside the SPIR-V and is not surely in its cache keys: IR3_SHADER_DEBUG
-// (as turnip_options resolved it: the launcher field, else the environment) and the switch without the scalar ALU.
-// Empty when neither is set; otherwise part of the cache file / folder names.
-std::string compiler_cache_tag(const RunnerConfig& cfg, const std::string& ir3) {
+// (as turnip_options resolved it: the launcher field, else the environment). Empty when it is not set; otherwise part of the
+// cache file / folder names.
+std::string compiler_cache_tag(const std::string& ir3) {
     std::string tag;
     for (char c : ir3) tag.push_back(std::isalnum(static_cast<unsigned char>(c)) ? c : '-');
-    if (is_turnip_driver(cfg) && no_scalar_alu_wanted()) tag += tag.empty() ? "noscalaralu" : "-noscalaralu";
     return tag;
 }
 
@@ -2163,6 +2190,35 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     mdo.depth_clamp = m.depth_clamp;
     mdo.force_shader_quirks = m.shader_quirks;
     mdo.translator_ab = m.translator_ab;
+    // Launcher Debug, Runtime switches: vectors at computed addresses read whole.
+    if (const char* v = std::getenv("MACHLATOR_ROW_LOADS"); v && std::strcmp(v, "1") == 0) {
+        mdo.translator_ab |= gfx::metal::kTranslatorAbRowLoads;
+    }
+    // On by default: one bounds check for all fields a shader reads of a buffer's element.
+    if (const char* v = std::getenv("MACHLATOR_FIELD_CHECKS"); v && std::strcmp(v, "0") == 0) {
+        mdo.translator_ab |= gfx::metal::kTranslatorAbOwnChecks;
+    }
+    // The same place, a speed test: a vertex function's neighbouring words of a buffer share one bounds check.
+    if (const char* v = std::getenv("MACHLATOR_JOINED_READS"); v && std::strcmp(v, "1") == 0) {
+        mdo.translator_ab |= gfx::metal::kTranslatorAbJoinedRuns;
+    }
+    // On by default: the shader converter's checked reads of constant buffers go to a function's start, its checked writes
+    // and float fields take the cheaper forms (metal_shaders.hpp kTranslatorAbCheckedAccess).
+    if (const char* v = std::getenv("MACHLATOR_CHECKED_ACCESS"); v && std::strcmp(v, "0") == 0) {
+        mdo.translator_ab |= gfx::metal::kTranslatorAbCheckedAccess;
+    }
+    // Speed tests: a kernel's pipeline without the grid question for dispatches that have no grid; one helper-pixel swap at
+    // the end of a fragment function that writes an image.
+    if (const char* v = std::getenv("MACHLATOR_GRID_CONSTANT"); v && std::strcmp(v, "1") == 0) {
+        mdo.translator_ab |= gfx::metal::kTranslatorAbGridConstant;
+    }
+    if (const char* v = std::getenv("MACHLATOR_HELPER_END_SWAP"); v && std::strcmp(v, "1") == 0) {
+        mdo.translator_ab |= gfx::metal::kTranslatorAbEndSwapWrites;
+    }
+    // The same place: not-a-number and the infinities count in shaders. nxnative_module.cpp sets it for its apps.
+    if (const char* v = std::getenv("MACHLATOR_HONEST_NAN"); v && std::strcmp(v, "1") == 0) {
+        mdo.translator_ab |= gfx::metal::kTranslatorAbHonestNan;
+    }
     // Launcher Debug "GPU occlusion culling off" (0.4.49 - 0.4.52, kTranslatorAbOcclusionFar) is gone: no change seen;
     // its bit 0x20 is "Wait for the GPU at every commit" since 0.4.53.
     // The launcher's Debug switch (Auto / Off / On); logged by the Metal layer once the GPU is known.
@@ -2187,6 +2243,7 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
         gfx::metal::set_thermal_guard(false);
     }
     if (cfg.ab_flags & RunnerConfig::kExpRtGpuFamily) gfx::metal::set_rt_gpu_family(true);
+    if (const char* v = std::getenv("MACHLATOR_APPLE8"); v && std::strcmp(v, "1") == 0) gfx::metal::set_apple8_family(true);
     MLR_LOGI("MLR_RUN", "MetalFX Frame Interpolation is reported as supported; the generator is a launcher / in-game "
              "setting (\"Game frame generation\" lines), every generator interpolates");
 
@@ -2195,10 +2252,9 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     const std::string cache_dir = gfx::metal::init_shader_disk_cache(
         cfg.data_dir + "/shader_cache", cfg.vk_driver_lib.empty() ? std::string("system") : cfg.vk_driver_lib);
     if (!cache_dir.empty()) {
-        // IR3_SHADER_DEBUG and the switch without the scalar ALU change the code ir3 generates, but nothing guarantees
-        // they are part of Turnip's pipeline cache key: a cache filled without them would hand back the old binaries
-        // and hide their effect.
-        const std::string suffix = compiler_cache_tag(cfg, tu.ir3);
+        // IR3_SHADER_DEBUG changes the code ir3 generates, but nothing guarantees that it is part of Turnip's pipeline
+        // cache key: a cache filled without it would hand back the old binaries and hide its effect.
+        const std::string suffix = compiler_cache_tag(tu.ir3);
         mdo.pipeline_cache_path = cache_dir + (suffix.empty() ? "/vk_pipeline_cache.bin"
                                                               : "/vk_pipeline_cache_ir3-" + suffix + ".bin");
     }
@@ -2210,7 +2266,7 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
 }
 
 // The Vulkan driver and what it reads when it loads: GPU turbo, Mesa's log capture, TU_DEBUG (sysmem on Turnip),
-// GPU traces, TU_AUTOTUNE_ALGO, IR3_SHADER_DEBUG, FD_DEV_FEATURES, Mesa's shader cache. Before the driver library is loaded.
+// GPU traces, TU_AUTOTUNE_ALGO, IR3_SHADER_DEBUG, Mesa's shader cache. Before the driver library is loaded.
 gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSettings& m, bool turnip,
                                            const TurnipOptions& tu) {
     // KEEP AWAKE of a killed earlier run is still in force unless this run wants it again.
@@ -2254,26 +2310,15 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
         tu_debug += tu_debug.empty() ? "nolrz" : ",nolrz";
         MLR_LOGI(kTag, "Turnip: LRZ off (TU_DEBUG +nolrz, MACHLATOR_TURNIP_NOLRZ=1), for games whose GPU hangs with it");
     }
-    // Without the scalar ALU (Adreno 7xx / 8xx): ir3 then keeps values that are the same for a whole wave in ordinary
-    // per-pixel registers instead of the wave's shared registers (r48-r55). A test: Resident Evil Village on an Adreno 825
-    // loses the GPU on page faults whose address has a sane low word and a garbage high word, and in its two pixel shaders
-    // the high word of every address comes from a shared register or a constant; only 4 of 33 of its pixel shaders use all
-    // 32 shared register components, both of those among them (2026-12-20). The shaders need more ordinary registers, so
-    // they may run slower. Mesa ends the process on a feature name it does not know, so the name is looked up in the
-    // driver file first.
-    if (turnip && no_scalar_alu_wanted()) {
-        const std::string lib = cfg.vk_driver_dir + "/" + cfg.vk_driver_lib;
-        if (!file_contains(lib, "FD_DEV_FEATURES") || !file_contains(lib, "has_scalar_alu")) {
-            MLR_LOGW(kTag, "Turnip: MACHLATOR_TURNIP_NO_SCALAR_ALU=1 ignored: this driver does not know FD_DEV_FEATURES "
-                     "has_scalar_alu (%s)", cfg.vk_driver_lib.c_str());
-        } else {
-            std::string features;
-            if (const char* old = std::getenv("FD_DEV_FEATURES"); old && *old) features = std::string(old) + ":";
-            features += "has_scalar_alu=0";
-            ::setenv("FD_DEV_FEATURES", features.c_str(), 1);
-            MLR_LOGI(kTag, "Turnip: no scalar ALU (FD_DEV_FEATURES=%s, MACHLATOR_TURNIP_NO_SCALAR_ALU=1): values the same for "
-                     "a whole wave stay in ordinary registers, not the shared ones; own shader caches", features.c_str());
-        }
+    // Mesa hands a queue's submissions to a thread of its own only from the first one that has to wait for a semaphore
+    // which is not pending yet (vk_device.c / vk_queue.c, THREADED_ON_DEMAND); until then vkQueueSubmit makes the kernel's
+    // call on the thread that commits. Assassin's Creed Shadows' world: 104 - 126 us a call, 14 a frame, 1.45 - 1.77 ms a
+    // frame, and 5 - 13 us from the moment the driver changed over by itself (log 202846 of 2026-12-24); Path of Exile 2
+    // never changes over (0.55 - 0.77 ms a frame). A speed test, off by default: with MACHLATOR_SUBMIT_THREAD=1 the driver's
+    // thread submits from the start, in the order the calls came. Look at "QueueSubmit" in the "Vulkan CPU time in driver" line.
+    if (const char* own = std::getenv("MACHLATOR_SUBMIT_THREAD"); turnip && own && std::strcmp(own, "1") == 0) {
+        ::setenv("MESA_VK_ENABLE_SUBMIT_THREAD", "1", 1);
+        MLR_LOGW(kTag, "Turnip: submissions go through the driver's own thread from the start (MACHLATOR_SUBMIT_THREAD=1)");
     }
     // The draw trail names the draw a GPU hangs in only if the GPU finishes one draw before the next begins.
     if (const char* trail = std::getenv("MACHLATOR_DRAW_TRAIL");
@@ -2291,7 +2336,7 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
     // Mesa's key, so it has a folder of its own too.
     if (turnip) {
         std::string dir = cfg.data_dir + "/shader_cache/driver_cache";
-        const std::string tag = compiler_cache_tag(cfg, tu.ir3), package = driver_package(cfg);
+        const std::string tag = compiler_cache_tag(tu.ir3), package = driver_package(cfg);
         std::error_code ec;
         if (const std::string shared = tag.empty() ? dir : dir + "_ir3-" + tag; package.empty()) {
             dir = shared;
@@ -2462,7 +2507,8 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     }
     vk_ctx.set_ray_query_requested(ray_query_requested);
     vk_ctx.set_mali_ray_query(m.mali_rt);  // ARM Mali: ray query stays off without machlator_mali_rt (VkContext::init)
-    vk_ctx.set_prerotate(m.prerotate);
+    const char* prerotate = std::getenv("MACHLATOR_PREROTATE");
+    vk_ctx.set_prerotate(m.prerotate && !(prerotate && std::strcmp(prerotate, "0") == 0));
     vk_ctx.set_present_unlocked(gfx::metal::present_unlocked_requested());  // in-game setting, sent before the start
     // docs/runtime-audit.md M1/M3: buffers and images in the GPU allocator's blocks (A/B bit: own allocations + P10).
     vk_ctx.set_suballocation((cfg.ab_flags & RunnerConfig::kAbLegacyAllocation) == 0);
@@ -2509,6 +2555,10 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
         MLR_LOGE(kTag, "VkContext init failed (window=%p)", static_cast<void*>(cfg.window));
         return false;
     }
+    if (vk_ctx.gpu().turnip() && !cfg.vk_driver_lib.empty() && !is_turnip_driver(cfg)) {
+        MLR_LOGW(kTag, "The driver %s is a Turnip whose name does not say so: the Turnip settings of the launcher and the "
+                 "runtime's own TU_DEBUG choices were not applied to it", cfg.vk_driver_lib.c_str());
+    }
     configure_hdr_output(m, cfg.hdr_output, vk_ctx);
     if (vk_ctx.game_vulkan()) {
         const GameProfile* const profile = active_profile();
@@ -2551,6 +2601,9 @@ void disable_heap_pointer_tags() {
     if ((reinterpret_cast<uintptr_t>(after) >> 56) != 0) {
         MLR_LOGW(kTag, "Heap pointers still carry a tag after mallopt: NaN-boxing code in the game (JavaScriptCore) "
                  "will misread them");
+    }
+    if (const int a = core::heap_guard::system_alignment(); a < 16) {
+        MLR_LOGI(kTag, "malloc: the system puts its smallest blocks at multiples of %d bytes, the game gets them at multiples of 16 as on a Mac", a);
     }
     std::free(before);
     std::free(after);
@@ -2869,9 +2922,12 @@ bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, c
         std::vector<std::string> store_args = take_store_args();
         const bool exchange = std::find(store_args.begin(), store_args.end(), "-AUTH_TYPE=exchangecode") != store_args.end();
         for (std::string& a : store_args) {
-            // The one-time sign-in code is a secret for a few minutes: not in the log.
+            // The one-time sign-in code is a secret for a few minutes, the account's name and number for good: not in the
+            // log.
             const bool secret = a.rfind("-AUTH_PASSWORD=", 0) == 0;
-            MLR_LOGI(kTag, "Game argument from the store: %s", secret ? "-AUTH_PASSWORD=<hidden>" : a.c_str());
+            const char* const value = private_value(a.c_str());
+            MLR_LOGI(kTag, "Game argument from the store: %s",
+                     value ? (a.substr(0, static_cast<size_t>(value - a.c_str())) + "<hidden>").c_str() : a.c_str());
             // Also for EOS games that do not read the argument themselves (darwin_sysctl_env.cpp, eos_login).
             if (secret && exchange) darwin_set_epic_exchange_code(a.c_str() + std::strlen("-AUTH_PASSWORD="));
             args.push_back(std::move(a));
@@ -2897,11 +2953,14 @@ bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, c
     for (std::string& a : args) game_argv.push_back(a.data());
     game_argv.push_back(nullptr);
     const int game_argc = static_cast<int>(game_argv.size()) - 1;
-    char* envp[] = {nullptr};
+    // main()'s own list of the variables, as the kernel hands it over: a later setenv may move `environ`.
+    std::vector<char*> envp;
+    for (char** e = environ; e && *e; ++e) envp.push_back(*e);
+    envp.push_back(nullptr);
     char* apple[] = {exe_copy.data(), nullptr};
 
-    darwin_set_program_args(game_argc, game_argv.data(), envp);  // for _NSGetArgc / _NSGetArgv, read before main()
-    GameStart start{&dyld, &trampolines, entry, game_argc, game_argv.data(), envp, apple, -1};
+    darwin_set_program_args(game_argc, game_argv.data());  // for _NSGetArgc / _NSGetArgv, read before main()
+    GameStart start{&dyld, &trampolines, entry, game_argc, game_argv.data(), envp.data(), apple, -1};
     // The game asks for its stack's bounds (IL2CPP's Boehm GC scans the main thread from sp up to
     // pthread_get_stackaddr_np): they are this mapping's, not the thread's original stack.
     uint8_t* const stack_lo = static_cast<uint8_t*>(stack_mem) + stack_pg;
@@ -2951,7 +3010,6 @@ void enter_exec_program(const ExecRequest& request, const RunnerConfig& cfg, Gam
 void report_fault(int sig, void* info_raw, void* uctx_raw, const char* follow_up) {
     // A signal a guest handler takes is not a crash, and one thread can take several of them (an app's own probes):
     // each gets its own report once the previous one finished.
-    if (follow_up) release_report_gate();
     write_fault_report(sig, info_raw, uctx_raw, follow_up);
 }
 
@@ -3161,7 +3219,18 @@ int run_game(const RunnerConfig& cfg) {
         enter_exec_program(exec, cfg, profile, paths, resolver, dyld, engine);
         gfx::metal::share_game_memory(first.gpu_in_game_memory);
         if (first.metal4) gfx::metal::offer_metal4(resolver);
+        if (first.metal4_scaler) gfx::metal::offer_metal4_scaler();
+        if (first.metal4_temporal) gfx::metal::offer_metal4_temporal_scaler();
+        gfx::metal::compile_shaders_ahead(first.shaders_ahead);
         if (const uint32_t* g = first.thread_group; g[0]) gfx::metal::set_usual_thread_group(g[0], g[1], g[2]);
+        gfx::metal::set_library_stand_in(first.library_stand_in);
+        gfx::metal::set_pipelines_made_for_draws(first.pipelines_for_draws);
+        gfx::metal::present_from_own_thread(first.own_present_thread);
+    }
+    if (const char* v = std::getenv("MACHLATOR_COLD_MEMORY"); v && std::strcmp(v, "1") == 0) {
+        // Pages the GPU reads where the program has them must stay where they are.
+        if (first.gpu_in_game_memory) MLR_LOGI(kTag, "MACHLATOR_COLD_MEMORY=1 is not for this program: its memory is the GPU's too");
+        else darwin::start_cold_memory(cfg.data_dir);
     }
     for (bool by_exec = other_first;; by_exec = true) {
         loader::LoadedImage* main_img = load_game_image(paths.exe_path, dyld, vk_ctx, cfg, markers, profile);

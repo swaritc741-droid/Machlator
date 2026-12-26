@@ -152,8 +152,10 @@
     X(vkCmdPipelineBarrier)                       \
     X(vkCmdPushConstants)                         \
     X(vkCmdResetQueryPool)                        \
+    X(vkCmdResolveImage)                          \
     X(vkCmdSetBlendConstants)                     \
     X(vkCmdSetDepthBias)                          \
+    X(vkCmdSetDepthBounds)                        \
     X(vkCmdSetEvent)                              \
     X(vkCmdSetScissor)                            \
     X(vkCmdSetStencilCompareMask)                 \
@@ -209,12 +211,10 @@ void set_device_dispatch(bool device_table);
 void load_vulkan_device_functions(VkDevice device);
 
 // The pipelines this run destroyed through vkDestroyPipeline, for the report of a lost GPU. Turnip puts the code of new
-// pipelines where destroyed ones were. MACHLATOR_KEEP_PIPELINES=1 (a test) destroys none of them: `kept` is then true and
-// `count` says how many would have been.
+// pipelines where destroyed ones were.
 struct PipelineDestroys {
     uint64_t count = 0;
     int64_t last_ns = 0;  // steady clock, 0 = none yet
-    bool kept = false;
 };
 PipelineDestroys pipeline_destroys();
 

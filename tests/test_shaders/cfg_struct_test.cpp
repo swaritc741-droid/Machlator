@@ -61,8 +61,8 @@ bool lower(const std::vector<BlockTerm>& terms, const std::vector<PlanItem>& pla
     const uint32_t nb = static_cast<uint32_t>(terms.size());
     std::vector<SCtx> sctx;
     auto br_to = [&](uint32_t target, bool to_loop, bool flag_set) {
-        if (!to_loop && sctx.size() >= 2 && sctx.back().kind == Op::IfBegin && sctx.back().sel &&
-            sctx[sctx.size() - 2].node == target) {
+        if (!to_loop && sctx.size() >= 2 && (sctx.back().kind == Op::IfBegin || sctx.back().kind == Op::SwitchBegin) &&
+            sctx.back().sel && sctx[sctx.size() - 2].node == target) {
             if (flag_set && L.err.empty()) L.err = "selection merge reached from a dispatch";
             L.emit({Ins::Br, sctx.back().merge});
             return;
@@ -194,7 +194,12 @@ bool lower(const std::vector<BlockTerm>& terms, const std::vector<PlanItem>& pla
             case Op::SwitchBegin: {
                 SCtx c;
                 c.kind = Op::SwitchBegin;
-                c.merge = L.new_label();
+                if (!sctx.empty() && sctx.back().sel && sctx.back().kind == Op::BlockBegin) {
+                    c.sel = true;
+                    c.merge = sctx.back().merge;
+                } else {
+                    c.merge = L.new_label();
+                }
                 for (size_t k = 0; k < it.targets.size(); ++k) c.lbls.push_back(L.new_label());
                 std::vector<uint32_t> by_succ;  // label per AIR successor index
                 for (uint32_t s : terms[it.a].succ) {
@@ -313,7 +318,70 @@ std::vector<BlockTerm> random_cfg(std::mt19937& rng, uint32_t n) {
             if (rnd(0, 2) == 0) t[b].succ.push_back(s[rnd(0, static_cast<uint32_t>(s.size()) - 1)]);  // duplicate case
         }
     }
+    // An edge to anywhere: another way into a loop, most of the time (irreducible, unless the block had it already).
+    if (rnd(0, 9) == 0) {
+        std::vector<uint32_t>& s = t[rnd(0, n - 1)].succ;
+        if (!s.empty()) s[rnd(0, static_cast<uint32_t>(s.size()) - 1)] = rnd(1, n - 1);
+    }
+    // Every other function has its blocks in no order: an edge to a lower number is then no loop by itself.
+    if (rnd(0, 1) == 0) {
+        std::vector<uint32_t> at(n);
+        for (uint32_t b = 0; b < n; ++b) at[b] = b;
+        std::shuffle(at.begin() + 1, at.end(), rng);
+        std::vector<BlockTerm> moved(n);
+        for (uint32_t b = 0; b < n; ++b) {
+            for (uint32_t& s : t[b].succ) s = at[s];
+            moved[at[b]] = std::move(t[b]);
+        }
+        t = std::move(moved);
+    }
     return t;
+}
+
+// Whether a cycle is left once the edges to a dominator are gone, found without the structurizer's own analysis.
+bool is_irreducible(const std::vector<BlockTerm>& t) {
+    const uint32_t n = static_cast<uint32_t>(t.size());
+    auto reach_without = [&](uint32_t cut) {
+        std::vector<uint8_t> seen(n, 0);
+        std::vector<uint32_t> stk;
+        if (cut != 0) stk.push_back(0), seen[0] = 1;
+        while (!stk.empty()) {
+            const uint32_t x = stk.back();
+            stk.pop_back();
+            for (uint32_t s : t[x].succ) {
+                if (s != cut && !seen[s]) seen[s] = 1, stk.push_back(s);
+            }
+        }
+        return seen;
+    };
+    const std::vector<uint8_t> reach = reach_without(n);
+    std::vector<std::vector<uint32_t>> fwd(n);
+    std::vector<uint32_t> in(n, 0);
+    uint32_t left = 0;
+    for (uint32_t h = 0; h < n; ++h) {
+        if (!reach[h]) continue;
+        ++left;
+        const std::vector<uint8_t> rw = reach_without(h);
+        for (uint32_t u = 0; u < n; ++u) {
+            if (!reach[u] || u == h || !rw[u]) continue;  // h dominates u
+            for (uint32_t s : t[u].succ) {
+                if (s == h) fwd[u].push_back(h), ++in[h];
+            }
+        }
+    }
+    std::vector<uint32_t> ready;
+    for (uint32_t b = 0; b < n; ++b) {
+        if (reach[b] && in[b] == 0) ready.push_back(b);
+    }
+    while (!ready.empty()) {
+        const uint32_t x = ready.back();
+        ready.pop_back();
+        --left;
+        for (uint32_t s : fwd[x]) {
+            if (--in[s] == 0) ready.push_back(s);
+        }
+    }
+    return left != 0;
 }
 
 bool air_walk(const std::vector<BlockTerm>& t, std::mt19937& rng, size_t max_len, std::vector<uint32_t>& trace,
@@ -448,9 +516,39 @@ std::string check_convergence(const std::vector<BlockTerm>& t, const std::vector
     return "";
 }
 
+// A long function: `count` ifs one after another, each with both arms. Every join is one level further down in the tree
+// of blocks, which took a level of recursion once and ran past the end of a small stack (the runner gives 1 MiB).
+std::string check_long_chain(uint32_t count) {
+    std::vector<BlockTerm> t(3 * count + 1);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t h = 3 * i;
+        t[h].kind = TermKind::CondBr;
+        t[h].succ = {h + 1, h + 2};
+        for (uint32_t arm = 1; arm <= 2; ++arm) {
+            t[h + arm].kind = TermKind::Br;
+            t[h + arm].succ = {h + 3};
+        }
+    }
+    t.back().kind = TermKind::Ret;
+    std::vector<PlanItem> plan;
+    PlanStats st;
+    std::string err;
+    if (!build_structured_plan(t, plan, st, err)) return "plan failed: " + err;
+    uint32_t next = 0;
+    for (const PlanItem& it : plan) {
+        if (it.op == Op::Code && it.a != next++) return "block " + std::to_string(it.a) + " out of its order";
+    }
+    if (next != t.size() || st.merges != count) return "not every block or join is in the plan";
+    return "";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (const std::string e = check_long_chain(5000); !e.empty()) {
+        std::printf("cfg_struct_test: a long function: %s\n", e.c_str());
+        return 1;
+    }
     const uint32_t iters = argc > 1 ? static_cast<uint32_t>(std::atoi(argv[1])) : 20000;
     std::mt19937 rng(12345);
     uint32_t planned = 0, irreducible = 0, failed = 0, relocated = 0, merges = 0, sel_merges = 0;
@@ -461,7 +559,7 @@ int main(int argc, char** argv) {
         PlanStats st;
         std::string err;
         if (!build_structured_plan(terms, plan, st, err)) {
-            if (err == "irreducible control flow") {
+            if (err == "irreducible control flow" && is_irreducible(terms)) {
                 ++irreducible;
                 continue;
             }
@@ -509,7 +607,7 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("cfg_struct_test: %u planned (%u blocks moved out of loops, %u of %u merges as selection merges), "
-                "%u irreducible (skipped), %u failed\n",
+                "%u irreducible (refused), %u failed\n",
                 planned, relocated, sel_merges, merges, irreducible, failed);
     return failed == 0 ? 0 : 1;
 }

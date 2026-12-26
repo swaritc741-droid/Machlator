@@ -117,10 +117,15 @@ class KeyboardMouse(
      * nobody and keeps the first arrow key for itself (it ends the touch mode). Not a text field, so no screen keyboard
      * and no input method takes part.
      */
-    val focusHolder = object : View(activity) {
+    val focusHolder: View = object : View(activity) {
         override fun onPointerCaptureChange(hasCapture: Boolean) {
             super.onPointerCaptureChange(hasCapture)
             captureChanged(hasCapture)
+        }
+
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            super.onWindowVisibilityChanged(visibility)
+            if (visibility == VISIBLE) poll() else removeCallbacks(poller)
         }
     }.apply {
         isFocusable = true
@@ -190,6 +195,7 @@ class KeyboardMouse(
 
     private fun poll() {
         focusHolder.removeCallbacks(poller)
+        if (focusHolder.windowVisibility != View.VISIBLE) return  // in the background the game has neither, and nothing changes
         if (keyboards.isNotEmpty() || mice.isNotEmpty() || padSteers) focusHolder.postDelayed(poller, POLL_MS)
     }
 
@@ -436,6 +442,23 @@ class KeyboardMouse(
         }
         mouse.setButtons(if (ev.actionMasked == MotionEvent.ACTION_CANCEL) 0 else ev.buttonState)
         onUsed()
+        return true
+    }
+
+    /**
+     * A stylus held above the screen: the game's cursor is under its tip before it touches, so what lies there lights up as
+     * under a mouse (issue 157). Its touch is a finger's, as before. No arrow of ours: the tip shows the place. While the
+     * game has locked its cursor nothing happens: the camera would jump to where the stylus came near.
+     */
+    fun onStylus(ev: MotionEvent): Boolean {
+        val tool = ev.getToolType(0)
+        if (tool != MotionEvent.TOOL_TYPE_STYLUS && tool != MotionEvent.TOOL_TYPE_ERASER) return false
+        if (ev.actionMasked != MotionEvent.ACTION_HOVER_MOVE && ev.actionMasked != MotionEvent.ACTION_HOVER_ENTER) return false
+        if (!playing || picture.width <= 0 || picture.height <= 0) return false
+        follow()
+        if (mouse.locked) return false
+        picture.getLocationInWindow(place)
+        mouse.moveTo((ev.x - place[0]) / picture.width, (ev.y - place[1]) / picture.height)
         return true
     }
 

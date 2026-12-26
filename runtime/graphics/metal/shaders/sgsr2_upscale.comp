@@ -18,6 +18,8 @@
 //     runtime copies into it; its alpha is 1.
 //   * Bounds check for the partial 8x8 groups at the right / bottom edge; push constants instead of the uniform
 //     buffer.
+//   * Where the history is dropped the kernel is as wide as on a first frame (the original: a quarter of the way), so
+//     the few texels of one frame give a smooth surface there; and a picture in motion keeps twice the history.
 //   The reconstruction (Lanczos-like kernel, box from five samples, history clamp and blend, YCoCg -> RGB and the
 //   inverse tonemap) is the original's.
 //
@@ -103,7 +105,7 @@ void main()
     float kernelfactor = clamp(Wfactor + params.reset, 0.0, 1.0);
     float biasmax = Biasmax_viewportXScale - Biasmax_viewportXScale * kernelfactor;
     float biasmin = max(1.0f, 0.3 + 0.3 * biasmax);
-    float biasfactor = max(0.25f * depthfactor, kernelfactor);
+    float biasfactor = max(depthfactor, kernelfactor);
     float kernelbias = mix(biasmax, biasmin, biasfactor);
     float motion_viewport_len = length(Motion * HistoryInfoViewportSize);
     float curvebias = mix(-2.0, -3.0, clamp(motion_viewport_len * 0.02, 0.0, 1.0));
@@ -215,7 +217,7 @@ void main()
 
     float baseupdate = OneMinusWfactor - OneMinusWfactor * depthfactor;
     baseupdate = min(baseupdate, mix(baseupdate, Upsampledcw.w *10.0f, clamp(10.0f* motion_viewport_len, 0.0, 1.0)));
-    baseupdate = min(baseupdate, mix(baseupdate, Upsampledcw.w, clamp(motion_viewport_len *0.05f, 0.0, 1.0)));
+    baseupdate = min(baseupdate, mix(baseupdate, Upsampledcw.w * 2.0, clamp(motion_viewport_len *0.05f, 0.0, 1.0)));
     float basealpha = baseupdate;
 
     const float EPSILON = 1.192e-07f;

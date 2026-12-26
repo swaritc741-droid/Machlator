@@ -5,7 +5,9 @@
 // --- MTLPixelFormat table ----------------------------------------------------------------------
 // Single source of truth for the Metal -> Vulkan pixel format mapping and the names used in the format
 // audit logs. Packed formats keep Metal's bit layout (Metal RGB10A2 = R in the low bits = Vulkan
-// A2B10G10R10). A8Unorm has no core Vulkan twin: it is stored as R8 and sampled views swizzle (0,0,0,R).
+// A2B10G10R10). A8Unorm has no twin in core Vulkan 1.3: images and colour attachments use VK_FORMAT_A8_UNORM_KHR where
+// the driver has it (mtl_image_format_to_vk); elsewhere, and for texture buffers, it is R8, and sampled views swizzle
+// (0,0,0,R).
 struct MtlFormatEntry {
     uint16_t mtl;
     VkFormat vk;
@@ -164,6 +166,38 @@ VkFormat mtl_pixel_format_to_vk(uint64_t mtl_fmt) {
                  static_cast<unsigned long long>(mtl_fmt));
     }
     return VK_FORMAT_R8G8B8A8_UNORM;
+}
+
+// A8Unorm textures as real alpha images? As R8 with a swizzle they are read right, but what is WRITTEN went wrong: a
+// render pass or a compute shader stored its red value where Metal stores alpha, and the clear colour, the alpha bit of
+// the write mask and alpha blending went to red too (Control and Cyberpunk 2077 render into such textures, Assassin's
+// Creed Shadows writes them from compute). MACHLATOR_A8_FORMAT=0: R8 everywhere, as up to 0.5.95.
+bool a8_images() {
+    static std::atomic<int> s_state{0};  // 0 not known yet, 1 yes, 2 no
+    if (const int s = s_state.load(std::memory_order_relaxed)) return s == 1;
+    if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return false;
+    const char* v = std::getenv("MACHLATOR_A8_FORMAT");
+    const bool asked = !(v && std::strcmp(v, "0") == 0);
+    constexpr VkFormatFeatureFlags kNeed =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    const VkFormatFeatureFlags has = g_vk->a8_format_enabled() ? vk_format_features(kVkFormatA8) : 0;
+    const bool on = asked && (has & kNeed) == kNeed;
+    if (s_state.exchange(on ? 1 : 2, std::memory_order_relaxed) == 0) {
+        MLR_LOGI(kTag, "A8Unorm textures: %s (format features 0x%x)",
+                 on       ? "VK_FORMAT_A8_UNORM_KHR"
+                 : !asked ? "R8 with a swizzle (MACHLATOR_A8_FORMAT=0)"
+                          : "R8 with a swizzle, the driver has no alpha-only format: passes and shaders writing them store red",
+                 static_cast<unsigned>(has));
+    }
+    return on;
+}
+
+// The format of images, their views and colour attachments. Texture buffers keep mtl_pixel_format_to_vk: a format the
+// device cannot read from a buffer would turn native texture-buffer reads off for every shader.
+VkFormat mtl_image_format_to_vk(uint64_t mtl_fmt) {
+    return mtl_fmt == 1 && a8_images() ? kVkFormatA8 : mtl_pixel_format_to_vk(mtl_fmt);
 }
 
 const char* mtl_pixel_format_name(uint64_t mtl_fmt) {

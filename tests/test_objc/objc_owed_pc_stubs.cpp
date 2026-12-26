@@ -21,8 +21,9 @@ void* mlr_objc_msgSendSuper(machlator::objc::ObjcSuper*, machlator::objc::SEL, .
 }
 
 namespace machlator::loader {
-void SymbolResolver::register_host_symbol(const std::string&, void*) {}
-void SymbolResolver::register_host_library_symbol(const std::string&, const std::string&, void*) {}
+// Weak: objc_added_ivars_test keeps what is registered.
+__attribute__((weak)) void SymbolResolver::register_host_symbol(const std::string&, void*) {}
+__attribute__((weak)) void SymbolResolver::register_host_library_symbol(const std::string&, const std::string&, void*) {}
 const ParsedSection* ParsedImage::find_section(const char*, const char*) const { return nullptr; }
 void* LoadedImage::vm_to_host(uint64_t) const { return nullptr; }
 }  // namespace machlator::loader

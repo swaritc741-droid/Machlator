@@ -10,9 +10,9 @@
 //   and images never share a block, so bufferImageGranularity does not apply) and, for buffers, per mapping (blocks
 //   of CPU-visible buffers are mapped once, when the block is made; blocks of Private buffers and of images are not);
 // - free ranges are found by TLSF (two-level segregated fit), one set of free lists per block: a request goes to the
-//   fullest block that has room (blocks are kept ordered by free space, as VMA does), so blocks holding little drain
-//   and are freed; ranges are coalesced at once. With pool-wide lists (0.1.227-0.1.228) a few long-lived resources
-//   sat in every block and none ever emptied (log 072111: 26 x 16 MiB buffer blocks, 52 MiB used, 364 MiB free);
+//   oldest block that has room, so the later ones drain and are freed; ranges are coalesced at once. With pool-wide
+//   lists (0.1.227-0.1.228) a few long-lived resources sat in every block and none ever emptied (log 072111: 26 x 16 MiB
+//   buffer blocks, 52 MiB used, 364 MiB free);
 // - a thread of its own ("mlr-gpu-reserve") keeps a pool that is in use above a low-water mark of free space by making
 //   the next block before it is needed, frees blocks that stayed empty, and frees the memory of large (dedicated)
 //   resources the runtime releases: vkAllocateMemory / vkFreeMemory leave the game's threads. A pool that runs dry
@@ -94,11 +94,17 @@ public:
     // Dedicated memory the runtime released: freed on the reserve thread (kind: VkContext::AllocKind for the log).
     void queue_free(VkDeviceMemory mem, VkDeviceSize bytes, uint8_t kind);
     // The same for a buffer's memory (allocated with the device-address flag): kept for the next large buffer of memory
-    // type `mem_type` for a second or so, then freed.
+    // type `mem_type` for a second or so (a minute with MACHLATOR_KEEP_MEMORY=1), then freed.
     void release_buffer_memory(VkDeviceMemory mem, VkDeviceSize bytes, uint32_t mem_type, uint8_t kind);
     // Such memory of `need` to `most` bytes for a new buffer. Its contents are what the last buffer left.
     bool reuse_buffer_memory(uint32_t mem_type, VkDeviceSize need, VkDeviceSize most, VkDeviceMemory& mem,
                              VkDeviceSize& bytes);
+    // MACHLATOR_KEEP_MEMORY=1 alone: the same pair for a texture's own memory, in a store of its own (it has no
+    // device-address flag). Without the switch, or while the phone is short of memory, nothing is kept or given. Its
+    // contents are what the last texture left: the caller zeroes it, as new device memory is zero.
+    void release_image_memory(VkDeviceMemory mem, VkDeviceSize bytes, uint32_t mem_type, uint8_t kind);
+    bool reuse_image_memory(uint32_t mem_type, VkDeviceSize need, VkDeviceSize most, VkDeviceMemory& mem,
+                            VkDeviceSize& bytes);
     // Frees every empty block now and wakes the reserve thread for queued frees (onTrimMemory).
     void trim();
 
@@ -111,7 +117,8 @@ private:
     Pool* pool(Kind kind, uint32_t type, bool mapped);
     std::unique_ptr<Block> make_block(Pool& p);
     void add_block_locked(Pool& p, std::unique_ptr<Block> b);
-    void destroy_block(std::unique_ptr<Block> b);
+    // `keep`: its memory may stay for the pool's next block (MACHLATOR_KEEP_MEMORY=1).
+    void destroy_block(std::unique_ptr<Block> b, bool keep = false);
     void reserve_main();
     void tick(bool trim_all);
     void run_queued_frees();
@@ -137,9 +144,15 @@ private:
     };
     std::mutex free_mtx_;
     std::vector<QueuedFree> queued_;
-    void free_kept(const std::vector<KeptMemory::Piece>& gone);  // onto the queue of the reserve thread
+    void free_kept(const std::vector<KeptMemory::Piece>& gone, uint8_t kind);  // onto the queue of the reserve thread
     std::mutex kept_mtx_;
-    KeptMemory kept_;
+    KeptMemory kept_, kept_images_;
+    // MACHLATOR_KEEP_MEMORY=1 and the phone has memory to spare: decided once a second on the reserve thread, written
+    // under kept_mtx_.
+    std::atomic<bool> keep_more_{false};
+    int64_t memory_looked_ns_ = 0;  // reserve thread
+    void look_at_memory();
+    VkDeviceSize low_water(const Pool& p) const;
     uint64_t w_reused_ = 0, w_reused_bytes_ = 0;
 
     // Window counters that are not per pool.

@@ -24,6 +24,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 
 namespace machlator::gfx::vk::driver_heap {
 
@@ -86,6 +87,8 @@ inline pthread_key_t g_key;
 inline pthread_mutex_t g_pool_mtx = PTHREAD_MUTEX_INITIALIZER;
 inline Page* g_pool[2] = {};      // free pages of one unit, of kBigUnits
 inline size_t g_pool_kept[2] = {};  // bytes of them that still hold memory
+inline uint64_t g_pool_reused = 0;  // pages taken from the pool again (g_pool_mtx)
+inline uint64_t g_settle_seen = 0;  // g_pool_reused at the last settle()
 inline size_t g_cut_units = 0;
 inline Heap* g_idle_heaps = nullptr;
 inline Stats g_stats;
@@ -135,6 +138,7 @@ inline Page* pool_take(int kind) {
     if (p) {
         g_pool[kind] = p->next;
         if (p->kept) g_pool_kept[kind] -= units * kUnit;
+        ++g_pool_reused;
     } else if (g_cut_units + units <= kUnits) {
         p = g_pages + g_cut_units;
         for (uint32_t i = 0; i < units; ++i) p[i].back = i;
@@ -354,9 +358,49 @@ inline bool start(const RealHeap& real) {
     }
     g_real = real;
     g_pages = static_cast<Page*>(t);
+    // Names for the log's "Other anonymous memory by name" (0x53564d41 = PR_SET_VMA, 0 = PR_SET_VMA_ANON_NAME; a kernel
+    // without such names answers EINVAL).
+    prctl(0x53564d41, 0, m, kArenaBytes + kUnit, "mlr_driver_heap");
+    prctl(0x53564d41, 0, t, kUnits * sizeof(Page), "mlr_driver_heap_pages");
     const uintptr_t at = (reinterpret_cast<uintptr_t>(m) + kUnit - 1) & ~uintptr_t{kUnit - 1};
     __atomic_store_n(&g_base, reinterpret_cast<char*>(at), __ATOMIC_RELEASE);
     return true;
+}
+
+// The device is short of memory: what the free pages still hold goes back. Returns the bytes. A page in the pool has no
+// live block, and the lock keeps it there meanwhile.
+inline size_t trim() {
+    if (!__atomic_load_n(&g_base, __ATOMIC_ACQUIRE)) return 0;
+    const int e = errno;
+    size_t gone = 0;
+    pthread_mutex_lock(&g_pool_mtx);
+    for (int kind = 0; kind < 2; ++kind) {
+        const size_t bytes = (kind ? kBigUnits : 1) * kUnit;
+        for (Page* p = g_pool[kind]; p && g_pool_kept[kind] != 0; p = p->next) {
+            if (!p->kept) continue;
+            madvise(page_memory(p), bytes, MADV_DONTNEED);  // reads as zeros when used again
+            p->kept = false;
+            g_pool_kept[kind] -= bytes;
+            gone += bytes;
+        }
+    }
+    pthread_mutex_unlock(&g_pool_mtx);
+    errno = e;
+    return gone;
+}
+
+// Called now and then (the runtime's memory line, every ten seconds or so). The free pages keep up to kKeepBytes of each
+// size for the next blocks, which is what a run of compiles wants: pages come and go all the time. Once the compiles
+// are over nobody takes one, and that memory (46 MiB in a log of Assassin's Creed Shadows, 2026-12-24: 442 MiB of
+// addresses for 396 MiB in use) lay there for the rest of the run. So: if no page was taken from the pool since the call
+// before, what the free pages hold goes back; while pages are taken, nothing changes. Returns the bytes given back.
+inline size_t settle() {
+    if (!__atomic_load_n(&g_base, __ATOMIC_ACQUIRE)) return 0;
+    pthread_mutex_lock(&g_pool_mtx);
+    const bool idle = g_pool_reused == g_settle_seen;
+    g_settle_seen = g_pool_reused;
+    pthread_mutex_unlock(&g_pool_mtx);
+    return idle ? trim() : 0;
 }
 
 inline Stats stats() {

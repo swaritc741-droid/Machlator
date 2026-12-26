@@ -933,6 +933,64 @@ TEST(PipelineBook, WhatItDoesNotKnowStaysOut) {
     std::filesystem::remove(path);
 }
 
+// A pipeline built after the game's call: only once its shader is in the file, and one that cannot wait holds nothing back.
+TEST(PipelineBook, WhatCannotWaitHoldsNothing) {
+    const std::string path = file("later");
+    Driver driver;
+    g_driver = &driver;
+    g_said.clear();
+    ASSERT_TRUE(book::open(nullptr, path, &made_up, &said));
+    auto shader = reinterpret_cast<PFN_vkCreateShaderModule>(book::function("vkCreateShaderModule"));
+    auto layout = reinterpret_cast<PFN_vkCreatePipelineLayout>(book::function("vkCreatePipelineLayout"));
+    auto end = reinterpret_cast<PFN_vkDestroyPipelineLayout>(book::function("vkDestroyPipelineLayout"));
+    const VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    VkShaderModule module;
+    shader(nullptr, &kShader, nullptr, &module);
+    VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                                          VK_SHADER_STAGE_VERTEX_BIT, module, "main", nullptr};
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.rasterizerDiscardEnable = VK_TRUE;
+    VkPipelineRenderingCreateInfo rc{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    VkGraphicsPipelineCreateInfo c{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    c.pNext = &rc, c.stageCount = 1, c.pStages = &stage;
+    c.pVertexInputState = &vi, c.pInputAssemblyState = &ia, c.pRasterizationState = &rs;
+    auto there_is = [&driver](uint64_t h) {
+        std::lock_guard lock(driver.m);
+        return driver.alive.count(h) != 0;
+    };
+
+    // Not written down yet: it cannot wait, and the layout is the game's alone again.
+    layout(nullptr, &li, nullptr, &c.layout);
+    EXPECT_FALSE(book::keep(c));
+    end(nullptr, c.layout, nullptr);
+    EXPECT_FALSE(there_is((uint64_t)c.layout));
+
+    // Made with callbacks of the game: neither may it wait, and nothing of it is counted.
+    const VkAllocationCallbacks own{};
+    layout(nullptr, &li, &own, &c.layout);
+    EXPECT_TRUE(book::made(c)) << g_said;
+    EXPECT_FALSE(book::keep(c));
+    end(nullptr, c.layout, &own);
+    EXPECT_FALSE(there_is((uint64_t)c.layout));
+
+    layout(nullptr, &li, nullptr, &c.layout);
+    EXPECT_TRUE(book::made(c));
+    {
+        const book::Later l = book::keep(c);
+        ASSERT_TRUE(l);
+        end(nullptr, c.layout, nullptr);
+        EXPECT_TRUE(there_is((uint64_t)c.layout)) << "destroyed under a build that waits";
+        VkPipeline p;
+        EXPECT_EQ(l.build(&create_pipelines<VkGraphicsPipelineCreateInfo>, nullptr, &p), VK_SUCCESS);
+    }
+    EXPECT_FALSE(there_is((uint64_t)c.layout));
+    EXPECT_EQ(driver.wrong, 0u);
+    ASSERT_TRUE(book::open(nullptr, file("other"), &made_up, &said));
+    std::filesystem::remove(path);
+}
+
 // --- the GPU ---
 
 struct Made {

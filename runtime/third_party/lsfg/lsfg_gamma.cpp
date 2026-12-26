@@ -182,12 +182,8 @@ void LsfgGamma::DispatchStep(VkCommandBuffer cmdbuf, uint64_t frame_count, size_
     const VkExtent2D extent = temp1[0].Extent();
     const size_t history = frame_count % LSFG_HISTORY_SLOTS;
 
-    if (step == 0) {
-        passes[0].Bind(cmdbuf, pass.first_descriptor_sets[history]);
-    } else {
-        passes[step].Bind(cmdbuf, pass.descriptor_sets[step - 1]);
-    }
-    vkd.CmdDispatch(cmdbuf, GroupCount(extent.width), GroupCount(extent.height), 1);
+    passes[step].Dispatch(cmdbuf, step == 0 ? pass.first_descriptor_sets[history] : pass.descriptor_sets[step - 1],
+                          GroupCount(extent.width), GroupCount(extent.height));
 }
 
 void LsfgGamma::Dispatch(VkCommandBuffer cmdbuf, uint64_t frame_count, size_t slot) {

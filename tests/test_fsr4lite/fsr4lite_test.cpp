@@ -148,6 +148,8 @@ struct Opt {
     bool reversed = false, tell_reversed = false, derivs = true, npu = false, storage = true, auto_exp = false, exposure_tex = false;
     float jitter_sign = 1, gain = 1, pre_exposure = 1;
     int late_ms = 0, drop_frame = -1;
+    int cut_frame = -1;       // the game says "reset" in this frame
+    float step_exposure = 1;  // from frame 6 on the game draws this many times brighter and says so in its pre-exposure
     uint32_t pad = 0;  // inputs larger than what is rendered
     bool still = false;       // nothing moves
     uint16_t bad_half = 0;    // in frame 4, some pixels have this in one channel: a half, 0x7c00 = infinite, 0x7e00 = not a number
@@ -181,6 +183,7 @@ static Res run(const Opt& o) {
         auto* m16 = reinterpret_cast<uint16_t*>(static_cast<char*>(up.p) + o_mot);
         reinterpret_cast<uint16_t*>(static_cast<char*>(up.p) + o_exp)[0] =
             o.bad_exposure >= 0 && n == 4 ? uint16_t(o.bad_exposure) : half(1.f / o.gain);
+        const float step = n >= 6 ? o.step_exposure : 1.f;
         r.low.assign(size_t(o.rw) * o.rh * 3, 0.f);
 #pragma omp parallel for
         for (int y = 0; y < int(ih); y++) for (uint32_t x = 0; x < iw; x++) {
@@ -191,7 +194,7 @@ static Res run(const Opt& o) {
                 continue;
             }
             const Smp s = scene((float(x) + .5f - jx) * sx, (float(y) + .5f - jy) * sy, o.still ? 0.f : float(n));
-            for (int c = 0; c < 3; c++) { c16[i * 4 + size_t(c)] = half(s.c[c] * o.gain); r.low[(size_t(y) * o.rw + x) * 3 + size_t(c)] = s.c[c]; }
+            for (int c = 0; c < 3; c++) { c16[i * 4 + size_t(c)] = half(s.c[c] * o.gain * step); r.low[(size_t(y) * o.rw + x) * 3 + size_t(c)] = s.c[c]; }
             c16[i * 4 + 3] = half(1.f);
             df[i] = o.reversed ? 1.f - s.depth : s.depth;
             m16[i * 2] = o.still ? uint16_t(0) : half(s.mx / sx); m16[i * 2 + 1] = o.still ? uint16_t(0) : half(s.my / sy);
@@ -226,8 +229,8 @@ static Res run(const Opt& o) {
         f.render_w = o.rw; f.render_h = o.rh; f.out_w = o.ow; f.out_h = o.oh;
         f.jitter_x = jx * o.jitter_sign; f.jitter_y = jy * o.jitter_sign;
         f.mv_scale_x = f.mv_scale_y = 1;
-        f.pre_exposure = o.pre_exposure;
-        f.reset = n == 0; f.auto_exposure = o.auto_exp; f.npu = o.npu;
+        f.pre_exposure = o.pre_exposure * step;
+        f.reset = n == 0 || n == o.cut_frame; f.auto_exposure = o.auto_exp; f.npu = o.npu;
         Fsr4lResult res{};
         const auto t0 = std::chrono::steady_clock::now();
         if (!fsr4l_record(ctx, cb, &f, &res)) { std::printf("not recorded: %s\n", res.reason); r.made = false; return r; }
@@ -250,7 +253,7 @@ static Res run(const Opt& o) {
         r.before = std::move(r.last);
         r.last.assign(size_t(o.ow) * o.oh * 3, 0.f);
         auto* q = static_cast<const uint16_t*>(down.p);
-        for (size_t i = 0; i < size_t(o.ow) * o.oh; i++) for (size_t k = 0; k < 3; k++) r.last[i * 3 + k] = unhalf(q[i * 4 + k]) / o.gain;
+        for (size_t i = 0; i < size_t(o.ow) * o.oh; i++) for (size_t k = 0; k < 3; k++) r.last[i * 3 + k] = unhalf(q[i * 4 + k]) / (o.gain * step);
         if (o.npu && n == 0) {  // the rest with the network on the NPU
             for (int k = 0; k < 2000 && !std::strcmp(fsr4l_npu_state(ctx), "compiling"); k++) usleep(1000);
         }
@@ -279,7 +282,8 @@ static char g_line[256];
 #define F(...) (std::snprintf(g_line, sizeof g_line, __VA_ARGS__), std::string(g_line))
 
 int main(int argc, char** argv) {
-    const bool quick = argc > 1 && !std::strcmp(argv[1], "quick");
+    // quick: one size; bad: that size and the unusable values; npu: that size and the network on the NPU.
+    const bool quick = argc > 1, only_npu = quick && !std::strcmp(argv[1], "npu");
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
@@ -350,6 +354,7 @@ int main(int argc, char** argv) {
         return r;
     };
     auto q = [&](const Res& r) { return r.made ? psnr(r.last, t720) : 0.; };
+    if (!only_npu) {
     check(q(with("jitter of the other sign", [](Opt& o) { o.jitter_sign = -1; })) < good - 1.0, "the jitter's sign is the shift of the picture");
     Res rv = with("reversed depth", [](Opt& o) { o.reversed = o.tell_reversed = true; });
     // What differs at the edge reaches inwards by what the network sees around a pixel, and no further: 192 pixels from
@@ -430,20 +435,48 @@ int main(int argc, char** argv) {
         check(b.made && most < 3.f && d > 30., F("exposure 0x%04x for one frame: %.2f dB from the clean run 7 frames later, %.4g to %.4g",
                                                  unsigned(bad), d, least, most));
     }
+    }
     if (argc > 1 && !std::strcmp(argv[1], "bad")) return g_bad != 0;
 
-    // The network on the NPU: one frame later, and then what the GPU gives.
+    // The network on the NPU: its picture comes one frame later and is moved to the frame it is shown in.
     auto npu = [&](const char* name, auto&& set) { return with(name, [&](Opt& o) { o.npu = true; set(o); }); };
-    Res g13;
-    { Opt o; o.frames = 13; g13 = run(o); }
+    auto in = [](const Pic& p) { return inside(p, 1280, 720, 192); };
+    auto gpu = [](int frames) { Opt o; o.frames = frames; return run(o); };
+    const Res g13 = gpu(13), g14 = gpu(14);
+    const Pic t13 = truth(1280, 720, 13.f);
+    const double at_once = psnr(g14.last, t13), stood = psnr(g13.last, t13);
+    std::printf("      frame 13: %.2f dB with the GPU, %.2f dB for frame 12's picture shown in its place\n", at_once, stood);
     Res a = npu("network on the NPU", [](Opt&) {});
     check(a.npu_state == "ready" && a.npu_frames == 13, F("13 of 14 frames with the NPU (%u, %s)", a.npu_frames, a.npu_state.c_str()));
-    // Frame 13 shows frame 12's picture: with the GPU that is the last of 13.
-    check(a.made && psnr(a.last, g13.last) > 40., F("its picture is the GPU's of one frame before: %.2f dB", a.made ? psnr(a.last, g13.last) : 0.));
-    check(a.made && psnr(a.last, truth(1280, 720, 12.f)) > good - 1.5, F("and as good: %.2f dB", psnr(a.last, truth(1280, 720, 12.f))));
+    auto v = [&](const Res& r) { return r.made ? psnr(r.last, t13) : 0.; };
+    check(v(a) > at_once - 1.5 && v(a) > stood + 5., F("it stands where the current frame has things: %.2f dB", v(a)));
+    check(a.made && psnr(a.last, g14.last) > psnr(a.last, g13.last) + 5., F("the GPU's picture of this frame is nearer (%.2f dB) than that of the last (%.2f dB)",
+                                                                           psnr(a.last, g14.last), psnr(a.last, g13.last)));
+    // Nothing moves: moving the picture must change nothing. Without that pass this is 50.62 dB too (the NPU's run starts with frames
+    // the GPU's has not); with a test of the depth alone, which the jitter fools at outlines, it was 48.86 dB, and they flickered.
+    Res st = npu("a still picture", [](Opt& o) { o.still = true; });
+    Res gs;
+    { Opt o; o.frames = 13; o.still = true; gs = run(o); }
+    check(st.made && psnr(st.last, gs.last) > 50., F("standing still, the picture is not touched: %.2f dB", st.made ? psnr(st.last, gs.last) : 0.));
+    Res re = npu("NPU, reversed depth", [](Opt& o) { o.reversed = o.tell_reversed = true; });
+    check(re.made && psnr(in(re.last), in(a.last)) > 60., F("reversed depth: the same but for the edge (%.2f dB)", re.made ? psnr(in(re.last), in(a.last)) : 0.));
+    Res wr = npu("NPU, reversed depth, not said", [](Opt& o) { o.reversed = true; });
+    check(wr.made && v(wr) < v(a) - .2, F("not said: worse (%.2f dB)", v(wr)));
+    Res no = npu("NPU, no storage view of the output", [](Opt& o) { o.storage = false; });
+    check(no.made && psnr(no.last, a.last) > 60., "through a picture of its own: the same");
+    Res pn = npu("NPU, inputs larger than what is rendered", [](Opt& o) { o.pad = 72; });
+    check(pn.made && psnr(in(pn.last), in(a.last)) > 60., F("larger inputs: the same but for the edge (%.2f dB)", pn.made ? psnr(in(pn.last), in(a.last)) : 0.));
+    // A cut in the last frame: the picture before it is not shown again.
+    Res cu = npu("a cut", [](Opt& o) { o.cut_frame = 13; });
+    const double str = cu.made ? psnr(cu.last, bilinear(cu.low, 640, 360, 1280, 720)) : 0.;
+    check(cu.made && str > 20. && v(cu) > stood, F("in a cut's own frame the current colour is stretched: %.2f dB, %.2f dB from a stretch without the jitter", v(cu), str));
+    // The brightness of the late picture follows this frame's pre-exposure.
+    Res ps = npu("pre-exposure 4 from the last frame on", [](Opt& o) { o.frames = 5; o.step_exposure = 4; });
+    Res p1 = npu("the same without", [](Opt& o) { o.frames = 5; });
+    check(ps.made && p1.made && psnr(ps.last, p1.last) > 30., F("a step of the pre-exposure: %.2f dB from the run without", ps.made && p1.made ? psnr(ps.last, p1.last) : 0.));
     g_fake_npu_refuse_signed = 1;
     Res u = npu("an NPU that takes only unsigned bytes", [](Opt&) {});
-    check(u.npu_state == "ready" && psnr(u.last, g13.last) > 40., F("the unsigned network: %.2f dB", psnr(u.last, g13.last)));
+    check(u.npu_state == "ready" && psnr(u.last, a.last) > 40., F("the unsigned network: %.2f dB", psnr(u.last, a.last)));
     g_fake_npu_refuse_signed = 0;
     Res la = npu("frames that reach the GPU 400 ms late", [](Opt& o) { o.late_ms = 400; o.frames = 6; });
     check(la.made && la.npu_state == "ready", "late frames: no wait for ever");

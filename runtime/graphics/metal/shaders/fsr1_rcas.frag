@@ -37,7 +37,7 @@ vec2 frag_xy() {
 
 const float kRcasLimit = 0.25 - (1.0 / 16.0);
 
-vec3 load(ivec2 p, ivec2 mx) { return texelFetch(u_src, ivec3(clamp(p, ivec2(0), mx), 0), 0).rgb; }
+vec3 load(ivec2 p) { return texelFetch(u_src, ivec3(p, 0), 0).rgb; }
 
 vec3 encode_srgb(vec3 c) {
     c = clamp(c, 0.0, 1.0);
@@ -50,11 +50,13 @@ void main() {
     //    b
     //  d e f
     //    h
-    const vec3 b = load(sp + ivec2(0, -1), mx);
-    const vec3 d = load(sp + ivec2(-1, 0), mx);
-    const vec3 e = load(sp, mx);
-    const vec3 f = load(sp + ivec2(1, 0), mx);
-    const vec3 h = load(sp + ivec2(0, 1), mx);
+    // The scissor keeps sp inside the picture (draw_pass), so each neighbour can leave it on one side only.
+    const ivec2 lo = max(sp - 1, ivec2(0)), hi = min(sp + 1, mx);
+    const vec3 b = load(ivec2(sp.x, lo.y));
+    const vec3 d = load(ivec2(lo.x, sp.y));
+    const vec3 e = load(sp);
+    const vec3 f = load(ivec2(hi.x, sp.y));
+    const vec3 h = load(ivec2(sp.x, hi.y));
     // Luma times 2.
     const float bL = b.b * 0.5 + (b.r * 0.5 + b.g);
     const float dL = d.b * 0.5 + (d.r * 0.5 + d.g);

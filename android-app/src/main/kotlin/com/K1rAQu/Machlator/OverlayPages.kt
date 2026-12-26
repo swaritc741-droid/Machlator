@@ -476,6 +476,13 @@ internal object ControlsPage {
                 h.onPadChanged()
             },
             onDone = { h.save() }).first
+        extras += h.sliderRow(str(R.string.gyroscope_speed_up_down), str(R.string.gyroscope_speed_up_down_hint), LiveSettings.LOOK_SENS_MIN,
+            LiveSettings.LOOK_SENS_MAX, live.gyroSensY, 10, { "$it %" },
+            onChange = { v ->
+                live.gyroSensY = v
+                h.onPadChanged()
+            },
+            onDone = { h.save() }).first
         extras += h.switchRow(str(R.string.invert_up_down), "", live.gyroInvertY) { on ->
             live.gyroInvertY = on
             h.save()

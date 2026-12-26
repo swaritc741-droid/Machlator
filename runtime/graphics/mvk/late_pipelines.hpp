@@ -48,6 +48,7 @@ struct Hooks {
     VkPipelineCache cache = VK_NULL_HANDLE;
     bool cache_only = false;  // the driver takes VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT
     bool goes_on = false;     // known of this game, not to be found out: it leaves out a draw without a pipeline itself
+    bool only_drawn = false;  // nothing is built before a draw asks for it
     uint32_t usual = 2, most = 2;  // threads: while the game runs, and while it presents nothing
     // Any of these may be null.
     bool (*allowed)() = nullptr;                 // the launcher's switch
@@ -97,6 +98,9 @@ struct Stats {
     uint64_t seen_late = 0, seen_late_ns = 0;  // built after a draw was left out for them, and the time from the first of them
     uint64_t not_again = 0;                       // passes that lacked a draw when they were drawn for the last time
     uint32_t queued = 0, wanted = 0, running = 0;  // now; wanted: of the queued, those a draw was left out for
+    uint32_t aside = 0;                            // now, with only_drawn: those nothing has drawn with; not among the queued
+    uint64_t drawn = 0;                            // of those put off: the game has drawn with them
+    uint64_t compute = 0;                          // compute pipelines the game has bound
 };
 Stats stats();
 bool busy();

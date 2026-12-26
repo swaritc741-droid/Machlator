@@ -30,6 +30,12 @@ const MetallibFunction* air_of(MlrMTLFunction* fn, MetallibFunction& tmp) {
     return &tmp;
 }
 
+// Made from source (newLibraryWithSource:), specialised with function constants or not: its "bitcode" is a packed text.
+bool from_source(const MetallibFunction& fn) {
+    MetallibFunction inner;
+    return msl::is_msl_function(fn) || (split_specialized_function(fn, nullptr, &inner) && msl::is_msl_function(inner));
+}
+
 // MTLDataType values.
 enum : uint64_t {
     kDtNone = 0, kDtStruct = 1, kDtArray = 2, kDtFloat = 3, kDtHalf = 16, kDtInt = 29, kDtUInt = 33, kDtShort = 37,
@@ -279,7 +285,7 @@ void* arguments_of(MlrMTLFunction* fn) {
     const MetallibFunction* src = air_of(fn, tmp);
     std::vector<air::AirParamMeta> params;
     std::string err;
-    if (!src || !air::air_function_params(*src, params, err)) {
+    if (!src || !(from_source(*src) ? msl::msl_function_params(*src, params, err) : air::air_function_params(*src, params, err))) {
         MLR_LOGW(kTag, "Pipeline reflection of '%s': %s (no arguments listed)", fn->meta.name.c_str(),
                  src ? err.c_str() : "its AIR is no longer held and not in the PSO library");
         fn->no_reflection.store(true, std::memory_order_relaxed);

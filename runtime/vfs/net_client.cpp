@@ -13,6 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -430,7 +431,7 @@ int NetConn::tree(uint32_t root, const std::string& rel, uint32_t max_entries, s
     truncated = r.u8() != 0;
     const uint32_t n = r.u32();
     out.clear();
-    out.reserve(n);
+    out.reserve(std::min<size_t>(n, body.size() / 21));  // 21 bytes at least each: `n` alone is only the PC's word
     for (uint32_t i = 0; i < n && !r.bad; ++i) {
         NetTreeItem it;
         it.rel = r.str();

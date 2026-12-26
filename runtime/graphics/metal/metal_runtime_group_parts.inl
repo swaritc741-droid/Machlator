@@ -1,15 +1,17 @@
 // Included by metal_runtime_pso_library.inl, before the compute pipelines are made: thread groups on Arm's Mali
-// (metal_runtime_group_rules.hpp says which rules and why), and groups larger than any device allows.
+// (metal_runtime_group_rules.hpp and metal_runtime_group_loops.hpp say which rules and why), and groups larger than any
+// device allows.
 //
 //   * Mali only: a kernel of which some threads could miss a barrier is compiled from a changed copy of its SPIR-V. The
 //     translated kernel on the disk stays as it is, so nothing changes for another GPU.
-//   * Any GPU: a group with more threads than the device allows is dispatched in parts, one pipeline each.
+//   * Any GPU: a group with more threads than the device allows is dispatched in parts, one pipeline each. When its threads
+//     wait for each other, there is one pipeline, in which each thread does the work of several (metal_runtime_group_join.hpp).
 //   * Mali only: when the GPU is lost, the kernels with barriers of the command buffer it was in are named and written to
 //     the dump folder: one of them is the cause of a fault 0x55, and no such chip is at hand to try it on.
 
 struct GroupParts {
     uint32_t x = 0, y = 0, z = 0;
-    std::vector<VkPipeline> pipes;     // empty: it cannot be done
+    std::vector<VkPipeline> pipes;     // empty: it cannot be done; one: its threads are joined
     const GroupParts* next = nullptr;  // another size of the same state
 };
 
@@ -17,7 +19,7 @@ namespace group_parts {
 
 enum Rule : uint8_t { kNotLooked = 0, kNoBarrier, kEven, kChanged, kInLoop };
 
-bool on_mali() { return device::gpu_vendor_id() == 0x13B5; }
+bool on_mali() { return vk::vendor_of(device::gpu_vendor_id()) == vk::GpuVendor::kArm; }
 
 bool words_of(const MlrMTLFunction* fn, std::vector<uint32_t>& words) {
     words = fn->spirv;
@@ -28,22 +30,27 @@ bool words_of(const MlrMTLFunction* fn, std::vector<uint32_t>& words) {
 
 // Looks at the barriers of `words` and changes them where a thread could miss one.
 Rule apply_rule(MlrMTLFunction* fn, std::vector<uint32_t>& words) {
-    const group_rules::Facts f = group_rules::even_barriers(words);
+    const group_rules::Held h = group_rules::hold_loops(words, narrow_lanes());
+    const group_rules::Facts f = group_rules::even_barriers(words);  // looks at nothing when a barrier is in a loop
     // The first return of every translated kernel is that of a whole group outside the dispatch (setup_grid_clip): all of
-    // its threads take it, which the rule allows. It is evened out as well: what the fault comes from is not known yet, and
-    // the next log is to say something about every kernel. Not worth a line, though.
+    // its threads take it, which the rule allows. It is evened out as well: one kernel that ends in the fault is known (a
+    // loop, metal_runtime_group_loops.hpp), whether it is the only sort is not. Not worth a line, though.
     const bool only_whole_groups = f.returns == 1 && f.added == f.barriers;
-    const Rule rule = !f.barriers ? kNoBarrier : f.looped ? kInLoop : f.added ? kChanged : kEven;
+    const Rule rule = !f.barriers ? kNoBarrier : h.changed() || f.added ? kChanged : f.looped && h.why_not ? kInLoop : kEven;
     if (fn->group_rule.exchange(rule, std::memory_order_relaxed) == kNotLooked && (rule == kInLoop || (rule == kChanged && !only_whole_groups))) {
         static std::atomic<uint32_t> s_logged{0};
         if (s_logged.fetch_add(1, std::memory_order_relaxed) < 64) {
-            if (rule == kChanged) {
+            if (h.changed()) {
+                MLR_LOGI(kTag, "Thread groups: %s (%s) has %u barriers in %u loops: in %u of them all threads stay until the last one "
+                         "is done, %u questions to a SIMD-group go through group memory",
+                         fn_name_or(fn, "cs"), trace_fn_tag(fn).c_str(), f.barriers, h.loops, h.held, h.ballots);
+            } else if (rule == kChanged) {
                 MLR_LOGI(kTag, "Thread groups: %s (%s) could end or go on without some of its %u barriers: %u added, so that "
                          "all threads of a group meet the same number (Mali loses the device otherwise)",
                          fn_name_or(fn, "cs"), trace_fn_tag(fn).c_str(), f.barriers, f.added);
             } else {
-                MLR_LOGI(kTag, "Thread groups: %s (%s) has a barrier in a loop (%u in all): left as it is",
-                         fn_name_or(fn, "cs"), trace_fn_tag(fn).c_str(), f.barriers);
+                MLR_LOGI(kTag, "Thread groups: %s (%s) has a barrier in a loop (%u in all): left as it is, %s",
+                         fn_name_or(fn, "cs"), trace_fn_tag(fn).c_str(), f.barriers, h.why_not);
             }
         }
     }
@@ -91,14 +98,17 @@ VkPipeline first(MlrMTLComputePipelineState* pso, uint32_t x, uint32_t y, uint32
     MlrMTLFunction* fn = pso->fn;
     const uint32_t parts = group_rules::parts_of_group(x, y, z, max_size, max_threads);
     std::vector<uint32_t> words;
-    const char* why_not = parts < 2 ? "its size cannot be divided" : pso->has_stage_in || fn->rt_linked ? "a kernel of this sort is not split"
+    const char* why_not = parts < 2 ? "its size cannot be divided" : pso->has_stage_in || fn->rt_linked || fn->threadgroup_args ? "a kernel of this sort is not split"
                           : !words_of(fn, words) ? "its SPIR-V cannot be read" : nullptr;
     const int64_t t0 = steady_now_ns();
-    for (uint32_t part = 0; part < parts && !why_not; ++part) {
+    bool joined = false;
+    for (uint32_t part = 0; part < parts && !why_not && !joined; ++part) {
         std::vector<uint32_t> own = words;
         if (const auto s = group_rules::split_group(own, x, y, z, parts, part); s != group_rules::Split::kDone) {
-            why_not = group_rules::split_text(s);
-            break;
+            joined = s == group_rules::Split::kWaits || s == group_rules::Split::kSharesMemory;
+            why_not = joined ? group_rules::join_threads(own, x, y, z, parts).why_not : group_rules::split_text(s);
+            if (why_not) break;
+            if (on_mali()) group_rules::even_barriers(own);  // as in apply_rule(): a whole group that returns at once
         }
         const uint32_t spec_data[3] = {x, y, z};
         const VkSpecializationMapEntry entries[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
@@ -115,7 +125,7 @@ VkPipeline first(MlrMTLComputePipelineState* pso, uint32_t x, uint32_t y, uint32
         VkPipeline pipe = VK_NULL_HANDLE;
         if (cpci.stage.module == VK_NULL_HANDLE ||
             vkCreateComputePipelines(g_vk->device(), g_vk->pipeline_cache(), 1, &cpci, nullptr, &pipe) != VK_SUCCESS) {
-            why_not = "the driver does not build its parts";
+            why_not = "the driver does not build it";
         } else {
             made->pipes.push_back(pipe);
         }
@@ -124,10 +134,14 @@ VkPipeline first(MlrMTLComputePipelineState* pso, uint32_t x, uint32_t y, uint32
     if (why_not) {
         for (VkPipeline p : made->pipes) vkDestroyPipeline(g_vk->device(), p, nullptr);  // never recorded
         made->pipes.clear();
-        MLR_LOGE(kTag, "A thread group of %ux%ux%u is more than the device allows (%ux%ux%u, %u threads) and %s (%s) cannot go in "
-                 "parts: %s. Its dispatches are left out", x, y, z, max_size[0], max_size[1], max_size[2], max_threads,
+        MLR_LOGE(kTag, "A thread group of %ux%ux%u is more than the device allows (%ux%ux%u, %u threads) and %s (%s) cannot be made "
+                 "to fit: %s. Its dispatches are left out", x, y, z, max_size[0], max_size[1], max_size[2], max_threads,
                  fn_name_or(fn, "cs"), trace_fn_tag(fn).c_str(), why_not);
         dump_shader_by_tag(trace_fn_tag(fn), "its thread group is too large for this GPU");
+    } else if (joined) {
+        MLR_LOGI(kTag, "A thread group of %ux%ux%u is more than the device allows (%u threads): in %s (%s) each of %ux%ux%u threads "
+                 "does the work of %u (built in %.0f ms)", x, y, z, max_threads, fn_name_or(fn, "cs"), trace_fn_tag(fn).c_str(),
+                 x / parts, y, z, parts, static_cast<double>(steady_now_ns() - t0) * 1e-6);
     } else {
         MLR_LOGI(kTag, "A thread group of %ux%ux%u is more than the device allows (%u threads): %s goes in %u parts of %ux%ux%u "
                  "(built in %.0f ms)", x, y, z, max_threads, fn_name_or(fn, "cs"), parts, x / parts, y, z,
@@ -201,7 +215,7 @@ void name_barrier_kernels(uint64_t seq) {
             if (rule == kNotLooked || rule == kNoBarrier) continue;
             if (++with > 24) continue;
             MLR_LOGE(kTag, "  with barriers: %s %s%s", tag.c_str(), fn_name_or(fn, "cs"),
-                     rule == kChanged ? " (evened out)" : rule == kInLoop ? " (a barrier in a loop)" : "");
+                     rule == kChanged ? " (changed: all threads come to each)" : rule == kInLoop ? " (a barrier in a loop)" : "");
             dump_shader_by_tag(tag, "a kernel with barriers, in the command buffer the GPU stopped in");
         }
         MLR_LOGE(kTag, "Command buffer #%llu: %zu kernels, %u of them with barriers. Fault 0x55 (INSTR_BARRIER_FAULT) is in one of "

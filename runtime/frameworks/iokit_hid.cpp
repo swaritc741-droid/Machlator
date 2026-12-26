@@ -13,7 +13,8 @@
 // LB:b4 RB:b5 LS:b6 RS:b7 start:b8 back:b9 guide:b10 dpad up/down/left/right:b11..b14, sticks X/Y and Rx/Ry signed
 // 16-bit with +Y down, triggers Z / Rz 0..255), and a 20-byte input report in the XInput USB layout the descriptor
 // describes (what Unity's Input System parses for "Xbox.*Wired Controller" on macOS). Output reports in the XInput
-// rumble layout (00 08 00 big small ...) go to the rumble motors (frameworks::haptics_sink).
+// rumble layout (00 08 00 big small ...) go to the rumble motors (frameworks::haptics_sink). An engine module can have the
+// elements listed in the order of an XInput pad on Windows instead (set_hid_pad_as_on_windows; hid_pad_layout.hpp).
 //
 // The pad appears when the player first uses it (a hot-plug, as GCControllerDidConnectNotification is posted then),
 // only when the game has a HID manager looking for game pads, and not when the game already reads the pad through
@@ -44,6 +45,7 @@
 #include "../objc/objc_runtime.hpp"
 #include "darwin_compat_shims.hpp"
 #include "frameworks_core.hpp"
+#include "hid_pad_layout.hpp"
 
 extern "C" uint64_t darwin_mach_absolute_time();
 
@@ -51,6 +53,8 @@ namespace machlator::frameworks {
 namespace {
 
 constexpr const char* kTag = "MLR_HID";
+using hid_pad::kReportSize;
+using hid_pad::Report;
 constexpr int32_t kIOReturnSuccess = 0;
 constexpr int32_t kIOReturnBadArgument = static_cast<int32_t>(0xE00002C2);
 constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xE00002C7);
@@ -74,7 +78,6 @@ constexpr const char* kManufacturer = "Microsoft";
 constexpr uint32_t kUsagePageDesktop = 0x01, kUsageGamePad = 0x05, kUsageJoystick = 0x04, kUsageMultiAxis = 0x08;
 constexpr uint32_t kUsageHatSwitch = 0x39;
 constexpr uint32_t kUsagePageButton = 0x09;
-constexpr size_t kReportSize = 20;
 constexpr uint32_t kLocationId = 0x14200000;
 
 void log_once(const char* what, const void* caller) {
@@ -169,7 +172,7 @@ constexpr uint64_t kTypeIdSet = 0x111, kTypeIdManager = 0x112, kTypeIdDevice = 0
 struct ElementObj : objc::ObjcObject {
     uint32_t cookie = 0, type = 0, collection_type = 0, page = 0, usage = 0;
     int32_t lmin = 0, lmax = 0;
-    uint32_t report_size = 0, bit_offset = 0;
+    uint32_t report_size = 0;
     ElementObj* parent = nullptr;
     void* children = nullptr;               // CFArray (collection), Get rule
     std::map<std::string, void*> props;     // IOHIDElementSetProperty (calibration), retained
@@ -230,7 +233,6 @@ using ReportTsCallback = void (*)(void* ctx, int32_t result, void* sender, uint3
 using SimpleCallback = void (*)(void* ctx, int32_t result, void* sender);
 
 constexpr size_t kPendingCap = 512;
-using Report = std::array<uint8_t, kReportSize>;
 
 struct ManagerObj : objc::ObjcObject {
     bool match_all = true;
@@ -265,6 +267,7 @@ struct QueueObj : objc::ObjcObject {
 
 struct DeviceObj : objc::ObjcObject {
     std::vector<ElementObj*> elements;  // [0] is the application collection
+    hid_pad::Order order = hid_pad::Order::kDriver;  // the one the elements are listed in, for as long as it lives
     std::map<std::string, void*> props;  // created once, Get rule
     ValueCallback value_cb = nullptr;
     void* value_ctx = nullptr;
@@ -282,6 +285,7 @@ struct DeviceObj : objc::ObjcObject {
 std::mutex g_mtx;  // everything below; never held while a callback of the game runs
 std::condition_variable g_queue_cv;
 DeviceObj* g_device = nullptr;
+hid_pad::Order g_order = hid_pad::Order::kDriver;  // for the device that will be made (set_hid_pad_as_on_windows)
 bool g_attached = false;
 std::vector<ManagerObj*> g_managers;  // alive ones (unretained; removed by their dtor)
 std::vector<QueueObj*> g_queues;
@@ -299,72 +303,11 @@ int64_t steady_ns() {
 }
 
 // --- The device's description -----------------------------------------------------------------------------------
-// Report bit 16 on: the XInput wButtons word, then LT, RT, LX, LY, RX, RY.
-struct ButtonDef {
-    uint32_t vgp;    // VirtualGamepadButton
-    uint32_t usage;  // button usage (1-based, = SDL index + 1)
-    uint32_t bit;    // bit of the report
-};
-constexpr ButtonDef kButtons[] = {
-    {kVgpDpadUp, 12, 16},  {kVgpDpadDown, 13, 17},     {kVgpDpadLeft, 14, 18},      {kVgpDpadRight, 15, 19},
-    {kVgpMenu, 9, 20},     {kVgpOptions, 10, 21},      {kVgpLeftThumbstickButton, 7, 22},
-    {kVgpRightThumbstickButton, 8, 23},                {kVgpLeftShoulder, 5, 24},   {kVgpRightShoulder, 6, 25},
-    {kVgpHome, 11, 26},    {kVgpA, 1, 28},             {kVgpB, 2, 29},              {kVgpX, 3, 30},
-    {kVgpY, 4, 31},
-};
-constexpr size_t kButtonCount = sizeof(kButtons) / sizeof(kButtons[0]);
-enum AxisIndex { kAxLT = 0, kAxRT, kAxLX, kAxLY, kAxRX, kAxRY, kAxisCount };
-struct AxisDef {
-    uint32_t usage, bit, size;
-    int32_t lmin, lmax;
-};
-constexpr AxisDef kAxes[kAxisCount] = {
-    {0x32, 32, 8, 0, 255},  {0x35, 40, 8, 0, 255},
-    {0x30, 48, 16, -32768, 32767}, {0x31, 64, 16, -32768, 32767},
-    {0x33, 80, 16, -32768, 32767}, {0x34, 96, 16, -32768, 32767},
-};
-
-// Standard HID Hat Switch value (0=N, 1=NE, 2=E, 3=SE, 4=S, 5=SW, 6=W, 7=NW, 8=centered/null).
-int64_t hat_value(uint32_t buttons) {
-    const bool u = ((buttons >> kVgpDpadUp) & 1u) != 0;
-    const bool d = ((buttons >> kVgpDpadDown) & 1u) != 0;
-    const bool l = ((buttons >> kVgpDpadLeft) & 1u) != 0;
-    const bool r = ((buttons >> kVgpDpadRight) & 1u) != 0;
-    const int y = (u ? -1 : 0) + (d ? 1 : 0);
-    const int x = (l ? -1 : 0) + (r ? 1 : 0);
-    if (y < 0) return x > 0 ? 1 : (x < 0 ? 7 : 0);
-    if (y > 0) return x > 0 ? 3 : (x < 0 ? 5 : 4);
-    if (x > 0) return 2;
-    if (x < 0) return 6;
-    return 8;  // centered (out of logical 0..7 range -> GLFW_HAT_CENTERED)
-}
-constexpr size_t kHatElementOffset = 1 + kButtonCount + kAxisCount;
+// Its buttons, axes, report and report descriptor: hid_pad_layout.hpp.
 bool java_game() { return guest_image_loaded("/libjli.dylib") || guest_image_loaded("/libjvm.dylib"); }
 
-// The report descriptor of that layout (kIOHIDReportDescriptorKey).
-constexpr uint8_t kDescriptor[] = {
-    0x05, 0x01, 0x09, 0x05, 0xA1, 0x01,              // Generic Desktop, Game Pad, Collection (Application)
-    0x75, 0x08, 0x95, 0x02, 0x81, 0x01,              //   2 bytes constant: report type, length
-    0x05, 0x09, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01,  //   Button page, logical 0..1, 1 bit
-    0x09, 0x0C, 0x09, 0x0D, 0x09, 0x0E, 0x09, 0x0F,  //   dpad up, down, left, right
-    0x09, 0x09, 0x09, 0x0A, 0x09, 0x07, 0x09, 0x08,  //   start, back, left stick, right stick
-    0x09, 0x05, 0x09, 0x06, 0x09, 0x0B,              //   LB, RB, guide
-    0x95, 0x0B, 0x81, 0x02,                          //   11 x Input (Data, Var, Abs)
-    0x95, 0x01, 0x81, 0x01,                          //   1 bit constant
-    0x09, 0x01, 0x09, 0x02, 0x09, 0x03, 0x09, 0x04,  //   A, B, X, Y
-    0x95, 0x04, 0x81, 0x02,                          //   4 x Input
-    0x05, 0x01, 0x15, 0x00, 0x26, 0xFF, 0x00,        //   Generic Desktop, logical 0..255
-    0x75, 0x08, 0x95, 0x01, 0x09, 0x32, 0x81, 0x02,  //   Z (left trigger)
-    0x09, 0x35, 0x81, 0x02,                          //   Rz (right trigger)
-    0x16, 0x00, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10,  //   logical -32768..32767, 16 bits
-    0x09, 0x30, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02,  //   X, Y (left stick, +Y down)
-    0x09, 0x33, 0x81, 0x02, 0x09, 0x34, 0x81, 0x02,  //   Rx, Ry (right stick)
-    0x75, 0x08, 0x95, 0x06, 0x81, 0x01,              //   6 bytes constant
-    0xC0,                                            // End Collection
-};
-
 ElementObj* new_element(uint32_t cookie, uint32_t type, uint32_t page, uint32_t usage, int32_t lmin, int32_t lmax,
-                        uint32_t size, uint32_t bit) {
+                        uint32_t size) {
     auto* e = objc::make_object<ElementObj>(g_cls_element);
     e->cookie = cookie;
     e->type = type;
@@ -373,7 +316,6 @@ ElementObj* new_element(uint32_t cookie, uint32_t type, uint32_t page, uint32_t 
     e->lmin = lmin;
     e->lmax = lmax;
     e->report_size = size;
-    e->bit_offset = bit;
     return e;
 }
 
@@ -391,20 +333,22 @@ ValueObj* new_value(ElementObj* e, int64_t v, uint64_t ts) {
 DeviceObj* device_locked() {
     if (g_device) return g_device;
     auto* d = objc::make_object<DeviceObj>(g_cls_device);
-    auto* app = new_element(1, kTypeCollection, kUsagePageDesktop, kUsageGamePad, 0, 0, 0, 0);
+    auto* app = new_element(1, kTypeCollection, kUsagePageDesktop, kUsageGamePad, 0, 0, 0);
     app->collection_type = kCollectionApplication;
     d->elements.push_back(app);
     uint32_t cookie = 2;
-    for (const ButtonDef& b : kButtons) {
-        d->elements.push_back(new_element(cookie++, kTypeButton, kUsagePageButton, b.usage, 0, 1, 1, b.bit));
+    d->order = g_order;
+    for (size_t i = 0; i < hid_pad::kButtonCount; ++i) {
+        d->elements.push_back(new_element(cookie++, kTypeButton, kUsagePageButton, hid_pad::buttons(d->order)[i].usage, 0, 1, 1));
     }
-    for (const AxisDef& a : kAxes) {
-        d->elements.push_back(new_element(cookie++, kTypeMisc, kUsagePageDesktop, a.usage, a.lmin, a.lmax, a.size, a.bit));
+    for (size_t i = 0; i < hid_pad::axis_count(d->order); ++i) {
+        const hid_pad::AxisDef& a = hid_pad::axes(d->order)[i];
+        d->elements.push_back(new_element(cookie++, kTypeMisc, kUsagePageDesktop, a.usage, a.lmin, a.lmax, a.size));
     }
     // Mirror the D-pad as a standard HID Hat Switch (usage 0x39, logical 0..7, null=8) so callers
     // that poll glfwGetJoystickHats() (e.g. Project Zomboid's LWJGLx Controller) see D-pad presses too.
     const bool java = java_game();
-    if (java) d->elements.push_back(new_element(cookie++, kTypeMisc, kUsagePageDesktop, kUsageHatSwitch, 0, 7, 8, 0));
+    if (java) d->elements.push_back(new_element(cookie++, kTypeMisc, kUsagePageDesktop, kUsageHatSwitch, 0, 7, 8));
     std::vector<void*> kids;
     for (size_t i = 1; i < d->elements.size(); ++i) {
         d->elements[i]->parent = app;
@@ -419,7 +363,7 @@ DeviceObj* device_locked() {
             e->value_obj = new_value(e, init_v, ts);
         }
     }
-    d->report[1] = static_cast<uint8_t>(kReportSize);
+    d->report = hid_pad::report({});
 
     auto num = [](int64_t v) { return cf_number(v); };
     d->props["Transport"] = cf_make_string("USB");
@@ -448,7 +392,7 @@ DeviceObj* device_locked() {
     d->props["MaxFeatureReportSize"] = num(0);
     d->props["ReportInterval"] = num(4000);
     d->props["BuiltIn"] = num(0);
-    d->props["ReportDescriptor"] = cf_data(kDescriptor, sizeof(kDescriptor));
+    d->props["ReportDescriptor"] = cf_data(hid_pad::kDescriptor, sizeof(hid_pad::kDescriptor));
     {
         void* k1 = cf_make_string("DeviceUsagePage");
         void* k2 = cf_make_string("DeviceUsage");
@@ -460,6 +404,14 @@ DeviceObj* device_locked() {
     }
     g_device = d;
     return d;
+}
+
+// The game gets the pad through GameController already.
+bool read_elsewhere_locked() { return g_order != hid_pad::Order::kXInput && gc_gamepad_read_by_game(); }
+
+// For the log, once the device is made.
+const char* order_note_locked() {
+    return g_device->order == hid_pad::Order::kXInput ? ", buttons and axes in the order of a Windows XInput pad" : "";
 }
 
 // Whether a matching dictionary takes the device (unknown keys are logged and do not count against it).
@@ -630,47 +582,20 @@ void push_capped(std::deque<T>& dq, T item, size_t cap) {
     dq.push_back(item);
 }
 
-// --- Input from the Android side ---------------------------------------------------------------------------------
-int64_t axis_value(const AxisDef& a, float v) {
-    if (!std::isfinite(v)) v = 0.0f;
-    const double span = a.lmin < 0 ? 32767.0 : static_cast<double>(a.lmax);
-    const double x = std::clamp(static_cast<double>(v), a.lmin < 0 ? -1.0 : 0.0, 1.0);
-    return std::clamp<int64_t>(std::lround(x * span), a.lmin, a.lmax);
-}
-
-void put_bits(Report& r, uint32_t bit, uint32_t size, int64_t v) {
-    for (uint32_t i = 0; i < size; ++i) {
-        const uint32_t b = bit + i;
-        if ((static_cast<uint64_t>(v) >> i) & 1u) {
-            r[b / 8] = static_cast<uint8_t>(r[b / 8] | (1u << (b % 8)));
-        } else {
-            r[b / 8] = static_cast<uint8_t>(r[b / 8] & ~(1u << (b % 8)));
-        }
-    }
-}
-
 }  // namespace
 
+// --- Input from the Android side ---------------------------------------------------------------------------------
 void hid_gamepad_feed(const VirtualGamepadState& st) {
     if (!g_cls_device) return;  // not registered (Cyberpunk's set)
-    // Element values of this state.
-    int64_t nv[kButtonCount + kAxisCount + 1];
-    for (size_t i = 0; i < kButtonCount; ++i) nv[i] = (st.buttons >> kButtons[i].vgp) & 1u;
-    const float axes[kAxisCount] = {st.lt, st.rt, st.lx, -st.ly, st.rx, -st.ry};  // HID: +Y down
-    for (int a = 0; a < kAxisCount; ++a) nv[kButtonCount + a] = axis_value(kAxes[a], axes[a]);
-    nv[kButtonCount + kAxisCount] = hat_value(st.buttons);
-    bool any = st.buttons != 0;
-    for (int a = 0; a < kAxisCount; ++a) any = any || std::llabs(nv[kButtonCount + a]) > (kAxes[a].lmin < 0 ? 8000 : 30);
-
     std::vector<const Scheduled*> to_signal;
     {
         std::lock_guard lock(g_mtx);
         if (!g_attached) {
-            if (!any) return;
+            if (!hid_pad::in_use(st)) return;
             bool wanted = false;
             for (ManagerObj* m : g_managers) wanted = wanted || manager_wants_pads(m);
             if (!wanted) return;
-            if (gc_gamepad_read_by_game()) {
+            if (read_elsewhere_locked()) {
                 if (!g_gc_skip_logged.exchange(true)) {
                     MLR_LOGI(kTag, "Virtual pad not shown as a HID device: the game reads it through GameController");
                 }
@@ -678,35 +603,35 @@ void hid_gamepad_feed(const VirtualGamepadState& st) {
             }
             device_locked();  // made no sooner than it is wanted: what it looks like depends on the game (java_game)
             g_attached = true;
-            MLR_LOGI(kTag, "Virtual pad attached as a HID game pad: %s (VID 0x%04X PID 0x%04X), %zu manager(s)",
-                     kProductName, kVendorId, kProductId, g_managers.size());
+            MLR_LOGI(kTag, "Virtual pad attached as a HID game pad: %s (VID 0x%04X PID 0x%04X), %zu manager(s)%s",
+                     kProductName, kVendorId, kProductId, g_managers.size(), order_note_locked());
             for (ManagerObj* m : g_managers) {
                 if (manager_matches(m)) to_signal.push_back(&m->sched);
             }
         }
         DeviceObj* d = device_locked();
         const uint64_t ts = darwin_mach_absolute_time();
-        bool changed = false;
-        for (size_t i = 0; i < kButtonCount + kAxisCount + 1 && 1 + i < d->elements.size(); ++i) {
+        const hid_pad::Values nv = hid_pad::values(d->order, st);
+        const Report report = hid_pad::report(st);
+        bool changed = report != d->report;
+        d->report = report;
+        for (size_t i = 0; i < nv.count && 1 + i < d->elements.size(); ++i) {
             ElementObj* e = d->elements[1 + i];
-            if (e->value == nv[i]) continue;
+            if (e->value == nv.v[i]) continue;
             changed = true;
-            e->value = nv[i];
-            if (1 + i != kHatElementOffset) {
-                put_bits(d->report, e->bit_offset, e->report_size, nv[i]);
-            }
+            e->value = nv.v[i];
             release(e->value_obj_old);
             e->value_obj_old = e->value_obj;
-            e->value_obj = new_value(e, nv[i], ts);
+            e->value_obj = new_value(e, nv.v[i], ts);
             for (ManagerObj* m : g_managers) {
                 if (!m->value_cb || !m->announced || !m->open) continue;
-                push_capped(m->values, new_value(e, nv[i], ts), kPendingCap);
+                push_capped(m->values, new_value(e, nv.v[i], ts), kPendingCap);
                 ++g_counts.to_callbacks;
             }
-            if (d->value_cb) push_capped(d->values, new_value(e, nv[i], ts), kPendingCap);
+            if (d->value_cb) push_capped(d->values, new_value(e, nv.v[i], ts), kPendingCap);
             for (QueueObj* q : g_queues) {
                 if (!q->started || std::find(q->elements.begin(), q->elements.end(), e) == q->elements.end()) continue;
-                push_capped(q->values, new_value(e, nv[i], ts), static_cast<size_t>(std::max<long>(q->depth, 1)));
+                push_capped(q->values, new_value(e, nv.v[i], ts), static_cast<size_t>(std::max<long>(q->depth, 1)));
                 ++g_counts.queued;
                 to_signal.push_back(&q->sched);
             }
@@ -855,15 +780,19 @@ int32_t manager_open(void* mp, uint32_t) {
     ManagerObj* m = as_manager(mp);
     if (!m) return kIOReturnBadArgument;
     auto* from_start = g_pad_from_start.load(std::memory_order_acquire);
-    const bool now = from_start && g_pad_present.load(std::memory_order_acquire) && !gc_gamepad_read_by_game() &&
-                     from_start(__builtin_return_address(0));
+    bool now = from_start && g_pad_present.load(std::memory_order_acquire);
+    if (now) {
+        std::lock_guard lock(g_mtx);
+        now = !read_elsewhere_locked();
+    }
+    now = now && from_start(__builtin_return_address(0));
     std::lock_guard lock(g_mtx);
     m->open = true;
     if (now && !g_attached && manager_wants_pads(m)) {
         device_locked();
         g_attached = true;
-        MLR_LOGI(kTag, "Virtual pad attached as a HID game pad from the start: %s (VID 0x%04X PID 0x%04X), %zu manager(s)",
-                 kProductName, kVendorId, kProductId, g_managers.size());
+        MLR_LOGI(kTag, "Virtual pad attached as a HID game pad from the start: %s (VID 0x%04X PID 0x%04X), %zu manager(s)%s",
+                 kProductName, kVendorId, kProductId, g_managers.size(), order_note_locked());
         for (ManagerObj* other : g_managers) {
             if (other != m) kick_manager_locked(other);
         }
@@ -1394,6 +1323,14 @@ void set_remove_all(void* s) {
 
 void set_gamepad_present(bool present) { g_pad_present.store(present, std::memory_order_release); }
 bool gamepad_present() { return g_pad_present.load(std::memory_order_acquire); }
+void set_hid_pad_as_on_windows() {
+    std::lock_guard lock(g_mtx);
+    if (g_device) {
+        MLR_LOGW(kTag, "The virtual pad has been shown already: the order of its buttons and axes stays as it is");
+        return;
+    }
+    g_order = hid_pad::Order::kXInput;
+}
 void set_hid_game_hooks(bool (*pad_from_start)(const void*), void (*values_taken)(const void*)) {
     g_pad_from_start.store(pad_from_start, std::memory_order_release);
     g_values_taken.store(values_taken, std::memory_order_release);

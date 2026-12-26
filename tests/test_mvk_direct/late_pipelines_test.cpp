@@ -443,6 +443,7 @@ struct Known : Game {
 
 TEST(Late, TheScreenGoesFirst) {
     Known g("first", 1, 1);  // one thread: what it begins is what it was given
+    late::summary();  // it tells what came since the last time it was asked: not what the tests before this one did
     beside(g, 999, [&] {
         g.driver.hold(true);
         std::vector<VkPipeline> p(20);
@@ -479,6 +480,104 @@ TEST(Late, TheScreenGoesFirst) {
     g.leave();
     EXPECT_EQ(g.driver.alive.size(), 0u);
     EXPECT_EQ(g.driver.wrong, 0u);
+}
+
+// MACHLATOR_ONLY_DRAWN: what no draw has asked for is not built, however much time there is.
+TEST(Late, OnlyWhatIsDrawn) {
+    Known g("only", 2, 4, [](late::Hooks& h) { h.only_drawn = true; });
+    late::summary();
+    const late::Stats before = late::stats();
+    beside(g, 999, [&] {
+        std::vector<VkPipeline> p(12);
+        for (uint32_t i = 0; i < p.size(); ++i) ASSERT_EQ(g.ask(i, g.scene, &p[i]), late::Made::kLate);
+        for (int i = 0; i < 20; ++i) {
+            late::note_frame();
+            std::this_thread::sleep_for(2ms);
+        }
+        EXPECT_EQ(g.driver.order(), (std::vector<uint32_t>{999}));
+        EXPECT_EQ(late::stats().aside, 12u);
+        EXPECT_EQ(late::stats().queued, 0u);
+        EXPECT_FALSE(late::busy());
+        // Nor while the game loads: nothing presented for longer than kNoPicture.
+        std::this_thread::sleep_for(1600ms);
+        VkPipeline more;
+        ASSERT_EQ(g.ask(12, g.scene, &more), late::Made::kLate);
+        std::this_thread::sleep_for(30ms);
+        EXPECT_EQ(g.driver.order(), (std::vector<uint32_t>{999}));
+        // A draw asks for two: these are built, left out until then.
+        const VkCommandBuffer c = Game::cb(12);
+        auto frame = [&](bool once, const std::vector<uint32_t>& objects) {
+            Game::begin(c, once);
+            for (uint32_t o : objects) {
+                Game::bind(c, p[o]);
+                Game::draw(c, 3);
+            }
+            Game::end(c);
+            late::note_frame();
+        };
+        {
+            std::lock_guard lock(g_thread_mtx);
+            g_thread_said.clear();
+        }
+        frame(true, {7, 3});
+        EXPECT_TRUE(g.until([&] { return g.driver.order().size() == 3; }));
+        ASSERT_TRUE(g.idle());
+        frame(true, {7, 3});
+        EXPECT_EQ(g.reached(c), (std::vector<uint32_t>{7, 3}));
+        {
+            std::lock_guard lock(g_thread_mtx);  // the threads are told that a draw was left out for them
+            for (const auto& [thread, urgency] : g_thread_said) EXPECT_EQ(urgency, 1);
+        }
+        // One that cannot be left out waits for its own, and for no other.
+        frame(false, {5});
+        EXPECT_EQ(g.reached(c), (std::vector<uint32_t>{5}));
+        std::this_thread::sleep_for(30ms);
+        std::vector<uint32_t> o = g.driver.order();
+        std::sort(o.begin(), o.end());
+        EXPECT_EQ(o, (std::vector<uint32_t>{3, 5, 7, 999}));
+        EXPECT_EQ(late::stats().aside, 10u);
+        EXPECT_EQ(late::stats().drawn - before.drawn, 3u);
+        EXPECT_NE(late::summary().find("10 wait for their first draw"), std::string::npos);
+        for (VkPipeline x : p) g.destroy(x);
+        g.destroy(more);
+        EXPECT_EQ(late::stats().aside, 0u);
+    });
+    g.leave();
+    EXPECT_EQ(g.driver.alive.size(), 0u);
+    EXPECT_EQ(g.driver.wrong, 0u);
+}
+
+// What a thread is told of its work: 0 nothing has drawn with it yet, 1 a draw was left out for it, 2 a thread waits for it.
+TEST(Late, HowUrgentAThreadsWorkIs) {
+    Known g("urgent", 1, 1);
+    beside(g, 999, [&] {
+        ASSERT_TRUE(g.idle());
+        {
+            std::lock_guard lock(g_thread_mtx);
+            g_thread_said.clear();
+        }
+        g.driver.hold(true);
+        VkPipeline a, b;
+        ASSERT_EQ(g.ask(1, g.scene, &a), late::Made::kLate);
+        ASSERT_EQ(g.ask(2, g.scene, &b), late::Made::kLate);
+        ASSERT_TRUE(g.until([&] { return g.driver.order().size() == 2; }));
+        const VkCommandBuffer c = Game::cb(13);
+        Game::begin(c);
+        Game::bind(c, b);
+        Game::draw(c, 3);
+        Game::end(c);
+        g.driver.hold(false);
+        ASSERT_TRUE(g.idle());
+        {
+            std::lock_guard lock(g_thread_mtx);
+            ASSERT_FALSE(g_thread_said.empty());
+            EXPECT_EQ(g_thread_said.back().second, 1);
+            for (const auto& [thread, urgency] : g_thread_said) EXPECT_LE(urgency, 1);
+        }
+        g.destroy(a);
+        g.destroy(b);
+    });
+    g.leave();
 }
 
 TEST(Late, ADrawIsThereAsSoonAsItsPipelineIs) {

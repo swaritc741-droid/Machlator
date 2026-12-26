@@ -1,5 +1,9 @@
+#include "cold_memory.hpp"
 #include "darwin_abi.hpp"
+#include "freed_memory.hpp"
+#include "map_packer.hpp"
 
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <unistd.h>
@@ -18,7 +22,9 @@
 
 #include "../core/logger.hpp"
 #include "../core/memory_fault_hook.hpp"
+#include "../loader/lazy_code.hpp"
 #include "../vfs/net_vfs.hpp"
+#include "memory_names.hpp"
 
 #ifndef PR_SET_VMA
 #define PR_SET_VMA 0x53564d41
@@ -48,6 +54,19 @@ struct GuestMap {
 std::mutex g_guest_map_mtx;                  // a leaf
 std::map<uintptr_t, GuestMap> g_guest_maps;  // start -> live range
 uint64_t g_guest_mapped = 0, g_guest_unmapped = 0, g_guest_map_calls = 0, g_guest_unmap_calls = 0;  // run
+
+// Small blocks go side by side (map_packer.hpp). MACHLATOR_PACK_MAPS=0: the kernel places every one, as up to 0.5.93.
+bool packs_maps() {
+    static const bool s_on = [] {
+        const char* v = std::getenv("MACHLATOR_PACK_MAPS");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    return s_on;
+}
+MapPacker& map_packer() {
+    static auto* const s_packer = new MapPacker;
+    return *s_packer;
+}
 
 // Up the frame-pointer chain from `fp` (the Apple arm64 ABI keeps frame records); `first` is the innermost address.
 MapCaller map_caller(const void* first, uintptr_t fp) {
@@ -98,11 +117,14 @@ void note_guest_map(void* p, size_t len, bool anonymous, const MapCaller& by) {
 void note_guest_unmap(void* p, size_t len) {
     const size_t pg = static_cast<size_t>(getpagesize());
     len = (len + pg - 1) / pg * pg;
-    std::lock_guard lock(g_guest_map_mtx);
-    const uint64_t gone = guest_unmap_locked(reinterpret_cast<uintptr_t>(p), len);
-    if (!gone) return;
-    g_guest_unmapped += gone;
-    ++g_guest_unmap_calls;
+    {
+        std::lock_guard lock(g_guest_map_mtx);
+        if (const uint64_t gone = guest_unmap_locked(reinterpret_cast<uintptr_t>(p), len)) {
+            g_guest_unmapped += gone;
+            ++g_guest_unmap_calls;
+        }
+    }
+    if (packs_maps()) map_packer().unmapped(reinterpret_cast<uintptr_t>(p), len);  // last: the place may be taken at once
 }
 
 // madvise() calls of the game by Darwin advice value (0..15): how often and over how many bytes. Shows whether
@@ -192,6 +214,7 @@ int madvise_zero(void* addr, size_t len) {
         return 0;
     }
     if (::madvise(reinterpret_cast<void*>(inner_lo), inner_hi - inner_lo, MADV_DONTNEED) != 0) return -1;
+    cold::forget(reinterpret_cast<void*>(inner_lo), inner_hi - inner_lo);
     std::memset(addr, 0, inner_lo - start);
     std::memset(reinterpret_cast<void*>(inner_hi), 0, end - inner_hi);
     return 0;
@@ -420,6 +443,56 @@ static void* mmap_apple_aligned(size_t len, int prot, int lflags) {
     return reinterpret_cast<void*>(start);
 }
 
+// A reservation (PROT_NONE) a program that maps code itself makes for that code (set_exec_memory_hook), with address
+// space beside it for what the runtime puts next to the code: a quarter of its size on each side, 16 to 64 MiB. Without
+// access and without memory behind it, it costs nothing. The kernel places mappings one below the other, so afterwards
+// there may be no free page within a branch of the code (The Legend of Zelda: Ocarina of Time, 2026-12-23).
+static void* mmap_with_code_room(size_t len, int lflags) {
+    constexpr size_t kMin = 16u << 20, kMax = 64u << 20, kLargest = 1u << 30;
+    constexpr uint32_t kMost = 16;  // reservations that get it: the first ones, a program's modules come before its game
+    static std::atomic<uint32_t> s_done{0};
+    void (*const room_hook)(void*, size_t, bool) = code_room_hook();
+    if (!room_hook || len < (1u << 20) || len > kLargest || s_done.load(std::memory_order_relaxed) >= kMost) return MAP_FAILED;
+    const size_t whole = (len + kApplePageSize - 1) & ~(kApplePageSize - 1);
+    const size_t room = std::clamp((whole / 4) & ~(kApplePageSize - 1), kMin, kMax);
+    void* raw = mmap_apple_aligned(room + whole + room, PROT_NONE, lflags);
+    if (raw == MAP_FAILED) return raw;
+    s_done.fetch_add(1, std::memory_order_relaxed);
+    auto* const code = static_cast<uint8_t*>(raw) + room;
+    ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, raw, room, "machlator stub room");
+    ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, code + whole, room, "machlator stub room");
+    room_hook(code + whole, room, true);
+    room_hook(raw, room, false);
+    MLR_LOGI(kTag, "%zu KiB reserved at %p for the program's code, with %zu MiB beside it on each side for the runtime's "
+             "stubs", len >> 10, static_cast<void*>(code), room >> 20);
+    return code;
+}
+
+// How many mappings the process has (lines of /proc/self/maps), 0 = not readable. Linux gives a process 65530; beyond that
+// every mmap fails with ENOMEM however much memory is free, the graphics driver's too. Allocates nothing.
+constexpr size_t kUsualMapLimit = 65530;
+static size_t count_mappings() {
+    const int fd = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[4096];
+    size_t n = 0;
+    for (;;) {
+        const ssize_t r = ::read(fd, buf, sizeof(buf));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        n += static_cast<size_t>(std::count(buf, buf + r, '\n'));
+    }
+    ::close(fd);
+    return n;
+}
+// After a mapping failed for want of memory (`n`: how many did so far): the count is slow to get, so not every time.
+static void log_mapping_count(uint32_t n) {
+    if ((n & (n - 1)) != 0) return;
+    const size_t have = count_mappings();
+    MLR_LOGE(kTag, "mmap failed for want of memory (#%u): the process has %zu mappings%s", n, have,
+             have >= kUsualMapLimit - 1000 ? ", as many as Linux allows (65530): that is the reason, not the memory" : "");
+}
+
 extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
     if ((flags & kDarwinMapFixed) && in_art_low_range(addr, len)) {
         log_low_range_refused("mmap MAP_FIXED", addr, len);
@@ -463,14 +536,29 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
         }
     }
     if (lflags & MAP_FIXED) core::before_unmap(addr, len);
-    void* p = (!addr && (lflags & MAP_ANONYMOUS) && !(lflags & MAP_FIXED))
-                  ? mmap_apple_aligned(len, effective_prot, lflags)
-                  : ::mmap(addr, len, effective_prot, lflags, fd, offset);
+    cold::Change change(addr, lflags & MAP_FIXED ? len : 0);
+    const bool anywhere = !addr && (lflags & MAP_ANONYMOUS) && !(lflags & MAP_FIXED);
+    void* p = anywhere && effective_prot == PROT_NONE && !(flags & kDarwinMapJit) ? mmap_with_code_room(len, lflags)
+                                                                                  : MAP_FAILED;
+    if (anywhere && effective_prot == (PROT_READ | PROT_WRITE) && (lflags & MAP_PRIVATE) && !(flags & kDarwinMapJit) &&
+        packs_maps()) {
+        p = map_packer().map(len, effective_prot, lflags);
+    }
+    if (p == MAP_FAILED) {
+        p = anywhere ? mmap_apple_aligned(len, effective_prot, lflags)
+                     : ::mmap(addr, len, effective_prot, lflags, fd, offset);
+    }
     if (p == MAP_FAILED) {
         sync_darwin_errno_from_host();
         MLR_LOGW(kTag, "mmap FAILED(addr=%p, len=%zu [0x%zx], prot=0x%x, flags=0x%x, fd=%d) errno=%d",
                  addr, len, len, prot, flags, fd, errno);
+        if (const int err = errno; err == ENOMEM) {
+            static std::atomic<uint32_t> s_no_memory{0};
+            log_mapping_count(s_no_memory.fetch_add(1, std::memory_order_relaxed) + 1);
+            errno = err;
+        }
     } else {
+        change.unmapped();
         // A name for the memory statistics only; a kernel without anonymous VMA names refuses it and nothing changes.
         const bool jit = (flags & kDarwinMapJit) != 0;
         if (lflags & MAP_ANONYMOUS) ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, p, len, jit ? "mlr_jit" : kGuestVmaName);
@@ -504,11 +592,17 @@ extern "C" int darwin_munmap(void* addr, size_t len) {
         return -1;
     }
     core::before_unmap(addr, len);
+    cold::Change change(addr, len);
+    // Before the munmap: after it another thread's mmap may get the same address, and its MAP_JIT region would be the
+    // one that is forgotten.
+    if (len != 0 && (reinterpret_cast<uintptr_t>(addr) & (static_cast<uintptr_t>(getpagesize()) - 1)) == 0) {
+        jit_region_remove(reinterpret_cast<uintptr_t>(addr), len);
+    }
     int r = ::munmap(addr, len);
     if (r < 0) {
         sync_darwin_errno_from_host();
     } else {
-        jit_region_remove(reinterpret_cast<uintptr_t>(addr), len);
+        change.unmapped();
         note_guest_unmap(addr, len);
     }
     return r;
@@ -545,7 +639,11 @@ extern "C" int darwin_mprotect(void* addr, size_t len, int prot) {
         darwin_is_jit_address(reinterpret_cast<uintptr_t>(addr))) {
         eff_prot = t_jit_write_protected ? (PROT_READ | PROT_EXEC) : (PROT_READ | PROT_WRITE);
     }
+    // The game's own code that has not been read from its file yet (loader/lazy_code.hpp) comes first: a protection
+    // that gives access would show zeros there.
+    if (eff_prot != PROT_NONE) machlator::loader::lazy_code::make_present(addr, len);
     machlator::darwin::before_memory_becomes_executable(addr, len, eff_prot);
+    const cold::Change change(addr, len);
     const auto protect = core::g_memory_protect_hook.load(std::memory_order_acquire);
     int r = protect ? protect(addr, len, eff_prot) : ::mprotect(addr, len, eff_prot);
     if (r < 0 && rwx && (errno == EACCES || errno == EPERM) &&
@@ -583,6 +681,8 @@ extern "C" int darwin_madvise(void* addr, size_t len, int advice) {
         g_madv_calls[advice].fetch_add(1, std::memory_order_relaxed);
         g_madv_bytes[advice].fetch_add(len, std::memory_order_relaxed);
     }
+    const bool drops = advice == kDarwinMadvFree || advice == kDarwinMadvFreeReusable || advice == kDarwinMadvZero;
+    const cold::Change change(addr, drops ? len : 0);
     int r = 0;
     switch (advice) {
         case kDarwinMadvNormal: r = ::madvise(addr, len, MADV_NORMAL); break;
@@ -604,6 +704,7 @@ extern "C" int darwin_madvise(void* addr, size_t len, int advice) {
                 log_advice_once(advice, "MADV_FREE refused (EINVAL: not private anonymous memory?), MADV_DONTNEED used "
                                 "instead", addr, len);
                 r = ::madvise(addr, len, MADV_DONTNEED);
+                if (r == 0) cold::forget(addr, len);
             }
             break;
         case kDarwinMadvFreeReuse:
@@ -685,6 +786,26 @@ static void log_guest_maps() {
              "unmapped in %llu), %zu callers, the largest%s", static_cast<unsigned long long>(n), live / 1048576.0,
              mapped / 1048576.0, static_cast<unsigned long long>(map_calls), unmapped / 1048576.0,
              static_cast<unsigned long long>(unmap_calls), top.size(), line.c_str());
+    if (!packs_maps()) return;
+    const MapPacker::Stats s = map_packer().stats();
+    MLR_LOGI(kTag, "Small mappings side by side: %llu placed (%llu of them into a hole), %llu places were taken by others; "
+             "now %zu holes with %.1f MiB of address space, %zu stretches", static_cast<unsigned long long>(s.placed),
+             static_cast<unsigned long long>(s.refilled), static_cast<unsigned long long>(s.taken), s.holes,
+             s.hole_bytes / 1048576.0, s.arenas);
+}
+
+// MACHLATOR_COLD_MEMORY=1: what the game does not use goes to a file in `dir` (cold_memory.hpp).
+void start_cold_memory(const std::string& dir) {
+    cold::Options o;
+    o.dir = dir;
+    o.game_memory = [] {
+        cold::Ranges r;
+        std::lock_guard lock(g_guest_map_mtx);
+        r.reserve(g_guest_maps.size());
+        for (const auto& [start, m] : g_guest_maps) r.emplace_back(start, start + m.len);
+        return r;
+    };
+    cold::start(std::move(o));
 }
 
 // One line with the process's memory by owner: resident and swapped megabytes of every kind of mapping in
@@ -697,11 +818,16 @@ extern "C" void darwin_log_memory_owners() {
         MLR_LOGW(kTag, "Memory by owner: /proc/self/smaps is not readable (errno %d)", errno);
         return;
     }
-    enum Owner { kGuest, kHeap, kGpu, kGameFiles, kOtherAnon, kOtherFiles, kOwners };
+    enum Owner { kGuest, kHeap, kGpu, kGameFiles, kOtherAnon, kOtherFiles, kCold, kOwners };
     // LazyFree: pages given back with MADV_FREE (Darwin FREE / FREE_REUSABLE) that the kernel has not reclaimed yet.
     // They still count in Rss but are free memory; the resident figures below leave them out.
     unsigned long long rss[kOwners] = {}, swap[kOwners] = {}, lazy[kOwners] = {}, huge = 0;
+    size_t maps[kOwners] = {}, all_maps = 0;
     Owner cur = kOtherAnon;
+    // "Other anonymous" by the kernel's name for each mapping (memory_names.hpp): static, this thread alone reports.
+    static memory_names::Table names;
+    names = {};
+    memory_names::Entry* named = nullptr;
     char line[768];
     while (std::fgets(line, sizeof(line), f)) {
         unsigned long a = 0, b = 0;
@@ -709,17 +835,32 @@ extern "C" void darwin_log_memory_owners() {
         int name_at = 0;
         if (std::sscanf(line, "%lx-%lx %7s %*s %*s %*s %n", &a, &b, perms, &name_at) == 3 && name_at > 0) {
             const char* name = line + name_at;
+            named = nullptr;
             if (std::strstr(name, kGuestVmaName)) cur = kGuest;
-            else if (std::strstr(name, "[anon:scudo") || std::strstr(name, "[anon:libc_malloc") || std::strstr(name, "[heap]")) cur = kHeap;
+            else if (std::strstr(name, "[anon:scudo") || std::strstr(name, "[anon:libc_malloc") || std::strstr(name, "[heap]") || std::strstr(name, "mlr_zone")) cur = kHeap;
             else if (std::strstr(name, "kgsl")) cur = kGpu;
+            else if (std::strstr(name, cold::kFileName)) cur = kCold;
+            else if (std::strstr(name, "memfd:mlr-code")) {  // loader/lazy_code.hpp: memory like any other, with a file's name
+                cur = kOtherAnon;
+                named = memory_names::row(names, "[anon:game code read at first use]");
+            }
             else if (name[0] == '/') cur = (std::strncmp(name, "/storage/", 9) == 0 || std::strncmp(name, "/sdcard/", 8) == 0 ||
                                            std::strstr(name, ".app/")) ? kGameFiles : kOtherFiles;
             else cur = kOtherAnon;
+            if (cur == kOtherAnon && !named) named = memory_names::row(names, name);
+            if (named) ++named->mappings;
+            ++maps[cur];
+            ++all_maps;
             continue;
         }
         unsigned long long kb = 0;
-        if (std::sscanf(line, "Rss: %llu kB", &kb) == 1) rss[cur] += kb;
-        else if (std::sscanf(line, "Swap: %llu kB", &kb) == 1) swap[cur] += kb;
+        if (std::sscanf(line, "Rss: %llu kB", &kb) == 1) {
+            rss[cur] += kb;
+            if (named) named->rss_kb += kb;
+        } else if (std::sscanf(line, "Swap: %llu kB", &kb) == 1) {
+            swap[cur] += kb;
+            if (named) named->swap_kb += kb;
+        }
         else if (std::sscanf(line, "LazyFree: %llu kB", &kb) == 1) lazy[cur] += kb;
         else if (cur == kGuest && std::sscanf(line, "AnonHugePages: %llu kB", &kb) == 1) huge += kb;
     }
@@ -739,14 +880,45 @@ extern "C" void darwin_log_memory_owners() {
                                                   static_cast<unsigned long long>(g_madv_bytes[i].load(std::memory_order_relaxed) >> 20)));
     }
     MLR_LOGI(kTag, "Memory by owner, resident + swapped MiB: game's own mappings %llu + %llu (%llu in 2 MiB pages) | "
-             "malloc heap %llu + %llu | "
+             "malloc heap %llu + %llu | game memory moved to storage %llu + %llu | "
              "GPU memory mapped %llu + %llu | game files %llu | other anonymous %llu + %llu | other files %llu | "
              "lazily freed (MADV_FREE, not counted above): game %llu, rest %llu | "
              "madvise from the game (Darwin advice numbers): %s",
-             rss[kGuest] >> 10, swap[kGuest] >> 10, huge >> 10, rss[kHeap] >> 10, swap[kHeap] >> 10, rss[kGpu] >> 10,
+             rss[kGuest] >> 10, swap[kGuest] >> 10, huge >> 10, rss[kHeap] >> 10, swap[kHeap] >> 10, rss[kCold] >> 10,
+             swap[kCold] >> 10, rss[kGpu] >> 10,
              swap[kGpu] >> 10,
              rss[kGameFiles] >> 10, rss[kOtherAnon] >> 10, swap[kOtherAnon] >> 10, rss[kOtherFiles] >> 10,
              lazy[kGuest] >> 10, lazy_other >> 10, madv[0] ? madv : "none so far");
+    {
+        char rows[1100];
+        memory_names::describe(names, 14, rows, sizeof(rows));
+        MLR_LOGI(kTag, "Other anonymous memory by name, MiB in memory + swapped in N mappings: %s", rows[0] ? rows : "none");
+    }
+    if (const loader::lazy_code::Stats c = loader::lazy_code::stats(); c.images) {
+        MLR_LOGI(kTag, "Game code read at its first use (MACHLATOR_LAZY_CODE=1): %.1f of %.1f MiB so far (%.0f %%) in %d "
+                 "image(s); %llu chunks read in %.1f ms together, the longest %.0f us; %llu waits for another thread's "
+                 "read, %llu could not be read",
+                 static_cast<double>(c.present_bytes) / 1048576.0, static_cast<double>(c.bytes) / 1048576.0,
+                 c.bytes ? 100.0 * static_cast<double>(c.present_bytes) / static_cast<double>(c.bytes) : 0.0, c.images,
+                 static_cast<unsigned long long>(c.loads), static_cast<double>(c.load_ns) / 1e6,
+                 static_cast<double>(c.longest_ns) / 1e3, static_cast<unsigned long long>(c.waits),
+                 static_cast<unsigned long long>(c.failed));
+    }
+    if (const machlator::darwin::ZoneBlocks z = machlator::darwin::zone_blocks_stats(); z.peak_blocks) {
+        MLR_LOGI(kTag, "Large blocks of the game's malloc zones (MACHLATOR_ZONE_BLOCKS=0 turns this off): %llu with %llu MiB in one "
+                 "mapping, at most %llu with %llu MiB, %llu had no room", static_cast<unsigned long long>(z.blocks),
+                 static_cast<unsigned long long>(z.bytes >> 20), static_cast<unsigned long long>(z.peak_blocks),
+                 static_cast<unsigned long long>(z.peak_bytes >> 20), static_cast<unsigned long long>(z.refused));
+    }
+    char text[320];
+    std::snprintf(text, sizeof(text), "Mappings of the process: %zu (Linux allows 65530, then every new one fails): the game's "
+                  "own %zu, GPU memory %zu, malloc heap %zu, other anonymous %zu, files %zu", all_maps, maps[kGuest],
+                  maps[kGpu], maps[kHeap], maps[kOtherAnon], maps[kGameFiles] + maps[kOtherFiles] + maps[kCold]);
+    if (all_maps >= kUsualMapLimit * 8 / 10) {
+        MLR_LOGW(kTag, "%s", text);
+    } else {
+        MLR_LOGI(kTag, "%s", text);
+    }
 }
 
 extern "C" void darwin_memset_pattern16(void* b, const void* pattern16, size_t len) {

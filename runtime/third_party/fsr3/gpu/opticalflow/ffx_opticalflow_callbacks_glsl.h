@@ -504,23 +504,28 @@ FfxBoolean IsSceneChanged()
 }
 #endif
 
-#if defined(FFX_OPTICALFLOW_BIND_SRV_OPTICAL_FLOW_INPUT)
+// Machlator (2026-12-24): four neighbouring texels of the row iPxPos.y (x) and of the one below it (y), packed as AMD packs
+// them, by two gathers in place of four reads a row. The sampler clamps the rows as AMD's clamp does. Only the passes that
+// compare the two frames have it.
+#if defined(FFX_OPTICALFLOW_BIND_SRV_OPTICAL_FLOW_INPUT) && defined(FFX_OPTICALFLOW_BIND_SRV_OPTICAL_FLOW_PREVIOUS_INPUT)
+layout (set = 0, binding = 20) uniform sampler s_PointClamp;
+FfxUInt32x2 MlrPackedLumaRows(utexture2D tLuma, FfxInt32x2 iPxPos, FfxInt32 lumaTextureWidth, FfxInt32 lumaTextureHeight)
+{
+    const FfxFloat32x2 fSize = FfxFloat32x2(lumaTextureWidth, lumaTextureHeight);
+    const FfxInt32x2   iPos  = FfxInt32x2(ffxClamp(iPxPos.x, 0, lumaTextureWidth - 4), iPxPos.y) + 1;
+    const FfxUInt32x4  uL    = textureGather(usampler2D(tLuma, s_PointClamp), FfxFloat32x2(iPos) / fSize);
+    const FfxUInt32x4  uR    = textureGather(usampler2D(tLuma, s_PointClamp), FfxFloat32x2(iPos + FfxInt32x2(2, 0)) / fSize);
+
+    return FfxUInt32x2(GetPackedLuma(lumaTextureWidth, iPxPos.x, uL.w, uL.z, uR.w, uR.z),
+                       GetPackedLuma(lumaTextureWidth, iPxPos.x, uL.x, uL.y, uR.x, uR.y));
+}
+
 FfxUInt32 LoadFirstImagePackedLuma(FfxInt32x2 iPxPos)
 {
     const FfxInt32 lumaTextureWidth = DisplaySize().x >> OpticalFlowPyramidLevel();
     const FfxInt32 lumaTextureHeight = DisplaySize().y >> OpticalFlowPyramidLevel();
 
-    FfxInt32x2 adjustedPos = FfxInt32x2(
-        ffxClamp(iPxPos.x, 0, lumaTextureWidth - 4),
-        ffxClamp(iPxPos.y, 0, lumaTextureHeight - 1)
-    );
-
-    FfxUInt32 luma0 = LoadOpticalFlowInput(adjustedPos + FfxInt32x2(0, 0));
-    FfxUInt32 luma1 = LoadOpticalFlowInput(adjustedPos + FfxInt32x2(1, 0));
-    FfxUInt32 luma2 = LoadOpticalFlowInput(adjustedPos + FfxInt32x2(2, 0));
-    FfxUInt32 luma3 = LoadOpticalFlowInput(adjustedPos + FfxInt32x2(3, 0));
-
-    return GetPackedLuma(lumaTextureWidth, iPxPos.x, luma0, luma1, luma2, luma3);
+    return MlrPackedLumaRows(r_optical_flow_input, iPxPos, lumaTextureWidth, lumaTextureHeight).x;
 }
 #endif
 
@@ -530,17 +535,15 @@ FfxUInt32 LoadSecondImagePackedLuma(FfxInt32x2 iPxPos)
     const FfxInt32 lumaTextureWidth = DisplaySize().x >> OpticalFlowPyramidLevel();
     const FfxInt32 lumaTextureHeight = DisplaySize().y >> OpticalFlowPyramidLevel();
 
-    FfxInt32x2 adjustedPos = FfxInt32x2(
-        ffxClamp(iPxPos.x, 0, lumaTextureWidth - 4),
-        ffxClamp(iPxPos.y, 0, lumaTextureHeight - 1)
-    );
+    return MlrPackedLumaRows(r_optical_flow_previous_input, iPxPos, lumaTextureWidth, lumaTextureHeight).x;
+}
 
-    FfxUInt32 luma0 = LoadOpticalFlowPreviousInput(adjustedPos + FfxInt32x2(0, 0));
-    FfxUInt32 luma1 = LoadOpticalFlowPreviousInput(adjustedPos + FfxInt32x2(1, 0));
-    FfxUInt32 luma2 = LoadOpticalFlowPreviousInput(adjustedPos + FfxInt32x2(2, 0));
-    FfxUInt32 luma3 = LoadOpticalFlowPreviousInput(adjustedPos + FfxInt32x2(3, 0));
+FfxUInt32x2 MlrLoadSecondImagePackedLumaRows(FfxInt32x2 iPxPos)
+{
+    const FfxInt32 lumaTextureWidth = DisplaySize().x >> OpticalFlowPyramidLevel();
+    const FfxInt32 lumaTextureHeight = DisplaySize().y >> OpticalFlowPyramidLevel();
 
-    return GetPackedLuma(lumaTextureWidth, iPxPos.x, luma0, luma1, luma2, luma3);
+    return MlrPackedLumaRows(r_optical_flow_previous_input, iPxPos, lumaTextureWidth, lumaTextureHeight);
 }
 #endif
 

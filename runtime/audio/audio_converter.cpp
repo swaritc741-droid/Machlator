@@ -190,7 +190,7 @@ private:
             for (uint32_t c = 0; c < ch; ++c) {
                 const auto* p = static_cast<const uint8_t*>(buffers[planar ? c : 0].mData);
                 if (!planar) p += static_cast<size_t>(c) * sample_bytes;
-                for (uint32_t f = 0; f < n; ++f) out[c][f] = read_pcm_sample(src_, p + static_cast<size_t>(f) * packet_bytes);
+                read_pcm_samples(src_, p, packet_bytes, n, out[c]);
             }
         }
         rs_.commit(n);

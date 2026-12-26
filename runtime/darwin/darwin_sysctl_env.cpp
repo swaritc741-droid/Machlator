@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -53,6 +54,10 @@ constexpr int kHwNcpu = 3;
 constexpr int kHwPagesize = 7;
 constexpr int kHwMemsize = 24;
 constexpr int kHwAvailcpu = 25;
+// A dynamic XNU OID (SYSCTL_INT(_kern, OID_AUTO, memorystatus_level, ...)); sysctlnametomib hands this pair out and
+// sysctl answers it. CoreCLR's GCToOSInterface::Initialize() on Apple calls sysctlnametomib("kern.memorystatus_level")
+// and refuses to start when it fails ("GC initialization failed", Slay the Spire 2 2026-12-25).
+constexpr int kKernMemorystatusLevel = 73;
 
 // The CPU count the game is told (audit D4c, thread_policy.hpp): every key below answers reported_cpu_count(), so an
 // override is the same number wherever the game (or Bink, which reads hw.ncpu) looks. The game's binary names
@@ -193,6 +198,19 @@ int write_sysctl_val(void* oldp, size_t* oldlenp, T val) {
         *oldlenp = sizeof(T);
         return 0;
     }
+    if constexpr (std::is_integral_v<T> && sizeof(T) == 8) {
+        // A 64-bit number asked for with an int: the kernel answers an int (sysctl_io_number), ERANGE when it does not fit.
+        // The usual "int line; size_t n = sizeof line; sysctlbyname("hw.cachelinesize", ...)" got ENOMEM up to 0.5.95.
+        if (*oldlenp == sizeof(int32_t)) {
+            const auto v = static_cast<int32_t>(val);
+            if (static_cast<T>(v) != val) {
+                *darwin_errno_ptr() = ERANGE;  // 34 on both
+                return -1;
+            }
+            std::memcpy(oldp, &v, sizeof(v));
+            return 0;
+        }
+    }
     if (*oldlenp < sizeof(T)) {
         *oldlenp = sizeof(T);
         *darwin_errno_ptr() = kDarwinENOMEM;
@@ -230,6 +248,33 @@ uint64_t get_safe_memsize_bytes() {
                                                                        : "the device's own RAM");
     }
     return bytes;
+}
+
+// kern.memorystatus_level on a Mac: the percentage of physical memory the kernel considers available (0-100).
+uint32_t available_memory_percent() {
+    const uint64_t total = get_safe_memsize_bytes();
+    if (total == 0) return 50;
+    uint64_t avail = 0;
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            unsigned long long kb = 0;
+            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                avail = kb * 1024ULL;
+                break;
+            }
+        }
+        std::fclose(f);
+    }
+    if (avail == 0) {
+        struct sysinfo si{};
+        if (sysinfo(&si) == 0) avail = (static_cast<uint64_t>(si.freeram) + si.bufferram) * si.mem_unit;
+    }
+    if (avail == 0) return 50;
+    uint64_t pct = avail * 100 / total;
+    if (pct < 5) pct = 5;
+    if (pct > 100) pct = 100;
+    return static_cast<uint32_t>(pct);
 }
 
 }  // namespace
@@ -369,6 +414,7 @@ extern "C" int darwin_sysctlbyname(
         return write_sysctl_val<XswUsage>(oldp, oldlenp, u);
     }
 
+    if (k == "kern.memorystatus_level") return write_sysctl_val<uint32_t>(oldp, oldlenp, available_memory_percent());
     MLR_LOGW(kTag, "Unhandled sysctlbyname key: %s", name);
     *darwin_errno_ptr() = kDarwinENOENT;
     return -1;
@@ -443,10 +489,15 @@ extern "C" int darwin_sysctl(
         *darwin_errno_ptr() = kDarwinEINVAL;
         return -1;
     }
-    MLR_LOGI(kTag, "sysctl([%d, %d], namelen=%u)", name[0], name[1], namelen);
+    char key[48];
+    std::snprintf(key, sizeof(key), "sysctl:%d.%d.%u", name[0], name[1], namelen);
+    if (log_first_time(key)) MLR_LOGI(kTag, "sysctl([%d, %d], namelen=%u) (logged once per name)", name[0], name[1], namelen);
     if (name[0] == kCtlKern) {
         if (name[1] == kKernOsrelease) return write_sysctl_str(oldp, oldlenp, "24.5.0");
         if (name[1] == kKernHostname) return write_sysctl_str(oldp, oldlenp, "machlator");
+        if (name[1] == kKernMemorystatusLevel && namelen == 2) {
+            return write_sysctl_val<uint32_t>(oldp, oldlenp, available_memory_percent());
+        }
         // KERN_BOOTTIME (21): struct timeval of the boot (Darwin arm64: i64 tv_sec, i32 tv_usec, 4 bytes padding).
         // Disco Elysium's IL2CPP runtime asks it (0.1.92 log 001730) and threw a managed exception right after the
         // unanswered call. Wall clock now minus the time since boot (CLOCK_BOOTTIME counts the time asleep, as the
@@ -500,18 +551,65 @@ extern "C" int darwin_sysctl(
         if (name[1] == kHwPagesize) return write_sysctl_val<int32_t>(oldp, oldlenp, getpagesize());
         if (name[1] == kHwMemsize) return write_sysctl_val<uint64_t>(oldp, oldlenp, get_safe_memsize_bytes());
         // HW_CACHELINE (16), HW_L1ICACHESIZE (17), HW_L1DCACHESIZE (18), HW_L2CACHESIZE (20): the same figures as the
-        // names hw.cachelinesize / hw.l1?cachesize / hw.l2cachesize, as a 32-bit int when the caller's buffer holds one
-        // (as xnu answers), else 64-bit. Assassin's Creed Shadows asks HW_L1DCACHESIZE at its start (2026-12-18).
+        // names hw.cachelinesize / hw.l1?cachesize / hw.l2cachesize. Assassin's Creed Shadows asks HW_L1DCACHESIZE at its
+        // start (2026-12-18).
         // HW_CPU_FREQ (15) stays unanswered: an Apple silicon Mac has no such value either (ENOENT).
         if (namelen == 2 && (name[1] == 16 || name[1] == 17 || name[1] == 18 || name[1] == 20)) {
-            const int64_t v = name[1] == 16 ? 64 : name[1] == 20 ? 4 * 1024 * 1024 : 64 * 1024;
-            if (oldp && *oldlenp == sizeof(int32_t)) return write_sysctl_val<int32_t>(oldp, oldlenp, static_cast<int32_t>(v));
-            return write_sysctl_val<int64_t>(oldp, oldlenp, v);
+            return write_sysctl_val<int64_t>(oldp, oldlenp, name[1] == 16 ? 64 : name[1] == 20 ? 4 * 1024 * 1024 : 64 * 1024);
         }
     }
     MLR_LOGW(kTag, "Unhandled sysctl MIB [%d, %d] (len=%u)", name[0], name[1], namelen);
     *darwin_errno_ptr() = kDarwinENOENT;
     return -1;
+}
+
+extern "C" int darwin_sysctlnametomib(const char* name, int* mibp, size_t* sizep) {
+    if (!name || !sizep) {
+        *darwin_errno_ptr() = kDarwinEINVAL;
+        return -1;
+    }
+    struct Entry {
+        const char* name;
+        int mib[3];
+        size_t len;
+    };
+    static constexpr Entry kNames[] = {
+        {"kern.memorystatus_level", {kCtlKern, kKernMemorystatusLevel}, 2},
+        {"kern.osrelease", {kCtlKern, kKernOsrelease}, 2},
+        {"kern.hostname", {kCtlKern, kKernHostname}, 2},
+        {"kern.boottime", {kCtlKern, 21}, 2},
+        {"hw.machine", {kCtlHw, kHwMachine}, 2},
+        {"hw.model", {kCtlHw, kHwModel}, 2},
+        {"hw.ncpu", {kCtlHw, kHwNcpu}, 2},
+        {"hw.pagesize", {kCtlHw, kHwPagesize}, 2},
+        {"hw.memsize", {kCtlHw, kHwMemsize}, 2},
+        {"hw.availcpu", {kCtlHw, kHwAvailcpu}, 2},
+    };
+    const Entry* found = nullptr;
+    for (const Entry& e : kNames) {
+        if (std::strcmp(name, e.name) == 0) {
+            found = &e;
+            break;
+        }
+    }
+    if (!found) {
+        std::string key = std::string("sysctlnametomib:") + name;
+        if (log_first_time(key.c_str())) MLR_LOGW(kTag, "sysctlnametomib('%s'): unknown name (ENOENT)", name);
+        *darwin_errno_ptr() = kDarwinENOENT;
+        return -1;
+    }
+    if (!mibp) {
+        *sizep = found->len;
+        return 0;
+    }
+    if (*sizep < found->len) {
+        *sizep = found->len;
+        *darwin_errno_ptr() = kDarwinENOMEM;
+        return -1;
+    }
+    std::memcpy(mibp, found->mib, found->len * sizeof(int));
+    *sizep = found->len;
+    return 0;
 }
 
 extern "C" long darwin_sysconf(int name) {
@@ -562,21 +660,20 @@ extern "C" int darwin_NSGetExecutablePath(char* buf, uint32_t* bufsize) {
 // _NSGetArgc / _NSGetArgv / _NSGetEnviron (crt_externs.h): pointers to the program's argument count, argument vector
 // and environment. A game may read them before main() runs (Palworld, UE 5, from a static initializer: log
 // 20261206_122521, where the unresolved stub's return value was dereferenced and the game fell at address 0), so the
-// runner sets them before the static initializers (darwin_set_program_args).
+// runner sets them before the static initializers (darwin_set_program_args). The environment is the one getenv, setenv and
+// `_environ` work on (up to 0.5.83 an empty list: Java's System.getenv() walks it).
 namespace {
 int g_ns_argc = 0;
 char* g_ns_no_args[] = {nullptr};
 char** g_ns_argv = g_ns_no_args;
-char** g_ns_environ = g_ns_no_args;
 }  // namespace
-extern "C" void darwin_set_program_args(int argc, char** argv, char** envp) {
+extern "C" void darwin_set_program_args(int argc, char** argv) {
     g_ns_argc = argc;
     g_ns_argv = argv ? argv : g_ns_no_args;
-    g_ns_environ = envp ? envp : g_ns_no_args;
 }
 extern "C" int* darwin_NSGetArgc() { return &g_ns_argc; }
 extern "C" char*** darwin_NSGetArgv() { return &g_ns_argv; }
-extern "C" char*** darwin_NSGetEnviron() { return &g_ns_environ; }
+extern "C" char*** darwin_NSGetEnviron() { return &environ; }
 
 // libSystem's _availability_version_check(count, versions[]): what `@available(macOS N, *)` asks. compiler-rt's
 // __isPlatformVersionAtLeast, linked into the game, looks it up with dlsym at the first check; without it, it falls
@@ -916,6 +1013,102 @@ extern "C" void* darwin_dlopen(const char* path, int /*mode*/) {
     return loaded;
 }
 
+namespace {
+// Host Android ICU, opened on first use. CoreCLR on macOS sees one libicucore.dylib; on Android the same ICU C API is
+// split between libicuuc.so (common) and libicui18n.so (i18n, collation, dates, numbers), whose exported names carry
+// the ICU major version as a suffix (u_strlen_75) on platform builds, or none in some releases. .NET for Android
+// probes the suffix the same way; here the unversioned names CoreCLR asks for are mapped to what the host exports.
+struct HostIcu {
+    std::once_flag once;
+    void* uc = nullptr;
+    void* i18n = nullptr;
+    void* icu = nullptr;  // the NDK's libicu.so (Android 12 on): a part of both, under the plain names
+    std::string uc_suffix;
+    std::string i18n_suffix;
+};
+HostIcu& host_icu() {
+    static HostIcu s;
+    return s;
+}
+void* open_first_icu(const char* const* names, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        void* h = ::dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
+        if (h) return h;
+    }
+    return nullptr;
+}
+// The suffix after the symbol name, e.g. "_75", or "" when the library exports unversioned names.
+std::string detect_icu_suffix(void* lib) {
+    if (!lib) return {};
+    if (::dlsym(lib, "u_strlen")) return {};
+    for (int major = 50; major <= 255; ++major) {
+        const std::string probe = "u_strlen_" + std::to_string(major);
+        if (::dlsym(lib, probe.c_str())) return "_" + std::to_string(major);
+    }
+    return {};
+}
+void open_host_icu(HostIcu& h) {
+    // The public.libraries entries on Android expose the APEX's ICU libraries under these names; the full paths are
+    // fallbacks for images whose linker namespace has no public.libraries link for them.
+    static const char* const kUc[] = {"libicuuc.so", "/apex/com.android.i18n/lib64/libicuuc.so",
+                                      "/system/lib64/libicuuc.so"};
+    static const char* const kI18n[] = {"libicui18n.so", "/apex/com.android.i18n/lib64/libicui18n.so",
+                                        "/system/lib64/libicui18n.so"};
+    h.uc = open_first_icu(kUc, sizeof(kUc) / sizeof(kUc[0]));
+    h.i18n = open_first_icu(kI18n, sizeof(kI18n) / sizeof(kI18n[0]));
+    h.uc_suffix = detect_icu_suffix(h.uc);
+    h.i18n_suffix = detect_icu_suffix(h.i18n);
+    if (!h.uc || !h.i18n) h.icu = ::dlopen("libicu.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!h.uc || !h.i18n) {
+        MLR_LOGW(kTag, "host ICU: libicuuc.so %s, libicui18n.so %s, libicu.so %s: a .NET game may miss parts of its globalization",
+                 h.uc ? "opened" : "refused", h.i18n ? "opened" : "refused", h.icu ? "opened" : "refused");
+    } else {
+        MLR_LOGI(kTag, "host ICU: libicuuc.so (symbols%s), libicui18n.so (symbols%s) opened for /usr/lib/libicucore.dylib",
+                 h.uc_suffix.empty() ? "" : h.uc_suffix.c_str(),
+                 h.i18n_suffix.empty() ? "" : h.i18n_suffix.c_str());
+    }
+}
+void* icu_lookup_in(void* lib, const std::string& suffix, const char* symbol) {
+    if (!lib) return nullptr;
+    if (void* p = ::dlsym(lib, symbol)) return p;
+    if (!suffix.empty()) {
+        const std::string versioned = std::string(symbol) + suffix;
+        if (void* p = ::dlsym(lib, versioned.c_str())) return p;
+    }
+    return nullptr;
+}
+// u_charsToUChars is part of ICU's C API but not exported by every Android ICU build (it is the first symbol
+// System.Globalization.Native asks for). It widens each invariant (Latin-1) byte to a UTF-16 code unit:
+//   for (i = 0; i < length; i++) us[i] = (UChar)(uint8_t)cs[i];
+void icu_chars_to_uchars_shim(const char* cs, uint16_t* us, int32_t length) {
+    if (!cs || !us || length <= 0) return;
+    for (int32_t i = 0; i < length; ++i) us[i] = static_cast<uint16_t>(static_cast<uint8_t>(cs[i]));
+}
+// The inverse conversion of invariant characters.
+void icu_uchars_to_chars_shim(const uint16_t* us, char* cs, int32_t length) {
+    if (!us || !cs || length <= 0) return;
+    for (int32_t i = 0; i < length; ++i) cs[i] = static_cast<char>(us[i] & 0xff);
+}
+// ICU's C functions are u_strlen, ucol_open, unorm2_normalize, ...: `u`, letters and digits, an underscore.
+bool is_icu_name(const char* s) {
+    if (*s++ != 'u') return false;
+    while ((*s >= 'a' && *s <= 'z') || (*s >= '0' && *s <= '9')) ++s;
+    return *s == '_';
+}
+}  // namespace
+
+void* icu_host_dlsym(const char* symbol) {
+    if (!symbol || !is_icu_name(symbol)) return nullptr;  // any name a game's dlsym did not find comes here
+    HostIcu& h = host_icu();
+    std::call_once(h.once, [&h] { open_host_icu(h); });
+    if (void* p = icu_lookup_in(h.uc, h.uc_suffix, symbol)) return p;
+    if (void* p = icu_lookup_in(h.i18n, h.i18n_suffix, symbol)) return p;
+    if (void* p = icu_lookup_in(h.icu, {}, symbol)) return p;
+    if (std::strcmp(symbol, "u_charsToUChars") == 0) return reinterpret_cast<void*>(&icu_chars_to_uchars_shim);
+    if (std::strcmp(symbol, "u_UCharsToChars") == 0) return reinterpret_cast<void*>(&icu_uchars_to_chars_shim);
+    return nullptr;
+}
+
 extern "C" void* darwin_dlsym(void* handle, const char* symbol) {
     t_dl_error.clear();
     if (!g_dyld || !symbol) {
@@ -1106,13 +1299,14 @@ struct DarwinKevent64 {  // struct kevent64_s
 };
 static_assert(sizeof(DarwinKevent64) == 48);
 
-// --- kqueue: EVFILT_TIMER, EVFILT_READ / WRITE (poll) and EVFILT_USER are served, other filters never deliver events ------------------------------------------
+// --- kqueue: EVFILT_TIMER, EVFILT_READ / WRITE (poll, epoll) and EVFILT_USER are served, other filters never deliver
+// events ---
 // The game's frame-generation present thread (vm 0x103a96518) paces its two event signals with a one-shot timer:
 // kevent64(change {ident 0, EVFILT_TIMER, EV_ADD|EV_ENABLE|EV_ONESHOT, NOTE_ABSOLUTE|NOTE_LEEWAY|NOTE_CRITICAL|
 // NOTE_MACHTIME, data = mach_absolute_time() + ~half a frame}, 1 event, timeout 100 ms) at 0x103a96be4. Until 0.1.221
 // kevent returned 0 at once (no pacing at all); 0.1.222 slept the whole 100 ms timeout, which held the game's frame
-// generation to ~10 presents a second (log 210440). The timers live per kqueue in this file; the epoll
-// descriptor from kqueue() is only the handle.
+// generation to ~10 presents a second (log 210440). The timers live per kqueue in this file; the descriptor from
+// kqueue() is only the handle.
 
 // sys/event.h
 constexpr int16_t kEvfiltTimer = -7;
@@ -1172,16 +1366,23 @@ struct KqReg {
     Kev kev;              // as registered (udata, flags)
     bool enabled = true;
     bool user_fired = false;  // EVFILT_USER: NOTE_TRIGGER seen, not delivered yet
-    int64_t quiet_until = 0;  // EV_CLEAR on a descriptor: level readiness is reported again only after this (ns)
+    bool edge = false;        // EV_CLEAR on a descriptor: told by edge_fd
+    uint32_t ready = 0;       // ... the EPOLL* bits it told, not delivered yet
+    int64_t quiet_until = 0;  // EV_CLEAR on a descriptor epoll does not take (a file): not looked at before this (ns)
 };
 
 struct KqState {
     std::mutex mtx;
     std::vector<KqTimer> timers;
     std::vector<KqReg> regs;
-    int wake_fd = -1;  // eventfd: a trigger from another thread wakes a waiting poll()
+    int edge_fd = -1;  // epoll with EPOLLET: the descriptors registered with EV_CLEAR
+    // An eventfd per thread that waits in poll(): a change from another thread wakes every one of them.
+    std::vector<int> waiting, spare_wake_fds;
+    bool unserved = false;  // a filter this file does not serve was registered
+    bool closed = false;    // the last descriptor of the kqueue is gone
     ~KqState() {
-        if (wake_fd >= 0) ::close(wake_fd);
+        for (const int fd : spare_wake_fds) ::close(fd);
+        if (edge_fd >= 0) ::close(edge_fd);
     }
 };
 
@@ -1305,16 +1506,82 @@ constexpr uint32_t kNoteFfAnd = 0x40000000;
 constexpr uint32_t kNoteFfOr = 0x80000000;
 constexpr uint32_t kNoteFfCopy = 0xc0000000;
 constexpr uint32_t kNoteFflagsMask = 0x00ffffff;
-// EV_CLEAR (edge-triggered) is served as level readiness reported at most once per this interval while it lasts:
-// poll() has no edges, and a socket that stays writable must not spin its owner.
-constexpr int64_t kClearRequietNs = 10'000'000;
+// EV_CLEAR (edge-triggered) comes from epoll's own edges. What epoll does not take (a regular file, always ready) is
+// reported at most once per this interval.
+constexpr int64_t kClearRequietNs = 100'000'000;
 
 bool served_filter(int16_t f) { return f == kEvfiltRead || f == kEvfiltWrite || f == kEvfiltUser; }
 
+// Under st.mtx: the threads waiting in poll() look again.
 void kq_wake(KqState& st) {
-    if (st.wake_fd < 0) return;
     const uint64_t one = 1;
-    (void)!::write(st.wake_fd, &one, sizeof(one));
+    for (const int fd : st.waiting) (void)!::write(fd, &one, sizeof(one));
+}
+
+// Under st.mtx, by a thread that goes with its events: epoll tells an edge once, and collect_edges may have read more of them
+// than that thread had room for. One that waits gets them; it does the same when it goes.
+void hand_on_edges(KqState& st) {
+    if (st.waiting.empty()) return;
+    if (std::none_of(st.regs.begin(), st.regs.end(), [](const KqReg& r) { return r.enabled && r.ready != 0; })) return;
+    const uint64_t one = 1;
+    (void)!::write(st.waiting.front(), &one, sizeof(one));
+}
+
+// Tells epoll what the EV_CLEAR registrations of `fd` wait for now. Readiness that is there already is reported (again)
+// after it, as kevent() does for a registration that is added or enabled.
+void update_edges(KqState& st, int fd) {
+    uint32_t want = 0;
+    bool any = false;
+    for (const KqReg& r : st.regs) {
+        if (r.kev.ident != static_cast<uint64_t>(fd) || r.kev.filter == kEvfiltUser) continue;
+        any = any || r.edge || (r.kev.flags & kEvClear);
+        if (r.enabled && (r.kev.flags & kEvClear)) want |= r.kev.filter == kEvfiltRead ? EPOLLIN | EPOLLRDHUP : EPOLLOUT;
+    }
+    if (!any && st.edge_fd < 0) return;
+    if (want && st.edge_fd < 0) st.edge_fd = ::epoll_create1(EPOLL_CLOEXEC);
+    bool taken = false;
+    if (st.edge_fd >= 0) {
+        epoll_event ev{};
+        ev.events = want | EPOLLET;
+        ev.data.fd = fd;
+        if (want == 0) {
+            ::epoll_ctl(st.edge_fd, EPOLL_CTL_DEL, fd, &ev);
+        } else {
+            taken = ::epoll_ctl(st.edge_fd, EPOLL_CTL_MOD, fd, &ev) == 0 ||
+                    (errno == ENOENT && ::epoll_ctl(st.edge_fd, EPOLL_CTL_ADD, fd, &ev) == 0);
+        }
+    }
+    for (KqReg& r : st.regs) {
+        if (r.kev.ident == static_cast<uint64_t>(fd) && r.kev.filter != kEvfiltUser) r.edge = taken && (r.kev.flags & kEvClear);
+    }
+}
+
+// The game closes `fd` (or puts another file there): its registrations go with it, as on macOS.
+void forget_descriptor(KqState& st, int fd) {
+    std::lock_guard lock(st.mtx);
+    if (std::erase_if(st.regs, [&](const KqReg& r) {
+            return r.kev.filter != kEvfiltUser && r.kev.ident == static_cast<uint64_t>(fd);
+        }) != 0) {
+        update_edges(st, fd);
+        kq_wake(st);
+    }
+}
+
+// Reads the edges epoll has into the registrations they belong to.
+void collect_edges(KqState& st) {
+    if (st.edge_fd < 0) return;
+    epoll_event ev[32];
+    int n = 0;
+    do {
+        n = ::epoll_wait(st.edge_fd, ev, 32, 0);
+        for (int i = 0; i < n; ++i) {
+            for (KqReg& r : st.regs) {
+                if (!r.edge || r.kev.ident != static_cast<uint64_t>(ev[i].data.fd) || r.kev.filter == kEvfiltUser) continue;
+                const uint32_t of = r.kev.filter == kEvfiltRead ? EPOLLIN | EPOLLRDHUP : EPOLLOUT;
+                r.ready |= ev[i].events & (of | EPOLLHUP | EPOLLERR);
+            }
+        }
+    } while (n == 32);
 }
 
 // Applies one EVFILT_READ / EVFILT_WRITE / EVFILT_USER change; returns 0 or a Darwin errno.
@@ -1328,6 +1595,7 @@ int apply_reg_change(KqState& st, const Kev& c) {
     if (c.flags & kEvDelete) {
         if (it == st.regs.end()) return kDarwinENOENT;
         st.regs.erase(it);
+        if (c.filter != kEvfiltUser) update_edges(st, static_cast<int>(c.ident));
         return 0;
     }
     if (it == st.regs.end()) {
@@ -1353,12 +1621,11 @@ int apply_reg_change(KqState& st, const Kev& c) {
             case kNoteFfCopy: it->kev.fflags = ff; break;
             default: break;
         }
-        if (c.fflags & kNoteTrigger) {
-            it->user_fired = true;
-            kq_wake(st);
-        }
+        if (c.fflags & kNoteTrigger) it->user_fired = true;
     }
     it->quiet_until = 0;
+    it->ready = 0;
+    if (c.filter != kEvfiltUser) update_edges(st, static_cast<int>(c.ident));
     return 0;
 }
 
@@ -1369,25 +1636,51 @@ bool deliver_reg(KqState& st, size_t i, Kev ev, std::vector<Kev>& out, int64_t n
     ev.flags = static_cast<uint16_t>(ev.flags & ~(kEvAdd | kEvEnable | kEvDisable | kEvDelete | kEvReceipt));
     out.push_back(ev);
     if (r.kev.filter == kEvfiltUser) r.user_fired = false;
+    r.ready = 0;
+    const int edge_of = r.edge ? static_cast<int>(r.kev.ident) : -1;
     if (r.kev.flags & kEvOneshot) {
         st.regs.erase(st.regs.begin() + static_cast<std::ptrdiff_t>(i));
+        if (edge_of >= 0) update_edges(st, edge_of);
         return false;
     }
-    if (r.kev.flags & kEvDispatch) r.enabled = false;
-    if (r.kev.flags & kEvClear) r.quiet_until = now + kClearRequietNs;
+    if (r.kev.flags & kEvDispatch) {
+        r.enabled = false;
+        if (edge_of >= 0) update_edges(st, edge_of);
+    }
+    if ((r.kev.flags & kEvClear) && edge_of < 0) r.quiet_until = now + kClearRequietNs;
     return true;
 }
 
-// Collects ready EVFILT_USER events and polls the descriptors of READ / WRITE registrations (wait_ms: poll timeout,
-// 0 = look only). Called without st.mtx held while polling; `st` is locked around the bookkeeping.
-int collect_ready_regs(KqState& st, std::unique_lock<std::mutex>& lock, std::vector<Kev>& out, int room, int wait_ms) {
+// The event of a ready descriptor. `rev`: POLL* bits (EPOLL* has the same values).
+Kev descriptor_event(const KqReg& r, uint32_t rev) {
+    Kev ev = r.kev;
+    ev.fflags = 0;
+    ev.data = 0;
+    if (ev.filter == kEvfiltRead) {
+        int avail = 0;
+        ev.data = ::ioctl(static_cast<int>(ev.ident), FIONREAD, &avail) == 0 ? avail : 1;  // 1: a connection to accept
+        if (rev & (POLLHUP | POLLRDHUP)) ev.flags = static_cast<uint16_t>(ev.flags | kEvEof);
+        if ((rev & POLLERR) && !(rev & POLLIN)) ev.flags = static_cast<uint16_t>(ev.flags | kEvEof);
+    } else {
+        ev.data = 65536;  // room in the send buffer: not known exactly here
+        if (rev & (POLLHUP | POLLERR)) ev.flags = static_cast<uint16_t>(ev.flags | kEvEof);
+    }
+    return ev;
+}
+static_assert(POLLIN == EPOLLIN && POLLOUT == EPOLLOUT && POLLHUP == EPOLLHUP && POLLERR == EPOLLERR && POLLRDHUP == EPOLLRDHUP);
+
+// Collects ready EVFILT_USER events and descriptors. wait_ns: how long to wait for one of them when none is ready (0 =
+// look only, < 0 = until something changes). st.mtx (`lock`) is let go while waiting.
+int collect_ready_regs(KqState& st, std::unique_lock<std::mutex>& lock, std::vector<Kev>& out, int room, int64_t wait_ns) {
     int added = 0;
     const int64_t now0 = clock_ns(CLOCK_MONOTONIC);
+    collect_edges(st);
     for (size_t i = 0; i < st.regs.size() && added < room;) {
         KqReg& r = st.regs[i];
-        if (r.kev.filter == kEvfiltUser && r.enabled && r.user_fired) {
+        if (r.enabled && (r.kev.filter == kEvfiltUser ? r.user_fired : r.ready != 0)) {
             Kev ev = r.kev;
             ev.data = 0;
+            if (r.kev.filter != kEvfiltUser) ev = descriptor_event(r, r.ready);
             const bool kept = deliver_reg(st, i, ev, out, now0);
             ++added;
             if (kept) ++i;
@@ -1395,25 +1688,44 @@ int collect_ready_regs(KqState& st, std::unique_lock<std::mutex>& lock, std::vec
         }
         ++i;
     }
-    if (added > 0) wait_ms = 0;
+    if (added > 0) wait_ns = 0;
     std::vector<pollfd> pfds;
     std::vector<std::pair<uint64_t, int16_t>> keys;
     for (const KqReg& r : st.regs) {
-        if (!r.enabled || r.kev.filter == kEvfiltUser) continue;
-        if (r.quiet_until > now0) continue;
-        const short want = r.kev.filter == kEvfiltRead ? POLLIN : POLLOUT;
+        if (!r.enabled || r.edge || r.kev.filter == kEvfiltUser) continue;
+        if (r.quiet_until > now0) {
+            if (wait_ns < 0 || wait_ns > r.quiet_until - now0) wait_ns = r.quiet_until - now0;
+            continue;
+        }
+        const short want = r.kev.filter == kEvfiltRead ? POLLIN | POLLRDHUP : POLLOUT;
         pfds.push_back(pollfd{static_cast<int>(r.kev.ident), want, 0});
         keys.emplace_back(r.kev.ident, r.kev.filter);
     }
-    if (pfds.empty() && wait_ms == 0) return added;
-    if (st.wake_fd < 0) st.wake_fd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (st.wake_fd >= 0) pfds.push_back(pollfd{st.wake_fd, POLLIN, 0});
+    if (pfds.empty() && wait_ns == 0) return added;
+    int wake_fd = -1;
+    if (wait_ns != 0) {
+        if (st.edge_fd < 0) st.edge_fd = ::epoll_create1(EPOLL_CLOEXEC);  // another thread may need it meanwhile
+        if (st.spare_wake_fds.empty()) {
+            wake_fd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        } else {
+            wake_fd = st.spare_wake_fds.back();
+            st.spare_wake_fds.pop_back();
+        }
+        pfds.push_back(pollfd{wake_fd, POLLIN, 0});
+        pfds.push_back(pollfd{st.edge_fd, POLLIN, 0});
+        st.waiting.push_back(wake_fd);
+    }
+    const timespec ts{static_cast<time_t>(wait_ns / 1'000'000'000), static_cast<long>(wait_ns % 1'000'000'000)};
     lock.unlock();
-    const int pr = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), wait_ms);
+    const int pr = ::ppoll(pfds.data(), static_cast<nfds_t>(pfds.size()), wait_ns < 0 ? nullptr : &ts, nullptr);
     lock.lock();
-    if (st.wake_fd >= 0 && !pfds.empty() && (pfds.back().revents & POLLIN)) {
-        uint64_t drain = 0;
-        (void)!::read(st.wake_fd, &drain, sizeof(drain));
+    if (wait_ns != 0) {
+        std::erase(st.waiting, wake_fd);
+        if (pr > 0 && (pfds[keys.size()].revents & POLLIN)) {
+            uint64_t drain = 0;
+            (void)!::read(wake_fd, &drain, sizeof(drain));
+        }
+        if (wake_fd >= 0) st.spare_wake_fds.push_back(wake_fd);
     }
     if (pr <= 0) return added;
     const int64_t now = clock_ns(CLOCK_MONOTONIC);
@@ -1425,23 +1737,12 @@ int collect_ready_regs(KqState& st, std::unique_lock<std::mutex>& lock, std::vec
             return r.kev.ident == keys[k].first && r.kev.filter == keys[k].second;
         });
         if (it == st.regs.end() || !it->enabled) continue;
-        Kev ev = it->kev;
-        ev.fflags = 0;
-        ev.data = 0;
         if (rev & POLLNVAL) {
-            ev.flags = static_cast<uint16_t>(ev.flags | kEvError);
-            ev.data = kDarwinEBADF;
-        } else if (ev.filter == kEvfiltRead) {
-            int avail = 0;
-            if (::ioctl(pfds[k].fd, FIONREAD, &avail) == 0) ev.data = avail;
-            if (rev & (POLLHUP | POLLRDHUP)) ev.flags = static_cast<uint16_t>(ev.flags | kEvEof);
-            if ((rev & POLLERR) && !(rev & POLLIN)) ev.flags = static_cast<uint16_t>(ev.flags | kEvEof);
-        } else {
-            ev.data = 65536;  // room in the send buffer: not known exactly here
-            if (rev & (POLLHUP | POLLERR)) ev.flags = static_cast<uint16_t>(ev.flags | kEvEof);
+            st.regs.erase(it);  // closed past close(): macOS forgets the registration without a word
+            continue;
         }
-        const bool kept = deliver_reg(st, static_cast<size_t>(it - st.regs.begin()), ev, out, now);
-        (void)kept;
+        const Kev ev = descriptor_event(*it, static_cast<uint32_t>(rev));
+        deliver_reg(st, static_cast<size_t>(it - st.regs.begin()), ev, out, now);
         ++added;
     }
     return added;
@@ -1504,7 +1805,6 @@ int kevent_common(const char* fn, int kq, const DarwinEv* changes, int nchanges,
         return -1;
     }
     std::vector<Kev> out;
-    out.reserve(static_cast<size_t>(nevents));
     {
         std::lock_guard lock(st->mtx);
         for (int i = 0; i < nchanges; ++i) {
@@ -1516,6 +1816,7 @@ int kevent_common(const char* fn, int kq, const DarwinEv* changes, int nchanges,
             } else if (served_filter(c.filter)) {
                 err = apply_reg_change(*st, c);
             } else {
+                st->unserved = true;
                 log_unserved_filter(fn, c, caller);
             }
             // An error, or a receipt that was asked for, is reported as an EV_ERROR event while there is room;
@@ -1527,61 +1828,51 @@ int kevent_common(const char* fn, int kq, const DarwinEv* changes, int nchanges,
                     e.data = err;
                     out.push_back(e);
                 } else if (err != 0) {
+                    kq_wake(*st);
                     *darwin_errno_ptr() = err;
                     return -1;
                 }
             }
         }
+        if (nchanges > 0) kq_wake(*st);  // a thread that waits in this kqueue has to look at the changes
         if (nchanges == 0) log_kevent_call(fn, kq, nchanges, nevents, timeout, flags, nullptr, caller);
     }
-    const bool may_wait = nevents > 0 && out.empty() && !(flags & kDarwinKeventFlagImmediate);
+    const bool may_wait = !(flags & kDarwinKeventFlagImmediate);
     const int64_t give_up_at =
         timeout ? saturating_add(clock_ns(CLOCK_MONOTONIC),
                                  saturating_add(saturating_mul(timeout->tv_sec, 1000000000LL), timeout->tv_nsec))
                 : INT64_MAX;
-    for (;;) {
-        int64_t next_in = -1;
-        bool have_regs = false;
-        {
-            std::unique_lock lock(st->mtx);
-            int room = nevents - static_cast<int>(out.size());
-            if (room > 0) {
-                std::vector<Kev> fired(static_cast<size_t>(room));
-                const int n = collect_fired_timers(*st, fired.data(), room);
-                out.insert(out.end(), fired.begin(), fired.begin() + n);
-                room -= n;
-            }
-            if (room > 0 && !st->regs.empty()) collect_ready_regs(*st, lock, out, room, 0);
-            if (!out.empty() || !may_wait) break;
-            next_in = next_timer_in(*st);
-            have_regs = !st->regs.empty();
+    // Errors and receipts are an answer of their own: events are left for the next call then (xnu).
+    std::unique_lock lock(st->mtx);
+    while (nevents > 0 && out.empty()) {
+        if (st->closed) {
+            *darwin_errno_ptr() = kDarwinEBADF;
+            return -1;
         }
+        std::vector<Kev> fired(st->timers.empty() ? 0 : static_cast<size_t>(nevents));
+        const int n = collect_fired_timers(*st, fired.data(), static_cast<int>(fired.size()));
+        out.assign(fired.begin(), fired.begin() + n);
+        if (n < nevents && !st->regs.empty()) collect_ready_regs(*st, lock, out, nevents - n, 0);
+        if (!out.empty() || !may_wait) break;
+        if (st->closed) continue;  // meanwhile: the lock was let go in there, and nobody wakes this thread for it again
+        const int64_t next_in = next_timer_in(*st);
         const int64_t now = clock_ns(CLOCK_MONOTONIC);
-        if (next_in < 0 && !timeout && !have_regs) {
-            // Darwin would block until an event arrives; with nothing armed that this file serves none ever will.
-            // Kept as before (return at once) for kqueues that only hold unserved filters.
+        if (next_in < 0 && !timeout && st->regs.empty() && st->unserved) {
+            // Only filters this file does not serve: their event would never come. Answered at once, as before. With
+            // nothing registered at all the wait lasts until another thread registers something, as on macOS.
             if (!g_kevent_forever_logged.exchange(true, std::memory_order_relaxed)) {
-                MLR_LOGW(kTag, "%s: wait without timeout and without a timer (Darwin blocks until an event) returns 0 "
-                         "at once, caller=%p (logged once)", fn, caller);
+                MLR_LOGW(kTag, "%s: wait without timeout on filters that are not served (Darwin blocks until an event) "
+                         "returns 0 at once, caller=%p (logged once)", fn, caller);
             }
             break;
         }
         if (now >= give_up_at) break;
-        int64_t wake_at = (next_in < 0) ? give_up_at : std::min(give_up_at, saturating_add(now, next_in));
-        if (have_regs) {
-            // Wait in poll() on the registered descriptors (and the trigger eventfd), at most 100 ms a slice so a
-            // registration added from another thread or an EV_CLEAR quiet period is looked at again.
-            const int64_t slice = std::min<int64_t>(wake_at - now, 100'000'000);
-            const int wait_ms = static_cast<int>(std::max<int64_t>(1, (slice + 999'999) / 1'000'000));
-            std::unique_lock lock(st->mtx);
-            const int room = nevents - static_cast<int>(out.size());
-            if (room > 0) collect_ready_regs(*st, lock, out, room, wait_ms);
-            if (!out.empty()) break;
-            continue;
-        }
-        const timespec ts{static_cast<time_t>(wake_at / 1000000000LL), static_cast<long>(wake_at % 1000000000LL)};
-        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);  // EINTR: the loop looks again
+        const int64_t wake_at = next_in < 0 ? give_up_at : std::min(give_up_at, saturating_add(now, next_in));
+        // EINTR, or a change made by another thread: the loop looks again.
+        if (next_in != 0) collect_ready_regs(*st, lock, out, nevents, wake_at == INT64_MAX ? -1 : wake_at - now);
     }
+    hand_on_edges(*st);
+    lock.unlock();
     for (size_t i = 0; i < out.size(); ++i) to_darwin(out[i], events[i]);
     return static_cast<int>(out.size());
 }
@@ -1592,18 +1883,42 @@ int kevent_common(const char* fn, int kq, const DarwinEv* changes, int nchanges,
 // registrations would miss the wake and turn an idle poll into a busy loop.
 void kqueue_note_dup(int from, int to) {
     if (from == to || to < 0) return;
+    kqueue_note_close(to);  // a number closed past close()
     std::lock_guard lock(g_kq_mtx);
-    const auto it = g_kq.find(from);
-    if (it == g_kq.end()) {
-        g_kq.erase(to);  // dup2 may replace a kqueue with a different kind of file.
-        return;
+    if (const auto it = g_kq.find(from); it != g_kq.end()) {
+        const auto st = it->second;
+        g_kq.insert_or_assign(to, st);
     }
-    g_kq.insert_or_assign(to, it->second);
 }
 
+// dup2() for the game. What was registered for `to` is taken back while that number still is its file: epoll knows a
+// descriptor by both, and an entry left behind would go on telling of the old file, open under another number, as `to`.
+int kqueue_dup2(int from, int to) {
+    if (from != to && ::fcntl(from, F_GETFD) >= 0) kqueue_note_close(to);  // `to` may be a kqueue itself
+    const int r = ::dup2(from, to);
+    if (r >= 0) kqueue_note_dup(from, r);
+    return r;
+}
+
+// `fd` is about to be closed: a registration for it in any kqueue goes with it, and if it is the last descriptor of a
+// kqueue, a thread waiting there comes back with EBADF.
 void kqueue_note_close(int fd) {
     std::lock_guard lock(g_kq_mtx);
-    g_kq.erase(fd);
+    if (g_kq.empty()) return;
+    std::shared_ptr<KqState> gone;
+    if (const auto it = g_kq.find(fd); it != g_kq.end()) {
+        gone = it->second;
+        g_kq.erase(it);
+    }
+    for (const auto& [kq, st] : g_kq) {
+        forget_descriptor(*st, fd);
+        if (st == gone) gone = nullptr;  // a duplicate is still open
+    }
+    if (gone) {
+        std::lock_guard state_lock(gone->mtx);
+        gone->closed = true;
+        kq_wake(*gone);
+    }
 }
 
 extern "C" int darwin_kqueue() {

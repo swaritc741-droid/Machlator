@@ -38,7 +38,8 @@ def main() -> int:
         print("FAIL build")
         return 1
     with tempfile.TemporaryDirectory() as d:
-        cmd = [str(exe), d] if sys.platform != "win32" else ["wsl", "-e", str(exe), "/tmp"]
+        cmd = [str(exe), d] if sys.platform != "win32" else [
+            "wsl", "-e", f"/mnt/{exe.drive[0].lower()}{exe.as_posix()[2:]}", "/tmp"]
         rc = subprocess.run(cmd).returncode
     print("Stdio macros test:", "PASS" if rc == 0 else f"FAIL (exit code {rc})")
     return rc

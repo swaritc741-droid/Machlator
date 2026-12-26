@@ -62,6 +62,150 @@ class StorePrep(private val log: (String) -> Unit = {}) {
 }
 
 /**
+ * Which server the next chunk is asked of: the one that gives a chunk soonest, by what this download measured itself.
+ *
+ * Steam names servers of the player's region and, beside them, twice as many of the next one. Up to 0.5.96 they were
+ * asked in turn, all alike: two chunks of three came from the far ones, and when the way there was bad (a log of
+ * 2026-12-24: 1.5 to 2.5 chunks a second instead of 10 to 16, 153 of 160 timeouts from the far servers) the workers sat
+ * waiting for them and the download seemed to stand. Measured on a PC, one line, 8 workers: 128 - 186 MB/s from the near
+ * servers, 18 - 21 from the far ones, 25 - 28 from all in turn, 206 - 214 with this choice.
+ *
+ * The near ones ([near]) are asked first. A server's cost is the time it took for a MiB (a moving mean), more while it is
+ * busy and for a while after a failure; the cheapest is taken, so far ones come in when the near ones are slow, busy or
+ * resting. What was measured is forgotten little by little while a server is not asked (a bad minute of the whole line
+ * must not send the rest of the download far away), and every [LOOK_NS] one chunk goes to the server that was not heard
+ * of for the longest, so that one faster than thought is found. Any thread may call this.
+ */
+class ServerChoice(private val count: () -> Int, private val near: (Int) -> Boolean, private val now: () -> Long = System::nanoTime) {
+    internal class State {
+        var busy = 0
+        var cost = -1.0        // ms for a MiB; below 0: not measured
+        var measuredAt = 0L
+        var heard = Long.MIN_VALUE
+        var failures = 0       // in a row
+        var badAt = 0L         // the last failure
+        var bad = 0.0          // what it added to the cost then
+        var restUntil = Long.MIN_VALUE
+        var chunks = 0; var bytes = 0L; var failed = 0  // since the last [report]
+    }
+    /** A chunk under way: given back with [done] or [failed]. */
+    class Turn internal constructor(val server: Int, internal val state: State, internal val began: Long)
+
+    private val states = HashMap<Int, State>()
+    private var next = 0
+    private var looked = now()
+
+    @Synchronized
+    fun take(): Turn {
+        val t = now()
+        val n = count().coerceAtLeast(1)
+        val all = Array(n) { states.getOrPut(it) { State() } }
+        val anyNear = (0 until n).any(near)
+        val from = next++ and Int.MAX_VALUE
+        fun turn(i: Int) = Math.floorMod(i - from, n)  // among equals: one after another
+        val cheapest = compareBy<Int>({ i -> cost(all[i], !anyNear || near(i), t) * (all[i].busy + 1) }, { i -> turn(i) })
+        val ready = (0 until n).filter { all[it].restUntil <= t }
+        val free = ready.filter { all[it].busy < StoreDownload.PER_SERVER }
+        val pick = when {
+            ready.isEmpty() -> (0 until n).minWith(compareBy({ all[it].restUntil }, { turn(it) }))
+            free.isEmpty() -> ready.minWith(cheapest)
+            else -> {
+                val best = free.minWith(cheapest)
+                if (t - looked < LOOK_NS) best else {
+                    looked = t
+                    free.filter { it != best }.minWithOrNull(compareBy({ all[it].heard }, { turn(it) })) ?: best
+                }
+            }
+        }
+        all[pick].busy++
+        return Turn(pick, all[pick], t)
+    }
+
+    private fun cost(s: State, near: Boolean, t: Long): Double {
+        fun left(since: Long, half: Long) = Math.pow(0.5, (t - since).toDouble() / half)
+        val guess = if (near) NEAR_GUESS else FAR_GUESS
+        return guess + (if (s.cost >= 0) (s.cost - guess) * left(s.measuredAt, COST_HALF_NS) else 0.0) + (if (s.bad > 0) s.bad * left(s.badAt, BAD_HALF_NS) else 0.0)
+    }
+
+    @Synchronized
+    fun done(turn: Turn, bytes: Int) {
+        val s = turn.state
+        val t = now()
+        // A small piece is mostly the way there and back: counted as a larger one, or a server would look slow for it.
+        val cost = (t - turn.began) / 1e6 / (maxOf(bytes, SMALL) / 1048576.0)
+        s.cost = if (s.cost < 0 || t - s.measuredAt > COST_HALF_NS) cost else s.cost + (cost - s.cost) * WEIGHT
+        s.measuredAt = t
+        s.busy--; s.failures = 0; s.heard = t
+        s.chunks++; s.bytes += bytes
+    }
+
+    /** The server rests a while, longer each time it failed in a row. */
+    @Synchronized
+    fun failed(turn: Turn) {
+        val s = turn.state
+        val t = now()
+        s.busy--; s.failures++; s.failed++; s.heard = t
+        s.bad = BAD_COST; s.badAt = t
+        s.restUntil = t + minOf(StoreDownload.SERVER_REST_NS shl (s.failures - 1).coerceAtMost(5), StoreDownload.SERVER_REST_MAX_NS)
+    }
+
+    /** Given back without a word about the server (the download was stopped, no memory). */
+    @Synchronized fun dropped(turn: Turn) { turn.state.busy-- }
+
+    /** The list of servers was read again: the numbers name others now. */
+    @Synchronized fun forget() { states.clear() }
+
+    /** What came from where since the last report, the most first; null when nothing did. */
+    @Synchronized
+    fun report(name: (Int) -> String): String? {
+        val heard = states.entries.filter { it.value.chunks + it.value.failed > 0 }.sortedByDescending { it.value.bytes }
+        if (heard.isEmpty()) return null
+        fun mib(b: Long) = String.format(java.util.Locale.US, "%.1f", b / 1048576.0)
+        val text = "${heard.sumOf { it.value.chunks }} chunks, ${mib(heard.sumOf { it.value.bytes })} MiB, ${heard.sumOf { it.value.failed }} failed: " +
+            heard.take(REPORTED).joinToString(", ") { (i, s) -> "${name(i)} ${s.chunks} (${mib(s.bytes)} MiB, ${if (s.cost < 0) "?" else s.cost.toInt()} ms/MiB${if (s.failed > 0) ", ${s.failed} failed" else ""})" } +
+            if (heard.size > REPORTED) " and ${heard.size - REPORTED} more" else ""
+        for ((_, s) in heard) { s.chunks = 0; s.bytes = 0; s.failed = 0 }
+        return text
+    }
+
+    companion object {
+        /** A server not asked yet: a near one is tried at once, a far one when the near ones need more than a second for a MiB. */
+        const val NEAR_GUESS = 1.0
+        const val FAR_GUESS = 1000.0
+        const val WEIGHT = 0.25
+        /** How soon half of what was measured is forgotten; what is older than that is not averaged with a new measure. */
+        const val COST_HALF_NS = 60_000_000_000L
+        const val SMALL = 256 * 1024
+        /** What a failure adds to the cost, and how soon half of that is forgotten. */
+        const val BAD_COST = 10_000.0
+        const val BAD_HALF_NS = 30_000_000_000L
+        const val LOOK_NS = 30_000_000_000L
+        const val REPORTED = 6
+    }
+}
+
+/**
+ * Bytes a second over the last [SPAN_NS]. Chunks come in lumps: the last second or two alone showed 0 between two of
+ * them on a slow line, as if the download stood.
+ */
+class DownloadSpeed {
+    private val points = ArrayDeque<Pair<Long, Long>>()
+
+    /** [done] bytes are there at [t] (nanoseconds). */
+    fun at(t: Long, done: Long): Long {
+        if (points.isNotEmpty() && done < points.last().second) points.clear()
+        points.addLast(t to done)
+        while (points.size > 2 && t - points[1].first >= SPAN_NS) points.removeFirst()
+        val (since, before) = points.first()
+        return if (t <= since) 0 else ((done - before) * 1e9 / (t - since)).toLong()
+    }
+
+    fun clear() = points.clear()
+
+    companion object { const val SPAN_NS = 10_000_000_000L }
+}
+
+/**
  * EXPERIMENTAL (branch experimental/steam): downloads a game a store gives as files cut into chunks (Steam, GOG).
  *
  * No Android classes and nothing of one store: a store lays the files out as a [Plan] and gives the chunks through a
@@ -85,6 +229,8 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         /** How many servers there are to turn to; [fetch] gets a number below it. May change after [recover]. */
         val servers: Int
         fun serverName(server: Int): String
+        /** Whether this server is one of the player's own region: those are asked first ([ServerChoice]). */
+        fun near(server: Int): Boolean = true
         /** Puts the chunk's data, decrypted and unpacked, into [dest] and returns its length. Throws when it cannot. */
         fun fetch(item: Item, chunk: Chunk, server: Int, dest: ByteArray): Int
         /** The store's name for the player ("Steam", "GOG"). */
@@ -684,14 +830,11 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         val pending = ArrayList<Long>()      // written, not yet known to be on disk
         val toClose = ArrayList<Int>()
         val failure = AtomicReference<Throwable?>(null)
-        val serverTurn = AtomicInteger(0)
+        val choice = ServerChoice({ source.servers }, { source.near(it) })
         val written = AtomicInteger(0)
         val lastSuccess = AtomicLong(System.nanoTime())
         val failStreak = AtomicInteger(0)
         val lastTrouble = AtomicReference<String?>(null)
-        val restUntil = ConcurrentHashMap<Int, Long>()       // server -> nanoTime until which it is left alone
-        val serverFails = ConcurrentHashMap<Int, AtomicInteger>()
-        val inFlight = ConcurrentHashMap<Int, AtomicInteger>()
         val lastRecover = AtomicLong(0L)
         val recovering = Any()
         val room = Room(memory)
@@ -747,17 +890,6 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             for (fi in closing) channels.remove(fi)?.close()
         }
 
-        /** The next server in turn that is not resting and not already asked by [PER_SERVER] workers; any when all are. */
-        fun pickServer(): Int {
-            val n = source.servers.coerceAtLeast(1)
-            val now = System.nanoTime()
-            repeat(n) {
-                val s = (serverTurn.getAndIncrement() and Int.MAX_VALUE) % n
-                if ((restUntil[s] ?: 0L) <= now && (inFlight[s]?.get() ?: 0) < PER_SERVER) return s
-            }
-            return (serverTurn.getAndIncrement() and Int.MAX_VALUE) % n
-        }
-
         /** After a series of failures: the store reads its servers again; at most once a minute, one worker at a time. */
         fun recover(why: String) {
             synchronized(recovering) {
@@ -767,7 +899,7 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                 log("download: $why: asking ${source.storeName} for its servers again")
                 val ok = runCatching { source.recover() }.onFailure { log("download: the servers could not be read again: $it") }.getOrDefault(false)
                 if (ok) {
-                    restUntil.clear(); serverFails.clear(); inFlight.clear()
+                    choice.forget()
                     log("download: ${source.servers} servers now")
                 }
             }
@@ -786,9 +918,8 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         fun one(t: Task, sha: MessageDigest) {
             val f = plan.files[t.fi]
             val c = f.chunks[t.ci]
-            val server = pickServer()
-            val busy = inFlight.computeIfAbsent(server) { AtomicInteger() }
-            busy.incrementAndGet()
+            val turn = choice.take()
+            val server = turn.server
             val buf: ByteArray
             try {
                 buf = ByteArray(c.size)
@@ -798,20 +929,16 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                 // source checked whole); the file's own checksum is compared at the end.
                 if (c.id.isNotEmpty() && !sha.digest(buf).contentEquals(c.id)) throw DamagedChunk("chunk does not match its checksum")
             } catch (e: Throwable) {
-                busy.decrementAndGet()
+                // Stopped meanwhile (a cancelled download interrupts its chunks, see [hurry]): not a server's failure.
+                if (e is Error || stop()) choice.dropped(turn) else choice.failed(turn)
                 if (e is OutOfMemoryError) { memoryOut(t, e); return }
                 if (e is Error) { failure.compareAndSet(null, e); return }
-                // Stopped meanwhile (a cancelled download interrupts its chunks, see [hurry]): not a server's failure.
                 if (stop()) return
                 val why = trouble(e)
                 val streak = failStreak.incrementAndGet()
                 lastTrouble.set(why.reason)
-                val sf = serverFails.computeIfAbsent(server) { AtomicInteger() }.incrementAndGet()
-                val now = System.nanoTime()
                 log("download: chunk ${t.ci} of ${f.path} from ${source.serverName(server)}: $e " +
                     "(temporary ${why.temporary}, chunk tries ${t.temporary + t.refused + t.damaged + 1}, failures in a row $streak)")
-                // The server rests a while, longer each time it failed in a row.
-                restUntil[server] = now + minOf(SERVER_REST_NS shl (sf - 1).coerceAtMost(5), SERVER_REST_MAX_NS)
                 val waitMs: Long = when {
                     e is DamagedChunk -> {
                         t.damaged++
@@ -842,7 +969,7 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                 queue += t
                 return
             }
-            busy.decrementAndGet()
+            choice.done(turn, c.size)
             // Writing is not a server's failure: an error here (no room, storage gone) ends the run.
             val ch = try {
                 channel(t.fi)
@@ -880,13 +1007,19 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             lastSuccess.set(System.nanoTime())
             failStreak.set(0)
             outOfMemory.set(0)
-            serverFails[server]?.set(0)
             synchronized(pending) {
                 pending += key(t.fi, t.ci)
                 if (leftInFile.getValue(t.fi).decrementAndGet() == 0) toClose += t.fi
             }
         }
 
+        // Where the chunks come from and how fast: a line a minute, and one at the end.
+        var reported = System.nanoTime()
+        fun report() {
+            val now = System.nanoTime()
+            choice.report(source::serverName)?.let { log("download: last ${(now - reported) / 1_000_000_000} s: $it") }
+            reported = now
+        }
         var hurried = false
         val pool = Executors.newFixedThreadPool(workers) { r -> Thread(r, "mlr-store-dl").apply { isDaemon = true } }
         val futures = (1..workers).map {
@@ -926,6 +1059,7 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                 }
                 commit()
                 progress(onDisk.get(), total, PHASE_DOWNLOAD)
+                if (System.nanoTime() - reported >= REPORT_NS) report()
                 // While no chunk came for a while and chunks wait out failures, the player reads why, not a speed of 0.
                 val quiet = System.nanoTime() - lastSuccess.get() > QUIET_NS
                 val reason = lastTrouble.get()
@@ -944,6 +1078,7 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             runCatching { commit() }.onFailure { failure.compareAndSet(null, it) }
             for (ch in channels.values) runCatching { ch.close() }
             channels.clear()
+            report()
             onStatus?.invoke(null)
         }
         progress(onDisk.get(), total, PHASE_DOWNLOAD)
@@ -1174,6 +1309,9 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                 // fetch again: a chunk with a digest of its own (Steam, GOG) against that, one without (Epic) against
                 // the CRC-32 of what was written.
                 sha.reset()
+                // A chunk with a digest of its own that is the whole file: one digest of the same bytes answers both.
+                val one = f.chunks.singleOrNull()?.let { it.id.isNotEmpty() && it.offset == 0L && it.size.toLong() == f.size } == true
+                var whole: ByteArray? = null
                 file.inputStream().use { input ->
                     for ((ci, c) in f.chunks.withIndex()) {
                         val own = c.id.isNotEmpty()
@@ -1183,14 +1321,14 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                             val n = input.read(buf, 0, minOf(buf.size, left))
                             if (n <= 0) break
                             sha.update(buf, 0, n)
-                            if (own) chunkSha.update(buf, 0, n) else crc.update(buf, 0, n)
+                            if (!own) crc.update(buf, 0, n) else if (!one) chunkSha.update(buf, 0, n)
                             left -= n
                         }
                         val k = key(fi, ci)
                         val was = journal.written[k]
                         val differs = when {
                             left != 0 -> true
-                            own -> !chunkSha.digest().contentEquals(c.id)
+                            own -> !(if (one) sha.digest().also { whole = it } else chunkSha.digest()).contentEquals(c.id)
                             was == null -> { unknown += ci; false }
                             else -> (was != crc.value.toInt()).also { if (it) firstRead[ci] = crc.value.toInt() }
                         }
@@ -1201,9 +1339,9 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                         }
                     }
                 }
-                val whole = sha.digest()
+                val digest = whole ?: sha.digest()
                 // An empty file, and a file the store lists without a hash, have nothing more to compare than the chunks.
-                ok = wrong.isEmpty() && (f.hash.isEmpty() || f.hash.all { it == 0.toByte() } || whole.contentEquals(f.hash))
+                ok = wrong.isEmpty() && (f.hash.isEmpty() || f.hash.all { it == 0.toByte() } || digest.contentEquals(f.hash))
             }
             if (ok) {
                 java.io.FileOutputStream(jf, true).use { it.write("v\t$fi\n".toByteArray()) }
@@ -1289,12 +1427,13 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         const val NEW_SUFFIX = ".machlator-new"
         /** A folder set aside where it stands, when it could not be moved to [ASIDE_DIR]: its name, this and a stamp. */
         const val DAMAGED_SUFFIX = ".machlator-damaged-"
-        /** Workers asking one server at the same time: 8 workers over Steam's ~20 servers rarely meet this. */
+        /** Workers asking one server at the same time, while another one is free ([ServerChoice]). */
         const val PER_SERVER = 2
         const val BACKOFF_FIRST_MS = 5_000L
         const val BACKOFF_MAX_MS = 180_000L
         const val SERVER_REST_NS = 10_000_000_000L
         const val SERVER_REST_MAX_NS = 300_000_000_000L
+        const val REPORT_NS = 60_000_000_000L
         const val RECOVER_GAP_NS = 60_000_000_000L
         /** No chunk at all for this long: the run ends as UNREACHABLE (kept, continued later). */
         const val OUTAGE_NS = 30L * 60 * 1_000_000_000L

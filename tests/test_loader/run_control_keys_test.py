@@ -23,7 +23,7 @@ def main() -> int:
         raise SystemExit("zig not found")
     WORK.mkdir(parents=True, exist_ok=True)
     exe = WORK / ("control_keys_test.exe" if sys.platform == "win32" else "control_keys_test")
-    subprocess.run([zig, "c++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-I", str(ROOT / "runtime"),
+    subprocess.run([zig, "c++", "-std=c++20", "-O2", "-fsanitize=undefined", "-Wall", "-Wextra", "-I", str(ROOT / "runtime"),
                     str(ROOT / "tests" / "test_loader" / "control_keys_test.cpp"), "-o", str(exe)], check=True)
     return subprocess.run([str(exe), *sys.argv[1:]]).returncode
 

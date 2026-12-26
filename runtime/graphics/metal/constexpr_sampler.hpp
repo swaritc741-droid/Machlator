@@ -60,6 +60,9 @@ std::string describe_constexpr_sampler(const ConstexprSampler& s);
 // constexpr_samplers.txt so that cached SPIR-V modules and the slots they name stay in step across runs.
 // `cache_dir` "" = in memory only (tests). Called by init_shader_disk_cache.
 void constexpr_sampler_registry_open(const std::string& cache_dir);
+// Is the file there, and as it was written? Without it nobody knows which sampler the cached modules mean by their slots:
+// new states would get those slots and old shaders sample with them. init_shader_disk_cache then empties the cache.
+bool constexpr_sampler_registry_whole(const std::string& cache_dir);
 // Reserved slot of a state (registers it on first use). When all kConstexprSamplerSlots are taken: 0 (the default
 // sampler), logged.
 uint32_t constexpr_sampler_slot(uint64_t bits);

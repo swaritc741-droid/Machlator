@@ -175,7 +175,13 @@ const VertexInputState* build_vertex_input(const MlrMTLVertexDescriptor* vd, con
                           vs_name, loc, vd ? "does not describe it" : "is missing");
             log_vertex_input_once(msg);
         } else {
-            const MtlVertexFormatInfo fi = mtl_vertex_format_info(a->format);
+            MtlVertexFormatInfo fi = mtl_vertex_format_info(a->format);
+            if (!is_int && fi.num != 0) {
+                const VkFormat vk = format_rules::scaled_vertex_format(fi.vk), wide = format_rules::scaled_vertex_format(fi.wide);
+                if (vk != VK_FORMAT_UNDEFINED && (vk_vertex_format_supported(vk) || (wide != VK_FORMAT_UNDEFINED && vk_vertex_format_supported(wide)))) {
+                    fi = {vk, 0, wide};
+                }
+            }
             if (fi.vk == VK_FORMAT_UNDEFINED) {
                 std::snprintf(msg, sizeof(msg), "unknown MTLVertexFormat %llu (attribute %u of %s); it reads zeros",
                               static_cast<unsigned long long>(a->format), loc, vs_name);
@@ -373,7 +379,7 @@ MlrMTLFunction* known_function(const MetallibFunction& f, uint64_t key) {
     FunctionRecord r;
     if (!g_fn_index.find(key, air_hash_of(f), f.bitcode.size(), r) || r.id_size == 0 ||
         r.id_size > VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT || gpu_fault_denied(f) || relaxed_precision_applies(f) ||
-        !psolib_has_fn(key) || shader_audit_enabled()) {
+        sg_fence_drop_applies(f) || !psolib_has_fn(key) || shader_audit_enabled()) {
         return nullptr;
     }
     auto* fn = objc::make_object<MlrMTLFunction>(g_cls_function);
@@ -447,6 +453,7 @@ MlrMTLFunction* make_function_object(const MetallibFunction& f) {
         g_shader_translate_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
         if (known) {
             known->bg3_kind = bg3_kind;
+            g_recent_functions.made(key, static_cast<uint32_t>(f.stage));
             return known;
         }
     }
@@ -495,13 +502,23 @@ MlrMTLFunction* make_function_object(const MetallibFunction& f) {
     if (!fn_obj->rt_kernel) {
         drop_fn_sources(fn_obj);
         remember_function(fn_obj, tinfo);
+        // One that has an entry in the cache, and whose file the next start will find.
+        if (!tinfo.cache_path.empty() && fn_obj->meta.bitcode.empty()) {
+            g_recent_functions.made(fn_obj->lib_key, static_cast<uint32_t>(f.stage));
+        }
     }
     return fn_obj;
 }
 
 // The library's function `f` with its bitcode: `f` itself, or, for a library whose file is mapped (MlrMTLLibrary::file),
-// a copy in `tmp` with the bytes read from the file. Empty bitcode when the range lies outside the file.
+// a copy in `tmp` with the bytes read from the file. Empty bitcode when the range lies outside the file. A function of a
+// library made from Metal source (MlrMTLLibrary::source_text) is made from the text in `tmp` too.
 const MetallibFunction& function_with_bitcode(const MlrMTLLibrary* lib, const MetallibFunction& f, MetallibFunction& tmp) {
+    if (lib->source_text && f.bitcode.empty()) {
+        if (lib->source_text->function(f, tmp)) return tmp;
+        MLR_LOGE(kTag, "The kept source of function '%s' cannot be unpacked", f.name.c_str());
+        return f;
+    }
     if (!lib->file || !f.bitcode.empty() || f.bitcode_size == 0) return f;
     tmp = f;
     if (f.bitcode_offset <= lib->file->size && f.bitcode_size <= lib->file->size - f.bitcode_offset) {
@@ -531,9 +548,11 @@ void* lib_new_function_with_name(MlrMTLLibrary* lib, objc::SEL, void* nsstr_name
     }
     for (const auto& f : lib->parsed.functions) {
         if (f.name == target || only_one) {
+            note_function_taken(lib, f);
             MetallibFunction tmp;
             auto* fn_obj = make_function_object(function_with_bitcode(lib, f, tmp));
             if (!fn_obj) return nullptr;
+            shader_made(fn_obj);
             if (fn_obj->is_fallback && g_debug_opts.dump_all_fallback_air) {
                 std::lock_guard lock(g_dump_mtx);
                 dump_function_locked(fn_obj, "fallback");
@@ -639,6 +658,7 @@ void* lib_new_function_with_constants(MlrMTLLibrary* lib, objc::SEL sel, void* n
     const std::string target(name_c);
     for (const auto& lib_f : lib->parsed.functions) {
         if (lib_f.name != target && lib->parsed.functions.size() != 1) continue;
+        note_function_taken(lib, lib_f);
         MetallibFunction tmp;
         const MetallibFunction& f = function_with_bitcode(lib, lib_f, tmp);
         MetallibFunction spec;
@@ -651,6 +671,7 @@ void* lib_new_function_with_constants(MlrMTLLibrary* lib, objc::SEL sel, void* n
                      shader_hash_hex(f, 6).c_str(), fn_const_values_text(*vals).c_str());
         }
         auto* fn_obj = make_function_object(spec);
+        shader_made(fn_obj);
         if (fn_obj && fn_obj->is_fallback && g_debug_opts.dump_all_fallback_air) {
             std::lock_guard lock(g_dump_mtx);
             dump_function_locked(fn_obj, "fallback");
@@ -749,6 +770,7 @@ void rpatt_copy_values(MlrMTLRenderPassColorAttachment* dst, const MlrMTLRenderP
     dst->depth_plane = src->depth_plane;
     dst->resolve_level = src->resolve_level;
     dst->resolve_slice = src->resolve_slice;
+    dst->depth_resolve_filter = src->depth_resolve_filter;
     dst->clear_color = src->clear_color;
     dst->clear_depth = src->clear_depth;
     dst->clear_stencil = src->clear_stencil;
@@ -822,8 +844,10 @@ void psocolor_set_fmt(MlrMTLRenderPipelineColorAttachment* c, objc::SEL, uint64_
 
 // Fills a (calloc'd or reused) MTLVertexDescriptor with Metal defaults: every attribute Invalid/0/0, every
 // layout stride 0 / PerVertex / rate 1. Sub-objects are kept when present so pointers handed out stay valid.
-// A vertex descriptor owns its two arrays and their 31 + 31 items (they are handed out by -attributes / -layouts
-// and live as long as the descriptor, as in Metal).
+// A vertex descriptor owns its two arrays and their items (they are handed out by -attributes / -layouts and live as
+// long as the descriptor, as in Metal). Of the 31 + 31 items only those the game asked for, or that a copied descriptor
+// had set, exist (vtx_item): a missing one means Metal's defaults to every reader here. A game that keeps its pipeline
+// descriptors had all 62 for each of them (Path of Exile 2: 6239 descriptors, 386818 items).
 void vtxdesc_dtor(objc::ObjcObject* o) {
     auto* d = static_cast<MlrMTLVertexDescriptor*>(o);
     if (d->attrs) {
@@ -841,19 +865,24 @@ void vtxdesc_dtor(objc::ObjcObject* o) {
         d->layouts = nullptr;
     }
 }
+// The item in `slot` of a vertex descriptor's array, made with Metal's defaults when it is not there yet. Atomic: reading
+// one descriptor on several threads is allowed, and a read makes the item.
+template <typename T>
+T* vtx_item(T*& slot, objc::ObjcClass* cls) {
+    T* it = __atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+    if (it) return it;
+    T* made = alloc_with_defaults<T>(cls);
+    if (__atomic_compare_exchange_n(&slot, &it, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return made;
+    if (made) objc::release_object(made);
+    return it;
+}
 MlrMTLVertexDescriptor* vtxdesc_reset(MlrMTLVertexDescriptor* d) {
     if (!d) return nullptr;
     objc::set_object_dtor(d, &vtxdesc_dtor);
     if (!d->attrs) d->attrs = alloc_with_defaults<MlrMTLVertexAttributeArray>(g_cls_vtx_attr_arr);
     if (!d->layouts) d->layouts = alloc_with_defaults<MlrMTLVertexLayoutArray>(g_cls_vtx_layout_arr);
-    for (auto*& a : d->attrs->items) {
-        if (!a) a = alloc_with_defaults<MlrMTLVertexAttributeDesc>(g_cls_vtx_attr);
-        else construct_defaults(a);
-    }
-    for (auto*& l : d->layouts->items) {
-        if (!l) l = alloc_with_defaults<MlrMTLVertexBufferLayoutDesc>(g_cls_vtx_layout);
-        else construct_defaults(l);
-    }
+    for (auto* a : d->attrs->items) construct_defaults(a);  // nullptr: nothing to do
+    for (auto* l : d->layouts->items) construct_defaults(l);
     return d;
 }
 // Objects made by a plain +alloc without -init (calloc'd) get their sub-objects on first access.
@@ -869,16 +898,23 @@ void* vtxdesc_init(MlrMTLVertexDescriptor* self, objc::SEL) {
 void vtxdesc_copy_values(MlrMTLVertexDescriptor* dst, const MlrMTLVertexDescriptor* src) {
     vtxdesc_reset(dst);
     if (!src || src->isa != g_cls_vtx_desc) return;
+    // `dst` has the defaults now: an item of `src` that has them too needs none there.
     for (uint32_t i = 0; i < kMtlMaxVertexSlots; ++i) {
-        if (src->attrs && src->attrs->items[i]) {
-            dst->attrs->items[i]->format = src->attrs->items[i]->format;
-            dst->attrs->items[i]->offset = src->attrs->items[i]->offset;
-            dst->attrs->items[i]->buffer_index = src->attrs->items[i]->buffer_index;
+        const auto* a = src->attrs ? __atomic_load_n(&src->attrs->items[i], __ATOMIC_ACQUIRE) : nullptr;
+        if (a && (a->format != 0 || a->offset != 0 || a->buffer_index != 0)) {
+            if (auto* to = vtx_item(dst->attrs->items[i], g_cls_vtx_attr)) {
+                to->format = a->format;
+                to->offset = a->offset;
+                to->buffer_index = a->buffer_index;
+            }
         }
-        if (src->layouts && src->layouts->items[i]) {
-            dst->layouts->items[i]->stride = src->layouts->items[i]->stride;
-            dst->layouts->items[i]->step_function = src->layouts->items[i]->step_function;
-            dst->layouts->items[i]->step_rate = src->layouts->items[i]->step_rate;
+        const auto* l = src->layouts ? __atomic_load_n(&src->layouts->items[i], __ATOMIC_ACQUIRE) : nullptr;
+        if (l && (l->stride != 0 || l->step_function != 1 || l->step_rate != 1)) {
+            if (auto* to = vtx_item(dst->layouts->items[i], g_cls_vtx_layout)) {
+                to->stride = l->stride;
+                to->step_function = l->step_function;
+                to->step_rate = l->step_rate;
+            }
         }
     }
 }
@@ -891,6 +927,29 @@ void* psodesc_vertex_desc(MlrMTLRenderPipelineDescriptor* d, objc::SEL) {
     if (!d) return nullptr;
     if (!d->vertex_desc) d->vertex_desc = vtxdesc_new();
     return d->vertex_desc;
+}
+// -reset: Metal's defaults again, for a game that fills one descriptor for all its pipelines (NBA 2K26 Arcade Edition).
+// Up to 0.5.85 the call was not there: what the pipeline before had set and the next one does not (colour formats and
+// blending of further slots, the depth format, sample count, vertex attributes) stayed. The objects the game may still
+// hold, -colorAttachments with its slots and -vertexDescriptor, stay the same ones.
+void psodesc_reset(MlrMTLRenderPipelineDescriptor* d, objc::SEL) {
+    if (!d) return;
+    hold_function(d->vertex_fn, nullptr);
+    hold_function(d->fragment_fn, nullptr);
+    for (objc::ObjcObject* linked : {d->vertex_linked, d->fragment_linked}) {
+        if (linked) objc::release_object(linked);
+    }
+    auto* atts = d->color_attachments;
+    auto* vertex_desc = d->vertex_desc;
+    if (atts) {
+        for (auto* a : atts->atts) {
+            if (a) construct_defaults(a)->pixel_format = 0;  // as in psodesc_init
+        }
+    }
+    vtxdesc_reset(vertex_desc);
+    construct_defaults(d);
+    d->color_attachments = atts;
+    d->vertex_desc = vertex_desc;
 }
 void psodesc_set_vertex_desc(MlrMTLRenderPipelineDescriptor* d, objc::SEL, MlrMTLVertexDescriptor* v) {
     if (!d) return;

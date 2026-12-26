@@ -3,8 +3,6 @@ package com.K1rAQu.Machlator
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.zip.CRC32
 import java.util.zip.Inflater
 import java.util.zip.InflaterInputStream
@@ -80,7 +78,7 @@ object NpuFiles {
 
     class Http(private val url: String = URL_AAR) : Source {
         override fun open(from: Long, to: Long): InputStream {
-            val c = URL(url).openConnection() as HttpURLConnection
+            val c = Https.open(url)
             c.connectTimeout = 15000
             c.readTimeout = 30000
             c.setRequestProperty("Range", "bytes=$from-$to")

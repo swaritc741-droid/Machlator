@@ -82,9 +82,13 @@ struct AirValue {
     // UINT32_MAX = not known: such a load is never read from a uniform block, whose window ends at 64 KiB.
     uint32_t guarded_dyn_vec4_reach = UINT32_MAX;
     uint32_t guarded_dyn_base = 0;
+    uint32_t guarded_dyn_zeros = 0;  // how many low bits of guarded_dyn are surely zero (kTranslatorAbRowLoads)
     // u32 mask of the root's dynamic word offsets: ~0 when the root is a real address, kDynNullWordMask when it was
     // redirected into the null buffer (keeps root + offset inside its zero region). 0 = unknown (no dynamic path).
     uint32_t guard_mask = 0;
+    // != 0: a bool; where it is false the pointer is out of its buffer's range, points at the buffer's word 0 instead, and what is
+    // read through it counts as 0 (air_field_checks.hpp, FieldCheck::reads). Only loads use such a pointer.
+    uint32_t zero_unless = 0;
     bool is_physical_ptr = false;
     uint32_t local_alloca_elem_air_type = UINT32_MAX;  // an alloca's element type; UINT32_MAX for other values
     uint32_t ce_rec_code = 0;            // Non-zero for CONSTANTS_BLOCK_ID ConstantExprs (CE_BINOP/CE_CAST/CE_GEP)
@@ -107,15 +111,26 @@ struct AirInst {
     // BINOP: LLVM's optional flags operand, low byte (add / sub / mul / shl: 1 = nuw, 2 = nsw; div / shr: 1 = exact;
     // float ops: fast-math bits). 0 when the record has none. lower_binop's (x * C) / C fold needs nsw / nuw here.
     uint8_t binop_flags = 0;
+    // CMP2, unsigned < or >= on i32, a loop's test (bound_loop_exits): the most the right side can be, the test is made against
+    // it too (0: none), and whether the driver's compiler must not see that it could write the test as "equal" again.
+    uint32_t exit_bound = 0;
+    bool exit_opaque = false;
     SmallVec<uint32_t, 4> args;
     SmallVec<uint32_t, 2> indices;  // extractval/insertval
     std::vector<std::pair<int64_t, uint32_t>> phi_incoming;  // (signed val/rel, bb)
     std::vector<std::pair<uint64_t, uint32_t>> switch_cases;
+    // Not every argument is a value: a branch and a switch name blocks by number, and a block may have the number of the
+    // value a pass is looking for.
+    bool names_block(size_t arg) const {
+        return (rec_code == 11 /* BR */ && arg < 2) || (rec_code == 12 /* SWITCH */ && arg == 1);
+    }
 };
 
 struct AirParamMeta {
     uint32_t arg_idx = 0;
     std::string semantic;     // "air.position", "air.vertex_id", "air.buffer", "air.indirect_buffer", etc.
+    // [[sample_id]]: a kind the metallib decoder does not know, a semantic from the source compiler.
+    bool is_sample_id() const { return unknown == "air.sample_id" || semantic == "air.sample_id"; }
     std::string unknown;      // first "air.*" attribute when it is not a semantic we materialize (logged)
     uint32_t location_idx = UINT32_MAX;
     uint32_t location_count = 1;  // array<texture2d<...>, N>: N slots from location_idx on
@@ -197,6 +212,18 @@ struct AirMdNode {
 };
 
 struct AirModule {
+    // Alignment and size of the types asked about so far (air_layout.cpp), by type, 0 = not worked out. Only of a module that
+    // one translation has to itself, once it is read: keep_layouts. No pass changes a type that is there; new ones are added.
+    struct Layouts {
+        bool on = false;
+        std::vector<uint32_t> align, size;
+    };
+    mutable Layouts layouts;
+    void keep_layouts() const {
+        layouts.on = true;
+        layouts.align.clear();
+        layouts.size.clear();
+    }
     uint32_t version = 2;
     std::string strtab;
     std::vector<AirType> types;
@@ -264,6 +291,10 @@ struct AirModule {
 // the module-level types and values get the same ids either way.
 bool decode_air_module(const MetallibFunction& fn, AirModule& mod, std::string& out_error, uint32_t body_fn = ~0u);
 
+// The same without the function's code: types, module-level values, metadata, parameters and outputs. Most of a module is
+// its code, and what a game asks about a function (its arguments, attributes, group size) is not in it.
+bool decode_air_declarations(const MetallibFunction& fn, AirModule& mod, std::string& out_error);
+
 // Alignment, alloc size (the stride of a GEP index) and struct field offset of an AIR type, in bytes.
 uint64_t air_type_align(const AirModule& mod, uint32_t tid, int depth = 0);
 uint64_t air_type_byte_size(const AirModule& mod, uint32_t tid, int depth = 0);
@@ -280,8 +311,9 @@ void retype_scratch_allocas(AirModule& mod);
 // code indexes.
 void join_split_arrays(AirModule& mod);
 
-// Moves the entry block's uniform constant-load chains to its top (sets mod.entry_uniform_prefix).
-void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name);
+// Moves the entry block's uniform constant-load chains to its top (sets mod.entry_uniform_prefix). `kernel`: a compute
+// function, whose checked reads get the larger budget.
+void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name, bool kernel);
 
 // Replaces every call of a function defined in the module itself by a copy of its body (Apple's compiler leaves large
 // static functions as calls: 113 of the 499 functions of Baldur's Gate 3's Core.metallib). `k` is fn's decoded module.

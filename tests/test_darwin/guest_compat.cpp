@@ -4,6 +4,7 @@
 //       -Lwork/apk_build/lib/arm64-v8a -lmachlator -o guest_compat
 // Push guest_compat and libmachlator.so to a writable test directory on the device, then run
 //   LD_LIBRARY_PATH=. ./guest_compat
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -127,6 +128,22 @@ void check_queues(loader::SymbolResolver& resolver) {
     ::close(pipefd[0]);
     ::close(pipefd[1]);
 }
+
+void check_small_calls(loader::SymbolResolver& resolver) {
+    auto sys = [&](const char* key) { return resolver.find("libSystem.B.dylib", key); };
+    auto lgamma = reinterpret_cast<double (*)(double, int*)>(sys("_lgamma_r"));
+    auto lgammaf = reinterpret_cast<float (*)(float, int*)>(sys("_lgammaf_r"));
+    auto bulk = reinterpret_cast<int (*)(int, void*, void*, size_t, uint64_t)>(sys("_getattrlistbulk"));
+    check(lgamma && lgammaf && bulk, "lgamma_r, lgammaf_r and getattrlistbulk imports");
+    if (!lgamma || !lgammaf || !bulk) return;
+    int sign = 0;
+    check(std::abs(lgamma(5.0, &sign) - std::log(24.0)) < 1e-12 && sign == 1, "lgamma_r(5) = log 24, positive");
+    check(std::abs(lgamma(-0.5, &sign) - std::log(2.0 * std::sqrt(M_PI))) < 1e-12 && sign == -1, "lgamma_r(-0.5), negative");
+    check(std::abs(lgammaf(5.0f, &sign) - std::log(24.0f)) < 1e-5f && sign == 1, "lgammaf_r(5)");
+    char buffer[64];
+    check(bulk(0, buffer, buffer, sizeof(buffer), 0) == -1 && *darwin::darwin_errno_ptr() == darwin::kDarwinENOTSUP,
+          "getattrlistbulk is refused, not an empty folder");
+}
 }  // namespace
 
 int main(int, char** argv) {
@@ -141,5 +158,6 @@ int main(int, char** argv) {
     check_paths(dyld);
     check_proxies(resolver);
     check_queues(resolver);
+    check_small_calls(resolver);
     return failures != 0;
 }

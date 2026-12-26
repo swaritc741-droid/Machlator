@@ -225,7 +225,7 @@ bool ensure_bindless_infra() {
         {
             VkPhysicalDeviceProperties props{};
             vkGetPhysicalDeviceProperties(g_vk->physical_device(), &props);
-            const bool a8xx = g_vk->is_mesa_turnip() && (props.deviceID & 0xff000000u) == 0x44000000u;
+            const bool a8xx = g_vk->gpu().turnip() && g_vk->gpu().a8xx();
             const char* ht = std::getenv("MACHLATOR_TURNIP_HELPER_TEX");
             const bool no_helpers = ht != nullptr && std::strcmp(ht, "0") == 0;
             set_helper_texel_reads(a8xx && !no_helpers);
@@ -267,6 +267,7 @@ bool ensure_bindless_infra() {
         const uint64_t st_now = stused + (g_texel_writes_on ? uint64_t{g_tbuf_slots} : 0u);
         g_r64_on = g_vk->image_atomic_int64() && !(quirks & 2048u) && stlim >= st_now + kMaxBindlessTextures;
         set_image_atomic64(g_r64_on);
+        set_buffer_atomic64(g_vk->buffer_atomic_int64());
         MLR_LOGI(kTag, "64-bit texture atomics (ulong textures, UE5 Nanite): %s (binding %u, %u slots; storage-image "
                  "limit %llu, used %llu)", g_r64_on ? "ON" : g_vk->image_atomic_int64() ? "off (limit / quirk 2048)"
                                                                                       : "off (the device has none)",
@@ -381,7 +382,7 @@ bool ensure_bindless_infra() {
     VkPushConstantRange pcr{};
     pcr.stageFlags = VK_SHADER_STAGE_ALL;
     pcr.offset = 0;
-    pcr.size = sizeof(PushConstantsData);
+    pcr.size = shared_push_range();
     {
         VkPhysicalDeviceProperties pdp{};
         vkGetPhysicalDeviceProperties(g_vk->physical_device(), &pdp);
@@ -428,7 +429,6 @@ bool ensure_bindless_infra() {
         // 6xx / 7xx report 128; vk_context.cpp "Wave size" line).
         const uint32_t wave = g_vk->translated_subgroup_size();
         set_translated_wave_size(wave);  // per-shader "Subgroups@<size>" lines below 64 lanes (diagnostics only)
-        set_runtime_subgroup_lanes(wave >= 64 ? 32 : wave);
         if ((sgp.supportedOperations & kUsed) != kUsed || (sgp.supportedStages & kStages) != kStages ||
             wave != vk::VkContext::kTranslatorWave) {
             // The translation models a 64-lane wave as two 32-lane SIMD-groups and uses these operations in
@@ -439,6 +439,21 @@ bool ensure_bindless_infra() {
         }
     }
 
+    {
+        // Whether shaders may ask for NaN, the infinities and the sign of zero to be kept (kTranslatorAbHonestNan).
+        VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p12, {}};
+        vkGetPhysicalDeviceProperties2(g_vk->physical_device(), &p2);
+        const bool f32 = p12.shaderSignedZeroInfNanPreserveFloat32 != VK_FALSE;
+        // Apart from each other only where the driver allows it; the translator asks for both or for 32 bits alone.
+        const bool f16 = p12.shaderSignedZeroInfNanPreserveFloat16 != VK_FALSE;
+        set_float_controls_preserve((f32 ? 32u : 0u) | (f32 && f16 ? 16u : 0u));
+        if (g_debug_opts.translator_ab & kTranslatorAbHonestNan) {
+            MLR_LOGI(kTag, "Not-a-number and the infinities in shaders: %s (MTLMathModeRelaxed; MACHLATOR_HONEST_NAN=0: as "
+                     "the driver likes)", f32 ? f16 ? "kept, 32 and 16 bits" : "kept, 32 bits" : "the driver does not vouch for them");
+        }
+    }
+
     // EXP kExpQcomUboCbuffers (metal_shaders.hpp kUboSet): set 2 = push-descriptor UBOs of [[buffer(0..7)]] (vertex /
     // compute: bindings 0-7, fragment: 8-15); set 1 stays empty (ray tracing layouts use it for structures, and their
     // kernels get no UBOs). Must be known before the first shader is translated (its own cache variant).
@@ -446,7 +461,23 @@ bool ensure_bindless_infra() {
     set_ubo_cbuffers_dyn_only(g_vk->ubo_cbuffers() && g_vk->is_mesa_turnip());
     set_ubo_cbuffers_exact(g_vk->ubo_cbuffers() && g_vk->ubo_cbuffers_exact());  // Mali: bound at the buffer's own address
     set_clip_distance_emulated(g_vk->clip_distance_emulated());  // Mali: no shaderClipDistance
-    set_aligned_word_loads(device::gpu_vendor_id() == 0x13B5);  // Mali: vector loads need the alignment stated
+    set_fragment_barycentric(g_vk->fragment_barycentric());
+    set_aligned_word_loads(g_vk->gpu().mali());  // Mali: vector loads need the alignment stated
+    set_loop_exit_bounds(g_vk->gpu().mali());
+    if (g_vk->gpu().mali()) {
+        MLR_LOGI(kTag, "Loops over a counted number of things (Mali): end when the count is reached or passed, by a test the "
+                       "driver's compiler cannot take out");
+        // PanVK spills what is loaded at the top of a shader (metal_shaders.hpp set_const_hoist). What Arm's own compiler
+        // does with it is not known: the loads stay as they were there, and the launcher has a switch to compare.
+        const bool panvk = g_vk->gpu().panvk();
+        const char* asked = std::getenv("MACHLATOR_MALI_CONST_HOIST");  // 0 / 1: whatever the driver
+        const bool chosen = asked != nullptr && *asked != '\0';
+        const bool hoist = chosen ? std::strcmp(asked, "0") != 0 : !panvk;
+        set_const_hoist(hoist);
+        MLR_LOGI(kTag, "Shader constants (Mali, %s): %s%s", panvk ? "PanVK" : "Arm's driver",
+                 hoist ? "read at the top of the shader" : "read where they are used",
+                 chosen ? " (MACHLATOR_MALI_CONST_HOIST)" : "");
+    }
     VkDescriptorSetLayout set_layouts[3] = {g_bindless_set_layout, VK_NULL_HANDLE, VK_NULL_HANDLE};
     uint32_t n_set_layouts = 1;
     if (g_vk->ubo_cbuffers()) {
@@ -591,7 +622,7 @@ bool ensure_bindless_infra() {
         }
         // Per-draw breadcrumbs (metal_runtime_diag_gpu.inl): forensic runs on drivers with VK_AMD_buffer_marker.
         if (g_bc_forensic) {
-            if (!g_vk->write_buffer_marker() && device::gpu_vendor_id() == 0x13B5 && g_debug_opts.mali_draw_records) {
+            if (!g_vk->write_buffer_marker() && g_vk->gpu().mali() && g_debug_opts.mali_draw_records) {
                 // ARM Mali (metal_runtime_diag_gpu.inl, g_draw_bc_record_only): CPU records only.
                 g_draw_bc_info = new std::vector<DrawBcInfo>(kDrawBcSlots);
                 g_draw_bc_on = true;
@@ -896,8 +927,10 @@ VkDescriptorSet fetch_set_for_fb(VkFramebuffer fb, const VkImageView* color_view
     VkDevice dev = g_vk->device();
     VkDescriptorSet set = VK_NULL_HANDLE;
     VkDescriptorPool from = VK_NULL_HANDLE;
-    for (int attempt = 0; attempt < 2 && set == VK_NULL_HANDLE; ++attempt) {
-        if (attempt == 1 || g_fetch_pools.empty()) {
+    // The newest pool first, then the others: sets freed by framebuffers that went lie in any of them (until 0.5.82 only the
+    // newest was asked, and a game that keeps making framebuffers got one pool after another).
+    for (size_t attempt = 0, pools = g_fetch_pools.size(); attempt <= pools && set == VK_NULL_HANDLE; ++attempt) {
+        if (attempt == pools) {
             constexpr uint32_t kSets = 512;
             VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, kSets * kMaxColorAttachments};
             VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -911,7 +944,7 @@ VkDescriptorSet fetch_set_for_fb(VkFramebuffer fb, const VkImageView* color_view
             MLR_LOGI(kTag, "Framebuffer fetch: input attachment descriptor pool #%zu (%u sets)", g_fetch_pools.size(), kSets);
         }
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        ai.descriptorPool = g_fetch_pools.back();
+        ai.descriptorPool = attempt == pools ? g_fetch_pools.back() : g_fetch_pools[pools - 1 - attempt];
         ai.descriptorSetCount = 1;
         ai.pSetLayouts = &g_fetch_set_layout;
         if (vkAllocateDescriptorSets(dev, &ai, &set) == VK_SUCCESS) {
@@ -1476,9 +1509,7 @@ void write_bindless_sampler_slot(uint32_t slot, VkSampler smp, VkSampler cmp_smp
 // with references is neither reused nor freed, and its RetireTicket is only consulted once they are gone, so the
 // ticket's submission target covers every command buffer that wrote into it. legacy_record_paths: one allocation per
 // lock round as before, without references.
-constexpr size_t kArgsMaxChunks = 16;  // 16 x 16 MiB
-constexpr size_t kArgsSpareChunks = 2;  // idle chunks kept for the next burst before the surplus is freed
-constexpr uint64_t kArgsTrimIdleFrames = 64;  // presents a chunk must have been out of use before it may be freed
+constexpr size_t kArgsMaxChunks = 16;  // 16 x 16 MiB (which chunks stay: metal_runtime_args_spare.hpp)
 constexpr VkDeviceSize kArgsBlockMin = 16ULL * 1024;   // first block of a recording target
 constexpr VkDeviceSize kArgsBlockMax = 256ULL * 1024;  // blocks double up to this size
 void unregister_buffer_range(uint64_t base, uint64_t released_frame, uint64_t size = 0);  // resource lifetime code below
@@ -1492,6 +1523,9 @@ struct ArgsChunk {
     // against the GPU's completed submission, independently of the retire ticket (args_ring_check_reuse).
     uint64_t max_seq = 0;
     uint64_t unreferenced = 0;
+    // MACHLATOR_ARGS_RING_LEAN=1: the present count when it was last the only free chunk at a mark of the cursor's
+    // (args_look_ahead_locked): in use as the reserve then, so not one that stands unused. 0 = never.
+    uint64_t reserve_at = 0;
 };
 // Args ring self-check counters, for the periodic "Args ring check" line (args_ring_check_stats).
 std::atomic<uint64_t> g_args_reuses{0};          // chunk reuses checked
@@ -1500,6 +1534,31 @@ std::atomic<uint64_t> g_args_unref_copies{0};    // copies without a reference (
 std::atomic<uint64_t> g_args_delay_frames{0};    // machlator_args_ring_delay: extra presents before a chunk is reused
 std::vector<ArgsChunk> g_args_chunks MLR_GUARDED_BY(g_bindless_mtx);  // [0] is g_args_ring
 size_t g_args_cur MLR_GUARDED_BY(g_bindless_mtx) = 0;
+
+// MACHLATOR_ARGS_RING_LEAN=1 (metal_runtime_args_spare.hpp; off by default): chunks beyond the first two go once
+// nothing was written into them for a while, and the next chunk is made ahead on a thread of its own.
+bool args_ring_lean() {
+    static const bool on = [] {
+        const char* v = std::getenv("MACHLATOR_ARGS_RING_LEAN");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+// For the log: chunks made on a recording thread, made ahead, and freed, in the run.
+std::atomic<uint64_t> g_args_made_recording{0}, g_args_made_ahead{0}, g_args_freed{0};
+
+// A new chunk (memory the CPU writes and shaders read). False: none was to be had.
+// MACHLATOR_ARGS_RING_LEAN=1: a chunk that left the ring is destroyed by the thread that makes chunks ahead.
+void args_free_elsewhere(const vk::VkAllocatedBuffer& buf);
+
+bool args_chunk_create(ArgsChunk& c) {
+    return g_vk->create_buffer(kArgsRingBytes,
+                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                                   VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, c.buf) &&
+           c.buf.mapped && c.buf.device_address;
+}
 
 // A chunk the cursor left may be reused (or freed) once no command buffer holds a reference on it and its ticket is
 // ready. The reference count is checked first: the ticket fixes its submission target on its first ready check.
@@ -1549,15 +1608,11 @@ bool args_ring_next_chunk() MLR_REQUIRES(g_bindless_mtx) {
     }
     if (pick == SIZE_MAX && g_args_chunks.size() < kArgsMaxChunks) {
         ArgsChunk c;
-        if (g_vk->create_buffer(kArgsRingBytes,
-                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-                                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                                    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
-                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, c.buf) &&
-            c.buf.mapped && c.buf.device_address) {
+        if (args_chunk_create(c)) {
             register_buffer_range(c.buf.device_address, c.buf.size,
                                   "args-ring chunk " + std::to_string(g_args_chunks.size()), c.buf.mapped);
             g_args_chunks.push_back(c);
+            g_args_made_recording.fetch_add(1, std::memory_order_relaxed);
             pick = g_args_chunks.size() - 1;
             MLR_LOGI(kTag, "Args ring grew to %zu chunks (%llu MiB): earlier chunks are still in flight on the GPU",
                      g_args_chunks.size(), static_cast<unsigned long long>(g_args_chunks.size() * (kArgsRingBytes >> 20)));
@@ -1597,24 +1652,28 @@ bool args_ring_next_chunk() MLR_REQUIRES(g_bindless_mtx) {
 
     // Trim. Chunks are added while the GPU is far behind (loading, pipeline compiles: log 222855 reached 11 chunks,
     // 176 MiB, although a frame fills about a quarter of one) and then stayed for the rest of the run. A chunk whose
-    // ticket is ready is read by nothing any more: beyond kArgsSpareChunks of them, one is freed per chunk change.
+    // ticket is ready is read by nothing any more: beyond args_spare::kSpares of them, one is freed per chunk change
+    // (with MACHLATOR_ARGS_RING_LEAN=1: every chunk beyond the first two that stood unused long enough).
     // Never chunk 0 (g_args_ring, the bindless set-up refers to it) and never the one just picked.
-    // A candidate must also have been idle for kArgsTrimIdleFrames presents: alloc_args_ring copies into its chunk
-    // after dropping the lock, and a freed chunk (unlike a reused one) would fault a writer that was still on it
-    // (blocks are covered by ArgsChunk::open; the delay is for the legacy path's unreferenced copies).
+    // A candidate must also have been idle for args_spare::kTrimIdleFrames presents or more: alloc_args_ring copies into
+    // its chunk after dropping the lock, and a freed chunk (unlike a reused one) would fault a writer that was still on
+    // it (blocks are covered by ArgsChunk::open; the delay is for the legacy path's unreferenced copies).
     const uint64_t presents = g_present_count.load(std::memory_order_relaxed);
-    size_t ready = 0, victim = SIZE_MAX;
-    for (size_t i = 1; i < g_args_chunks.size(); ++i) {
-        if (i != g_args_cur && args_chunk_idle_locked(g_args_chunks[i]) &&
-            presents >= g_args_chunks[i].ticket.present + kArgsTrimIdleFrames) {
-            ++ready;
-            victim = i;
-        }
-    }
-    if (ready > kArgsSpareChunks && victim != SIZE_MAX) {
+    const size_t victim = args_spare::trim_victim(args_ring_lean(), g_args_chunks.size(), g_args_cur, presents,
+                                                  [](size_t i) MLR_NO_THREAD_SAFETY_ANALYSIS {  // the caller holds the lock
+                                                      ArgsChunk& c = g_args_chunks[i];
+                                                      return args_spare::Chunk{args_chunk_idle_locked(c),
+                                                                               std::max(c.ticket.present, c.reserve_at)};
+                                                  });
+    if (victim != SIZE_MAX) {
         unregister_buffer_range(g_args_chunks[victim].buf.device_address, g_present_count.load(std::memory_order_relaxed));
-        g_vk->destroy_buffer(g_args_chunks[victim].buf);
+        if (args_ring_lean()) {
+            args_free_elsewhere(g_args_chunks[victim].buf);  // unmapping 16 MiB is not for the thread that records
+        } else {
+            g_vk->destroy_buffer(g_args_chunks[victim].buf);
+        }
         g_args_chunks.erase(g_args_chunks.begin() + static_cast<ptrdiff_t>(victim));
+        g_args_freed.fetch_add(1, std::memory_order_relaxed);
         if (g_args_cur > victim) --g_args_cur;
         static std::atomic<uint32_t> s_trims{0};
         const uint32_t n = s_trims.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1634,6 +1693,89 @@ struct ArgsSpan {
     uint64_t bda = 0;  // device address of the chunk
     VkDeviceSize off = 0;
 };
+// MACHLATOR_ARGS_RING_LEAN=1: the next chunk made ahead (metal_runtime_args_spare.hpp). A thread of its own makes it, so
+// that the 16 MiB allocation is neither on a recording thread nor under the ring's lock; the chunk joins the ring as one
+// nothing reads, ready to be the next.
+std::mutex g_args_ahead_mtx;  // a leaf: the three below
+std::condition_variable g_args_ahead_cv;
+bool g_args_ahead_wanted = false, g_args_ahead_started = false;
+std::vector<vk::VkAllocatedBuffer> g_args_ahead_gone;  // chunks that left the ring, to be destroyed
+bool g_args_ahead_pending MLR_GUARDED_BY(g_bindless_mtx) = false;  // asked for and not in the ring yet
+
+void args_ahead_main() {
+    pthread_setname_np(pthread_self(), "mlr-args-ahead");
+    for (;;) {
+        std::vector<vk::VkAllocatedBuffer> gone;
+        bool wanted = false;
+        {
+            std::unique_lock lk(g_args_ahead_mtx);
+            g_args_ahead_cv.wait(lk, [] { return g_args_ahead_wanted || !g_args_ahead_gone.empty(); });
+            wanted = std::exchange(g_args_ahead_wanted, false);
+            gone.swap(g_args_ahead_gone);
+        }
+        // Nothing reads or writes them (the ring let them go under its lock, after the GPU had finished with them).
+        for (vk::VkAllocatedBuffer& buf : gone) {
+            if (g_vk) g_vk->destroy_buffer(buf);
+        }
+        if (!wanted) continue;
+        ArgsChunk c;
+        const bool made = g_vk && g_vk->device() != VK_NULL_HANDLE && args_chunk_create(c);
+        std::lock_guard lock(g_bindless_mtx);
+        if (made && g_args_chunks.size() < kArgsMaxChunks) {
+            register_buffer_range(c.buf.device_address, c.buf.size,
+                                  "args-ring chunk " + std::to_string(g_args_chunks.size()), c.buf.mapped);
+            // Nothing was ever written into it: free to go to from now on (the ticket is one that has been waited for),
+            // and not to be freed again before it stood unused for the usual time.
+            c.retired = true;
+            c.ticket.present = g_present_count.load(std::memory_order_relaxed);
+            c.ticket.seq_target = 1;
+            g_args_chunks.push_back(c);
+            const uint64_t n = g_args_made_ahead.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 4 || (n & (n - 1)) == 0) {
+                MLR_LOGI(kTag, "Args ring: chunk %zu made ahead, off the recording threads (%llu MiB now, x%llu; "
+                         "MACHLATOR_ARGS_RING_LEAN=1)", g_args_chunks.size(),
+                         static_cast<unsigned long long>(g_args_chunks.size() * (kArgsRingBytes >> 20)),
+                         static_cast<unsigned long long>(n));
+            }
+        } else if (g_vk) {
+            g_vk->destroy_buffer(c.buf);  // the ring is full meanwhile, or the memory was not to be had
+        }
+        g_args_ahead_pending = false;
+    }
+}
+
+// Wakes that thread (started at its first use). Caller holds g_args_ahead_mtx.
+void args_ahead_wake_locked() {
+    if (!g_args_ahead_started) {
+        g_args_ahead_started = true;
+        std::thread(args_ahead_main).detach();
+    }
+    g_args_ahead_cv.notify_one();
+}
+
+void args_free_elsewhere(const vk::VkAllocatedBuffer& buf) {
+    std::lock_guard lk(g_args_ahead_mtx);
+    g_args_ahead_gone.push_back(buf);
+    args_ahead_wake_locked();
+}
+
+// The cursor has passed a mark of its chunk (args_spare::passes_mark). The chunk it would go to now is the reserve from
+// here on; if there is none, one is asked for now, while the rest of this chunk lasts.
+void args_look_ahead_locked() MLR_REQUIRES(g_bindless_mtx) {
+    const size_t reserve = args_spare::reserve_chunk(g_args_chunks.size(), g_args_cur, [](size_t i) MLR_NO_THREAD_SAFETY_ANALYSIS {
+        return args_chunk_idle_locked(g_args_chunks[i]);  // the caller holds the lock
+    });
+    if (reserve != SIZE_MAX) {
+        g_args_chunks[reserve].reserve_at = g_present_count.load(std::memory_order_relaxed);
+        return;
+    }
+    if (!args_spare::wants_ahead(false, g_args_ahead_pending, g_args_chunks.size(), kArgsMaxChunks)) return;
+    g_args_ahead_pending = true;
+    std::lock_guard lk(g_args_ahead_mtx);
+    g_args_ahead_wanted = true;
+    args_ahead_wake_locked();
+}
+
 bool args_ring_reserve_locked(VkDeviceSize bytes, ArgsSpan& out) MLR_REQUIRES(g_bindless_mtx) {
     if (g_args_chunks.empty()) g_args_chunks.push_back({g_args_ring, {}, false, 0});
     if (g_args_ring_cursor + bytes > g_args_chunks[g_args_cur].buf.size && !args_ring_next_chunk()) return false;
@@ -1643,6 +1785,7 @@ bool args_ring_reserve_locked(VkDeviceSize bytes, ArgsSpan& out) MLR_REQUIRES(g_
     out.bda = c.device_address;
     out.off = g_args_ring_cursor;
     g_args_ring_cursor += bytes;
+    if (args_ring_lean() && args_spare::passes_mark(out.off, g_args_ring_cursor, c.size)) args_look_ahead_locked();
     return true;
 }
 
@@ -1656,15 +1799,10 @@ bool args_take_block(MlrMTLCommandBuffer* target, MlrMTLCommandBuffer* owner, Vk
     // `committed` is set before args_release_refs takes this lock: a reference added after the release would never be
     // dropped (a command buffer still encoding while it is committed breaks Metal's rules; the copy is then unreferenced,
     // as all were before).
-    if (owner->committed || owner->args_ref_n >= MlrMTLCommandBuffer::kArgsRefs) return false;
+    if (owner->committed || owner->args_chunks.full()) return false;
     ArgsSpan s;
     if (!args_ring_reserve_locked(want, s)) return false;
-    bool listed = false;
-    for (uint32_t i = 0; i < owner->args_ref_n; ++i) listed = listed || owner->args_refs[i] == s.buffer;
-    if (!listed) {
-        owner->args_refs[owner->args_ref_n++] = s.buffer;
-        ++g_args_chunks[g_args_cur].open;
-    }
+    if (owner->args_chunks.add(s.buffer)) ++g_args_chunks[g_args_cur].open;
     hot_add(kHotArgsBlocks);
     target->args_host = s.host;
     target->args_bda = s.bda;
@@ -1678,22 +1816,28 @@ bool args_take_block(MlrMTLCommandBuffer* target, MlrMTLCommandBuffer* owner, Vk
 // Drops the references `cb` holds on args ring chunks (R3): after its submission number was assigned (so every
 // chunk's retire ticket, fixed only once no reference is left, waits for this command buffer), or when it dies
 // uncommitted. The unused tail of its own block goes back to the ring when nothing was reserved after it.
+// At commit this comes after the submission: the completion thread may be done with `cb` by now, so nothing here may be
+// read from the blocks it lets go of (cb_recording_done).
 void args_release_refs(MlrMTLCommandBuffer* cb) MLR_EXCLUDES(g_bindless_mtx) {
     // Read without the lock: at commit (or death) nothing records into `cb` or its sub-encoders any more.
-    if (!cb || (cb->args_ref_n == 0 && cb->args_buf == VK_NULL_HANDLE)) return;
+    if (!cb || (cb->args_chunks.n == 0 && cb->args_buf == VK_NULL_HANDLE)) return;
     hot_add(kHotArgsLocks);
     std::lock_guard lock(g_bindless_mtx);
-    for (uint32_t i = 0; i < cb->args_ref_n; ++i) {
+    cb->args_chunks.give_back([cb](VkBuffer chunk) MLR_NO_THREAD_SAFETY_ANALYSIS {  // the lock is held
         for (ArgsChunk& c : g_args_chunks) {
-            if (c.buf.buffer == cb->args_refs[i] && c.open > 0) {
+            if (c.buf.buffer == chunk && c.open > 0) {
                 --c.open;
                 c.max_seq = std::max<uint64_t>(c.max_seq, cb->submit_seq);  // 0 when it dies uncommitted
-                break;
+                return;
             }
         }
-        cb->args_refs[i] = VK_NULL_HANDLE;
-    }
-    cb->args_ref_n = 0;
+        // Never seen; it would mean a chunk that stays taken for the rest of the run (issue 176).
+        static std::atomic<uint32_t> s_log{0};
+        if (s_log.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGE(kTag, "Args ring: command buffer #%llu refers to a chunk the ring does not have",
+                     static_cast<unsigned long long>(cb->submit_seq));
+        }
+    });
     if (cb->args_buf != VK_NULL_HANDLE && !g_args_chunks.empty() && g_args_chunks[g_args_cur].buf.buffer == cb->args_buf &&
         g_args_ring_cursor == cb->args_end) {
         g_args_ring_cursor = cb->args_off;
@@ -1733,7 +1877,7 @@ uint64_t alloc_args_ring(MlrMTLCommandBuffer* target, MlrMTLCommandBuffer* owner
         if (owner && !legacy_record_paths() && (n <= 4 || (n & (n - 1)) == 0)) {
             MLR_LOGW(kTag, "Args ring: copy of %zu bytes WITHOUT a chunk reference for a command buffer still being "
                      "recorded (x%llu; committed=%d, references %u of %u)", size, static_cast<unsigned long long>(n),
-                     owner->committed ? 1 : 0, owner->args_ref_n, MlrMTLCommandBuffer::kArgsRefs);
+                     owner->committed ? 1 : 0, owner->args_chunks.n, MlrMTLCommandBuffer::kArgsRefs);
         }
     }
     std::memcpy(s.host + s.off, data, size);

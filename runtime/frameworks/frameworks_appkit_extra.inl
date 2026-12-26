@@ -4,9 +4,10 @@
 // reads image files (splash, cursors), asks the screens for their name and safe area, opens NSWorkspace for its
 // notification centre, makes pipes with NSFileHandle and asks NSURL for resource values.
 //
-// Images: the file header is read for real (PNG, JPEG, BMP, GIF, TIFF: size, samples per pixel); pixels are NOT decoded.
-// Nothing on Android draws an NSImage (the splash window and the cursors have no surface here), so the size is what the
-// callers use. A caller that asks for pixels gets a zeroed buffer of the right size and one warning naming the image.
+// Images: the file header is read when the object is made (PNG, JPEG, BMP, GIF, TIFF: size, samples per pixel), and that is
+// all most callers use: nothing on Android draws an NSImage (the splash window and the cursors have no surface here). The
+// pixels are decoded for a caller that asks for them (image_decode.cpp); where that fails it gets a zeroed buffer of the right
+// size and one warning naming the image.
 
 // -[NSWorkspace openURL:]: where an http / https link the game asks to open goes (set_open_url_sink).
 std::atomic<OpenUrlSink> g_open_url_sink{nullptr};
@@ -67,19 +68,13 @@ bool read_tiff_header(const uint8_t* b, size_t n, ImageHeader* h) {
 bool read_image_header(const uint8_t* b, size_t n, ImageHeader* h) {
     *h = ImageHeader{};
     if (!b || n < 26) return false;
-    if (std::memcmp(b, "\x89PNG\r\n\x1a\n", 8) == 0 && std::memcmp(b + 12, "IHDR", 4) == 0) {
-        h->width = be32(b + 16);
-        h->height = be32(b + 20);
-        h->bits_per_sample = b[24];
-        switch (b[25]) {  // colour type: 0 grey, 2 RGB, 3 palette (AppKit expands it to RGB), 4 grey + alpha, 6 RGBA
-            case 0: h->samples_per_pixel = 1; break;
-            case 4: h->samples_per_pixel = 2; break;
-            case 6: h->samples_per_pixel = 4; break;
-            default: h->samples_per_pixel = 3; break;
-        }
-        if (b[25] == 3) h->bits_per_sample = 8;
+    if (img::PixelLayout png; img::read_png_layout(b, n, &png)) {
+        h->width = png.width;
+        h->height = png.height;
+        h->samples_per_pixel = png.samples;
+        h->bits_per_sample = png.bits;
         h->format = "PNG";
-        return h->width && h->height;
+        return true;
     }
     if (b[0] == 0xFF && b[1] == 0xD8) {
         size_t i = 2;
@@ -182,7 +177,7 @@ struct BitmapRepObj : objc::ObjcObject {
     uint64_t bytes_per_row;
     uint64_t bits_per_pixel;
     uint64_t samples_per_pixel;
-    std::vector<uint8_t>* encoded;  // the file / data it was made from (header read, pixels not decoded); else null
+    std::vector<uint8_t>* encoded;  // the file / data it was made from, decoded when its pixels are asked for; else null
     const char* format;
 };
 
@@ -247,10 +242,22 @@ void* bitmap_rep_init_encoded(BitmapRepObj* self, const uint8_t* p, size_t n, co
 uint8_t* bitmap_rep_pixels(BitmapRepObj* r) {
     if (!r) return nullptr;
     if (!r->data && r->encoded) {
+        // Factorio reads each of its sprites and its background picture this way.
+        img::PixelLayout want;
+        want.width = static_cast<uint32_t>(r->width);
+        want.height = static_cast<uint32_t>(r->height);
+        want.samples = static_cast<uint32_t>(r->samples_per_pixel);
+        want.bits = want.samples ? static_cast<uint32_t>(r->bits_per_pixel / want.samples) : 0;
+        std::string why;
+        if (img::Pixels px = img::decode_image(r->encoded->data(), r->encoded->size(), want, &why)) {
+            r->data = px.release();  // freed by bitmap_rep_dtor, as what calloc gives below
+            r->owns_data = true;
+            return r->data;
+        }
         char what[96];
         std::snprintf(what, sizeof(what), "-[NSBitmapImageRep bitmapData] of a %s image %llux%llu", r->format,
                       static_cast<unsigned long long>(r->width), static_cast<unsigned long long>(r->height));
-        log_once_appkit(what, "image files are not decoded here: the pixels are zero (transparent black)");
+        log_once_appkit(what, ("not decoded (" + why + "): the pixels are zero (transparent black)").c_str());
         r->data = static_cast<uint8_t*>(std::calloc(r->height ? r->height : 1, r->bytes_per_row ? r->bytes_per_row : 1));
         r->owns_data = true;
     }
@@ -430,6 +437,7 @@ struct AlertInfo {
     std::string informative;
     std::vector<std::string> buttons;
     int64_t style = 0;
+    objc::ObjcObject* accessory = nullptr;  // retained
 };
 std::mutex g_alerts_mtx;
 std::unordered_map<void*, AlertInfo> g_alerts;
@@ -437,6 +445,82 @@ std::unordered_map<void*, AlertInfo> g_alerts;
 AlertInfo& alert_info(void* self) {
     std::lock_guard lock(g_alerts_mtx);
     return g_alerts[self];
+}
+
+// The alert with a text field on screen (set_text_prompt_sink). One at a time: -runModal keeps its thread.
+struct ShownPrompt {
+    int id = 0;  // 0: none is shown
+    bool answered = false;
+    int button = 0;
+    std::string text;
+};
+std::mutex g_prompt_mtx;
+ShownPrompt g_shown_prompt;
+std::atomic<TextPromptSink> g_text_prompt_sink{nullptr};
+
+void answer_text_prompt(int id, int button, const std::string& text) {
+    {
+        std::lock_guard lock(g_prompt_mtx);
+        if (!id || g_shown_prompt.id != id || g_shown_prompt.answered) return;  // answered already
+        g_shown_prompt.button = button;
+        g_shown_prompt.text = text;
+        g_shown_prompt.answered = true;
+    }
+    wake_main_run_loop_now();
+}
+
+// Asks for the text of the alert's field and puts it there. The index of the chosen button; -1: there is no field in it,
+// or nobody to ask. The main run loop goes on turning meanwhile, as inside -runModal.
+int ask_alert_text(const AlertInfo& a) {
+    const TextPromptSink sink = g_text_prompt_sink.load(std::memory_order_acquire);
+    objc::ObjcClass* const field = objc::lookup_class("NSTextField");
+    if (!sink || !a.accessory || !field || !fw_msg<bool>(a.accessory, "isKindOfClass:", field) ||
+        !fw_msg<bool>(a.accessory, "isEditable")) {
+        return -1;
+    }
+    TextPromptRequest r;
+    r.title = a.message;
+    r.message = a.informative;
+    r.text = cf_string_utf8(fw_msg<void*>(a.accessory, "stringValue"));
+    r.hint = cf_string_utf8(fw_msg<void*>(a.accessory, "placeholderString"));
+    objc::ObjcClass* const secure = objc::lookup_class("NSSecureTextField");
+    r.secure = secure && fw_msg<bool>(a.accessory, "isKindOfClass:", secure);
+    r.buttons = a.buttons;
+    if (r.buttons.empty()) r.buttons.push_back("OK");
+    {
+        std::lock_guard lock(g_prompt_mtx);
+        if (g_shown_prompt.id) return -1;
+        static int s_last_id = 0;
+        g_shown_prompt = ShownPrompt{};
+        g_shown_prompt.id = r.id = ++s_last_id;
+    }
+    MLR_LOGI(kTag, "NSAlert with a text field %d: '%s' | '%s': asked on the phone", r.id, r.title.c_str(), r.message.c_str());
+    if (!sink(r)) {
+        std::lock_guard lock(g_prompt_mtx);
+        g_shown_prompt = ShownPrompt{};
+        return -1;
+    }
+    const bool on_main = fw_msg<bool>(objc::lookup_class("NSThread"), "isMainThread");
+    ShownPrompt said;
+    for (;;) {
+        {
+            std::lock_guard lock(g_prompt_mtx);
+            if (g_shown_prompt.answered) {
+                std::swap(said, g_shown_prompt);
+                break;
+            }
+        }
+        if (on_main) {
+            main_run_loop_tick();
+            main_run_loop_wait(10);
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    const int button = std::clamp(said.button, 0, static_cast<int>(r.buttons.size()) - 1);
+    MLR_LOGI(kTag, "NSAlert with a text field %d: '%s', %zu bytes of text", r.id, r.buttons[button].c_str(), said.text.size());
+    fw_msg<void>(a.accessory, "setStringValue:", objc::autorelease_object(make_nsstring(said.text)));
+    return button;
 }
 
 void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
@@ -459,7 +543,8 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
     // A game's own error box (SDL_ShowMessageBox -> SDLMessageBoxPresenter, Civilization VI 1.4.6 right before its
     // exit(0) in 0.2.71): up to 0.2.71 a placeholder class, so the text the game wanted to show was lost. The box is
     // not drawn on the phone; its texts and buttons go to the log, and -runModal answers the first button
-    // (NSAlertFirstButtonReturn = 1000), the default a player pressing Return would pick.
+    // (NSAlertFirstButtonReturn = 1000), the default a player pressing Return would pick. One with a text field as its
+    // accessory view asks for a text (nxnative's keyboard of a console game): that is shown, as a dialog of the phone.
     ObjcClass* alert = cls_or_new("NSAlert", sizeof(ObjcObject));
     M(alert, "setMessageText:", +[](void* self, SEL, void* s) { alert_info(self).message = cf_string_utf8(s); });
     M(alert, "setInformativeText:", +[](void* self, SEL, void* s) { alert_info(self).informative = cf_string_utf8(s); });
@@ -473,10 +558,18 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
     });
     M(alert, "setShowsHelp:", +[](void*, SEL, bool) {});
     M(alert, "setIcon:", +[](void*, SEL, void*) {});
+    M(alert, "setAccessoryView:", +[](void* self, SEL, ObjcObject* view) {
+        AlertInfo& a = alert_info(self);
+        if (view) objc::retain_object(view);
+        if (a.accessory) objc::release_object(a.accessory);
+        a.accessory = view;
+    });
+    M(alert, "accessoryView", +[](void* self, SEL) -> void* { return alert_info(self).accessory; });
     M(alert, "layout", +[](void*, SEL) {});
     M(alert, "window", +[](void*, SEL) -> void* { return nullptr; });
     M(alert, "runModal", +[](void* self, SEL) -> int64_t {
         AlertInfo a = alert_info(self);
+        if (const int chosen = ask_alert_text(a); chosen >= 0) return 1000 + chosen;
         std::string buttons;
         for (const auto& b : a.buttons) buttons += (buttons.empty() ? "'" : ", '") + b + "'";
         MLR_LOGW(kTag, "NSAlert (style %lld, not shown on the phone): '%s' | '%s' | buttons: %s -> first button (1000)",
@@ -487,13 +580,19 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
     // The texts live beside the object (keyed by its address, never erased: an alert or two per run); -init starts
     // them afresh, so a new alert at a reused address does not show an old one's texts.
     M(alert, "init", +[](void* self, SEL) -> void* {
-        alert_info(self) = AlertInfo{};
+        AlertInfo& a = alert_info(self);
+        if (a.accessory) objc::release_object(a.accessory);
+        a = AlertInfo{};
         return self;
     });
 
     // --- NSBitmapImageRep ---
     ObjcClass* rep = cls_or_new("NSBitmapImageRep", sizeof(BitmapRepObj));
     g_cls_bitmap_rep = rep;
+    // A rep goes with the pool it was autoreleased into, as on a Mac: Factorio makes one for each of its 8808 sprites, in a pool
+    // of its own, and copies -bitmapData out. Kept for good, their pixels and file bytes took 18 GB. Whoever holds a rep here
+    // (NSImage) holds a reference.
+    objc::set_pool_managed(rep, true);
     M(rep, "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:"
            "colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:", &bitmap_rep_init_planes);
     M(rep, "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:"
@@ -524,6 +623,19 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
         return (r && r->samples_per_pixel) ? int64_t(r->bits_per_pixel / r->samples_per_pixel) : 0;
     });
     M(rep, "hasAlpha", +[](BitmapRepObj* r, SEL) -> bool { return r && (r->samples_per_pixel == 2 || r->samples_per_pixel == 4); });
+    // The pixels are handed out as the file has them and every NSColorSpace here is the one sRGB object, so a rep is in the
+    // colour space asked for already.
+    M(rep, "colorSpace", +[](BitmapRepObj*, SEL) -> void* {
+        ObjcClass* cs = objc::lookup_class("NSColorSpace");
+        return cs ? fw_msg<void*>(cs, "sRGBColorSpace") : nullptr;
+    });
+    static const auto same_rep = [](BitmapRepObj* r) -> void* {
+        if (!r) return nullptr;
+        objc::retain_object(r);
+        return objc::autorelease_object(r);
+    };
+    M(rep, "bitmapImageRepByRetaggingWithColorSpace:", +[](BitmapRepObj* r, SEL, void*) -> void* { return same_rep(r); });
+    M(rep, "bitmapImageRepByConvertingToColorSpace:renderingIntent:", +[](BitmapRepObj* r, SEL, void*, int64_t) -> void* { return same_rep(r); });
     M(rep, "size", +[](BitmapRepObj* r, SEL) -> NSSize { return r ? NSSize{double(r->width), double(r->height)} : NSSize{0.0, 0.0}; });
     M(rep, "setSize:", +[](BitmapRepObj*, SEL, NSSize) {});
     M(rep, "TIFFRepresentation", +[](BitmapRepObj* r, SEL) -> void* {

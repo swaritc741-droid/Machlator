@@ -5,7 +5,7 @@ The test is about the class-chain walks (is_host_class / the refusal of a class 
 the isa a game writes over, 0.4.53, No Man's Sky 4.70); it needs no phone and no game. The runtime's message stubs are
 arm64 assembly, so the PC build takes them from objc_owed_pc_stubs.cpp and the test calls the C lookup entry point.
 
-    python3 tests/test_objc/run_objc_class_chain_test.py          # $CXX or clang++/g++
+    python3 tests/test_objc/run_objc_class_chain_test.py          # $CXX, clang++ or g++; on Windows WSL's g++
 """
 
 from __future__ import annotations
@@ -34,6 +34,11 @@ def compiler() -> str:
 
 
 def main() -> int:
+    if sys.platform == "win32":  # the runtime needs a POSIX system: g++ of WSL, as run_objc_owed_test.py
+        root = f"/mnt/{ROOT.drive[0].lower()}{ROOT.as_posix()[2:]}"
+        out = "/tmp/mlr_objc_class_chain_test"
+        return subprocess.call(["wsl", "-e", "bash", "-c", f"g++ -std=c++20 -O1 -g -w -pthread -I{root} " +
+                                " ".join(f"{root}/{s}" for s in SOURCES) + f" -o {out} && {out}"])
     exe = Path(tempfile.gettempdir()) / "mlr_objc_class_chain_test"
     cmd = [compiler(), "-std=c++20", "-O1", "-g", "-I", str(ROOT)]
     cmd += [str(ROOT / s) for s in SOURCES]

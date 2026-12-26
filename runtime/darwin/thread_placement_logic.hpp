@@ -187,7 +187,7 @@ inline constexpr double kFrameStayShare = 0.02;  // ... and stays one down to th
 inline bool background_name(std::string_view n) {
     static constexpr std::string_view kNames[] = {"Background", "AssetGarbageCol", "BatchDeleteObj", "mlr-sched-smp",
                                                   "mlr-adpf-scan", "mlr-unity-log", "mlr-aud-stats", "mlr-gpu-clock",
-                                                  "mlr-mali-hwcnt", "mlr-defaults"};
+                                                  "mlr-mali-hwcnt", "mlr-defaults", "mlr-log"};
     for (std::string_view p : kNames) {
         if (n.substr(0, p.size()) == p) return true;
     }
@@ -248,11 +248,16 @@ struct BoostInput {
     double gpu_ms = 0.0;     // GPU time of a frame
     double cpu_ms = 0.0;     // CPU time a frame takes on the busiest frame thread
     bool hot = false;        // the phone is about to throttle
+    double starved_ms = 0.0; // of a frame: the GPU had nothing to do and waited for the game's next command buffer
+    // Raise for a starved GPU without a trial, and stay ready for the next dip. A trial compares frame times of two
+    // different views when the camera moves: Cronos, seven equal walks, 2026-12-22: three trials passed and two failed by
+    // the view alone. Same seconds of the route: 0.9 ms less GPU idle and 1.8 fps more with the clock raised.
+    bool hold = false;
 };
 
 class BoostController {
 public:
-    enum class Event : uint8_t { kNone, kTrial, kKept, kNoGain, kLowered, kRaised, kOff, kHot, kNewTarget };
+    enum class Event : uint8_t { kNone, kTrial, kKept, kNoGain, kLowered, kRaised, kOff, kHot, kNewTarget, kStarved };
     static constexpr int kFull = 1024;
     static constexpr int kMissTicks = 3;      // ticks (seconds) of missed frames before a trial
     static constexpr int kTrialTicks = 5;     // the first one is the change itself and is not counted
@@ -261,9 +266,18 @@ public:
     static constexpr double kGpuBound = 0.85; // of the frame period
     static constexpr double kCpuShare = 0.35; // of the target: below it a faster CPU has nothing to shorten
     static constexpr int kMaxWait = 240;
+    // A GPU that is busy for 91 % of the frame and idle for the rest because the CPU is not ready (Cronos, 2026-12-22:
+    // 25.8 ms of 28.4, cores at 2.1 GHz of 2.75) looks GPU-bound by its share, yet the idle part is the CPU's. There
+    // is less to win than for a game the CPU holds back, so less is asked for, and a smaller miss counts.
+    static constexpr double kStarved = 1.0;       // ms of a frame
+    static constexpr double kStarvedBusy = 0.6;   // of the frame: a GPU with less to do waits for the game's own frame limit
+    static constexpr double kStarvedMiss = 1.02;  // of the target
+    static constexpr double kStarvedGain = 0.98;
+    static constexpr int kStarvedTicks = 2;
 
     int level() const { return kLevels[step_]; }  // 0 .. kFull
     bool active() const { return step_ != 0; }
+    bool starving() const { return starving_; }  // raised because the GPU waited for the CPU
     double before_ms() const { return before_; }  // frame period before the trial / the last change
     double after_ms() const { return after_; }
     int wait_ticks() const { return wait_; }
@@ -273,6 +287,7 @@ public:
         step_ = 0;
         state_ = state_ == State::kWait ? State::kWait : State::kWatch;
         misses_ = ticks_ = good_ = odd_ = 0;
+        starving_ = false;
         sum_ = 0.0;
     }
 
@@ -291,10 +306,15 @@ public:
             patience_ = kFirstPatience;
             return was ? Event::kNewTarget : Event::kNone;
         }
-        const bool missing = in.period_ms > in.target_ms * kMiss;
-        const bool useful = in.gpu_ms < in.period_ms * kGpuBound && in.cpu_ms > in.target_ms * kCpuShare;
+        const bool plain = in.gpu_ms < in.period_ms * kGpuBound && in.cpu_ms > in.target_ms * kCpuShare;
+        const bool starved = starving_ || (state_ == State::kWatch && !plain && in.starved_ms >= kStarved &&
+                                           in.gpu_ms >= in.period_ms * kStarvedBusy);
+        const bool missing = in.period_ms > in.target_ms * (starved ? kStarvedMiss : kMiss);
+        const bool useful = plain || starved;  // raised for a starved GPU it stays useful: the wait is gone, not the reason
         if (in.hot && state_ != State::kWait) {
             const bool was = active();
+            // Nothing is raised, so there is nothing to rest from: the next starved second has a heat limit of its own.
+            if (in.hold && !was) return Event::kNone;
             rest(30);
             return was ? Event::kHot : Event::kNone;
         }
@@ -306,7 +326,16 @@ public:
                     return Event::kNone;
                 }
                 sum_ += in.period_ms;
-                if (++misses_ < kMissTicks) return Event::kNone;
+                if (starved && in.hold) {
+                    starving_ = true;
+                    state_ = State::kOn;
+                    step_ = kTop;
+                    good_ = odd_ = misses_ = 0;
+                    sum_ = 0.0;
+                    return Event::kStarved;
+                }
+                if (++misses_ < (starved ? kStarvedTicks : kMissTicks)) return Event::kNone;
+                starving_ = starved;
                 before_ = sum_ / misses_;
                 state_ = State::kTrial;
                 step_ = kTop;
@@ -318,7 +347,7 @@ public:
                 sum_ += in.period_ms;
                 if (missing && ticks_ < kTrialTicks) return Event::kNone;
                 after_ = sum_ / (ticks_ - 1);
-                if (!missing || after_ <= before_ * kGain) {
+                if (!missing || after_ <= before_ * (starving_ ? kStarvedGain : kGain)) {
                     state_ = State::kOn;
                     good_ = odd_ = 0;
                     next_wait_ = kFirstWait;
@@ -337,9 +366,11 @@ public:
                 if (!missing) {
                     if (++good_ < patience_) return Event::kNone;
                     good_ = 0;
+                    if (starving_ && in.hold && step_ == 1) return Event::kNone;  // from here one missed second raises it
                     --step_;
                     if (step_ == 0) {
                         state_ = State::kWatch;
+                        starving_ = false;
                         misses_ = 0;
                         sum_ = 0.0;
                         return Event::kOff;
@@ -375,11 +406,13 @@ private:
         state_ = State::kWait;
         wait_ = ticks;
         misses_ = ticks_ = good_ = odd_ = 0;
+        starving_ = false;
         sum_ = 0.0;
     }
 
     State state_ = State::kWatch;
     int step_ = 0;
+    bool starving_ = false;
     int misses_ = 0, ticks_ = 0, good_ = 0, odd_ = 0, wait_ = 0;
     int next_wait_ = kFirstWait;
     int patience_ = kFirstPatience;  // seconds at the target before the level goes one step down

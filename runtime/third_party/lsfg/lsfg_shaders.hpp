@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <vector>
 #include "lsfg_dll.h"
 #include "lsfg_vkd.h"
 
@@ -34,13 +35,15 @@ public:
         return valid;
     }
 
-    [[nodiscard]] VkShaderModule Get(uint32_t shader_id) const;
+    // The modules that together are this pass: one, or the parts of a wide one (spirvParts), to be run one after another
+    // over the same descriptors, in any order and without a barrier between them. Empty: no such shader.
+    [[nodiscard]] const std::vector<VkShaderModule>& Get(uint32_t shader_id) const;
 
 private:
     void Release();
 
     VkDevice device{VK_NULL_HANDLE};
-    std::map<uint32_t, VkShaderModule> modules;
+    std::map<uint32_t, std::vector<VkShaderModule>> modules;
     bool valid{};
 };
 

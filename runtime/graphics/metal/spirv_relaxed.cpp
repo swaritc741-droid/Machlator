@@ -531,6 +531,10 @@ void set_sg_fence_drop(bool on) {
     if (on) MLR_LOGI(kTag, "MACHLATOR_SG_FENCE_DROP: subgroup fences on threadgroup memory are left out");
 }
 
+bool sg_fence_drop_applies(const MetallibFunction& fn) {
+    return fn.stage == ShaderStage::Compute && g_sg_fence_drop.load(std::memory_order_relaxed);
+}
+
 // Drops OpMemoryBarrier(Subgroup, WorkgroupMemory | ordering-only): the constants behind the scope and semantics
 // operands are looked up in the module's OpConstants, so a barrier built any other way is left alone.
 uint32_t drop_subgroup_shared_fences_spirv(std::vector<uint32_t>& words) {
@@ -564,7 +568,7 @@ uint32_t drop_subgroup_shared_fences_spirv(std::vector<uint32_t>& words) {
 }
 
 bool maybe_drop_subgroup_shared_fences(const MetallibFunction& fn, std::vector<uint32_t>& spirv) {
-    if (!g_sg_fence_drop.load(std::memory_order_relaxed)) return false;
+    if (!sg_fence_drop_applies(fn)) return false;
     static std::atomic<uint64_t> mods{0}, total{0};
     const uint32_t d = drop_subgroup_shared_fences_spirv(spirv);
     if (!d) return false;

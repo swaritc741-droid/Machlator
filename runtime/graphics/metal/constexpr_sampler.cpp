@@ -67,15 +67,53 @@ struct Registry {
     bool saved = true;  // the file holds every entry
 };
 
-// Writes the whole registry (63 lines at most) beside the file and renames it over: a write cut short must not leave a
+// The file: "samplers <count> <hash of the lines that follow>", then a line per state.
+std::string head_line(size_t count, const std::string& lines) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (const char c : lines) h = (h ^ static_cast<uint8_t>(c)) * 0x100000001b3ULL;
+    char head[64];
+    std::snprintf(head, sizeof(head), "samplers %zu %016" PRIx64 "\n", count, h);
+    return head;
+}
+
+// False: there is no such file, or it is not what save_registry wrote. `entries` is then empty.
+bool read_registry(const std::string& file, std::vector<std::pair<uint64_t, uint32_t>>& entries) {
+    entries.clear();
+    FILE* f = std::fopen(file.c_str(), "rb");
+    if (!f) return false;
+    std::string text(8192, '\0');  // 64 lines of 21 characters at most
+    text.resize(std::fread(text.data(), 1, text.size(), f));
+    std::fclose(f);
+    const size_t head = text.find('\n') + 1;  // 0 = no line at all
+    const std::string lines = text.substr(head);
+    for (size_t at = 0; at < lines.size();) {
+        unsigned long long bits = 0;
+        unsigned slot = 0;
+        const size_t end = lines.find('\n', at);
+        if (end == std::string::npos || std::sscanf(lines.c_str() + at, "%llx %u", &bits, &slot) != 2) break;
+        entries.emplace_back(bits, slot);
+        at = end + 1;
+    }
+    if (head != 0 && text.compare(0, head, head_line(entries.size(), lines)) == 0) return true;
+    entries.clear();
+    return false;
+}
+
+// Writes the whole registry (63 states at most) beside the file and renames it over: a write cut short must not leave a
 // torn line behind, which would hand the same slot to another state on the next run.
 bool save_registry(const Registry& r) {
     if (r.file.empty()) return true;
-    const std::string tmp = r.file + ".tmp";
-    FILE* f = std::fopen(tmp.c_str(), "w");
+    std::string lines;
+    for (const auto& [bits, slot] : r.entries) {
+        char line[32];
+        std::snprintf(line, sizeof(line), "%016" PRIx64 " %u\n", bits, slot);
+        lines += line;
+    }
+    const std::string tmp = r.file + ".tmp", text = head_line(r.entries.size(), lines) + lines;
+    FILE* f = std::fopen(tmp.c_str(), "wb");
     bool ok = f != nullptr;
     if (f) {
-        for (const auto& [bits, slot] : r.entries) ok = std::fprintf(f, "%016" PRIx64 " %u\n", bits, slot) > 0 && ok;
+        ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
         ok = (std::fclose(f) == 0) && ok;
     }
     if (ok) {
@@ -153,6 +191,11 @@ std::string describe_constexpr_sampler(const ConstexprSampler& s) {
     return buf;
 }
 
+bool constexpr_sampler_registry_whole(const std::string& cache_dir) {
+    std::vector<std::pair<uint64_t, uint32_t>> entries;
+    return read_registry(cache_dir + kRegistryFile, entries);
+}
+
 void constexpr_sampler_registry_open(const std::string& cache_dir) {
     Registry& r = registry();
     std::lock_guard lock(r.mtx);
@@ -162,21 +205,8 @@ void constexpr_sampler_registry_open(const std::string& cache_dir) {
     r.saved = true;
     r.file = cache_dir.empty() ? std::string() : cache_dir + kRegistryFile;
     if (r.file.empty()) return;
-    if (FILE* f = std::fopen(r.file.c_str(), "r")) {
-        char line[128];
-        while (std::fgets(line, sizeof(line), f)) {
-            unsigned long long bits = 0;
-            unsigned slot = 0;
-            if (std::sscanf(line, "%llx %u", &bits, &slot) != 2) continue;
-            if (slot < kConstexprSamplerFirstSlot || slot >= kConstexprSamplerFirstSlot + kConstexprSamplerSlots ||
-                r.slots.count(bits)) {
-                continue;
-            }
-            r.slots[bits] = slot;
-            r.entries.emplace_back(bits, slot);
-        }
-        std::fclose(f);
-    }
+    if (!read_registry(r.file, r.entries)) r.saved = save_registry(r);  // an empty one: its cache was emptied
+    for (const auto& [bits, slot] : r.entries) r.slots[bits] = slot;
     MLR_LOGI(kTag, "Constexpr samplers: %zu state(s) known from %s", r.entries.size(), r.file.c_str());
 }
 
@@ -193,13 +223,7 @@ uint32_t constexpr_sampler_slot(uint64_t bits) {
         }
         return 0;
     }
-    // The first slot no entry uses (a damaged file can leave a gap, so the count alone is not enough).
-    uint32_t slot = kConstexprSamplerFirstSlot;
-    for (bool taken = true; taken;) {
-        taken = false;
-        for (const auto& e : r.entries) taken |= e.second == slot;
-        if (taken) ++slot;
-    }
+    const uint32_t slot = kConstexprSamplerFirstSlot + static_cast<uint32_t>(r.entries.size());
     r.entries.emplace_back(bits, slot);
     r.slots[bits] = slot;
     r.saved = save_registry(r);

@@ -276,9 +276,9 @@ void register_pointer_tables() {
     ObjcClass* const h = g_cls_hash_table = cls_for("NSHashTable", nsobj);
     CM(h, "alloc", +[](ObjcClass* c, SEL) -> void* { return new_table(c, kStrong, 2); });
     CM(h, "allocWithZone:", +[](ObjcClass* c, SEL, void*) -> void* { return new_table(c, kStrong, 2); });
-    CM(h, "hashTableWithOptions:", +[](ObjcClass* c, SEL, uint64_t o) -> void* { return objc::autorelease_object(new_table(c, o, 2)); });
+    CM(h, "hashTableWithOptions:", +[](ObjcClass* c, SEL, uint64_t o) -> void* { return objc::autorelease_fresh(new_table(c, o, 2)); });
     for (const char* sel : {"weakObjectsHashTable", "hashTableWithWeakObjects"}) {
-        CM(h, sel, +[](ObjcClass* c, SEL) -> void* { return objc::autorelease_object(new_table(c, kWeak, 2)); });
+        CM(h, sel, +[](ObjcClass* c, SEL) -> void* { return objc::autorelease_fresh(new_table(c, kWeak, 2)); });
     }
     M(h, "init", +[](PointerTable* t, SEL) -> void* { return t; });
     M(h, "initWithOptions:capacity:", +[](PointerTable* t, SEL, uint64_t o, uint64_t) -> void* {
@@ -324,19 +324,19 @@ void register_pointer_tables() {
     CM(m, "alloc", +[](ObjcClass* c, SEL) -> void* { return new_table(c, kStrong, kStrong); });
     CM(m, "allocWithZone:", +[](ObjcClass* c, SEL, void*) -> void* { return new_table(c, kStrong, kStrong); });
     CM(m, "mapTableWithKeyOptions:valueOptions:", +[](ObjcClass* c, SEL, uint64_t k, uint64_t v) -> void* {
-        return objc::autorelease_object(new_table(c, k, v));
+        return objc::autorelease_fresh(new_table(c, k, v));
     });
     for (const char* sel : {"strongToStrongObjectsMapTable", "mapTableWithStrongToStrongObjects"}) {
-        CM(m, sel, +[](ObjcClass* c, SEL) -> void* { return objc::autorelease_object(new_table(c, kStrong, kStrong)); });
+        CM(m, sel, +[](ObjcClass* c, SEL) -> void* { return objc::autorelease_fresh(new_table(c, kStrong, kStrong)); });
     }
     for (const char* sel : {"weakToStrongObjectsMapTable", "mapTableWithWeakToStrongObjects"}) {
-        CM(m, sel, +[](ObjcClass* c, SEL) -> void* { return objc::autorelease_object(new_table(c, kWeak, kStrong)); });
+        CM(m, sel, +[](ObjcClass* c, SEL) -> void* { return objc::autorelease_fresh(new_table(c, kWeak, kStrong)); });
     }
     for (const char* sel : {"strongToWeakObjectsMapTable", "mapTableWithStrongToWeakObjects"}) {
-        CM(m, sel, +[](ObjcClass* c, SEL) -> void* { return objc::autorelease_object(new_table(c, kStrong, kWeak)); });
+        CM(m, sel, +[](ObjcClass* c, SEL) -> void* { return objc::autorelease_fresh(new_table(c, kStrong, kWeak)); });
     }
     for (const char* sel : {"weakToWeakObjectsMapTable", "mapTableWithWeakToWeakObjects"}) {
-        CM(m, sel, +[](ObjcClass* c, SEL) -> void* { return objc::autorelease_object(new_table(c, kWeak, kWeak)); });
+        CM(m, sel, +[](ObjcClass* c, SEL) -> void* { return objc::autorelease_fresh(new_table(c, kWeak, kWeak)); });
     }
     M(m, "init", +[](PointerTable* t, SEL) -> void* { return t; });
     M(m, "initWithKeyOptions:valueOptions:capacity:", +[](PointerTable* t, SEL, uint64_t k, uint64_t v, uint64_t) -> void* {

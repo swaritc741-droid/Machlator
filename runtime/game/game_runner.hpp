@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -199,6 +200,13 @@ struct RunnerConfig {
 // main() result, or 1 when it could not be started.
 int run_game(const RunnerConfig& cfg);
 
+// A Mesa Turnip driver, recognised by its folder / library name like the launcher does (DriverStore.isMesa).
+inline bool is_turnip_driver(const RunnerConfig& cfg) {
+    std::string drv = cfg.vk_driver_dir + "/" + cfg.vk_driver_lib;
+    for (char& c : drv) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return !cfg.vk_driver_lib.empty() && (drv.find("freedreno") != std::string::npos || drv.find("turnip") != std::string::npos);
+}
+
 // The runtime's crash report for a fatal signal (registers, guest call chain, memory at the registers, file IO,
 // pipelines in flight), written to the log. `follow_up` is the sentence the report ends with - the guest's crash
 // handler still runs after it (MACHLATOR_TRACE_SIGNALS=1) or did not return (the watchdog); nullptr = the runtime's
@@ -214,7 +222,7 @@ void set_hdr_output_setting(bool on);
 
 // Arguments the launcher adds after machlator_game_args.txt for the next run_game: what the game's store gives a game
 // it starts (Epic: -AUTH_PASSWORD=<one-time code> -AUTH_TYPE=exchangecode -epicapp=...). Taken once; logged with the
-// values of -AUTH_PASSWORD hidden.
+// values of -AUTH_PASSWORD, -epicusername and -epicuserid hidden.
 void set_store_args(std::vector<std::string> args);
 
 // The player's own arguments (the launcher's "Launch options"): right after the executable, before the launch script's

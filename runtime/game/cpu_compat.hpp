@@ -17,8 +17,9 @@ namespace machlator::game {
 void apply_cpu_compat_patches(loader::LoadedImage* img);
 
 // The same for code a program put into memory by itself (a game's modules it maps without dyld), just before that memory
-// becomes executable: its reads of the Mac's thread register. The memory is made readable and writable here; the caller
-// sets the protection the program asked for afterwards. See darwin::set_exec_memory_hook.
+// becomes executable: its reads of the Mac's thread register, and pointer signing with the key that Android makes anew for
+// each thread (pac_a_key.hpp). The memory is made readable and writable here; the caller sets the protection the program
+// asked for afterwards. See darwin::set_exec_memory_hook.
 void patch_memory_made_executable(void* addr, size_t len);
 
 // Rewrites every LDAPR in the image's code to LDAR. Call it before any of that code runs, but after the profile's own

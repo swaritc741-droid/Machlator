@@ -121,8 +121,8 @@ void LsfgGenerate::Dispatch(VkCommandBuffer cmdbuf, uint64_t frame_count, size_t
         .DiscardToWrite(image)
         .Build();
 
-    pass.Bind(cmdbuf, entry.descriptor_sets[frame_count % entry.descriptor_sets.size()]);
-    vkd.CmdDispatch(cmdbuf, GroupCount(extent.width), GroupCount(extent.height), 1);
+    pass.Dispatch(cmdbuf, entry.descriptor_sets[frame_count % entry.descriptor_sets.size()],
+                  GroupCount(extent.width), GroupCount(extent.height));
 
     const VkImageMemoryBarrier after = MakeTargetBarrier(
         image, VK_ACCESS_SHADER_WRITE_BIT,

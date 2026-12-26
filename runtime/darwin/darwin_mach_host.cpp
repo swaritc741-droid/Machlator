@@ -56,6 +56,29 @@ bool read_self_rss(uint64_t& rss_bytes, uint64_t& peak_bytes, uint64_t& vsize_by
     return rss_bytes != 0;
 }
 
+// cpu_ticks[CPU_STATE_USER, SYSTEM, IDLE, NICE] of all cores together, 100 a second. Android keeps /proc/stat from apps:
+// then every core has been idle since boot, as host_processor_info answers. Never four zeros: a game divides by the
+// growth of their sum.
+void read_cpu_ticks(uint32_t out[4]) {
+    if (std::FILE* f = std::fopen("/proc/stat", "re")) {
+        unsigned long long user = 0, nice = 0, sys = 0, idle = 0;
+        const int n = std::fscanf(f, "cpu %llu %llu %llu %llu", &user, &nice, &sys, &idle);
+        std::fclose(f);
+        if (n == 4) {
+            out[0] = static_cast<uint32_t>(user);
+            out[1] = static_cast<uint32_t>(sys);
+            out[2] = static_cast<uint32_t>(idle);
+            out[3] = static_cast<uint32_t>(nice);
+            return;
+        }
+    }
+    timespec up{};
+    clock_gettime(CLOCK_BOOTTIME, &up);
+    const auto cores = static_cast<uint64_t>(std::max(1L, sysconf(_SC_NPROCESSORS_CONF)));
+    out[0] = out[1] = out[3] = 0;
+    out[2] = static_cast<uint32_t>((static_cast<uint64_t>(up.tv_sec) * 100 + static_cast<uint64_t>(up.tv_nsec) / 10000000) * cores);
+}
+
 }  // namespace
 
 // A send right to the host port: any non-zero name; nothing here can be sent to it.
@@ -79,7 +102,9 @@ extern "C" int darwin_host_statistics(uint32_t, int flavor, uint32_t* info, uint
     }
     if (flavor == 3) {
         const uint32_t n = std::min<uint32_t>(*count, 4);
-        std::memset(info, 0, n * 4);
+        uint32_t ticks[4];
+        read_cpu_ticks(ticks);
+        std::memcpy(info, ticks, n * 4);
         *count = n;
         return kKernSuccess;
     }

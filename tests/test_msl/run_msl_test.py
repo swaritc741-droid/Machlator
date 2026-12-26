@@ -28,9 +28,11 @@ GTEST = TC.ndk / "sources" / "third_party" / "googletest"
 SOURCES = [TEST_DIR / "msl_test.cpp"] + [METAL / f"{n}.cpp" for n in (
     "msl_preprocess", "msl_lexer", "msl_parser", "msl_to_air",
     "air_decode", "air_layout", "air_const_hoist", "air_rt_link", "air_lower", "air_lower_interface",
-    "air_lower_memory", "air_lower_cfg", "air_lower_ops", "air_lower_textures", "air_lower_builtins",
+    "air_lower_memory", "air_lower_cfg", "air_lower_ops", "air_lower_textures", "air_lower_matrix", "air_lower_mesh",
+    "air_lower_builtins",
     "air_cfg_struct", "metal_shaders", "spirv_relaxed", "constexpr_sampler")] + [
-    TEST_DIR.parent / "test_shaders" / "air_warn_stub.cpp"]  # metal_shaders.cpp's warning collector (core/logger.cpp)
+    TEST_DIR.parent / "test_shaders" / "air_warn_stub.cpp",  # metal_shaders.cpp's warning collector (core/logger.cpp)
+    ROOT / "runtime" / "engines" / "nxnative" / "nxnative_movies.cpp"]
 
 
 def run(cmd: list, check: bool = True, **kw) -> subprocess.CompletedProcess:

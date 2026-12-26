@@ -9,6 +9,8 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
+import kotlin.random.Random
 import kotlin.system.exitProcess
 
 // The launcher's texts come from strings.xml (R.kt and str() of tools/launcher_strings.py); the test reads English.
@@ -822,6 +824,13 @@ private fun testGyro() {
     k.gyroSens = 200
     k.gyro(1f, 0f, 0.02f)
     check(abs(recK.moveX - (x - 2f * x)) < 1e-3f, "gyroscope speed and inversion")
+    val up = recK.moveY
+    k.gyro(0f, 0.5f, 0.02f)
+    val usual = recK.moveY - up
+    k.gyroSensY = 150
+    k.gyro(0f, 0.5f, 0.02f)
+    check(abs(recK.moveY - up - 2.5f * usual) < 1e-3f, "up and down half as fast again")
+    k.gyroSensY = 100
     k.menuMode = true
     val before = recK.moveX
     k.gyro(1f, 0f, 0.02f)
@@ -1389,6 +1398,93 @@ private fun testPadRouter() {
     eq(PadMode.named(null), PadMode.AUTO, "no saved mode: by itself")
 }
 
+private fun testGyroStick() {
+    var last = listOf<Float>()
+    var sent = 0
+    var plays = true
+    val g = GyroStick({ b, lx, ly, rx, ry, lt, rt -> sent++; last = listOf(b.toFloat(), lx, ly, rx, ry, lt, rt) }) { plays }
+    g.state(5, 0.1f, 0.2f, 0.3f, 0.4f, 0f, 1f)
+    eq(last, listOf(5f, 0.1f, 0.2f, 0.3f, 0.4f, 0f, 1f), "gyroscope off: the controller goes through as it is")
+    g.turn(1.2f, 1.2f)
+    eq(sent, 1, "and its turns send nothing")
+    g.mode = ControlsEngine.GYRO_ALWAYS
+    g.turn(1.2f, -0.6f)
+    check(abs(last[3] - 0.8f) < 1e-4f && abs(last[4] - 0.15f) < 1e-4f, "always: half the full rate to the right is half a stick more: $last")
+    eq(last[0], 5f, "the buttons stay as they are")
+    g.turn(9f, 9f)
+    eq(last.subList(3, 5), listOf(1f, 1f), "no more than a whole stick")
+    g.turn(0.005f, -0.005f)
+    eq(last.subList(3, 5), listOf(0.3f, 0.4f), "a controller at rest: its noise moves nothing")
+    val before = sent
+    g.turn(0.004f, 0.003f)
+    eq(sent, before, "and sends nothing")
+    g.sens = 50
+    g.invertX = true
+    g.turn(1.2f, 0f)
+    check(abs(last[3] - 0.05f) < 1e-4f, "half the speed, turned round: $last")
+    g.sensY = 200
+    g.turn(1.2f, 0.6f)
+    check(abs(last[3] - 0.05f) < 1e-4f && abs(last[4] - 0.65f) < 1e-4f, "up and down twice as fast as to the sides: $last")
+    g.sensY = 100
+    g.invertX = false
+    g.sens = 100
+    g.mode = ControlsEngine.GYRO_MARKED
+    g.state(0, 0f, 0f, 0f, 0f, 0f, 0f)
+    eq(last.subList(3, 5), listOf(0f, 0f), "with marked buttons: the trigger is up, the turn is gone")
+    g.turn(1.2f, 0f)
+    eq(last[3], 0f, "and none comes")
+    g.state(0, 0f, 0f, 0f, 0f, 0.6f, 0f)
+    g.turn(1.2f, 0f)
+    check(abs(last[3] - 0.5f) < 1e-4f, "while the left trigger is held it aims")
+    plays = false
+    g.turn(1.3f, 0f)
+    eq(last[3], 0f, "the panel is open: it lets go")
+    // A DualSense: x right, y up, z towards the player. Turned to the right it turns about -y.
+    eq(GyroStick.turnOf(0x054c, 0.5f, -0.7f, 0.1f), 0.7f to 0.5f, "turned right and its far side up")
+    // SDL for Nintendo's: x = -y / 3, y = z / 3.
+    eq(GyroStick.turnOf(0x057e, 0.1f, -0.6f, -0.3f), 0.1f to 0.2f, "the same turn of a Switch Pro controller")
+}
+
+/** A controller that says it turns while it lies on a table. */
+private fun testGyroRest() {
+    val dt = 0.01f
+    val dice = Random(165)
+    fun noise(most: Float) = (dice.nextFloat() * 2 - 1) * most
+    val r = GyroRest()
+    var found = 0
+    fun lie(yaw: Float, pitch: Float, seconds: Float, noise: Float) {
+        for (i in 0 until (seconds / dt).toInt()) if (r.reading(yaw + noise(noise), pitch + noise(noise), dt)) found++
+    }
+    lie(0.08f, 0.05f, 0.5f, 0.02f)
+    check(!r.known && r.yaw == 0f, "half a second is not enough")
+    lie(0.08f, 0.05f, 1.5f, 0.02f)
+    check(r.known && found == 1 && abs(r.yaw - 0.08f) < 0.006f && abs(r.pitch - 0.05f) < 0.006f, "its error is found: ${r.yaw} ${r.pitch}")
+    lie(0.2f, 0.05f, 1.2f, 0.01f)
+    check(found == 1 && r.yaw in 0.09f..0.12f, "a slow even turn taken for rest changes little: ${r.yaw}")
+    lie(0.08f, 0.05f, 8f, 0.02f)
+    check(abs(r.yaw - 0.08f) < 0.01f, "and it comes back: ${r.yaw}")
+
+    // In the hands: a sway of two degrees a second, twice a second, with a tremble on top.
+    val h = GyroRest()
+    var t = 0f
+    repeat(3000) {
+        t += dt
+        h.reading(0.08f + 0.035f * sin(12.6f * t) + noise(0.01f), 0.05f + 0.02f * sin(8f * t) + noise(0.01f), dt)
+    }
+    check(!h.known, "held in the hands it is not still")
+    repeat(3000) {
+        t += dt
+        h.reading(0.6f * t % 2f, 0f, dt)
+    }
+    check(!h.known, "nor while it turns faster and faster")
+    repeat(3000) { h.reading(0.9f, 0f, dt) }
+    check(!h.known, "a fast even turn is a turn")
+    // Android hands a still one's readings on seldom, or all the same.
+    val quiet = GyroRest()
+    repeat(20) { quiet.reading(0.03f, -0.02f, 0.1f) }
+    check(quiet.known && abs(quiet.yaw - 0.03f) < 1e-4f && abs(quiet.pitch + 0.02f) < 1e-4f, "ten readings a second are enough")
+}
+
 private fun testPadMap() {
     eq(PadScheme.forGame("com.GGG.PathOfExile"), PadScheme.WALK, "Path of Exile walks after the cursor")
     eq(PadScheme.forGame("com.example.game"), PadScheme.WASD, "other games start with W A S D")
@@ -1593,8 +1689,171 @@ private fun testNintendoSigns() {
     check(button(PadButtons.A).shownLabel == "A", "another game has the usual ones again")
 }
 
+/** The number that tells ControlsView to draw again: it follows all that is drawn, and a swipe of the camera is not. */
+private fun testLook() {
+    val rec = Recorder()
+    val e = engineFor(profile(ControlProfile.Type.GAMEPAD, *ControlTemplates.build(ControlTemplates.SHOOTER, ControlProfile.Type.GAMEPAD).toTypedArray()), rec)
+    val seen = HashSet<Long>()
+    var last = e.look()
+    fun changed(what: String) { val n = e.look(); check(n != last, "$what is drawn"); last = n; seen += n }
+    fun same(what: String) = check(e.look() == last, "$what draws nothing")
+    same("nothing")
+    var t = 1000L
+    val pad = e.items.first { it.isTouchpad }
+    // A place of the camera's area where nothing else stands.
+    var px = 0f
+    var py = 0f
+    for (i in 1..19) for (j in 1..19) {
+        val x = pad.cx - pad.hw + pad.hw * i / 10f
+        val y = pad.cy - pad.hh + pad.hh * j / 10f
+        if (px == 0f && !e.standsAt(x, y) && e.items.none { it.isStick && it.hit(x, y, 0f) }) { px = x; py = y }
+    }
+    e.pointerDown(1, px, py, t); changed("a finger on the camera's area")
+    for (i in 1..20) { t += 4; e.pointerMove(1, px + i * 3f, py, t); same("step $i of a swipe") }
+    e.pointerUp(1, px + 60f, py, t); changed("the finger gone")
+    val stick = e.items.first { it.isStick && !it.isDpad }
+    e.pointerDown(2, stick.cx, stick.cy, t); changed("a finger on a stick")
+    e.pointerMove(2, stick.cx + 9f, stick.cy, t + 4); changed("the stick's knob")
+    e.pointerMove(2, stick.cx + 9f, stick.cy - 4f, t + 8); changed("the knob again")
+    e.pointerUp(2, stick.cx, stick.cy, t + 12); changed("the stick let go")
+    val button = e.items.first { !it.isStick && !it.isTouchpad && !it.isService && it.el.bind == ControlElement.Bind.PAD_BUTTON }
+    e.pointerDown(3, button.cx, button.cy, t + 20); changed("a button")
+    e.pointerUp(3, button.cx, button.cy, t + 40)
+    e.enabled = false; changed("the controls out of sight")
+}
+
+/** A held stick clear of the other controls is drawn apart (ControlsView.stickViews); one that touches another is not. */
+private fun testApart() {
+    for (template in listOf(ControlTemplates.GAMEPAD, ControlTemplates.SHOOTER, ControlTemplates.MINIMAL)) {
+        val e = engineFor(profile(ControlProfile.Type.GAMEPAD, *ControlTemplates.build(template, ControlProfile.Type.GAMEPAD).toTypedArray()), Recorder())
+        val stick = e.items.first { it.el.bind == ControlElement.Bind.PAD_STICK_LEFT }
+        check(!e.liesClear(stick), "$template: a stick nobody holds is drawn with the others")
+        var clear = 0
+        var all = 0
+        for (i in -9..9) for (j in -9..9) {
+            val x = stick.cx + stick.hw * i / 10f
+            val y = stick.cy + stick.hh * j / 10f
+            if (e.standsAt(x, y) && stick.isFloating) continue
+            e.pointerDown(1, x, y, 1000L)
+            if (stick.pointer == 1) {
+                all++
+                if (e.liesClear(stick)) clear++
+            }
+            e.pointerUp(1, x, y, 1010L)
+        }
+        val r = e.stickReach(stick)
+        println("stick apart, $template: at $clear of $all places; ${(4 * r * r / (W * H) * 1000).toInt() / 10f} % of the screen, ${e.items.count { e.shown(it) }} controls")
+        check(clear * 2 > all, "$template: the left stick mostly lies clear ($clear of $all)")
+    }
+    // A button beside a fixed stick: its picture may meet the knob's halo.
+    val near = ControlTemplates.mouse("near", 0, "N", 0.5f, 0.5f, 0f, 0f, 6f)
+    val pad = ControlElement("s", ControlElement.Kind.STICK, ControlElement.Bind.PAD_STICK_LEFT, ax = 0.5f, ay = 0.5f, dx = 22f, dy = 0f, hw = 12f, hh = 12f)
+    val e = engineFor(profile(ControlProfile.Type.GAMEPAD, near, pad), Recorder())
+    val s = e.item("s")
+    e.pointerDown(1, s.cx, s.cy, 1000L)
+    check(!e.liesClear(s), "a button close to the stick keeps it with the others")
+    e.pointerUp(1, s.cx, s.cy, 1010L)
+    s.el.dx = 40f
+    e.place(s)
+    e.pointerDown(1, s.cx, s.cy, 1020L)
+    check(e.liesClear(s), "farther away it is clear of it")
+    s.apart = true
+    val was = e.look()
+    e.pointerMove(1, s.cx + s.hw * 0.5f, s.cy, 1028L)
+    check(s.nx > 0f && e.look() == was, "apart: its knob draws nothing with the others")
+    s.apart = false
+    check(e.look() != was, "back with the others it is drawn there")
+}
+
+/**
+ * Ticks only when time passing does something ([ControlsEngine.busy]): the same fingers on two engines, one ticked for as
+ * long as any finger is down (what ControlsView did up to 0.5.89), must send the game the same.
+ */
+private fun testTicks() {
+    var all = 0
+    var asked = 0
+    for (seed in 1..240) {
+        val rnd = kotlin.random.Random(seed)
+        val type = if (seed % 2 == 0) ControlProfile.Type.GAMEPAD else ControlProfile.Type.KBM
+        val template = if (type == ControlProfile.Type.GAMEPAD) listOf(ControlTemplates.GAMEPAD, ControlTemplates.SHOOTER, ControlTemplates.MINIMAL)
+            else listOf(ControlTemplates.KBM, ControlTemplates.SHOOTER_KBM, ControlTemplates.MINIMAL_KBM)
+        fun engine(rec: Recorder): ControlsEngine {
+            val els = ControlTemplates.build(template[seed / 2 % 3], type).map { it.copy() }.toMutableList()
+            els += ControlTemplates.mouse("t", 0, "T", 0.5f, 0.5f, -30f, 0f, 6f, press = ControlElement.Press.TURBO)
+            els += ControlElement("m", ControlElement.Kind.BUTTON, ControlElement.Bind.MACRO, ax = 0.5f, ay = 0.5f, dx = -15f, dy = 0f).apply {
+                steps += ControlAction.key(MacKeys.Q)
+                steps += ControlAction.pad(PadButtons.A)
+                stepMs = 30
+            }
+            els += ControlElement("ms", ControlElement.Kind.STICK, ControlElement.Bind.MOUSE_STICK, ax = 0.5f, ay = 0.5f, dx = 0f, dy = 20f, hw = 8f, hh = 8f)
+            els += ControlTemplates.radial("w", "W", listOf(MacKeys.K1, MacKeys.K2)).apply { ax = 0.5f; ay = 0.5f; dx = 15f; dy = 0f }
+            return engineFor(profile(type, *els.toTypedArray()), rec).apply {
+                menuMode = seed % 5 == 0
+                pointerMouse = seed % 3 == 0
+                menuMode = seed % 5 == 0
+            }
+        }
+        val was = Recorder()
+        val now = Recorder()
+        val a = engine(was)
+        val b = engine(now)
+        val down = HashMap<Int, Pair<Float, Float>>()
+        var t = 1000L
+        // As ControlsView's ticker: asked for after a tick or a touch, it comes 8 ms later, whatever the fingers do meanwhile.
+        var dueA = false
+        var dueB = false
+        repeat(300) {
+            t += 8
+            if (dueA) { a.tick(t); all++ }
+            if (dueB) { b.tick(t); asked++ }
+            fun wants(e: ControlsEngine, always: Boolean) = e.busy || always && e.pointerCount > 0
+            dueA = wants(a, true)
+            dueB = wants(b, false)
+            if (rnd.nextInt(12) == 0) for (id in 0..2) {
+                val p = down[id]
+                if (p == null && rnd.nextBoolean()) {
+                    val on = a.items.random(rnd)
+                    val at = if (rnd.nextInt(5) == 0) rnd.nextFloat() * W to rnd.nextFloat() * H else on.cx to on.cy
+                    down[id] = at
+                    for (e in listOf(a, b)) e.pointerDown(id, at.first, at.second, t)
+                } else if (p != null && rnd.nextInt(3) == 0) {
+                    down -= id
+                    for (e in listOf(a, b)) e.pointerUp(id, p.first, p.second, t)
+                }
+            }
+            if (rnd.nextInt(3) != 0) for ((id, p) in down.toList()) {
+                val to = p.first + (rnd.nextFloat() - 0.45f) * 30f to p.second + (rnd.nextFloat() - 0.5f) * 30f
+                down[id] = to
+                for (e in listOf(a, b)) e.pointerMove(id, to.first, to.second, t)
+            }
+            dueA = dueA || wants(a, true)
+            dueB = dueB || wants(b, false)
+            if (was.log != now.log || !was.pad.contentEquals(now.pad) || was.padSends != now.padSends || was.moveX != now.moveX ||
+                was.moveY != now.moveY || was.wayX != now.wayX || was.wayY != now.wayY || was.scroll != now.scroll || a.look() != b.look()) {
+                check(false, "ticks only when asked for: another result (seed $seed, step $it)")
+                return
+            }
+        }
+    }
+    check(asked < all * 3 / 4, "and fewer of them ($asked of $all)")
+    println("ticks: $asked asked for, $all while a finger is down")
+
+    // What a finger mostly does asks for none.
+    val rec = Recorder()
+    val e = engineFor(profile(ControlProfile.Type.GAMEPAD, *ControlTemplates.build(ControlTemplates.GAMEPAD, ControlProfile.Type.GAMEPAD).toTypedArray()), rec)
+    val stick = e.items.first { it.el.bind == ControlElement.Bind.PAD_STICK_LEFT }
+    e.pointerDown(1, stick.cx, stick.cy, 1000L)
+    e.pointerMove(1, stick.cx + stick.hw, stick.cy, 1008L)
+    check(!e.busy && rec.pad[1] > 0.9f, "a held stick asks for no ticks")
+}
+
 fun main() {
+    testLook()
+    testApart()
+    testTicks()
     testPadRouter()
+    testGyroStick()
+    testGyroRest()
     testPadMap()
     testPadKeys()
     testPadPointer()

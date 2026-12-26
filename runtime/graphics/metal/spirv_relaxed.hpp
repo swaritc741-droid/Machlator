@@ -46,6 +46,8 @@ void maybe_relax_precision(const MetallibFunction& fn, std::vector<uint32_t>& sp
 // there the fence orders nothing. This drops exactly those: Subgroup scope, no memory but WorkgroupMemory. An argument
 // about ir3 only, and no gain was measured beyond the noise: a Debug switch, off (MACHLATOR_SG_FENCE_DROP).
 void set_sg_fence_drop(bool on);
+// Can it change this function? Then the module the driver gets may not be the one in the disk cache.
+bool sg_fence_drop_applies(const MetallibFunction& fn);
 
 // Applied after maybe_relax_precision; the disk cache keeps the module with the fences. True: the module was changed.
 bool maybe_drop_subgroup_shared_fences(const MetallibFunction& fn, std::vector<uint32_t>& spirv);

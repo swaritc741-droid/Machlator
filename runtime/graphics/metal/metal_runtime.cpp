@@ -6,30 +6,70 @@
 #include "constexpr_sampler.hpp"
 #include "draw_trail.hpp"
 #include "indexed_draw_split.hpp"
+#include "metal_runtime_msl_entries.hpp"
+#include "metal_runtime_msl_known.hpp"
+#include "metal_runtime_recent_functions.hpp"
+#include "metal_runtime_shaders_ahead.hpp"
+#include "metal_runtime_source_text.hpp"
 #include "msl_to_air.hpp"
 #include "compile_governor.hpp"
 #include "metal_bg3fx.hpp"
+#include "metal_runtime_begun_pipelines.hpp"
+#include "metal_runtime_compute_run.hpp"
+#include "metal_runtime_cpu_copy.hpp"
+#include "metal_runtime_empty_fragment.hpp"
+#include "metal_runtime_fault_point.hpp"
+#include "metal_runtime_gpu_pauses.hpp"
+#include "metal_runtime_event_order.hpp"
+#include "metal_runtime_flash_rule.hpp"
+#include "metal_runtime_group_join.hpp"
+#include "metal_runtime_group_loops.hpp"
 #include "metal_runtime_group_rules.hpp"
 #include "metal_runtime_group_size.hpp"
-#include "mali_texture_budget.hpp"
+#include "metal_runtime_heap_faults.hpp"
+#include "metal_runtime_heap_rules.hpp"
+#include "metal_runtime_icb_batches.hpp"
+#include "metal_runtime_memory_views.hpp"
+#include "metal_runtime_mesh_compute.hpp"
+#include "metal_runtime_mesh_fallback.hpp"
+#include "metal_runtime_mesh_passes.hpp"
+#include "metal_runtime_mesh_stages.hpp"
+#include "metal_runtime_only_drawn.hpp"
 #include "metal_runtime_particles.hpp"
+#include "metal_runtime_pass_overlap.hpp"
+#include "metal_runtime_program.hpp"
 #include "metal_runtime_pso_wait.hpp"
+#include "metal_runtime_driver_crowd.hpp"
+#include "metal_runtime_format_rules.hpp"
 #include "metal_runtime_present_pacing.hpp"
+#include "metal_runtime_queued_uploads.hpp"
 #include "metal_runtime_readback_run.hpp"
 #include "metal_runtime_span_index.hpp"
+#include "metal_runtime_staging_pool.hpp"
+#include "metal_runtime_submit_note.hpp"
+#include "metal_runtime_args_refs.hpp"
+#include "metal_runtime_args_spare.hpp"
+#include "metal_runtime_cmd_parts.hpp"
+#include "metal_runtime_enc_state.hpp"
+#include "metal_runtime_xfer_ranges.hpp"
 #include "present_fit.hpp"
 #include "metal4_tables.hpp"
+#include "metal_runtime_buffer_cover.hpp"
 #include "shared_memory_regions.hpp"
 #include "metal_runtime_scene_detail.hpp"
+#include "metal_runtime_mtl4_buffers.hpp"
+#include "metal_runtime_second_view.hpp"
+#include "metal_runtime_one_piece.hpp"
 #include "metal_runtime_scene_rule.hpp"
 #include "bake_skip.hpp"
 #include "copy_wait.hpp"
+#include "heap_reserve.hpp"
 #include "heat_hold.hpp"
+#include "spirv_draw_merge.hpp"
 #include "split_pass.hpp"
 #include "vis_slots.hpp"
 #include "lost_pipelines.hpp"
 #include "open_cmdbufs.hpp"
-#include "pass_skip_command.hpp"
 
 #include <algorithm>
 #include <array>
@@ -58,6 +98,7 @@
 #include <vector>
 
 #include <climits>
+#include <fcntl.h>
 #include <malloc.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -74,13 +115,16 @@
 #include "../../core/memory_fault_hook.hpp"
 #include "../../core/thread_annotations.hpp"
 #include "../../game/memory_holders.hpp"
+#include "../../darwin/cold_memory.hpp"
 #include "../../darwin/darwin_abi.hpp"
+#include "../../darwin/freed_memory.hpp"
 #include "../../darwin/thread_placement.hpp"
 #include "../../darwin/thread_policy.hpp"
 #include "../../objc/objc_runtime.hpp"
 #include "../../frameworks/frameworks_core.hpp"
 #include "../../frameworks/vsync_pacer.hpp"
 #include "../../media/game_recorder.hpp"
+#include "../../media/recorder_time.hpp"
 #include "../framegen/lsfg_host.hpp"
 #include "../fsr4lite/fsr4lite_host.hpp"
 #include "../mvk/late_pipelines.hpp"
@@ -110,6 +154,7 @@ extern "C" void* darwin_Block_copy(void* blk);
 extern "C" void darwin_Block_release(void* blk);
 extern "C" void* darwin_dispatch_queue_create(const char* label, void* attr);
 extern "C" void darwin_dispatch_async_f(void* queue, void* context, void (*fn)(void*));
+extern "C" bool darwin_dispatch_on_concurrent_worker();
 // Blocking dispatch_semaphore_wait calls and time (darwin_dispatch.cpp), for the frame pacing log.
 extern "C" void darwin_dispatch_semaphore_stats(uint64_t* blocked_waits, uint64_t* blocked_ns);
 extern "C" bool darwin_dispatch_data_get(void* data, const uint8_t** out_bytes, size_t* out_size);
@@ -121,6 +166,8 @@ namespace machlator::gfx::metal {
 // Pixel format audit (defined next to the kMtlFormats table).
 void audit_format_use(uint64_t mtl_fmt, uint32_t use, const char* where);
 void log_format_capabilities();
+// Are A8Unorm textures images that hold alpha here (else R8 with a swizzle)?
+bool a8_images();
 
 // The Metal runtime is one translation unit: this file holds the public functions (metal_api.hpp) and includes the
 // parts below in a fixed order; each part sees everything before it. Split in 0.1.231 without changing the compiled
@@ -170,6 +217,9 @@ vk::VkContext* g_vk = nullptr;
 // Driver self-test, bindless infrastructure and the args ring: metal_runtime_core_bindless.inl
 #include "metal_runtime_core_bindless.inl"
 
+// Heap memory made ahead of the game's next heap (a switch): metal_runtime_mem_heap_reserve.inl
+#include "metal_runtime_mem_heap_reserve.inl"
+
 // MTLHeap placement and the texture memory pool: metal_runtime_mem_heaps.inl
 #include "metal_runtime_mem_heaps.inl"
 
@@ -215,17 +265,32 @@ vk::VkContext* g_vk = nullptr;
 // Scheduled shader-input watch a game profile sets up (DIAGWATCH lines): metal_runtime_diag_watch.inl
 #include "metal_runtime_diag_watch.inl"
 
-// Interface audit (UIAUDIT lines; on by itself on Adreno 840, marker machlator_ui_audit): metal_runtime_diag_ui_audit.inl
+// Interface audit (UIAUDIT lines; only with the marker machlator_ui_audit): metal_runtime_diag_ui_audit.inl
 #include "metal_runtime_diag_ui_audit.inl"
+
+// Vertex work of a pass beside the fragment work of the one before (Mali): metal_runtime_rec_pass_overlap.inl
+#include "metal_runtime_rec_pass_overlap.inl"
+
+// An encoder that goes on with the render pass of the one before it (a test switch): metal_runtime_rec_pass_join.inl
+#include "metal_runtime_rec_pass_join.inl"
+
+// Mesh pipelines without VK_EXT_mesh_shader, as compute work in front of the pass: metal_runtime_mesh_fallback.inl
+#include "metal_runtime_mesh_fallback.inl"
 
 // Render passes and the render command encoder: metal_runtime_rec_render_encoder.inl
 #include "metal_runtime_rec_render_encoder.inl"
+
+// Occlusion results the draws write themselves (a switch): metal_runtime_rec_vis_mark.inl
+#include "metal_runtime_rec_vis_mark.inl"
 
 // Skinning, LRZ stencil and compute threadgroup statistics: metal_runtime_diag_draw_stats.inl
 #include "metal_runtime_diag_draw_stats.inl"
 
 // Draws put off to the end of their render pass: metal_runtime_rec_postponed.inl
 #include "metal_runtime_rec_postponed.inl"
+
+// Runs of small draws recorded as one (a switch): metal_runtime_rec_draw_merge.inl
+#include "metal_runtime_rec_draw_merge.inl"
 
 // Draws, end of encoding, the compute encoder and dispatches: metal_runtime_rec_draw_dispatch.inl
 #include "metal_runtime_rec_draw_dispatch.inl"
@@ -236,6 +301,9 @@ vk::VkContext* g_vk = nullptr;
 // presentDrawable:, commit and present pacing: metal_runtime_submit_commit.inl
 #include "metal_runtime_recorder.inl"
 #include "metal_runtime_submit_commit.inl"
+
+// MTLEvent and the submission order it asks for: metal_runtime_submit_event_order.inl
+#include "metal_runtime_submit_event_order.inl"
 
 // Surface, swapchain and present of a game that calls Vulkan itself: metal_runtime_vk_direct.inl
 #include "metal_runtime_vk_direct.inl"
@@ -485,6 +553,7 @@ void on_memory_trim(int level) {
     }
     const vk::VkContext::MemoryStats ms = g_vk->memory_stats();
     g_vk->trim_memory();  // wakes the allocator's thread: it frees every empty block and the queued dedicated memory
+    heap_reserve::trim();
     MLR_LOGI(kTag, "onTrimMemory(%d): GPU memory %llu MiB, of it %llu MiB free inside GPU allocator blocks: %s", level,
              static_cast<unsigned long long>(ms.device_total() >> 20),
              static_cast<unsigned long long>((ms.pool_blocks > ms.pool_used ? ms.pool_blocks - ms.pool_used : 0) >> 20),
@@ -545,6 +614,8 @@ void get_perf_stats(MetalPerfStats& out) {
     out.gpu_fault_stubs = gpu_fault_stub_count();
 }
 
+uint32_t pipelines_left_by_start() { return g_hud_q_later.load(std::memory_order_relaxed); }
+
 void get_pipeline_hud_stats(PipelineHudStats& out) {
     constexpr auto r = std::memory_order_relaxed;
     out.building_gfx = std::max(0, g_hud_building_gfx.load(r));
@@ -603,12 +674,12 @@ void set_debug_options(const MetalDebugOptions& opts) {
     texmem::g_on.store(opts.texture_pool, std::memory_order_relaxed);
     heapmem::g_tex_place.store(opts.placement_heap_textures, std::memory_order_relaxed);
     if (opts.placement_heap_textures) {
-        MLR_LOGI(kTag, "Placement heap textures: in the heap's memory at the game's offsets, uncompressed (Debug switch "
-                 "\"Textures in the game's heap memory\")");
+        MLR_LOGI(kTag, "Placement heap textures: in the heap's memory at the game's offsets, uncompressed (the game's "
+                 "memory profile, or the Debug switch \"Textures in the game's heap memory\")");
     }
     g_linear_alias.store(opts.linear_alias, std::memory_order_relaxed);
     g_force_shader_quirks.store(opts.force_shader_quirks, std::memory_order_relaxed);
-    set_translator_ab(opts.translator_ab);
+    set_translator_ab(opts.translator_ab | (msaa_on() ? 0u : kTranslatorAbSingleSample));
     MLR_LOGI(kTag, "Translator A/B (machlator_translator_ab): D3D-semantic varyings %s, [[sample_mask]] input %s, "
              "clearUavInt %s, unguarded address offsets %s, dynamic root loads %s, texture-buffer entries %s%s",
              (opts.translator_ab & kTranslatorAbLegacyVaryings) ? "LEGACY (per-stage fallback Locations)"
@@ -624,6 +695,30 @@ void set_debug_options(const MetalDebugOptions& opts) {
                                                                     : "one unguarded 16-byte load",
              (opts.translator_ab & kTranslatorAbCacheBits) ? " -- shader cache variant _a<mask>, shaders are translated anew"
                                                            : "");
+    if (opts.translator_ab & kTranslatorAbRowLoads) {
+        MLR_LOGW(kTag, "Shaders read vectors at computed addresses whole, not word by word (MACHLATOR_ROW_LOADS=1)");
+    }
+    if (opts.translator_ab & kTranslatorAbOwnChecks) {
+        MLR_LOGW(kTag, "Shaders check every field of a buffer's element by itself, as they are written (MACHLATOR_FIELD_CHECKS=0)");
+    }
+    if (opts.translator_ab & kTranslatorAbJoinedRuns) {
+        MLR_LOGW(kTag, "Vertex shaders check a run of up to %u neighbouring words of a buffer once, not each word "
+                 "(MACHLATOR_JOINED_READS=1)%s", kJoinedRunWords,
+                 (opts.translator_ab & kTranslatorAbOwnChecks) ? "; without effect while MACHLATOR_FIELD_CHECKS=0" : "");
+    }
+    if (opts.translator_ab & kTranslatorAbCheckedAccess) {
+        MLR_LOGW(kTag, "Shaders keep the shader converter's checked reads where they are written, and its checked writes and "
+                 "float fields in their dearer forms, as before 2026-12-25 (MACHLATOR_CHECKED_ACCESS=0)");
+    }
+    if (opts.translator_ab & kTranslatorAbGridConstant) {
+        MLR_LOGW(kTag, "Kernels: a dispatch without a grid takes a pipeline of its own, in which no thread asks whether it lies "
+                 "outside one; nothing builds that pipeline ahead of the first dispatch (MACHLATOR_GRID_CONSTANT=1)");
+    }
+    if (opts.translator_ab & kTranslatorAbEndSwapWrites) {
+        MLR_LOGW(kTag, "Helper pixels: a fragment function that writes an image and has three reads or more gets one swap at "
+                 "its end and one in each write, not one behind each read (MACHLATOR_HELPER_END_SWAP=1); only where helper pixels "
+                 "are kept through reads (Turnip on Adreno 8xx)");
+    }
     sync_test::g_sites.store(opts.sync_test_sites, std::memory_order_relaxed);
     sync_test::g_serial.store(opts.sync_test_serial, std::memory_order_relaxed);
     g_args_delay_frames.store(opts.args_ring_delay, std::memory_order_relaxed);
@@ -794,6 +889,8 @@ void set_rt_gpu_family(bool on) {
              "the game may take its ray tracing path and compile shaders for Apple9)", on ? "on" : "off");
 }
 
+void set_apple8_family(bool on) { g_apple8_family.store(on, std::memory_order_relaxed); }
+
 void set_hdr_output(bool allowed, float sdr_white_nits, float max_nits) {
     if (!(sdr_white_nits > 1.0f)) sdr_white_nits = 203.0f;
     if (!(max_nits > sdr_white_nits)) max_nits = sdr_white_nits;
@@ -817,6 +914,8 @@ void set_render_pipelines_no_wait(bool on) {
     }
 }
 
+void set_pipelines_made_for_draws(bool on) { g_pso_for_draws.store(on, std::memory_order_relaxed); }
+
 void set_low_latency(bool on) {
     if (on) {
         // Switched on while the game runs: the learned delay starts from zero again (frame_start_delay treats a
@@ -839,6 +938,8 @@ void share_game_memory(bool on) {
         machlator::core::g_memory_unmap_hook.store(&sharedmem::before_unmap, std::memory_order_release);
         machlator::core::g_memory_protect_hook.store(&sharedmem::protect, std::memory_order_release);
         machlator::core::g_memory_keep_hook.store(&sharedmem::holds, std::memory_order_release);
+        machlator::core::g_memory_twice_hook.store(&sharedmem::show_twice, std::memory_order_release);
+        sharedmem::watch_joins();
         MLR_LOGI(kTag, "Shared memory: buffers made over the program's own memory give the GPU that memory itself");
     }
     sharedmem::g_on.store(on, std::memory_order_release);
@@ -856,6 +957,15 @@ void set_game_fg(uint32_t engine) {
 
 
 PipelineWarmupResult build_before_start(const std::vector<std::string>& shader_files, StartupBuild how, bool game_follows) {
+    if (game_follows && only_drawn()) {
+        how = StartupBuild::kLeast;
+        MLR_LOGI(kTag, "Only what is drawn (MACHLATOR_ONLY_DRAWN=1): shaders and pipelines are compiled when a draw or a dispatch "
+                 "asks for them; none ahead of that, none of earlier runs while the game runs");
+        if (!gfx_no_wait()) {
+            MLR_LOGW(kTag, "MACHLATOR_ONLY_DRAWN=1 does little while background compiling is switched off: every pipeline the "
+                     "game makes is built during its call");
+        }
+    }
     if (game_follows) {  // the switches are set before there is a log
         static constexpr const char* kHow[]{"only what it would stand still for", "that and the effects",
                                             "that and the effects, the rest while the game runs", "all"};
@@ -871,13 +981,14 @@ bool skip_startup_compiling() {
     int stage = 0;
     uint32_t done = 0, total = 0;
     get_startup_progress(stage, done, total);
-    const bool shaders = stage == static_cast<int>(StartupStage::WarmupShaders);
-    if (!shaders && stage != static_cast<int>(StartupStage::WarmupPipelines)) return false;
+    const bool shaders = stage == static_cast<int>(StartupStage::WarmupShaders), effects = stage == kStartupStageParticles;
+    if (!shaders && !effects && stage != static_cast<int>(StartupStage::WarmupPipelines)) return false;
     if (g_skip_compiling.exchange(true)) return false;
     MLR_LOGI(kTag, "Compiling before the start skipped by the player at %u of %u %s: what is in work is finished first", done, total,
-             shaders ? "shaders" : "pipelines");
+             shaders ? "shaders" : effects ? "effects" : "pipelines");
     return true;
 }
+uint32_t startup_seconds_left() { return particles::g_seconds_left.load(std::memory_order_relaxed); }
 
 uint32_t pipelines_holding_frame() {
     return g_pso_pool.stats.waiting.load(std::memory_order_relaxed) +
@@ -886,6 +997,10 @@ uint32_t pipelines_holding_frame() {
 
 void start_shader_pretranslation(std::vector<std::string> files) {
     if (files.empty()) return;
+    if (only_drawn()) {
+        MLR_LOGI(kTag, "Shader pre-translation: off (MACHLATOR_ONLY_DRAWN=1), %zu file(s) left alone", files.size());
+        return;
+    }
     // A network game (runtime/vfs): pre-translation would fetch every shader cache file whole and keep it in the
     // phone's cache for the run; the shaders are translated as the game asks for them instead.
     if (vfs::active()) {
@@ -962,6 +1077,9 @@ namespace {
 // Indirect command buffers (render commands written by shaders): metal_runtime_icb.inl
 #include "metal_runtime_icb.inl"
 
+// Mesh pipelines (object and mesh functions, drawMesh...): metal_runtime_mesh_desc.inl
+#include "metal_runtime_mesh_desc.inl"
+
 // MetalFX classes, storage self-test, pipeline cache per driver: metal_runtime_setup_support.inl
 #include "metal_runtime_setup_support.inl"
 
@@ -971,6 +1089,10 @@ namespace {
 // The part of Metal 4 a program can draw with (off unless asked for): metal_runtime_mtl4.inl
 #include "metal_runtime_mtl4.inl"
 void offer_metal4(loader::SymbolResolver& resolver) { mtl4::turn_on(resolver); }
+void offer_metal4_scaler() { mtl4::turn_on_scaler(); }
+void offer_metal4_temporal_scaler() { mtl4::turn_on_temporal_scaler(); }
+void compile_shaders_ahead(bool on) { g_shaders_ahead_on.store(on, std::memory_order_relaxed); }
 void set_usual_thread_group(uint32_t x, uint32_t y, uint32_t z) { g_group_sizes.set_unsaid({x, y, z}); }
+void set_library_stand_in(LibraryStandIn ask) { g_library_stand_in = ask; }
 
 }  // namespace machlator::gfx::metal

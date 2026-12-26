@@ -291,13 +291,12 @@ Context* new_context(PixelFormat* pf, Context* share, CGLError& err) {
     pf->refs.fetch_add(1, std::memory_order_relaxed);
     c->config = cfg;
     c->egl_context = ctx;
-    EGLint bits[4] = {};
-    e->GetConfigAttrib(e->dpy, cfg, EGL_RED_SIZE, &bits[0]);
-    e->GetConfigAttrib(e->dpy, cfg, EGL_GREEN_SIZE, &bits[1]);
-    e->GetConfigAttrib(e->dpy, cfg, EGL_BLUE_SIZE, &bits[2]);
-    e->GetConfigAttrib(e->dpy, cfg, EGL_ALPHA_SIZE, &bits[3]);
-    MLR_LOGI(kTag, "Context %p: %s, color bits %d %d %d %d%s", static_cast<void*>(c),
-             pf->core() ? "4.1 core" : "compatibility", bits[0], bits[1], bits[2], bits[3],
+    EGLint bits[7] = {};
+    constexpr EGLint kSizes[7] = {EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE, EGL_ALPHA_SIZE, EGL_DEPTH_SIZE, EGL_STENCIL_SIZE,
+                                  EGL_SAMPLES};
+    for (int i = 0; i < 7; ++i) e->GetConfigAttrib(e->dpy, cfg, kSizes[i], &bits[i]);
+    MLR_LOGI(kTag, "Context %p: %s, color bits %d %d %d %d, depth %d stencil %d samples %d%s", static_cast<void*>(c),
+             pf->core() ? "4.1 core" : "compatibility", bits[0], bits[1], bits[2], bits[3], bits[4], bits[5], bits[6],
              share ? ", sharing objects with another" : "");
     err = kCGLNoError;
     return c;

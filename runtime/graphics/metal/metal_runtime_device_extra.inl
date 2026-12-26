@@ -297,7 +297,7 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
         objc::register_method(objc::lookup_class("MlrMTLCommandQueue"), s, reinterpret_cast<IMP>(+[](void*, SEL, void*) {}));
     }
     objc::register_method(g_cls_cmd_buf, "useResidencySet:", reinterpret_cast<IMP>(+[](void*, SEL, void*) {}));
-    objc::register_method(g_cls_render_enc, "useHeap:stages:", reinterpret_cast<IMP>(+[](void*, SEL, void*, uint64_t) {}));
+    objc::register_method(g_cls_render_enc, "useHeap:stages:", MLR_ENC_IMP(+[](void*, SEL, void*, uint64_t) {}));
 
     // Where the GPU sits among several: one, built in.
     for (const char* s : {"peerGroupID", "location", "locationNumber", "maxTransferRate"}) {
@@ -319,7 +319,8 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
     }
     objc::register_method(g_cls_texture, "iosurfacePlane", reinterpret_cast<IMP>(+[](void*, SEL) -> uint64_t { return 0; }));
 
-    // Compile options newer than fast math: like it, they do not change what the MSL compiler makes.
+    // Compile options newer than fast math: like it, they do not change what the MSL compiler makes. What Relaxed and Safe
+    // promise about not-a-number and the infinities is a mode of the whole run (kTranslatorAbHonestNan).
     if (objc::ObjcClass* co = objc::lookup_class("MTLCompileOptions")) {
         objc::register_method(co, "setPreserveInvariance:", reinterpret_cast<IMP>(+[](void*, SEL, bool) {}));
         objc::register_method(co, "setMathMode:", reinterpret_cast<IMP>(+[](void*, SEL, int64_t) {}));

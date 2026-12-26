@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include "callback_gate.hpp"  // for frameworks_net.inl, which is a part of a namespace
+
 namespace machlator::frameworks::net {
 
 enum class KeyAlg : uint8_t { kUnknown, kRsa, kEc };

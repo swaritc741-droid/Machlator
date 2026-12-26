@@ -30,7 +30,7 @@ static std::shared_ptr<VideoFrame> new_frame(int w, int h, int64_t pts) {
     f->height = h;
     f->pts_us = pts;
     f->y_stride = f->uv_stride = static_cast<size_t>(w);
-    f->data.resize(static_cast<size_t>(w) * h * 3 / 2);
+    f->data.assign(static_cast<size_t>(w) * h * 3 / 2, uint8_t{1});  // as av::make_frame, whose bytes are not set: 1 is no picture's
     return f;
 }
 
@@ -204,6 +204,7 @@ struct Rules {
     int break_at = -1;      // the unit it dies on
     bool mute = false;      // gives nothing, ever
     int64_t slow_us = 0;    // a unit takes this long
+    int height = 16;        // rows of its pictures
 };
 struct Log {
     int fed = 0, ends = 0, restarts = 0;
@@ -239,7 +240,7 @@ public:
             if (r_.mute) held_.clear();
             if (!held_.empty() && (static_cast<int>(held_.size()) > r_.hold || (end_ && in_.empty()))) {
                 *key = held_.begin()->first;
-                *out = new_frame(16, 16, 0);
+                *out = new_frame(16, r_.height, 0);
                 std::fill((*out)->data.begin(), (*out)->data.end(), held_.begin()->second);
                 held_.erase(held_.begin());
                 return Took::kPicture;
@@ -312,7 +313,12 @@ static PictureDecoder::Unit unit(const Movie::Unit& u) {
 }
 static uint8_t read(const std::shared_ptr<VideoFrame>& f) {  // CVPixelBufferLockBaseAddress and a look
     if (f->waiting.load()) f->source->finish(*f);
-    return f->data[0];
+    const uint8_t luma = f->data[0], chroma = luma == 16 ? 128 : luma;
+    const size_t n = f->y_stride * static_cast<size_t>(f->height);
+    for (size_t i = 0; i < f->data.size(); ++i) {
+        if (f->data[i] != (i < n ? luma : chroma)) return 1;  // not written whole
+    }
+    return luma;
 }
 static std::vector<Shown> play(PictureDecoder& d, const Movie& m, int64_t shift = 0, bool drain = true) {
     struct Held {
@@ -405,6 +411,16 @@ static void pictures() {
         CHECK(s.size() == 13 && s[0].got == 16 && s[12].got == 16);
         CHECK(now_us() - t < 2'500'000);
         CHECK(d->stats().late);
+    }
+    {   // Pictures smaller than the stream says: black below them.
+        Log log;
+        auto d = std::make_shared<PictureDecoder>(std::make_unique<Fake>(Rules{.hold = 0, .height = 8}, &log), 16, 16, &new_frame);
+        const Movie m(1);
+        std::shared_ptr<VideoFrame> f;
+        CHECK(d->decode(unit(m.units[0]), true, 0, true, &f) && f);
+        read(f);
+        CHECK(!f->waiting.load() && f->data[0] == m.units[0].id && f->data[16 * 8 - 1] == m.units[0].id && f->data[16 * 8] == 16);
+        CHECK(f->data[16 * 16] == m.units[0].id && f->data[16 * 20 - 1] == m.units[0].id && f->data[16 * 20] == 128 && f->data.back() == 128);
     }
     {   // Dies on the way: the decode call says so, the pictures handed out before stay readable.
         Log log;

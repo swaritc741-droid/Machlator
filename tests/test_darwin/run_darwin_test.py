@@ -57,6 +57,7 @@ def main() -> int:
         ROOT / "runtime" / "loader" / "dyld_compat.cpp",
         ROOT / "runtime" / "darwin" / "darwin_errno_fs.cpp",
         ROOT / "runtime" / "darwin" / "darwin_memory.cpp",
+    ROOT / "runtime" / "darwin" / "cold_memory.cpp",
         ROOT / "runtime" / "darwin" / "darwin_threads.cpp",
         ROOT / "runtime" / "darwin" / "thread_placement.cpp",
         ROOT / "runtime" / "darwin" / "darwin_dispatch.cpp",
@@ -81,6 +82,31 @@ def main() -> int:
         ROOT / "runtime" / "vfs" / "net_client.cpp",
         ROOT / "runtime" / "vfs" / "net_cache.cpp",
         ROOT / "runtime" / "vfs" / "net_vfs.cpp",
+        # What the files above call in the rest of the runtime.
+        ROOT / "runtime" / "core" / "device_info.cpp",
+        ROOT / "runtime" / "darwin" / "darwin_libsystem_ext.cpp",
+        ROOT / "runtime" / "darwin" / "darwin_mach_host.cpp",
+        ROOT / "runtime" / "darwin" / "darwin_sqlite.cpp",
+        ROOT / "runtime" / "darwin" / "sd_reads.cpp",
+        ROOT / "runtime" / "media" / "game_recorder.cpp",
+        ROOT / "runtime" / "darwin" / "darwin_fts.cpp",
+        ROOT / "runtime" / "darwin" / "darwin_libarchive.cpp",
+        ROOT / "runtime" / "frameworks" / "carbon_keylayout.cpp",
+        ROOT / "runtime" / "frameworks" / "code_signature.cpp",
+        ROOT / "runtime" / "frameworks" / "core_haptics.cpp",
+        ROOT / "runtime" / "frameworks" / "curl_shims.cpp",
+        ROOT / "runtime" / "frameworks" / "darwin_compat_shims.cpp",
+        ROOT / "runtime" / "frameworks" / "frameworks_ext.cpp",
+        ROOT / "runtime" / "frameworks" / "host_net_util.cpp",
+        ROOT / "runtime" / "frameworks" / "secure_transport.cpp",
+        ROOT / "runtime" / "frameworks" / "iokit_hid.cpp",
+        ROOT / "runtime" / "frameworks" / "steam_bridge.cpp",
+        ROOT / "runtime" / "frameworks" / "steam_input.cpp",
+        ROOT / "runtime" / "frameworks" / "video_toolbox.cpp",
+        ROOT / "runtime" / "frameworks" / "zip_extract.cpp",
+        ROOT / "runtime" / "frameworks" / "image_decode.cpp",
+        ROOT / "runtime" / "frameworks" / "av_media.cpp",
+        ROOT / "runtime" / "frameworks" / "av_objects.cpp",
     ]
     run([
         CLANGXX,
@@ -89,12 +115,20 @@ def main() -> int:
         "-Wall",
         "-Wextra",
         "-static-libstdc++",
+        f"-I{ROOT / 'runtime'}",
         *[str(s) for s in sources],
         "-llog",
         "-laaudio",
+        "-lmediandk",
+        "-landroid",
+        "-Wl,--error-limit=0",
         "-o",
         test_exe,
     ])
+
+    if "--build-only" in sys.argv[1:]:  # no phone: the test only has to compile and link
+        print("built:", test_exe)
+        return 0
 
     remote = "/data/local/tmp/mlr_darwin_test"
     run([ADB, "shell", f"rm -rf {remote} && mkdir -p {remote}"])

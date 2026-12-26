@@ -509,29 +509,22 @@ void* new_enumerator(CFArrayObj* arr, objc::ObjcClass* cls = nullptr, std::strin
     return objc::autorelease_object(e);
 }
 
-// for-in over a dictionary walks its keys: the key objects of the last walk of each dictionary, kept until its next one.
-std::mutex g_dict_walk_mtx;
-struct DictWalk {
-    std::vector<void*> keys;
-    std::vector<void*> made;  // those key_object made: +1 each
-};
-std::unordered_map<const void*, DictWalk> g_dict_walk_keys;
-size_t dict_fast_enum(CFDictObj* d, objc::SEL, FastEnumState* st, void**, size_t) {
-    if (!d || !st || st->state != 0 || d->kv.empty()) return 0;
-    DictWalk walk;
-    for (const auto& kv : d->kv) {
-        void* key = key_object(d->kv, kv.first);
-        walk.keys.push_back(key);
-        if (key_is_made(key)) walk.made.push_back(key);
-    }
-    std::lock_guard lock(g_dict_walk_mtx);
-    DictWalk& slot = g_dict_walk_keys[d];
-    std::swap(slot, walk);
-    for (void* k : walk.made) release_any(k);
+// for-in over a dictionary walks its keys, a caller's buffer at a time; the dictionary has the key objects (DictStore).
+// Until 0.5.82 the next loop over it freed the keys of the one before: a loop inside a loop over the same dictionary, or
+// two threads, read freed strings.
+size_t dict_fast_enum(CFDictObj* d, objc::SEL, FastEnumState* st, void** objects, size_t room) {
+    if (!d || !st || !objects) return 0;
+    if (st->state == 0) st->extra[0] = st->extra[1] = st->extra[2] = 0;
+    const size_t n = d->kv.walk(st->extra, objects, room, +[](const DictStore& kv, const std::string& k, bool* made) -> void* {
+        void* plain = nullptr;
+        if (cf_plain_key_value(k, &plain)) return plain;
+        *made = !cf_key_needs_object(k);
+        return key_object(kv, k);
+    });
     st->state = 1;
-    st->items = slot.keys.data();
+    st->items = objects;
     st->mutations = &g_no_mutations;
-    return slot.keys.size();
+    return n;
 }
 
 // =====================================================================================================================
@@ -891,6 +884,7 @@ namespace {
 
 #include "frameworks_pointer_tables.inl"
 #include "frameworks_small_classes.inl"
+#include "frameworks_ordered_set.inl"
 
 void register_foundation_more(loader::SymbolResolver& resolver) {
     using objc::IMP;
@@ -909,6 +903,10 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
 #define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
 #define AM(cls, sel, ...) add_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
 #define ACM(cls, sel, ...) add_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+
+    resolver.register_host_symbol("_NSStringFromClass", reinterpret_cast<void*>(+[](ObjcClass* c) -> void* {
+        return c ? new_text(c->name ? c->name : "") : nullptr;
+    }));
 
     // --- NSObject ------------------------------------------------------------------------------------------------
     AM(nsobj, "performSelector:withObject:withObject:", +[](ObjcObject* self, SEL, SEL sel, void* a, void* b) -> void* {
@@ -1232,7 +1230,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                 release_any(part);
                 start = i + 1;
             }
-            return objc::autorelease_object(r);
+            return objc::autorelease_fresh(r);
         });
         AM(s, "enumerateLinesUsingBlock:", +[](void* self, SEL, void* blk) {
             if (!blk) return;
@@ -1302,7 +1300,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                 set_cocoa_error(error, 261, "The file \xE2\x80\x9C" + host_path(where) + "\xE2\x80\x9D couldn\xE2\x80\x99t be read in the encoding asked for.");
                 return nullptr;
             }
-            return new_text(text);
+            return objc::fresh_objects_freed() ? made_string(text) : new_text(text);
         };
         for (const char* sel : {"stringWithContentsOfFile:encoding:error:", "stringWithContentsOfURL:encoding:error:"}) {
             ACM(s, sel, +[](ObjcClass*, SEL, void* where, uint64_t enc, void** error) -> void* { return string_from(where, enc, error); });
@@ -1509,7 +1507,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             for (size_t i = 0; i < items.size() && !stop; ++i) {
                 objc::AutoreleasePoolScope pool;
                 void* key = key_object(self->kv, items[i].first);
-                if (key_is_made(key)) objc::autorelease_object(static_cast<ObjcObject*>(key));
+                if (key_is_made(key)) objc::autorelease_fresh(static_cast<ObjcObject*>(key));
                 invoke_block(blk, key, items[i].second, &stop);
             }
         });
@@ -1557,7 +1555,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             for (const auto& kv : self ? self->kv : DictStore()) {
                 if (stop) break;
                 void* key = key_object(self->kv, kv.first);
-                if (key_is_made(key)) objc::autorelease_object(static_cast<ObjcObject*>(key));
+                if (key_is_made(key)) objc::autorelease_fresh(static_cast<ObjcObject*>(key));
                 if (call_block<bool>(blk, key, kv.second, &stop)) keys.push_back(key);
             }
             return set_with(g_cls_nsset, keys);
@@ -1754,6 +1752,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
 
     register_pointer_tables();  // needs the sets
     register_small_classes();
+    register_ordered_set();
 
     // --- NSPredicate with a block --------------------------------------------------------------------------------
     if (ObjcClass* pred = objc::lookup_class("NSPredicate")) {
@@ -1800,7 +1799,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             auto* data = static_cast<CFDataObj*>(objc::alloc_object(g_cls_nsdata, sizeof(CFDataObj)));
             new (&data->bytes) std::vector<uint8_t>(std::move(bytes));
             objc::set_object_dtor(data, &cf_data_obj_dtor);
-            return objc::autorelease_object(data);
+            return objc::autorelease_fresh(data);
         };
         for (const char* sel : {"dataWithContentsOfFile:", "dataWithContentsOfURL:"}) {
             ACM(d, sel, +[](ObjcClass*, SEL, void* where) -> void* { return data_from(where, nullptr); });
@@ -1839,7 +1838,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             return init_from(self, other ? other->bytes : std::vector<uint8_t>());
         });
         ACM(d, "dataWithData:", +[](ObjcClass*, SEL, CFDataObj* other) -> void* {
-            return objc::autorelease_object(other ? new_data(other->bytes.data(), other->bytes.size()) : new_data(nullptr, 0));
+            return objc::autorelease_fresh(other ? new_data(other->bytes.data(), other->bytes.size()) : new_data(nullptr, 0));
         });
         for (const char* sel : {"writeToFile:atomically:", "writeToURL:atomically:"}) {
             AM(d, sel, +[](CFDataObj* self, SEL, void* where, bool atomic) -> bool {
@@ -1895,7 +1894,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                 set_cocoa_error(error, 256, "The data couldn\xE2\x80\x99t be compressed or decompressed.");
                 return nullptr;
             }
-            return objc::autorelease_object(new_data(out.data(), out.size()));
+            return objc::autorelease_fresh(new_data(out.data(), out.size()));
         };
         AM(d, "compressedDataUsingAlgorithm:error:", +[](CFDataObj* self, SEL, uint64_t a, void** e) -> void* { return recode(self, a, e, true); });
         AM(d, "decompressedDataUsingAlgorithm:error:", +[](CFDataObj* self, SEL, uint64_t a, void** e) -> void* { return recode(self, a, e, false); });
@@ -2179,6 +2178,55 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             release_any(self);
             return retain_any(fw_msg(g_cls_nsurl, "URLWithString:", s));
         });
+        // An address read against another one (RFC 3986, 5.2, without the "." and ".." of a path, which opening it resolves).
+        // Sniper Elite 4 makes the names of its files so (issue 137). A file URL is a path here, and one that names a folder
+        // has no "/" at its end, so what stands there on the drive decides.
+        static std::string (*const against)(std::string, const void*, bool) = +[](std::string t, const void* base, bool coded) -> std::string {
+            const std::string b = base ? cf_string_utf8(base) : std::string();
+            if (b.empty() || (coded && (t.find("://") != std::string::npos || t.rfind("file:", 0) == 0))) return t;
+            const size_t scheme = b.find("://");
+            if (scheme == std::string::npos) {
+                if (coded) {
+                    if (void* plain = fw_msg(make_nsstring(t), "stringByRemovingPercentEncoding")) t = cf_string_utf8(plain);
+                }
+                if (t.empty() || t[0] == '/') return t.empty() ? b : t;
+                struct stat st {};
+                if (b.back() == '/') return b + t;
+                if (::stat(b.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return b + "/" + t;
+                const size_t cut = b.rfind('/');
+                return cut == std::string::npos ? t : b.substr(0, cut + 1) + t;
+            }
+            if (t.empty()) return b.substr(0, b.find('#'));
+            if (t.rfind("//", 0) == 0) return b.substr(0, scheme + 1) + t;
+            const size_t path = std::min(b.find_first_of("/?#", scheme + 3), b.size());
+            if (t[0] == '/') return b.substr(0, path) + t;
+            const size_t end = std::min(b.find_first_of(t[0] == '#' ? "#" : "?#", path), b.size());
+            if (t[0] == '?' || t[0] == '#') return b.substr(0, end) + t;
+            const size_t cut = end > path ? b.rfind('/', end - 1) : std::string::npos;
+            return (cut == std::string::npos || cut < path ? b.substr(0, path) + "/" : b.substr(0, cut + 1)) + t;
+        };
+        ACM(g_cls_nsurl, "URLWithString:relativeToURL:", +[](ObjcClass*, SEL, void* s, void* base) -> void* {
+            return s ? objc::autorelease_object(static_cast<ObjcObject*>(fw_msg(g_cls_nsurl, "URLWithString:", make_nsstring(against(cf_string_utf8(s), base, true)))))
+                     : nullptr;
+        });
+        AM(g_cls_nsurl, "initWithString:relativeToURL:", +[](void* self, SEL, void* s, void* base) -> void* {
+            release_any(self);
+            return s ? fw_msg(g_cls_nsurl, "URLWithString:", make_nsstring(against(cf_string_utf8(s), base, true))) : nullptr;
+        });
+        ACM(g_cls_nsurl, "fileURLWithPath:relativeToURL:", +[](ObjcClass*, SEL, void* p, void* base) -> void* {
+            return p ? objc::autorelease_object(static_cast<ObjcObject*>(nsurl_fileURLWithPath(
+                           g_cls_nsurl, nullptr, make_nsstring(against(cf_string_utf8(p), base, false))))) : nullptr;
+        });
+        ACM(g_cls_nsurl, "fileURLWithPath:isDirectory:relativeToURL:", +[](ObjcClass*, SEL, void* p, bool, void* base) -> void* {
+            return fw_msg(g_cls_nsurl, "fileURLWithPath:relativeToURL:", p, base);
+        });
+        AM(g_cls_nsurl, "initFileURLWithPath:relativeToURL:", +[](void* self, SEL, void* p, void* base) -> void* {
+            release_any(self);
+            return p ? nsurl_fileURLWithPath(g_cls_nsurl, nullptr, make_nsstring(against(cf_string_utf8(p), base, false))) : nullptr;
+        });
+        AM(g_cls_nsurl, "initFileURLWithPath:isDirectory:relativeToURL:", +[](void* self, SEL, void* p, bool, void* base) -> void* {
+            return fw_msg(self, "initFileURLWithPath:relativeToURL:", p, base);
+        });
         // The parts of a web address (an NSURL of +URLWithString:; file URLs are paths).
         static std::string (*const url_part)(const void*, int) = +[](const void* self, int part) -> std::string {
             const std::string t = cf_string_utf8(self);
@@ -2249,12 +2297,18 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             }
             return objc::autorelease_object(r);
         });
-        AM(g_cls_nsurl, "isEqual:", +[](void* self, SEL, void* other) -> bool {
-            return self == other || (other && cf_string_utf8(self) == cf_string_utf8(other) &&
-                                     (objc::object_class(other) == g_cls_nsurl || cf_is_string(other)));
+        // In place of NSObject's own, which AM would leave there.
+        const auto instead = [](const char* sel, auto fn) { objc::register_method(g_cls_nsurl, sel, reinterpret_cast<IMP>(fn)); };
+        instead("isEqual:", +[](void* self, SEL, void* other) -> bool {
+            return self == other || (other && (objc::object_class(other) == g_cls_nsurl || cf_is_string(other)) &&
+                                     cf_string_utf8(self) == cf_string_utf8(other));
         });
-        AM(g_cls_nsurl, "hash", +[](void* self, SEL) -> uint64_t { return std::hash<std::string>()(cf_string_utf8(self)); });
-        AM(g_cls_nsurl, "description", +[](void* self, SEL) -> void* { return fw_msg(self, "absoluteString"); });
+        instead("hash", +[](void* self, SEL) -> uint64_t { return std::hash<std::string>()(cf_string_utf8(self)); });
+        instead("description", +[](void* self, SEL) -> void* { return fw_msg(self, "absoluteString"); });
+        AM(g_cls_nsurl, "fileSystemRepresentation", +[](void* self, SEL) -> const char* {
+            void* path = fw_msg(self, "path");
+            return path ? fw_msg<const char*>(path, "fileSystemRepresentation") : nullptr;
+        });
         AM(g_cls_nsurl, "relativeString", +[](void* self, SEL) -> void* { return fw_msg(self, "absoluteString"); });
         AM(g_cls_nsurl, "baseURL", +[](void*, SEL) -> void* { return nullptr; });
     }

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <utility>
 #include <vector>
 
 namespace machlator::media {
@@ -42,6 +43,52 @@ private:
     };
     std::deque<Sent> sent_;
     int64_t last_ = INT64_MIN / 2;
+};
+
+// The moment a picture has in the file. The game hands its pictures over whenever they are done, the screen changes only at its
+// own beat: Resident Evil Village (log 160810) gave them 12 to 65 ms apart, and on the screen of 60 Hz nearly all stood for one
+// refresh. A file with the moments of the hand-over stutters where the player saw none, because the screen it is played on has a
+// beat too. So the pictures go to the refreshes of the screen: one at a time, the same number of refreshes after each other as
+// long as the game's speed allows it. What a game shows beyond the screen's rate (106 a second in a menu) is left out, as the
+// screen left it out.
+class ScreenBeat {
+public:
+    // A picture handed to the screen at `at` (ns). `period`: a refresh; 0 = not known, the moment stays as it is. `every`: the
+    // screen's queue shows each picture (FIFO), none takes the place of another. Returns its moment, later than the one before, or
+    // -1: the screen has no refresh for it.
+    int64_t place(int64_t at, int64_t period, bool every) {
+        const int64_t since = at - std::exchange(before_, at);
+        if (period <= 0 || !begun_) {
+            begun_ = true;
+            last_ = std::max(at, last_ + 1000);
+            return last_;
+        }
+        const double p = static_cast<double>(period);
+        const double apart = std::clamp(static_cast<double>(since) / p, 0.0, 8.0);
+        step_ = step_ < 0.0 ? apart : step_ + (apart - step_) / 8.0;
+        const double off = static_cast<double>(at - last_) / p;
+        // As many refreshes as the pictures are apart on average, until the file is a whole one away from the game.
+        double n = std::max(1.0, std::round(step_));
+        if (std::abs(off - n) > 1.0) n = std::max(1.0, std::round(off));
+        // The one before has this refresh already. A queue goes on to the next, unless it is so far ahead that the refresh cannot
+        // be what it was said to be.
+        if (off < (every ? -3.0 : 0.0)) n = 0.0;
+        if (n < 1.0) {
+            ++beyond;
+            return -1;
+        }
+        last_ += std::llround(n * p);
+        ++steps[n < 4.0 ? static_cast<size_t>(n) - 1 : 3];
+        return last_;
+    }
+
+    uint64_t steps[4]{};  // for the log: pictures 1, 2, 3 and more refreshes after the one before
+    uint64_t beyond = 0;  // left out
+
+private:
+    int64_t last_ = INT64_MIN / 2, before_ = 0;
+    double step_ = -1.0;  // refreshes from picture to picture, smoothed; -1: not known yet
+    bool begun_ = false;
 };
 
 // Which of two encoders a recording goes on with: the phone's encoder block (0) or the one on the processor (1). For the first

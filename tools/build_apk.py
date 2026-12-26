@@ -25,6 +25,7 @@ import host_load  # noqa: E402
 import launcher_strings  # noqa: E402
 import steam_libs  # noqa: E402
 import toolchain  # noqa: E402
+from translator_id import mesh_translator_id, msl_translator_id, translator_id  # noqa: E402
 import zink_libs  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,7 +53,9 @@ TARGET = "--target=aarch64-linux-android34"
 # helper (__aarch64_ldadd8_acq_rel, __aarch64_cas8_acq ...) that checks for LSE at run time. The game binary itself needs
 # ARMv8.5, so every phone that can run it has LSE (v8.1) and RCpc (LDAPR): with them the compiler puts ldadd / cas /
 # swp / ldapr inline. Covers C, C++ and the inline / top-level asm (same integrated assembler; it only accepts more).
-ARCH_FLAGS = ["-march=armv8.2-a+lse+rcpc"]
+# -fno-emulated-tls: real ELF thread-locals (Android 10+; minSdk is 31). The NDK's default is a call of
+# __emutls_get_address for each access, and that one allocates with malloc.
+ARCH_FLAGS = ["-march=armv8.2-a+lse+rcpc", "-fno-emulated-tls"]
 CMAKE_LISTS = APP_DIR / "CMakeLists.txt"
 RES_DIR = APP_DIR / "src" / "main" / "res"
 # Licence texts shipped inside the APK (assets/licenses/): the APK carries GPL-3.0 code (libmlr_lsfg.so, libmlr_fsr4lite.so) and
@@ -159,19 +162,6 @@ def store_version(code: int, name: str) -> None:
         path.write_text(new_text, encoding="utf-8")
 
 
-def translator_id() -> str:
-    """16 hex digits: SHA-256 of the AIR -> SPIR-V translator sources (runtime/graphics/metal, everything but the
-    metal_runtime* files), line endings normalised. The shader cache keeps it and empties itself when it changes."""
-    import hashlib
-    h = hashlib.sha256()
-    metal = ROOT / "runtime" / "graphics" / "metal"
-    for p in sorted(metal.iterdir()):
-        if p.is_file() and p.suffix in (".cpp", ".hpp", ".inl", ".h") and not p.name.startswith("metal_runtime"):
-            h.update(p.name.encode())
-            h.update(p.read_bytes().replace(b"\r\n", b"\n"))
-    return h.hexdigest()[:16]
-
-
 def cmake_sources(target: str, command: str = "add_library", keyword: str = "SHARED") -> list[Path]:
     """Sources of add_library(<target> SHARED ...) in android-app/CMakeLists.txt: the one list of what is built.
 
@@ -240,8 +230,10 @@ def compile_units(sources: list[Path], flags: list[str], per_file: dict[str, lis
         if obj.exists():
             obj.unlink()
         host_load.wait_for_ram(f"compiling {src.name}", 1536)
+        started = time.time()
         res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res.returncode == 0:
+            os.utime(obj, (started, started))  # a header saved while this ran is newer than the object
             cmd_file.write_text("\n".join(cmd), encoding="utf-8")
         return src, res, time.monotonic() - t0
 
@@ -554,7 +546,9 @@ def main() -> int:
         # The translator id (hash of the AIR -> SPIR-V sources) goes to metal_shaders.cpp only: a changed translator
         # empties the shader / pipeline cache by itself (0.1.78), no kShaderCacheVersion bump or "clear cache" needed.
         {"game_runner.cpp": [f"-DMLR_BUILD_VERSION_RAW={version_name}"],
-         "metal_shaders.cpp": [f"-DMLR_TRANSLATOR_ID=0x{translator_id()}ULL"]},
+         "metal_shaders.cpp": [f"-DMLR_TRANSLATOR_ID=0x{translator_id()}ULL",
+                               f"-DMLR_MSL_TRANSLATOR_ID=0x{msl_translator_id()}ULL",
+                               f"-DMLR_MESH_TRANSLATOR_ID=0x{mesh_translator_id()}ULL"]},
         "machlator",
     )
     link_and_strip(
@@ -569,6 +563,9 @@ def main() -> int:
             "-llog",
             # A source missing from the list must fail the link, not dlopen on the phone (0.1.26).
             "-Wl,--no-undefined",
+            # The library's calls of its own exported functions go straight to them, not through a symbol search by name at
+            # load and the PLT: no other library defines or replaces them.
+            "-Wl,-Bsymbolic-functions",
             *[f"-Wl,--wrap={f}" for f in HEAP_GUARD_WRAP],
         ],
         "libmachlator.so",
@@ -662,6 +659,7 @@ def main() -> int:
     # 3. Dex classes + kotlin-stdlib
     run([
         D8,
+        "--release",  # d8's default is a debug build; line numbers stay in both
         "--lib",
         str(PLATFORM_JAR),
         "--min-api",

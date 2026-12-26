@@ -22,6 +22,11 @@
 //     texel past the one under the output pixel.
 //   * NaN / Inf colour is replaced by black and colour is clamped to the half-float range.
 //   * Push constants instead of the uniform buffer.
+//   * Two more reasons to drop the history, beside the original's depth clip, which looks at this frame's depth alone:
+//     what lay at the previous position was nearer than what lies here now (the previous frame's depth, kept in
+//     PrevDepth: ground that a moving figure has just uncovered), and the texel's own motion differs from that of its
+//     nearest neighbour (the rim around a figure that moves on its own). Without them a figure standing before a
+//     turning camera left a trail of its colour behind it.
 //   The depth clip, the simple tonemap and the packed 11:11:10 YCoCg are the original's.
 //
 //   glslc --target-env=vulkan1.1 -O -mfmt=num sgsr2_convert.comp -o sgsr2_convert.spv.inc
@@ -33,6 +38,8 @@ layout(set = 0, binding = 1) uniform highp sampler2DArray InputDepth;     // nea
 layout(set = 0, binding = 2) uniform highp sampler2DArray InputVelocity;  // nearest
 layout(set = 0, binding = 3, rgba16f) uniform writeonly mediump image2DArray MotionDepthClipAlphaBuffer;
 layout(set = 0, binding = 4, r32ui) uniform writeonly highp uimage2DArray YCoCgColor;
+layout(set = 0, binding = 5) uniform highp sampler2DArray PrevDepth;            // nearest, gathered: 1 near, 0 far
+layout(set = 0, binding = 6, r32f) uniform writeonly highp image2DArray DepthOut;  // the same of this frame
 
 layout(push_constant) uniform Params
 {
@@ -43,7 +50,8 @@ layout(push_constant) uniform Params
     float depthMode;    // +1 reversed-Z (near = 1), -1 standard-Z (near = 0), 0 no depth texture
     float depthSep;     // Ksep * Kfov * length(renderSize) of the original
     float preExposure;  // the original's preExposure: the constant of its simple tonemap
-    float pad;
+    float prevDepth;    // 1 = PrevDepth holds the previous frame's depth
+    vec2  prevScale;    // the previous frame's render size / this one's (dynamic resolution)
 } params;
 
 // The 2x2 texels around texel corner `corner` (x = (c-1, c), y = (c, c), z = (c, c-1), w = (c-1, c-1)), near = 0.
@@ -76,6 +84,7 @@ void main()
 
     float depthclip = 0.0;
     ivec2 nearestOff = ivec2(0);
+    float nearestZ = 1.0;
     if (params.depthMode != 0.0)
     {
         const vec4 topleft = gatherDepth(InputPos);
@@ -95,6 +104,7 @@ void main()
         nearer(bottomLeft.z, ivec2(0, 1), nearest, nearestOff);
         nearer(bottomLeft.w, ivec2(-1, 1), nearest, nearestOff);
         nearer(bottomRight.w, ivec2(1, 1), nearest, nearestOff);
+        nearestZ = nearest;
 
         if (maxC < 1.0 - 1.0e-05f)
         {
@@ -120,6 +130,27 @@ void main()
     vec2 mv = texelFetch(InputVelocity, ivec3(mvPos, 0), 0).xy * params.mvScale;  // input pixels, prev = cur + mv
     if (any(isnan(mv)) || any(isinf(mv))) mv = vec2(0.0);
     const vec2 motion = -2.0 * mv / params.content;
+
+    // The rim of something that moves on its own: this texel's own vector against the dilated one, in input pixels.
+    const ivec2 ownPos = clamp(ivec2((vec2(InputPos) + vec2(0.5)) * params.mvTexel), ivec2(0), mvMax);
+    vec2 own = texelFetch(InputVelocity, ivec3(ownPos, 0), 0).xy * params.mvScale;
+    if (any(isnan(own)) || any(isinf(own))) own = mv;
+    depthclip = max(depthclip, smoothstep(0.5, 2.0, length(own - mv)));
+
+    // Uncovered ground: even the farthest of the four texels around the previous position was nearer than this one.
+    if (params.depthMode != 0.0)
+    {
+        const float now = 1.0 - nearestZ;  // 1 near, 0 far: its ratio is the ratio of the distances
+        const vec2 before = vec2(InputPos) + vec2(0.5) + mv;
+        if (params.prevDepth != 0.0 && all(greaterThan(before, vec2(0.0))) && all(lessThan(before, params.content)))
+        {
+            const vec4 g = textureGather(PrevDepth, vec3(before * params.prevScale / vec2(textureSize(PrevDepth, 0).xy), 0.0), 0);
+            const float then = min(min(g.x, g.y), min(g.z, g.w));
+            const float slack = 0.05 + 2.0 * length(mv / params.content);  // a surface seen at an angle, moving
+            depthclip = max(depthclip, smoothstep(1.0 + slack, 1.0 + 2.0 * slack, then / max(now, 1.0e-6)));
+        }
+        imageStore(DepthOut, ivec3(OutPos, 0), vec4(now));
+    }
 
     ////////////compute luma
     vec3 Colorrgb = texelFetch(InputColor, ivec3(InputPos, 0), 0).xyz;

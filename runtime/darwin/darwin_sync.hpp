@@ -47,7 +47,9 @@ void log_sync_mode_once();
 // Which user a semaphore belongs to, for the statistics line.
 enum class SemKind : uint8_t { Dispatch = 0, Mach = 1, Other = 2 };
 
-class FutexSemaphore {
+// On cache lines of its own (40 bytes otherwise): a pool of workers has a semaphore each, made one after the other, and a
+// signal to one would disturb the thread that spins or stands still on its neighbour.
+class alignas(64) FutexSemaphore {
 public:
     explicit FutexSemaphore(int32_t initial = 0, SemKind kind = SemKind::Other) noexcept;
     FutexSemaphore(const FutexSemaphore&) = delete;
@@ -126,9 +128,13 @@ private:
 // awake for up to 100 us, its core standing still, as FutexSemaphore's waiters do; and a signal with nobody asleep is one
 // atomic operation.
 //   state_ = number (high half, the futex word) | sleepers (low half). A signal is one fetch_add and, with sleepers,
-//   FUTEX_WAKE on the address: it does not look at the object again, which the woken thread may have destroyed.
+//   FUTEX_WAKE on the address, after which it takes the threads it woke off the sleepers; a thread that leaves its sleep any
+//   other way (deadline, number changed) takes itself off. The woken thread may have destroyed the variable by then: its
+//   memory stays a CondVar's (see take()), and the count is right whoever has it next.
 //   A waiter reads the number while it still holds the mutex, so no signal after that is missed.
-class CondVar {
+// A cache line each: a write to a neighbour would end the wait of a core that stands still here (wait_for_write), and
+// signals from several threads to different variables would share a line.
+class alignas(64) CondVar {
 public:
     CondVar() = default;
     CondVar(const CondVar&) = delete;

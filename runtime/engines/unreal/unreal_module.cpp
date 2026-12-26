@@ -339,8 +339,18 @@ void apply_user_cvars() {
             for (std::string l; std::getline(in, l);) if (!l.empty()) ours.push_back(l);
         }
         if (ours.empty() && wanted.empty()) continue;
-        if (std::ifstream in{ini}) {
-            for (std::string l; std::getline(in, l);) {
+        const bool there = ::stat(ini.c_str(), &st) == 0;
+        if (there || errno != ENOENT) {
+            // The file is written anew from these lines: one that cannot be read whole must not lose the player's settings.
+            std::string text;
+            if (std::ifstream in{ini, std::ios::binary}; there && in) text.assign(std::istreambuf_iterator<char>(in), {});
+            if (!there || text.size() != static_cast<size_t>(st.st_size)) {
+                MLR_LOGW(kTag, "UE cvars: %s cannot be read whole: left as it is, the settings asked for do not take part",
+                         ini.c_str());
+                continue;
+            }
+            std::istringstream all{text};
+            for (std::string l; std::getline(all, l);) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
                 lines.push_back(l);
             }

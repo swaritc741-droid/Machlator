@@ -20,6 +20,10 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
+// Machlator: five samples of the input (the nearest one and its four neighbours) in place of the 3x3: the player's choice.
+// 0 - 2 are in ffx_fsr3upscaler_callbacks_glsl.h; this one is here so that only the accumulate passes have it.
+layout (constant_id = 3) const bool kMlrFiveSamples = false;
+
 void Deringing(RectificationBox clippingBox, FFX_PARAMETER_INOUT FfxFloat32x3 fColor)
 {
     fColor = clamp(fColor, clippingBox.aabbMin, clippingBox.aabbMax);
@@ -405,6 +409,8 @@ void ComputeUpsampledColorAndWeight(const AccumulationPassCommonParams params, F
     RGBToYCoCgPaired(CenterR, CenterG, CenterB);
 
 #else
+    // Machlator: with five samples the four corners of the 3x3 are neither read nor weighed (specialization constant 3).
+#define MLR_SAMPLE_USED(row, col) (!kMlrFiveSamples || (row) == 1 || (col) == 1)
     FfxFloat32x3 fSamples[9];
     FfxInt32 iSampleIndex = 0;
 
@@ -416,7 +422,10 @@ void ComputeUpsampledColorAndWeight(const AccumulationPassCommonParams params, F
             const FfxInt32x2 iSrcSamplePos = FfxInt32x2(iSrcInputPos) + offsetTL + iSampleColRow;
             const FfxInt32x2 iSampleCoord = ClampLoad(iSrcSamplePos, FfxInt32x2(0, 0), FfxInt32x2(RenderSize()));
 
-            fSamples[iSampleIndex] = LoadPreparedColor(iSampleCoord);
+            if (MLR_SAMPLE_USED(row, col))
+                fSamples[iSampleIndex] = LoadPreparedColor(iSampleCoord);
+            else
+                fSamples[iSampleIndex] = FfxFloat32x3(0.0f, 0.0f, 0.0f);
 
             ++iSampleIndex;
         }
@@ -596,6 +605,8 @@ void ComputeUpsampledColorAndWeight(const AccumulationPassCommonParams params, F
             const FfxInt32x2 iSrcSamplePos   = FfxInt32x2(iSrcInputPos) + FfxInt32x2(offsetTL) + sampleColRow;
             const FfxFloat32 fOnScreenFactor = FfxFloat32(IsOnScreen(FfxInt32x2(iSrcSamplePos), FfxInt32x2(RenderSize())));
 
+            if (MLR_SAMPLE_USED(row, col))
+            {
             if (!bIsInitialSample)
             {
                 const FfxFloat32 fSampleWeight = fOnScreenFactor * FfxFloat32(GetUpsampleLanczosWeight(fSrcSampleOffset, fKernelBias));
@@ -610,8 +621,9 @@ void ComputeUpsampledColorAndWeight(const AccumulationPassCommonParams params, F
                 const FfxFloat32 fSrcSampleOffsetSq = dot(fSrcSampleOffset, fSrcSampleOffset);
                 const FfxFloat32 fBoxSampleWeight   = exp(fRectificationCurveBias * fSrcSampleOffsetSq) * fOnScreenFactor;
 
-                const FfxBoolean bInitialSample = (row == 0) && (col == 0);
+                const FfxBoolean bInitialSample = (row == 0) && (col == (kMlrFiveSamples ? 1 : 0));
                 RectificationBoxAddSample(bInitialSample, data.clippingBox, fSamples[iSampleIndex], fBoxSampleWeight);
+            }
             }
             ++iSampleIndex;
         }

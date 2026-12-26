@@ -33,6 +33,7 @@ template <typename Result>
 struct CompileSlot {
     std::atomic<CompileJobBase*> job;  // not null until `value` is there
     std::atomic<BuildRank> rank;       // what its draws have asked for meanwhile
+    std::atomic<uint32_t> asks;        // draws left out for want of it, the late ones counting most (next_job)
     Result value;
 
     bool pending() const { return job.load(std::memory_order_acquire) != nullptr; }
@@ -42,7 +43,8 @@ struct CompileSlot {
 // the frame stands still and leaves its cores free, so more of the threads work then (set_limits).
 //
 // A Build may have two functions more, both called under the pool's lock:
-//   uint64_t urgency() const   which of the builds of rank kWanted goes first (the largest; without it the oldest);
+//   uint64_t urgency() const   which of the builds of rank kWanted goes first: the largest, of those alike the oldest.
+//                              Without it the one most draws are left out for now;
 //   void begun(BuildRank)      a thread takes it now, at this rank.
 template <typename Build, typename Result>
 class CompilePool {
@@ -62,6 +64,8 @@ public:
         std::atomic<uint32_t> queued{0}, wanted{0}, running{0};  // now; wanted = those with a rank above kCreated
         std::atomic<uint32_t> waiting{0};                        // threads inside wait() now
         std::atomic<uint32_t> max_queued{0};
+        // Of those a draw was left out for: how many are there now, and the time from the first such draw until then.
+        std::atomic<uint64_t> wanted_done{0}, wanted_ns{0}, wanted_max_ns{0};
         // Those set aside (kAside), in none of the numbers above until a draw asks for them: how many ever, how many of them
         // were asked for, built in spare time, went away unbuilt; and how many there are now.
         std::atomic<uint64_t> aside{0}, aside_wanted{0}, aside_built{0}, aside_gone{0};
@@ -110,6 +114,7 @@ public:
             std::lock_guard lock(mtx_);
             background = background && !stopped_;
             slot.rank.store(rank, std::memory_order_relaxed);
+            slot.asks.store(0, std::memory_order_relaxed);
             slot.job.store(job, std::memory_order_release);
             queue(rank).push_back(job);
             if (rank == BuildRank::kAside) {
@@ -128,14 +133,16 @@ public:
     // Is the slot's value still missing? Its build then goes behind the last one of that rank, unless it is ahead already.
     bool missing(Slot& slot, BuildRank rank) {
         if (!slot.pending()) return false;
+        if (rank == BuildRank::kWanted) slot.asks.fetch_add(1, std::memory_order_relaxed);
         if (slot.rank.load(std::memory_order_relaxed) >= rank) return true;
         std::lock_guard lock(mtx_);
         Job* job = job_of(slot);
         if (!job) return false;
         const BuildRank was = slot.rank.load(std::memory_order_relaxed);
         if (was >= rank) return true;
+        if (rank == BuildRank::kWanted) job->wanted_at = std::chrono::steady_clock::now();
         if (!job->running) {
-            std::erase(queue(was), job);
+            remove(queue(was), job);
             queue(rank).push_back(job);
             note_sizes();
             if (was == BuildRank::kAside) from_aside();
@@ -150,9 +157,6 @@ public:
     // waits for the threads that have the others.
     void wait_all(Slot* const* slots, size_t n) {
         const auto t0 = std::chrono::steady_clock::now();
-        auto since = [](auto t) {
-            return static_cast<uint64_t>(std::chrono::nanoseconds(std::chrono::steady_clock::now() - t).count());
-        };
         std::unique_lock lock(mtx_);
         stats.waiting.store(++waiting_, std::memory_order_relaxed);
         if (any_job()) work_cv_.notify_all();  // more threads may work now
@@ -170,10 +174,15 @@ public:
             done_cv_.wait(lock, [slot = slots[i]] { return !slot->pending(); });
         }
         stats.waiting.store(--waiting_, std::memory_order_relaxed);
-        stats.stood_ns.fetch_add(since(t0), std::memory_order_relaxed);
+        // The thread that does those set aside does none while somebody waits here, and nobody else tells it of the end.
+        if (!waiting_ && !queue(BuildRank::kAside).empty()) work_cv_.notify_all();
+        // One end for both: a thread put aside between two readings of the clock had waited longer than it stood.
+        const auto end = std::chrono::steady_clock::now();
+        const auto until_end = [end](auto t) { return static_cast<uint64_t>(std::chrono::nanoseconds(end - t).count()); };
+        stats.stood_ns.fetch_add(until_end(t0), std::memory_order_relaxed);
         if (waited) {
             stats.waits.fetch_add(1, std::memory_order_relaxed);
-            stats.wait_ns.fetch_add(since(t1), std::memory_order_relaxed);
+            stats.wait_ns.fetch_add(until_end(t1), std::memory_order_relaxed);
         }
     }
 
@@ -279,6 +288,7 @@ private:
         void* owner = nullptr;
         bool running = false;
         bool spare = false;  // begun in spare time: nobody has asked for it
+        std::chrono::steady_clock::time_point wanted_at{};  // the first draw left out for want of it; zero = none
     };
 
     // All of these under mtx_.
@@ -296,18 +306,22 @@ private:
     Job* next_job() {
         if (auto& needed = queue(BuildRank::kNeeded); !needed.empty()) return needed.front();
         if (auto& wanted = queue(BuildRank::kWanted); !wanted.empty()) {
-            if constexpr (requires(const Build& b) { b.urgency(); }) {
-                Job* best = nullptr;
-                uint64_t most = 0;
-                for (Job* job : wanted) {
-                    const uint64_t u = job->build.urgency();
-                    if (best && u <= most) continue;
-                    best = job;
-                    most = u;
+            Job* best = nullptr;
+            uint64_t most = 0;
+            for (Job* job : wanted) {
+                uint64_t u = 0;
+                if constexpr (requires(const Build& b) { b.urgency(); }) {
+                    u = job->build.urgency();
+                } else {
+                    // Half as much with every look: what is in the picture now goes ahead of what was in it a moment ago.
+                    u = job->slot->asks.load(std::memory_order_relaxed);
+                    job->slot->asks.store(static_cast<uint32_t>(u / 2), std::memory_order_relaxed);
                 }
-                return best;
+                if (best && u <= most) continue;
+                best = job;
+                most = u;
             }
-            return wanted.front();
+            return best;
         }
         auto& created = queue(BuildRank::kCreated);
         return created.empty() ? nullptr : created.front();
@@ -326,8 +340,18 @@ private:
             stats.max_queued.store(static_cast<uint32_t>(n), std::memory_order_relaxed);
         }
     }
+    // Mostly the first (the next one built) or the last (the newest): thousands may be queued.
+    static void remove(std::deque<Job*>& q, Job* job) {
+        if (!q.empty() && q.front() == job) {
+            q.pop_front();
+        } else if (!q.empty() && q.back() == job) {
+            q.pop_back();
+        } else if (const auto it = std::find(q.begin(), q.end(), job); it != q.end()) {
+            q.erase(it);
+        }
+    }
     void take_out(Job* job) {
-        std::erase(queue(job->slot->rank.load(std::memory_order_relaxed)), job);
+        remove(queue(job->slot->rank.load(std::memory_order_relaxed)), job);
         note_sizes();
     }
     void begin(Job* job) {
@@ -365,6 +389,15 @@ private:
             if (!spare && running_ == 0 && !any_job() && !queue(BuildRank::kAside).empty()) work_cv_.notify_all();
             orphaned = job->slot == nullptr;
             if (!orphaned) {
+                if (job->wanted_at != std::chrono::steady_clock::time_point{}) {
+                    const auto ns = static_cast<uint64_t>(
+                        std::chrono::nanoseconds(std::chrono::steady_clock::now() - job->wanted_at).count());
+                    stats.wanted_done.fetch_add(1, std::memory_order_relaxed);
+                    stats.wanted_ns.fetch_add(ns, std::memory_order_relaxed);
+                    if (ns > stats.wanted_max_ns.load(std::memory_order_relaxed)) {
+                        stats.wanted_max_ns.store(ns, std::memory_order_relaxed);
+                    }
+                }
                 job->slot->value = value;
                 hooks_.published(job->build, job->owner);
                 job->slot->job.store(nullptr, std::memory_order_release);  // the slot is not touched after this
@@ -404,6 +437,10 @@ private:
 // time (Oceanhorn 3 stood for 10.2 s in 42 such calls before its first picture), and no more are left when the first frame
 // comes than there are threads. With all of them busy it waits, and builds the pipeline itself if none has begun: a game
 // loads on more threads than we have.
+// A program that makes no pipeline before a draw needs it (for_draw) has a frame waiting for every such call, on whichever
+// thread it is made, once there are frames: it returns at once. By the rule above a frame that was 1.5 s late counted as
+// loading, and the calls that held it up stayed longer still: Hogwarts Legacy, packed by nxnative, had frames of 4.5, 6.8 and
+// 7.9 s in which such calls waited 8, 31 and 13 s on all threads together (log 033442, 2026-12-23).
 struct PsoCreateWait {
     static constexpr int64_t kMs = 1'000'000;
     static constexpr int64_t kLoadingGap = 1500 * kMs;
@@ -411,17 +448,19 @@ struct PsoCreateWait {
     static constexpr int64_t kGrace = 3 * kMs;     // a pipeline the driver has in its cache takes about this long
 
     bool draws = false;       // the calling thread records the game's render passes
+    bool for_draw = false;    // the program makes pipelines only for draws it is about to make
     bool not_cached = false;  // the driver's cache was asked: this is a real compile
     int64_t start = 0;
 
+    bool frame_waits(int64_t last_present) const { return draws || (for_draw && last_present != 0); }
     bool loading(int64_t last_present) const {
-        return !draws && (last_present == 0 || start - last_present > kLoadingGap);
+        return !frame_waits(last_present) && (last_present == 0 || start - last_present > kLoadingGap);
     }
 
     // Nanoseconds to wait before asking again; 0 = return from the call now. `free_thread`: one of ours has the build, or
     // gets to it at once.
     int64_t more(int64_t now, int64_t last_present, int64_t frame, bool free_thread) const {
-        if (draws) return not_cached ? 0 : std::max<int64_t>(0, kGrace - (now - start));
+        if (frame_waits(last_present)) return not_cached ? 0 : std::max<int64_t>(0, kGrace - (now - start));
         if (loading(last_present)) return free_thread ? 0 : kSlice;
         const int64_t usual = std::clamp<int64_t>(frame + frame / 2, 25 * kMs, 150 * kMs);
         return std::clamp<int64_t>(usual - (now - last_present), 0, kSlice);
@@ -496,11 +535,23 @@ inline bool view_shaped(uint32_t w, uint32_t h, uint32_t screen_w, uint32_t scre
     return (a > b ? a - b : b - a) * 25 <= b;  // 4 %: render scales are rounded to whole blocks of pixels
 }
 
+// Does a part of a pass, from (x0, y0) to (x1, y1), stand for all of it? The whole of it does, and so does the view's part of
+// a target that is larger than the view: an engine whose resolution changes from frame to frame keeps its targets at the
+// largest size and draws into their first corner. One tile of an atlas does not.
+inline bool stands_for_pass(float x0, float y0, float x1, float y1, uint32_t w, uint32_t h, uint32_t screen_w, uint32_t screen_h) {
+    if (!w || !h || x0 > 0.5f || y0 > 0.5f || !(x1 > 0.0f) || !(y1 > 0.0f)) return false;
+    if (x1 >= static_cast<float>(w) - 0.5f && y1 >= static_cast<float>(h) - 0.5f) return true;
+    const float fw = static_cast<float>(w), fh = static_cast<float>(h);
+    return view_shaped(w, h, screen_w, screen_h) &&
+           view_shaped(static_cast<uint32_t>(x1 < fw ? x1 : fw), static_cast<uint32_t>(y1 < fh ? y1 : fh), screen_w, screen_h);
+}
+
 // What a draw does to the stencil buffer, for one face (Metal's and Vulkan's numbers).
 struct StencilUse {
     uint32_t cmp = 7;  // always
     uint32_t fail = 0, depth_fail = 0, pass = 0;  // keep
     uint32_t write_mask = 0;
+    bool writes() const { return (write_mask & 0xFF) != 0 && (pass || depth_fail || (fail && cmp != 7)); }
 };
 
 // Draws of the same class leave the same picture in whatever order they are recorded; 0 = the order of this one counts.
@@ -515,11 +566,8 @@ inline uint64_t draw_order_class(uint32_t depth_cmp, bool depth_write, const Ste
     if (depth_write && (depth_cmp == 4 || depth_cmp == 6)) depth = 2;  // greater, greater or equal
     if (!depth_write && depth_cmp == 2) depth = 3;                     // equal
     if (!depth) return 0;
-    auto writes = [](const StencilUse& s) {
-        return (s.write_mask & 0xFF) != 0 && (s.pass || s.depth_fail || (s.fail && s.cmp != 7));
-    };
     uint64_t marks = 0;  // the stencil bits that take the value of the surface that stays
-    if (writes(stencil[0]) || writes(stencil[1])) {
+    if (stencil[0].writes() || stencil[1].writes()) {
         for (const StencilUse& s : stencil) {
             if (s.cmp != 7 || s.pass != 2 || s.depth_fail != 0) return 0;  // always, replace, keep
         }
@@ -535,6 +583,14 @@ inline uint64_t draw_order_class(uint32_t depth_cmp, bool depth_write, const Ste
 // and it has a depth buffer that was started anew in this frame or the last one (one that is kept for longer would keep
 // the hole as well). Full-screen passes have no depth buffer and are never among them.
 //
+// A depth buffer is started anew by the pass that clears it, and just as well by a draw over the whole of it that asks for no
+// comparison, or by a copy (depth_started). Hogwarts Legacy draws its effects at half the size over a depth buffer of that
+// size; nothing in the program that brings it to a Mac clears that one, for a console has no load actions to say that what
+// was there is not wanted. Up to 0.5.82 the pass counted as one that is kept, and its draws stood for their pipelines 33
+// times in six minutes, 15.3 s in all (log 033442, 2026-12-23).
+// Where the depth buffer is kept but the pass's colours are cleared in every frame, a draw that writes neither depth nor
+// stencil leaves nothing behind that lasts, and can be left out too (recoloured).
+//
 // New attachments do not make the player's view a new pass: a game makes its render targets again when a level loads or
 // the resolution changes, and that is when most new pipelines come (Oceanhorn 3, Unreal Engine 5.4, 2026-12-14: 59 draws
 // of one frame waited 6 s in turn). Nor does a pass that has not been there before: the view's first moving object brings
@@ -545,33 +601,99 @@ inline uint64_t draw_order_class(uint32_t depth_cmp, bool depth_write, const Ste
 class PassHistory {
 public:
     // A pass begins. `attachments`, `depth`: what they are told apart by; `depth_starts`: cleared by this pass, or its
-    // old contents are not wanted. `view`: it has the view's proportions.
+    // old contents are not wanted. `view`: it has the view's proportions. Asked again within the pass, it answers for what
+    // has become of the depth buffer since.
     bool redrawn(uint64_t frame, uint64_t attachments, uint64_t depth, bool depth_starts, bool view = false) {
         std::lock_guard lock(mtx_);
         if (passes_.size() > 8192) passes_.clear();  // attachments of passes long gone
-        if (depths_.size() > 8192) depths_.clear();
-        uint64_t& started = depths_[depth];
+        if (targets_.size() > 8192) targets_.clear();
+        uint64_t& started = targets_[depth];
         if (depth_starts) started = frame + 1;
         Seen& s = passes_[attachments];
         if (s.frames == 0 || frame - s.last > 3) {  // new, or back after a pause: counted anew
-            s = {frame, 1};
+            s = {frame, 1, 0};
         } else if (frame != s.last) {
             s.last = frame;
             if (s.frames < 3) ++s.frames;
         }
-        if (started == 0 || frame + 1 - started > 1) return false;
+        if (!fresh(started, frame)) return false;
         if (s.frames >= 3 && view) view_seen_ = true;
         return s.frames >= 3 || (view && view_seen_);
     }
 
+    // A depth buffer has got new contents from one side to the other without a pass that clears it.
+    void depth_started(uint64_t frame, uint64_t depth) {
+        std::lock_guard lock(mtx_);
+        targets_[depth] = frame + 1;
+    }
+
+    // Of a pass redrawn() has just been asked about: does it, or a pass of this frame or the last one, clear every one of its
+    // `n` colours, and is it drawn in frame after frame?
+    struct Colour {
+        uint64_t id = 0;
+        bool cleared = false;  // by this pass
+    };
+    bool recoloured(uint64_t frame, uint64_t attachments, const Colour* colours, size_t n, bool view) {
+        std::lock_guard lock(mtx_);
+        bool all = n != 0;
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t& started = targets_[colours[i].id];
+            if (colours[i].cleared) started = frame + 1;
+            all = all && fresh(started, frame);
+        }
+        const auto it = passes_.find(attachments);
+        return all && it != passes_.end() && (it->second.frames >= 3 || (view && view_seen_));
+    }
+
+    // A pipeline such a pass can do without for a moment was not there in this frame, when it was set or drawn with.
+    void lacks(uint64_t frame, uint64_t attachments) {
+        std::lock_guard lock(mtx_);
+        if (const auto it = passes_.find(attachments); it != passes_.end()) it->second.lacked = frame + 1;
+    }
+    // How many passes lacked a draw when they were drawn for the last time, as far as kAgain frames tell: each is told once. A
+    // picture that is kept has a hole then. Too many, for the targets of a place the player has left count as well.
+    static constexpr uint64_t kAgain = 300;
+    size_t not_again(uint64_t frame) {
+        std::lock_guard lock(mtx_);
+        size_t n = 0;
+        for (auto& [id, s] : passes_) {
+            if (s.lacked == 0) continue;
+            const bool again = s.last >= s.lacked;
+            if (!again && frame < s.last + kAgain) continue;
+            n += again ? 0 : 1;
+            s.lacked = 0;
+        }
+        return n;
+    }
+
+    // For the log: how many frames the pass was seen in (3 = at least that), and how many ago its depth buffer was started
+    // anew (-1: never, as far as is known).
+    struct Look {
+        uint32_t frames = 0;
+        int64_t depth_age = -1;
+    };
+    Look look(uint64_t frame, uint64_t attachments, uint64_t depth) {
+        std::lock_guard lock(mtx_);
+        Look l;
+        if (const auto p = passes_.find(attachments); p != passes_.end()) l.frames = p->second.frames;
+        if (const auto t = targets_.find(depth); t != targets_.end() && t->second != 0) {
+            l.depth_age = t->second > frame ? 0 : static_cast<int64_t>(frame + 1 - t->second);
+        }
+        return l;
+    }
+
 private:
+    // In this frame or the last one. (A thread that is a frame behind the others may ask after the start.)
+    static bool fresh(uint64_t started, uint64_t frame) { return started != 0 && (started > frame || frame + 1 - started <= 1); }
+
     struct Seen {
         uint64_t last = 0;
         uint32_t frames = 0;
+        uint64_t lacked = 0;  // the frame + 1 a draw was last left out in; 0 = none, or told
     };
     std::mutex mtx_;
     std::unordered_map<uint64_t, Seen> passes_;
-    std::unordered_map<uint64_t, uint64_t> depths_;  // the frame + 1 a depth buffer was started anew in
+    std::unordered_map<uint64_t, uint64_t> targets_;  // the frame + 1 a depth buffer, or a colour, was started anew in
     bool view_seen_ = false;                         // a pass with the view's proportions was drawn in frame after frame
 };
 

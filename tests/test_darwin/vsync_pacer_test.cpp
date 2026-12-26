@@ -321,6 +321,26 @@ int main() {
         }
         const int64_t off90 = e.period_ns() > vp90 ? e.period_ns() - vp90 : vp90 - e.period_ns();
         check(off90 * 200 < vp90, "after the panel changed its rate the new interval is found");
+        // 120 -> 60 -> 120 Hz and 120 -> 40 Hz: whole multiples of the old interval.
+        for (const int64_t times : {2, 3}) {
+            vs::PeriodEstimator s;
+            int64_t at = kEpoch;
+            const auto near = [&](int64_t want) {
+                return (s.period_ns() > want ? s.period_ns() - want : want - s.period_ns()) * 200 < want;
+            };
+            for (int i = 0; i < 50; ++i) s.on_refresh(at += kVp120 + rnd(-20'000, 20'000));
+            for (int i = 0; i < 8; ++i) s.on_refresh(at += kVp120 * times);
+            check(near(kVp120), "a few callbacks left out are not a slower panel");
+            for (int i = 0; i < 20; ++i) s.on_refresh(at += kVp120 * times + rnd(-20'000, 20'000));
+            check(near(kVp120 * times), "a panel gone to a whole fraction of its rate is followed");
+            for (int i = 0; i < 20; ++i) s.on_refresh(at += kVp120 + rnd(-20'000, 20'000));
+            check(near(kVp120), "and back");
+        }
+        vs::PeriodEstimator mixed;  // thinned callbacks of an unchanged panel, two and three refreshes apart
+        int64_t mt = kEpoch;
+        for (int i = 0; i < 10; ++i) mixed.on_refresh(mt += kVp120);
+        for (int i = 0; i < 60; ++i) mixed.on_refresh(mt += kVp120 * (2 + i / 5 % 2));
+        check(mixed.period_ns() * 100 < kVp120 * 102, "callbacks left out irregularly change nothing");
         vs::PeriodEstimator fresh;
         check(fresh.on_refresh(kEpoch) == 0, "one refresh says nothing yet");
         check(fresh.on_refresh(kEpoch + kVp120) == kVp120, "two refreshes give the interval");

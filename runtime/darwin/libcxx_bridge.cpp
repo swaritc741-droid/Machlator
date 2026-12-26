@@ -32,6 +32,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <typeinfo>
 #include <unordered_map>
 #include <vector>
@@ -44,6 +45,14 @@
 #include "../vfs/net_vfs.hpp"
 
 #include <fcntl.h>
+
+// The game's own file calls (darwin_errno_fs.cpp).
+extern "C" {
+int darwin_unlink(const char* path);
+int darwin_rmdir(const char* path);
+int darwin_rename(const char* oldp, const char* newp);
+int darwin_mkdir(const char* path, mode_t mode);
+}
 
 // Direct declarations of NDK libc++abi / libc++ symbols that have identical C++ ABI
 extern "C" {
@@ -359,10 +368,7 @@ int dpath_compare(const DarwinPath* p, std::string_view sv) {
     return fp.compare(std::filesystem::path(sv));
 }
 
-struct DarwinErrorCode {
-    int val;
-    const std::error_category* cat;
-};
+#include "libcxx_errors.inl"
 
 // libc++'s file_status: file_type is a signed char. Its destructor is user-provided, so it is returned through
 // memory (x8), not in x0; the empty destructor here makes the host return it the same way.
@@ -371,15 +377,6 @@ struct DarwinFileStatus {
     unsigned perms;
     ~DarwinFileStatus() {}
 };
-
-void fs_write_ec(DarwinErrorCode* ec, const std::error_code& lec) {
-    if (ec) {
-        ec->val = lec.value();
-        ec->cat = &lec.category();
-    } else if (lec) {
-        std::__throw_system_error(lec.value(), lec.message().c_str());
-    }
-}
 
 std::filesystem::path dpath_to_host(const DarwinPath* p) {
     if (!p || !p->pn.size()) return {};
@@ -399,10 +396,7 @@ DarwinFileStatus fs_status_of(const DarwinPath* p, DarwinErrorCode* ec, bool fol
                  follow ? "status" : "symlink_status", p->pn.data(), static_cast<int>(st.type()), lec.value(),
                  static_cast<unsigned long long>(n));
     }
-    if (ec) {
-        ec->val = lec.value();
-        ec->cat = &lec.category();
-    }
+    if (ec) *ec = darwin_code(lec);
     return {static_cast<int8_t>(st.type()), static_cast<unsigned>(st.permissions())};
 }
 
@@ -428,21 +422,21 @@ DarwinPath darwin_path(const std::filesystem::path& host) {
 DarwinPath d_fs_absolute(const DarwinPath* p, DarwinErrorCode* ec) {
     std::error_code lec;
     DarwinPath out = darwin_path(std::filesystem::absolute(dpath_to_host(p), lec));
-    fs_write_ec(ec, lec);
+    fs_write_ec(ec, lec, "absolute", p);
     return out;
 }
 
 DarwinPath d_fs_canonical(const DarwinPath* p, DarwinErrorCode* ec) {
     std::error_code lec;
     DarwinPath out = darwin_path(std::filesystem::canonical(dpath_to_host(p), lec));
-    fs_write_ec(ec, lec);
+    fs_write_ec(ec, lec, "canonical", p);
     return out;
 }
 
 DarwinPath d_fs_weakly_canonical(const DarwinPath* p, DarwinErrorCode* ec) {
     std::error_code lec;
     DarwinPath out = darwin_path(std::filesystem::weakly_canonical(dpath_to_host(p), lec));
-    fs_write_ec(ec, lec);
+    fs_write_ec(ec, lec, "weakly_canonical", p);
     return out;
 }
 
@@ -458,14 +452,14 @@ bool d_fs_copy_file(const DarwinPath* from, const DarwinPath* to, unsigned opts,
     const bool ok = std::filesystem::copy_file(dpath_to_host(from), dst,
                                                static_cast<std::filesystem::copy_options>(opts), lec);
     if (ok) note_host_path_changed(dst.string());
-    fs_write_ec(ec, lec);
+    fs_write_ec(ec, lec, "copy_file", from, to);
     return ok;
 }
 
 uint64_t d_fs_file_size(const DarwinPath* p, DarwinErrorCode* ec) {
     std::error_code lec;
     const uint64_t sz = static_cast<uint64_t>(std::filesystem::file_size(dpath_to_host(p), lec));
-    fs_write_ec(ec, lec);
+    fs_write_ec(ec, lec, "file_size", p);
     return sz;
 }
 
@@ -473,14 +467,14 @@ uint64_t d_fs_file_size(const DarwinPath* p, DarwinErrorCode* ec) {
 std::filesystem::file_time_type d_fs_last_write_time(const DarwinPath* p, DarwinErrorCode* ec) {
     std::error_code lec;
     const auto t = std::filesystem::last_write_time(dpath_to_host(p), lec);
-    fs_write_ec(ec, lec);
+    fs_write_ec(ec, lec, "last_write_time", p);
     return t;
 }
 
 std::filesystem::space_info d_fs_space(const DarwinPath* p, DarwinErrorCode* ec) {
     std::error_code lec;
     const std::filesystem::space_info info = std::filesystem::space(dpath_to_host(p), lec);
-    fs_write_ec(ec, lec);
+    fs_write_ec(ec, lec, "space", p);
     return info;
 }
 
@@ -489,7 +483,7 @@ bool d_fs_create_directories(const DarwinPath* p, DarwinErrorCode* ec) {
     const std::filesystem::path dir = dpath_to_host(p);
     const bool ok = std::filesystem::create_directories(dir, lec);
     if (ok) note_host_path_changed(dir.string());
-    fs_write_ec(ec, lec);
+    fs_write_ec(ec, lec, "create_directories", p);
     return ok;
 }
 
@@ -522,13 +516,15 @@ struct DarwinDirStream {
         full += name;
         entry.p.pn.assign_bytes(full.data(), full.size());
         std::error_code lec;
-        const auto st = e.symlink_status(lec);
-        entry.type = lec ? std::filesystem::file_type::none : st.type();
+        // The folder's listing has the type already; the game asks for the permissions by itself (cache_type).
+        using std::filesystem::file_type;
+        entry.type = e.is_symlink(lec) ? file_type::symlink : e.is_directory(lec) ? file_type::directory
+                     : e.is_regular_file(lec) ? file_type::regular : e.symlink_status(lec).type();
+        if (lec) entry.type = file_type::none;
         // _IterSymlink = 1, _IterNonSymlink = 2, _Empty = 0
         entry.cache_type = (entry.type == std::filesystem::file_type::none) ? 0
                          : (entry.type == std::filesystem::file_type::symlink ? 1 : 2);
-        entry.sym_perms = lec ? std::filesystem::perms::unknown : st.permissions();
-        entry.non_sym_perms = entry.sym_perms;
+        entry.sym_perms = entry.non_sym_perms = std::filesystem::perms::unknown;
         entry.size = ~uint64_t{0};
         entry.nlink = ~uint64_t{0};
     }
@@ -538,7 +534,7 @@ void* d_fs_dir_iter_ctor(void* self, const DarwinPath* p, DarwinErrorCode* ec, u
     std::error_code lec;
     std::filesystem::directory_iterator host_it(
         dpath_to_host(p), static_cast<std::filesystem::directory_options>(opts), lec);
-    fs_write_ec(ec, lec);
+    fs_write_ec(ec, lec, "directory_iterator::directory_iterator(...)", p);
     auto* sp = static_cast<std::shared_ptr<DarwinDirStream>*>(self);
     new (sp) std::shared_ptr<DarwinDirStream>();
     if (!lec && host_it != std::filesystem::directory_iterator()) {
@@ -556,7 +552,7 @@ void* d_fs_dir_iter_increment(void* self, DarwinErrorCode* ec) {
     if (sp && *sp) {
         std::error_code lec;
         (*sp)->it.increment(lec);
-        fs_write_ec(ec, lec);
+        fs_write_ec(ec, lec, "directory_iterator::operator++()", &(*sp)->entry.p);
         if (lec || (*sp)->it == std::filesystem::directory_iterator()) {
             sp->reset();
         } else {
@@ -576,13 +572,7 @@ const DarwinDirEntry* d_fs_dir_iter_deref(const void* self) {
     return (sp && *sp) ? &(*sp)->entry : &kEmpty;
 }
 
-DarwinString d_error_code_message(const DarwinErrorCode* ec) {
-    std::string msg = ec && ec->cat ? ec->cat->message(ec->val) : std::strerror(ec ? ec->val : 0);
-    DarwinString out;
-    out.init_empty();
-    out.assign_bytes(msg.data(), msg.size());
-    return out;
-}
+#include "libcxx_filesystem.inl"
 
 void d_logic_error_ctor_dstr(std::logic_error* self, const DarwinString* s) {
     new (self) std::logic_error(std::string(s->data(), s->size()));
@@ -647,7 +637,7 @@ void d_verbose_abort(const char* fmt, ...) {
 #endif
 
 void d_random_device_ctor(void* self, const DarwinString* /*token*/) {
-    if (self) std::memset(self, 0, 8);
+    if (self) std::memset(self, 0, 4);  // Apple's object is one int; what follows it is the game's
 }
 unsigned int d_random_device_call(void* /*self*/) {
     return arc4random();
@@ -805,7 +795,7 @@ void d_mutex_lock(DarwinPthreadMutex* m) {
     machlator::objc::autorelease_checkpoint(__builtin_return_address(0));
     if (!m) return;
     int rc = darwin_pthread_mutex_lock(m);
-    if (rc != 0) std::__ndk1::__throw_system_error(rc, "mutex lock failed");
+    if (rc != 0) d_throw_system_error(rc, "mutex lock failed");
 }
 bool d_mutex_try_lock(DarwinPthreadMutex* m) {
     return m && darwin_pthread_mutex_trylock(m) == 0;
@@ -830,7 +820,7 @@ void d_rmutex_lock(DarwinPthreadMutex* m) {
     if (!m) return;
     if (m->sig != 0x4D324452LL) d_rmutex_ctor(m);
     int rc = darwin_pthread_mutex_lock(m);
-    if (rc != 0) std::__ndk1::__throw_system_error(rc, "recursive_mutex lock failed");
+    if (rc != 0) d_throw_system_error(rc, "recursive_mutex lock failed");
 }
 void d_rmutex_unlock(DarwinPthreadMutex* m) {
     if (m) darwin_pthread_mutex_unlock(m);
@@ -953,9 +943,6 @@ int64_t ndk_system_now() __asm__("_ZNSt6__ndk16chrono12system_clock3nowEv");
 time_t ndk_system_to_time_t(const void*) __asm__("_ZNSt6__ndk16chrono12system_clock9to_time_tERKNS0_10time_pointIS1_NS0_8durationIxNS_5ratioILl1ELl1000000EEEEEEE");
 int64_t ndk_system_from_time_t(time_t) __asm__("_ZNSt6__ndk16chrono12system_clock11from_time_tEl");
 
-const void* ndk_system_category() __asm__("_ZNSt6__ndk115system_categoryEv");
-const void* ndk_generic_category() __asm__("_ZNSt6__ndk116generic_categoryEv");
-void ndk_throw_system_error(int, const char*) __asm__("_ZNSt6__ndk120__throw_system_errorEiPKc");
 
 void ndk_next_prime(size_t) __asm__("_ZNSt6__ndk112__next_primeEm");
 void* ndk_align(size_t, size_t, void*&, size_t&) __asm__("_ZNSt6__ndk15alignEmmRPvRm");
@@ -1101,8 +1088,6 @@ void _ZNKSt6__ndk18time_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE3g
 uint32_t _ZNKSt6__ndk123__match_any_but_newlineIcE6__execERNS_7__stateIcEE(const void*, void*);
 void* _ZNSt6__ndk111regex_errorC1ENS_15regex_constants10error_typeE(void*, int);
 void* _ZNSt6__ndk111regex_errorD1Ev(void*);
-void* _ZNSt6__ndk112system_errorC1ENS_10error_codeE(void*, std::error_code);
-void* _ZNSt6__ndk112system_errorC1ENS_10error_codeEPKc(void*, std::error_code, const char*);
 void* _ZNSt6__ndk112system_errorD1Ev(void*);
 void _ZNSt6__ndk114error_categoryD2Ev(void*);
 struct DarwinErrCondPod {
@@ -1160,7 +1145,7 @@ void d_thread_join(std::thread* self) {
         ec = darwin_pthread_join_handle(*t, nullptr);
         if (ec == 0) *t = 0;
     }
-    if (ec) std::__throw_system_error(ec, "thread::join failed");
+    if (ec) d_throw_system_error(ec, "thread::join failed");
 }
 
 void d_thread_detach(std::thread* self) {
@@ -1170,7 +1155,7 @@ void d_thread_detach(std::thread* self) {
         ec = darwin_pthread_detach_handle(*t);
         if (ec == 0) *t = 0;
     }
-    if (ec) std::__throw_system_error(ec, "thread::detach failed");
+    if (ec) d_throw_system_error(ec, "thread::detach failed");
 }
 
 // std::promise<void> / std::future<void> / std::__assoc_sub_state with Apple's layout (libc++ <future>, arm64):
@@ -1563,6 +1548,7 @@ void ndk_bad_cast_c2() __asm__("_ZNSt8bad_castC2Ev");
 void ndk_bad_cast_d2() __asm__("_ZNSt8bad_castD2Ev");
 void ndk_bad_alloc_d2() __asm__("_ZNSt9bad_allocD2Ev");
 void ndk_bad_alloc_what() __asm__("_ZNKSt9bad_alloc4whatEv");
+void ndk_bad_cast_what() __asm__("_ZNKSt8bad_cast4whatEv");
 void ndk_runtime_err_assign() __asm__("_ZNSt13runtime_erroraSERKS_");
 void ndk_exc_ptr_copy(void*, const void*) __asm__("_ZNSt13exception_ptrC1ERKS_");
 void ndk_exc_ptr_dtor() __asm__("_ZNSt13exception_ptrD1Ev");
@@ -1968,7 +1954,7 @@ std::string stream_path(const char* path, unsigned mode) {
     const bool out = (mode & (std::ios_base::out | std::ios_base::app | std::ios_base::trunc)) != 0;
     const bool in = (mode & std::ios_base::in) != 0;
     int flags = out ? (in ? O_RDWR : O_WRONLY) : O_RDONLY;
-    if (out && !in) flags |= O_CREAT;
+    if (out && (!in || (mode & (std::ios_base::trunc | std::ios_base::app)))) flags |= O_CREAT;  // as fopen's w+ and a+
     if (mode & std::ios_base::trunc) flags |= O_TRUNC;
     const vfs::OpenPlan plan = vfs::plan_open(vfs::map_path(path), flags, false);
     if (plan.err) {
@@ -2039,18 +2025,9 @@ DarwinPath d_fs_current_path(DarwinErrorCode* ec) {
     char buf[4096];
     if (::getcwd(buf, sizeof(buf))) {
         out.pn.assign_bytes(buf, std::strlen(buf));
-        if (ec) {
-            ec->val = 0;
-            ec->cat = &std::system_category();
-        }
+        if (ec) *ec = darwin_code({});
     } else {
-        const int e = errno;
-        if (ec) {
-            ec->val = e;
-            ec->cat = &std::generic_category();
-        } else {
-            std::__throw_system_error(e, "filesystem::current_path");
-        }
+        fs_write_ec(ec, {errno, std::generic_category()}, "current_path");
     }
     return out;
 }
@@ -2085,10 +2062,19 @@ std::atomic<ThrowObserver> g_throw_observer{nullptr};
 
 void set_throw_observer(ThrowObserver fn) { g_throw_observer.store(fn, std::memory_order_release); }
 
+// A value aligned to 16 bytes goes in the next two registers by Apple's arm64 convention, and in a pair that starts at an
+// even one by the standard one: behind an odd number of arguments our function would look for it, and for all that follow,
+// in the wrong registers (d_fs_set_last_write_time).
+template <typename F>
+struct TakenAsApplePasses : std::true_type {};
+template <typename R, typename... A>
+struct TakenAsApplePasses<R(A...)> : std::bool_constant<((std::is_reference_v<A> || alignof(std::remove_reference_t<A>) <= 8) && ...)> {};
+
 void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     g_resolver = &resolver;
 
     auto reg = [&](const char* name, auto ptr) {
+        static_assert(TakenAsApplePasses<std::remove_pointer_t<decltype(ptr)>>::value, "a 16-byte argument: take its two halves");
         resolver.register_host_library_symbol("libc++.1.dylib", name, reinterpret_cast<void*>(ptr));
     };
 
@@ -2209,7 +2195,6 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__14__fs10filesystem8__statusERKNS1_4pathEPNS_10error_codeE", &d_fs_status);
     reg("__ZNSt3__14__fs10filesystem16__symlink_statusERKNS1_4pathEPNS_10error_codeE", &d_fs_symlink_status);
     reg("__ZNSt3__14__fs10filesystem4path17replace_extensionERKS2_", &dpath_replace_extension);
-    reg("__ZNKSt3__110error_code7messageEv", &d_error_code_message);
     reg("__ZNSt11logic_errorC1ERKNSt3__112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEE", &ThisReturning<&d_logic_error_ctor_dstr>::call);
 
     // Synchronization / Threads / Chrono / Memory / Utilities
@@ -2248,6 +2233,9 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__16futureIvED1Ev", &ThisReturning<&d_future_void_dtor>::call);
     reg("__ZNSt3__16futureIvED2Ev", &ThisReturning<&d_future_void_dtor>::call);
     reg("__ZNSt3__16futureIvE3getEv", &d_future_void_get);
+    // shared_future<void>: the same one pointer to the state, and its end is the same too: one owner less.
+    reg("__ZNSt3__113shared_futureIvED1Ev", &ThisReturning<&d_future_void_dtor>::call);
+    reg("__ZNSt3__113shared_futureIvED2Ev", &ThisReturning<&d_future_void_dtor>::call);
     reg("__ZNSt3__117__assoc_sub_state4waitEv", &d_assoc_sub_state_wait);
     reg("__ZNSt3__117__assoc_sub_state4copyEv", &d_assoc_sub_state_copy);
     reg("__ZNSt3__117__assoc_sub_state9set_valueEv", &d_assoc_sub_state_set_value);
@@ -2357,8 +2345,6 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNKSt3__123__match_any_but_newlineIcE6__execERNS_7__stateIcEE", &_ZNKSt6__ndk123__match_any_but_newlineIcE6__execERNS_7__stateIcEE);
     reg("__ZNSt3__111regex_errorC1ENS_15regex_constants10error_typeE", &ThisReturning<&_ZNSt6__ndk111regex_errorC1ENS_15regex_constants10error_typeE>::call);
     reg("__ZNSt3__111regex_errorD1Ev", &ThisReturning<&_ZNSt6__ndk111regex_errorD1Ev>::call);
-    reg("__ZNSt3__112system_errorC1ENS_10error_codeE", &ThisReturning<&_ZNSt6__ndk112system_errorC1ENS_10error_codeE>::call);
-    reg("__ZNSt3__112system_errorC1ENS_10error_codeEPKc", &ThisReturning<&_ZNSt6__ndk112system_errorC1ENS_10error_codeEPKc>::call);
     reg("__ZNSt3__112system_errorD1Ev", &ThisReturning<&_ZNSt6__ndk112system_errorD1Ev>::call);
     reg("__ZNSt3__114error_categoryD2Ev", &ThisReturning<&_ZNSt6__ndk114error_categoryD2Ev>::call);
     reg("__ZNKSt3__114error_category23default_error_conditionEi", &_ZNKSt6__ndk114error_category23default_error_conditionEi);
@@ -2403,9 +2389,6 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__16chrono12system_clock3nowEv", &ndk_system_now);
     reg("__ZNSt3__16chrono12system_clock9to_time_tERKNS0_10time_pointIS1_NS0_8durationIxNS_5ratioILl1ELl1000000EEEEEEE", &ndk_system_to_time_t);
     reg("__ZNSt3__16chrono12system_clock11from_time_tEl", &ndk_system_from_time_t);
-    reg("__ZNSt3__115system_categoryEv", &ndk_system_category);
-    reg("__ZNSt3__116generic_categoryEv", &ndk_generic_category);
-    reg("__ZNSt3__120__throw_system_errorEiPKc", &ndk_throw_system_error);
     reg("__ZNSt3__112__next_primeEm", &ndk_next_prime);
     reg("__ZNSt3__15alignEmmRPvRm", &ndk_align);
     reg("__ZNSt3__122__libcpp_verbose_abortEPKcz", &d_verbose_abort);
@@ -2547,6 +2530,7 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt8bad_castD2Ev", &ThisReturning<&ndk_bad_cast_d2>::call);
     reg("__ZNSt9bad_allocD2Ev", &ThisReturning<&ndk_bad_alloc_d2>::call);
     reg("__ZNKSt9bad_alloc4whatEv", &ndk_bad_alloc_what);
+    reg("__ZNKSt8bad_cast4whatEv", &ndk_bad_cast_what);  // in the method table of a class made from bad_cast
     reg("__ZNSt13exception_ptrC1ERKS_", &ThisReturning<&ndk_exc_ptr_copy>::call);
     reg("__ZNSt13exception_ptrD1Ev", &ThisReturning<&ndk_exc_ptr_dtor>::call);
     reg("__ZNSt13exception_ptraSERKS_", &ndk_exc_ptr_assign);
@@ -2678,6 +2662,8 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     // std::wstring, the wchar_t streams, locales and facets, stream positions.
     add_host_streambuf_vtable(apple_stringbuf_vtable() + 2);
     register_libcxx_wide_symbols(resolver);
+    register_libcxx_errors(reg);
+    register_libcxx_filesystem(reg);
     g_assoc_sub_state_ti.vptr = &ndk_vtv_si_ti[2];
     g_assoc_sub_state_ti.base = ndk_zti_shared_count;
     g_assoc_sub_state_vtable[1] = &g_assoc_sub_state_ti;

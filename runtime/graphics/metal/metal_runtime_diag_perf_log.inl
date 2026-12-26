@@ -70,10 +70,9 @@ inline void bump(std::atomic<uint64_t>& c, uint64_t d = 1) {
     c.store(c.load(std::memory_order_relaxed) + d, std::memory_order_relaxed);
 }
 
-// Freed malloc memory goes back to the system, on a thread of its own: bionic's M_PURGE at most every 10 s, its
-// whole-heap M_PURGE_ALL (Android 14) at most every 60 s. Also ask the Vulkan allocator to release empty blocks and
-// retained freed allocations. Called when little memory is left (the perf log's check, MemAvailable under 1 GiB) and
-// from Android's onTrimMemory. Before 0.4.14 freed memory went back only at
+// The freed memory malloc still keeps goes back to the system, on a thread of its own: bionic's M_PURGE at most every
+// 10 s, its whole-heap M_PURGE_ALL (Android 14) at most every 60 s. Called when little memory is left (the perf log's
+// check, MemAvailable under 1 GiB) and from Android's onTrimMemory. Before 0.4.14 freed memory went back only at
 // malloc's own pace, and the vendor's memory manager killed the game in a level load first (RoboCop, MemAvailable
 // 389 MiB). Rate-limited because purges hold the heap lock: a Baldur's Gate 3 Android port saw 1.7-4.5 s stalls when
 // it purged at every onTrimMemory (about every second). How long each purge took is logged.
@@ -84,7 +83,6 @@ void purge_malloc_heap(const char* why, long avail_mib) {
     if (now - s_last_ns.load(std::memory_order_relaxed) < 10'000'000'000LL) return;
     if (s_busy.exchange(true, std::memory_order_acq_rel)) return;
     s_last_ns.store(now, std::memory_order_relaxed);
-    if (g_vk) g_vk->trim_memory();
     const bool all = now - s_last_all_ns.load(std::memory_order_relaxed) >= 60'000'000'000LL;
     if (all) s_last_all_ns.store(now, std::memory_order_relaxed);
     std::thread([why, avail_mib, all] {
@@ -103,6 +101,7 @@ void purge_malloc_heap(const char* why, long avail_mib) {
         };
         const long before = anon_kb();
         const int64_t t0 = vk::VkContext::now_ns();
+        darwin::zone_blocks_trim();
 #ifdef __ANDROID__
         int rc = all ? mallopt(kPurgeAll, 0) : 0;
         const bool did_all = rc == 1;
@@ -346,7 +345,8 @@ void log_vk_call_window(double secs, uint64_t frames) {
 }
 
 // Per-thread CPU use of the process over the window (/proc/self/task/*/stat utime+stime), the busiest threads with
-// their names, and the global recording lock (g_vk_cmd_mtx): who holds it, who waits on it.
+// their names, and the global recording lock (g_vk_cmd_mtx): who holds it, who waits on it. Called by one thread only
+// (stage0::sampler_main), which keeps the figures of the window before.
 void log_cpu_threads_window(double secs, uint64_t frames) {
     struct ThreadCpu {
         uint64_t ticks = 0;
@@ -619,10 +619,10 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
         static uint64_t s_cl = 0;
         const uint64_t cl = ev_order::g_cpu_late.load(std::memory_order_relaxed);
         MLR_LOGI(kTag, "Event order %.1fs: %llu shared-event waits committed, %llu of them before their signal, %llu "
-                 "set later by the CPU | plain MTLEvent (ignored): %llu waits, %llu signals", secs,
+                 "set later by the CPU | plain MTLEvent: %llu waits, %llu signals: %s", secs,
                  static_cast<unsigned long long>(w - s_w), static_cast<unsigned long long>(we - s_we),
                  static_cast<unsigned long long>(cl - s_cl), static_cast<unsigned long long>(pw - s_pw),
-                 static_cast<unsigned long long>(ps - s_ps));
+                 static_cast<unsigned long long>(ps - s_ps), mtl_events::take_stats().c_str());
         s_cl = cl;
         s_w = w;
         s_we = we;
@@ -696,6 +696,23 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
              secs, tc[kTcRegion], tc[kTcSurfaces], tc[kTcWhole], tc[kTcShifted], tc[kTcLevels], tc[kTcLevelPairs],
              tc[kTcViews], tc[kTcSizeMismatch], tc[kTcBlit], tc[kTcSkipped], tc[kTcUploadViews], tc[kTcUploadMip0],
              tc[kTcUploadMipN]);
+    {
+        static uint64_t s_n = 0, s_bytes = 0, s_ns = 0, s_covered = 0;
+        const uint64_t n = g_stat_upload_n.load(std::memory_order_relaxed);
+        const uint64_t bytes = g_stat_upload_bytes.load(std::memory_order_relaxed);
+        const uint64_t ns = g_stat_upload_ns.load(std::memory_order_relaxed);
+        const uint64_t covered = g_stat_upload_covered.load(std::memory_order_relaxed);
+        if (n != s_n) {
+            MLR_LOGI(kTag, "Texture uploads %.1fs: replaceRegion %llu x, %.1f MiB, %.1f ms on the game's threads | %llu of them written "
+                     "over whole by a later one before the GPU saw them (no copy, buffer used again)",
+                     secs, static_cast<unsigned long long>(n - s_n), static_cast<double>(bytes - s_bytes) / (1024.0 * 1024.0),
+                     static_cast<double>(ns - s_ns) * 1e-6, static_cast<unsigned long long>(covered - s_covered));
+        }
+        s_n = n;
+        s_bytes = bytes;
+        s_ns = ns;
+        s_covered = covered;
+    }
     if (texture_max_side()) {
         MLR_LOGI(kTag, "Texture size limit %u (run): %llu textures without their largest levels (%.1f MiB of texels left "
                  "out), %llu uploads and %llu copies of such levels left out, %llu copies whose source level was missing",
@@ -753,12 +770,16 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
         const uint64_t ce = g_stat_hr_contents_early.load(std::memory_order_relaxed);
         const uint64_t mx = g_stat_hr_wait_max_ns.exchange(0, std::memory_order_relaxed);
         const uint64_t dl = l - s_l;
-        if (r != s_r || c != s_c) {
-            MLR_LOGI(kTag, "CPU read-backs %.1fs: getBytes from CPU copies %llu (%.1f/frame), %llu found the GPU copy "
+        static uint64_t s_gpu = 0;
+        const uint64_t gpu = g_stat_get_bytes_gpu.load(std::memory_order_relaxed);
+        if (r != s_r || c != s_c || gpu != s_gpu) {
+            MLR_LOGI(kTag, "CPU read-backs %.1fs: getBytes from the GPU, the game waiting for all it had committed: %llu "
+                     "(%.1f/frame) | getBytes from CPU copies %llu (%.1f/frame), %llu found the GPU copy "
                      "unfinished and waited %.2f ms/frame (avg %.1f ms, max %.1f ms; copy committed %.1f frames before), "
                      "%llu timed out, %llu found a copy not committed yet | contents of readback buffers %llu, %llu "
                      "found the last committed copy unfinished and waited %.2f ms/frame, %llu with a newer copy not "
-                     "committed yet", secs, static_cast<unsigned long long>(r - s_r),
+                     "committed yet", secs, static_cast<unsigned long long>(gpu - s_gpu), static_cast<double>(gpu - s_gpu) / f,
+                     static_cast<unsigned long long>(r - s_r),
                      static_cast<double>(r - s_r) / f, static_cast<unsigned long long>(dl),
                      static_cast<double>(w - s_w) / 1e6 / f, dl ? static_cast<double>(w - s_w) / 1e6 / dl : 0.0,
                      static_cast<double>(mx) / 1e6, dl ? static_cast<double>(fb - s_fb) / dl : 0.0,
@@ -766,6 +787,7 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
                      static_cast<unsigned long long>(c - s_c), static_cast<unsigned long long>(ce - s_ce),
                      static_cast<double>(cw - s_cw) / 1e6 / f, static_cast<unsigned long long>(cu - s_cu));
         }
+        s_gpu = gpu;
         s_r = r, s_l = l, s_w = w, s_fb = fb, s_to = to, s_u = u, s_c = c, s_ce = ce, s_cw = cw, s_cu = cu;
     }
 
@@ -984,7 +1006,7 @@ void log_window(double secs, uint64_t frames) {
 // pipelines, and which was something else. Called for every frame, under the present statistics' lock.
 void note_frame_gap(int64_t now, int64_t prev_present, uint64_t frame) {
     struct Snap {
-        uint64_t stood, cs_ns, cs, create_ns, translate_ns, translated, skipped, built, sims;
+        uint64_t stood, cs_ns, cs, create_ns, translate_ns, translated, skipped, built, sims, up, up_bytes, up_ns;
     };
     static Snap prev{};
     constexpr auto r = std::memory_order_relaxed;
@@ -993,11 +1015,13 @@ void note_frame_gap(int64_t now, int64_t prev_present, uint64_t frame) {
     const Snap cur{s.stood_ns.load(r),          g_cs_dispatch_compile_ns.load(r), g_cs_dispatch_compiles.load(r),
                    g_pso_create_wait_ns.load(r), g_shader_translate_ns.load(r),    shader_translation_total(),
                    g_gfx_skipped_draws.load(r),  s.by_pool.load(r) + s.by_caller.load(r),
-                   g_cs_left_out_dispatches.load(r)};
+                   g_cs_left_out_dispatches.load(r), g_stat_upload_n.load(r), g_stat_upload_bytes.load(r),
+                   g_stat_upload_ns.load(r)};
     const Snap d{cur.stood - prev.stood,               cur.cs_ns - prev.cs_ns,           cur.cs - prev.cs,
                  cur.create_ns - prev.create_ns,       cur.translate_ns - prev.translate_ns,
                  cur.translated - prev.translated,     cur.skipped - prev.skipped,       cur.built - prev.built,
-                 cur.sims - prev.sims};
+                 cur.sims - prev.sims,                 cur.up - prev.up,                 cur.up_bytes - prev.up_bytes,
+                 cur.up_ns - prev.up_ns};
     prev = cur;
     if (prev_present == 0 || now - prev_present < 100'000'000) return;
     static uint64_t s_n = 0;
@@ -1005,18 +1029,202 @@ void note_frame_gap(int64_t now, int64_t prev_present, uint64_t frame) {
     auto ms = [](uint64_t ns) { return static_cast<double>(ns) * 1e-6; };
     MLR_LOGW(kTag, "Late frame #%llu: %.0f ms after the one before (frame %llu). In that time: draws stood %.0f ms for render "
              "pipelines, %llu compute pipelines built at their dispatch in %.0f ms, creating calls waited %.0f ms, %llu shaders "
-             "translated in %.0f ms (several threads together) | %llu render pipelines built, %llu draws and %llu particle "
-             "simulations left out",
+             "translated in %.0f ms (several threads together), %llu textures uploaded (%.0f MiB) in %.0f ms | %llu render "
+             "pipelines built, %llu draws and %llu particle simulations left out",
              static_cast<unsigned long long>(s_n), ms(static_cast<uint64_t>(now - prev_present)),
              static_cast<unsigned long long>(frame), ms(d.stood), static_cast<unsigned long long>(d.cs), ms(d.cs_ns),
              ms(d.create_ns), static_cast<unsigned long long>(d.translated), ms(d.translate_ns),
+             static_cast<unsigned long long>(d.up), static_cast<double>(d.up_bytes) / (1024.0 * 1024.0), ms(d.up_ns),
              static_cast<unsigned long long>(d.built), static_cast<unsigned long long>(d.skipped),
              static_cast<unsigned long long>(d.sims));
 }
 
+// What the runtime holds on the GPU, by kind (the "GPU memory" line).
+void log_gpu_memory(long mem_avail) {
+    if (!g_vk) return;
+    const vk::VkContext::MemoryStats ms = g_vk->memory_stats();
+    size_t args_chunks = 0;
+    {
+        std::lock_guard block(g_bindless_mtx);
+        args_chunks = g_args_chunks.empty() ? 1 : g_args_chunks.size();
+    }
+    // Images by what the game made them for (g_img_bytes_by_kind): render targets vs the streamed textures that
+    // the launcher's "Memory for the game" mip floor shrinks. The rest of "images" is the runtime's own
+    // (MetalFX / SGSR 2 / frame generation targets, the present path).
+    const auto kind_mib = [](int k) {
+        return static_cast<unsigned long long>(g_img_bytes_by_kind[k].load(std::memory_order_relaxed) >> 20);
+    };
+    const auto kind_n = [](int k) {
+        return static_cast<unsigned long long>(g_img_count_by_kind[k].load(std::memory_order_relaxed));
+    };
+    MLR_LOGI(kTag, "GPU memory: buffers %llu MiB (%llu MiB of them mapped; args ring %zu MiB) + images %llu MiB "
+             "(game render targets %llu MiB in %llu, game textures %llu MiB in %llu) + "
+             "MTLHeap + texture pool blocks %llu MiB (%llu MiB mapped) + free space in GPU allocator blocks "
+             "%llu MiB (blocks %llu MiB, used %llu MiB) = %llu MiB allocated by the runtime | system "
+             "MemAvailable %ld MiB",
+             static_cast<unsigned long long>(ms.buffers >> 20),
+             static_cast<unsigned long long>(ms.buffers_mapped >> 20),
+             args_chunks * static_cast<size_t>(kArgsRingBytes >> 20),
+             static_cast<unsigned long long>(ms.images >> 20), kind_mib(1), kind_n(1), kind_mib(2), kind_n(2),
+             static_cast<unsigned long long>(ms.heaps >> 20),
+             static_cast<unsigned long long>(ms.heaps_mapped >> 20),
+             static_cast<unsigned long long>((ms.device_total() - ms.buffers - ms.images - ms.heaps) >> 20),
+             static_cast<unsigned long long>(ms.pool_blocks >> 20),
+             static_cast<unsigned long long>(ms.pool_used >> 20),
+             static_cast<unsigned long long>(ms.device_total() >> 20), mem_avail / 1024);
+#if defined(__ANDROID__)
+    if (vk::DriverHeapStats dh{}; vk::custom_driver_heap_stats(&dh)) {
+        // Free pages that nobody took again since the line before (the compiles are over) give their memory back.
+        static std::atomic<uint64_t> s_given{0};
+        s_given.fetch_add(vk::custom_driver_heap_settle(), std::memory_order_relaxed);
+        MLR_LOGI(kTag, "Driver heap (MACHLATOR_DRIVER_HEAP=0 turns it off): %llu MiB in use, %llu MiB at most, %llu MiB of "
+                 "addresses, %llu threads; %llu MiB of free pages given back when no compile ran (run)",
+                 static_cast<unsigned long long>(dh.live_bytes >> 20),
+                 static_cast<unsigned long long>(dh.peak_bytes >> 20),
+                 static_cast<unsigned long long>(dh.reach_bytes >> 20),
+                 static_cast<unsigned long long>(dh.thread_heaps),
+                 static_cast<unsigned long long>(s_given.load(std::memory_order_relaxed) >> 20));
+    }
+#endif
+    if (args_ring_lean() || g_args_made_recording.load(std::memory_order_relaxed) != 0) {
+        MLR_LOGI(kTag, "Args ring: %zu chunks now; in the run %llu made on a recording thread, %llu made ahead on a thread "
+                 "of their own, %llu freed%s", args_chunks,
+                 static_cast<unsigned long long>(g_args_made_recording.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_args_made_ahead.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_args_freed.load(std::memory_order_relaxed)),
+                 args_ring_lean() ? " (MACHLATOR_ARGS_RING_LEAN=1: a chunk beyond two goes after 600 frames unused)" : "");
+    }
+    {
+        // Finished command buffers that are still alive: the game holds them, or a thread without an autorelease pool
+        // keeps them until it ends. Each is the object alone now; what its recording needed went when the GPU finished it.
+        const int64_t alive = g_cb_alive.load(std::memory_order_relaxed);
+        const int64_t finished = g_cb_finished_alive.load(std::memory_order_relaxed);
+        const uint64_t made = cmd_parts::g_counters.bytes_made.load(std::memory_order_relaxed);
+        const uint64_t freed = cmd_parts::g_counters.bytes_freed.load(std::memory_order_relaxed);
+        MLR_LOGI(kTag, "Command buffers: %lld alive, %lld of them finished and still held (by the game, or by a thread "
+                 "without an autorelease pool until it ends): %.1f MiB, %zu bytes each | recording tables outside the "
+                 "objects: %.1f MiB now, %.1f MiB freed in the run (%llu blocks)",
+                 static_cast<long long>(alive), static_cast<long long>(finished),
+                 static_cast<double>(finished > 0 ? finished : 0) * static_cast<double>(sizeof(MlrMTLCommandBuffer) + 32) / 1048576.0,
+                 sizeof(MlrMTLCommandBuffer), static_cast<double>(made - freed) / 1048576.0,
+                 static_cast<double>(freed) / 1048576.0,
+                 static_cast<unsigned long long>(cmd_parts::g_counters.freed.load(std::memory_order_relaxed)));
+    }
+    {
+        // Render and compute encoder objects alive (held by the game, by a pool, or by a thread without one until it
+        // ends) and their states, which are blocks apart from the objects (metal_runtime_enc_state.hpp): in use by
+        // command buffers that are not done yet, and kept for the next encoders.
+        const enc_state::PoolStats r = g_render_enc_states.stats();
+        const enc_state::PoolStats c = g_compute_enc_states.stats();
+        const int64_t objects = g_enc_objects_alive.load(std::memory_order_relaxed);
+        const size_t object_bytes = sizeof(MlrEncoderObject) + 32;  // with the object's header
+        const double states = static_cast<double>(r.in_use + r.pooled) * static_cast<double>(g_render_enc_states.block_bytes()) +
+                              static_cast<double>(c.in_use + c.pooled) * static_cast<double>(g_compute_enc_states.block_bytes());
+        MLR_LOGI(kTag, "Encoders: %lld objects alive, %zu bytes each: %.2f MiB | their states, apart from the objects: "
+                 "render %u in use + %u kept for the next ones (%zu bytes each), compute %u + %u (%zu bytes each): %.1f MiB "
+                 "now; in the run %llu blocks made, %llu handed out again, %llu given back to the allocator",
+                 static_cast<long long>(objects), object_bytes,
+                 static_cast<double>(objects > 0 ? objects : 0) * static_cast<double>(object_bytes) / 1048576.0, r.in_use,
+                 r.pooled, g_render_enc_states.block_bytes(), c.in_use, c.pooled, g_compute_enc_states.block_bytes(),
+                 states / 1048576.0, static_cast<unsigned long long>(r.made + c.made),
+                 static_cast<unsigned long long>(r.reused + c.reused), static_cast<unsigned long long>(r.freed + c.freed));
+    }
+    if (const DriverCrowd::Stats dc = g_driver_crowd.stats(); dc.waited_count) {
+        MLR_LOGI(kTag, "Driver's compiler: %u threads in it now, %u at most; %llu compiles of the game's queues waited for "
+                 "their turn, %.1f s in all (up to %u at once now)", dc.inside, dc.most,
+                 static_cast<unsigned long long>(dc.waited_count), static_cast<double>(dc.waited_ns) * 1e-9, dc.limit);
+    }
+}
+
+// MemAvailable in KiB, -1 = not known.
+long system_memory_left() {
+    long left = -1;
+    if (FILE* f = std::fopen("/proc/meminfo", "re")) {
+        char line[160];
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::sscanf(line, "MemAvailable: %ld", &left) == 1) break;
+        }
+        std::fclose(f);
+    }
+    return left;
+}
+
+// The reports above come with frames. A game that loads for half a minute without one could fill the phone's memory and be
+// ended with nothing said about it (Rust, 2026-12-23: the GPU's part grew from 0.9 to 2.5 GB after the last report): while
+// no frame comes and little is left, a thread says every few seconds what the memory is made of.
+void memory_watch_main() {
+    ::pthread_setname_np(::pthread_self(), "mlr-memory-watch");
+    uint64_t frame = 0;
+    int still = 0, next = 3;
+    for (int reports = 0; reports < 40;) {
+        ::sleep(1);
+        const uint64_t now = g_present_count.load(std::memory_order_relaxed);
+        still = now == frame ? still + 1 : 0;
+        frame = now;
+        if (still == 0) next = 3;
+        if (still < next) continue;
+        const long left = system_memory_left();
+        if (left < 0 || left > (1536L << 10)) continue;
+        next = still + 4;
+        MLR_LOGI(kTag, "No frame for %d s and %ld MiB left in the system: what the memory is made of (report %d)", still, left >> 10,
+                 ++reports);
+        log_gpu_memory(left);
+        log_memory_census();
+        darwin_log_memory_owners();
+    }
+}
+
+namespace batch_counts {
+void log();  // metal_runtime_rec_render_encoder.inl
+}
+// The parts of the 10 s report that take milliseconds and need nothing of the thread that presents: the device's state
+// (files of sysfs and the thermal service), the heaps' statistics (every heap and chunk, under the heaps' lock) and the
+// objects by class. They ran on the presenting thread, between a frame's present and the game's next one: Assassin's
+// Creed Shadows waited 5 - 7 ms there (median, up to 117 with diagnostics), other games 5 - 13 ms without them; the
+// heaps' part alone is 3 ms in that game and the device's 1 - 2 in every second window (logs of 2026-12-24). Now a
+// thread of their own does them, one window after the other, so their lines come a little behind "Frame pacing" and
+// not in one piece with it. Each of the three keeps its own "last time" numbers and takes its own locks; nothing else
+// calls them.
+namespace report_parts {
+struct Window {
+    double secs = 0.0;
+    uint64_t frames = 0;
+};
+std::mutex g_mtx;
+std::condition_variable g_cv;
+bool g_asked = false;  // g_mtx
+Window g_window;       // g_mtx
+void thread_main() {
+    ::pthread_setname_np(::pthread_self(), "mlr-report");
+    for (;;) {
+        Window w;
+        {
+            std::unique_lock lock(g_mtx);
+            g_cv.wait(lock, [] { return g_asked; });
+            g_asked = false;
+            w = g_window;
+        }
+        log_device_thermal_state();
+        heapmem::log_stats(w.secs);
+        objc::log_object_stats(w.secs, w.frames);
+    }
+}
+void ask(double secs, uint64_t frames) {
+    static std::once_flag s_started;
+    std::call_once(s_started, [] { std::thread(thread_main).detach(); });
+    {
+        std::lock_guard lock(g_mtx);
+        g_window = {secs, frames};
+        g_asked = true;
+    }
+    g_cv.notify_one();
+}
+}  // namespace report_parts
 // Every ~10 s of presenting: where the frame time goes (called after a present, outside g_vk_cmd_mtx, serialised by
 // present_after_commit).
 void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
+    static std::once_flag s_watch;
+    std::call_once(s_watch, [] { std::thread(memory_watch_main).detach(); });
     struct Snap {
         int64_t ns = 0;
         uint64_t frames = 0, draws = 0, busy = 0, cbs = 0, wc = 0, wc_ns = 0, h = 0, sh = 0, ph = 0, l = 0, sig = 0;
@@ -1064,11 +1272,20 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
              static_cast<unsigned long long>(cur.h - prev.h), static_cast<unsigned long long>(cur.sh - prev.sh),
              static_cast<unsigned long long>(cur.ph - prev.ph), static_cast<unsigned long long>(cur.l - prev.l),
              static_cast<unsigned long long>(cur.sig - prev.sig));
-    log_device_thermal_state();
-    log_cpu_threads_window(secs, df);
+    report_parts::ask(secs, df);  // the device's state, the heaps, the objects by class: on a thread of their own
     log_swap_depth_state(secs);
-    stage0::log_window(secs, df);
-    heapmem::log_stats(secs);
+    bool census = false;
+    {
+        // What the GPU memory is made of (log_memory_census, on stage0's thread): once a minute (every 6th window), every
+        // window when the game's heaps are placed (the low-memory mode: a world load can end the run within a minute) or its
+        // images have grown by half a GiB since the last one.
+        static uint32_t s_census_tick = 0;
+        static uint64_t s_census_bytes = 0;
+        const uint64_t images = g_img_bytes_by_kind[1].load(std::memory_order_relaxed) + g_img_bytes_by_kind[2].load(std::memory_order_relaxed);
+        census = s_census_tick++ % 6 == 0 || heapmem::g_on.load(std::memory_order_relaxed) || images > s_census_bytes + (512ULL << 20);
+        if (census) s_census_bytes = images;
+    }
+    stage0::log_window(secs, df, census);
     texmem::log_stats(secs);
     alloc_log::log_window(secs, df);
     log_vk_call_window(secs, df);
@@ -1166,6 +1383,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         s_prev_slow = st.slow_lookups;
     }
     log_gpu_timing_window(secs, df);
+    batch_counts::log();
     // Memory / object churn since the last line (live = created - freed over the whole run).
     {
         size_t pending = 0, free_ids = 0, images_live = 0, tbuf_live = 0;
@@ -1185,7 +1403,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         MLR_LOGI(kTag,
                  "Resources: MTLBuffers live=%llu (%.1f MiB; created %llu, freed %llu) | images live=%llu (freed %llu) | "
                  "texture ids next=0x%llx free=%zu recycled=%llu, texture buffers %zu of %u | releases pending=%zu | init batches=%llu (%llu ops) | "
-                 "staging new=%llu reused=%llu | render passes created=%llu, framebuffers created=%llu, cache hits=%llu | "
+                 "staging new=%llu reused=%llu freed=%llu | render passes created=%llu, framebuffers created=%llu, cache hits=%llu | "
                  "samplers unique=%llu reused=%llu",
                  static_cast<unsigned long long>(nb - fb), static_cast<double>(nbb - fbb) / (1024.0 * 1024.0),
                  static_cast<unsigned long long>(nb), static_cast<unsigned long long>(fb),
@@ -1198,6 +1416,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                  static_cast<unsigned long long>(g_stat_init_ops.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_staging_new.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_staging_reuse.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_stat_staging_gone.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_rp_created.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_fb_created.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_rp_cache_hits.load(std::memory_order_relaxed)),
@@ -1249,21 +1468,8 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                  static_cast<unsigned long long>(dev_max_working_set(nullptr, nullptr) / mib),
                  static_cast<unsigned long long>(heap_use::g_outside.load(std::memory_order_relaxed) / mib), pb, pt, ph);
     }
-    // Host objects by class and autorelease pool activity (audit 3, A1): a class whose live count grows by its
-    // creation rate is leaking.
-    objc::log_object_stats(secs, df);
-    {
-        // What the GPU memory is made of (log_memory_census): once a minute (every 6th window), every window when the
-        // game's heaps are placed (the low-memory mode: a world load can end the run within a minute) or its images have
-        // grown by half a GiB since the last one.
-        static uint32_t s_census_tick = 0;
-        static uint64_t s_census_bytes = 0;
-        const uint64_t images = g_img_bytes_by_kind[1].load(std::memory_order_relaxed) + g_img_bytes_by_kind[2].load(std::memory_order_relaxed);
-        if (s_census_tick++ % 6 == 0 || heapmem::g_on.load(std::memory_order_relaxed) || images > s_census_bytes + (512ULL << 20)) {
-            s_census_bytes = images;
-            log_memory_census();
-        }
-    }
+    // Host objects by class and autorelease pool activity (audit 3, A1: a class whose live count grows by its creation
+    // rate is leaking): objc::log_object_stats, in report_parts.
     {
         // Process memory from /proc/self/status (kB) next to what the runtime dropped or avoided: shader sources
         // released after module creation (A2) and the TLV thunk's slow-path entries (A3; the fast path is uncounted).
@@ -1281,61 +1487,10 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         }
         // What the system has left and what the runtime holds on the GPU (not all of it is in RSS): the vendor's
         // memory manager kills by the sum.
-        long mem_avail = -1;
-        if (FILE* f = std::fopen("/proc/meminfo", "re")) {
-            char line[160];
-            while (std::fgets(line, sizeof(line), f)) {
-                long v = 0;
-                if (std::sscanf(line, "MemAvailable: %ld", &v) == 1) {
-                    mem_avail = v;
-                    break;
-                }
-            }
-            std::fclose(f);
-        }
+        const long mem_avail = system_memory_left();
         // Little left: the freed memory malloc still keeps goes back to the system (purge_malloc_heap).
         if (mem_avail >= 0 && mem_avail < (1024L << 10)) purge_malloc_heap("MemAvailable under 1 GiB", mem_avail >> 10);
-        if (g_vk) {
-            const vk::VkContext::MemoryStats ms = g_vk->memory_stats();
-            size_t args_chunks = 0;
-            {
-                std::lock_guard block(g_bindless_mtx);
-                args_chunks = g_args_chunks.empty() ? 1 : g_args_chunks.size();
-            }
-            // Images by what the game made them for (g_img_bytes_by_kind): render targets vs the streamed textures that
-            // the launcher's "Memory for the game" mip floor shrinks. The rest of "images" is the runtime's own
-            // (MetalFX / SGSR 2 / frame generation targets, the present path).
-            const auto kind_mib = [](int k) {
-                return static_cast<unsigned long long>(g_img_bytes_by_kind[k].load(std::memory_order_relaxed) >> 20);
-            };
-            const auto kind_n = [](int k) {
-                return static_cast<unsigned long long>(g_img_count_by_kind[k].load(std::memory_order_relaxed));
-            };
-            MLR_LOGI(kTag, "GPU memory: buffers %llu MiB (%llu MiB of them mapped; args ring %zu MiB) + images %llu MiB "
-                     "(game render targets %llu MiB in %llu, game textures %llu MiB in %llu) + "
-                     "MTLHeap + texture pool blocks %llu MiB (%llu MiB mapped) + free space in GPU allocator blocks "
-                     "%llu MiB (blocks %llu MiB, used %llu MiB) = %llu MiB allocated by the runtime | system "
-                     "MemAvailable %ld MiB",
-                     static_cast<unsigned long long>(ms.buffers >> 20),
-                     static_cast<unsigned long long>(ms.buffers_mapped >> 20),
-                     args_chunks * static_cast<size_t>(kArgsRingBytes >> 20),
-                     static_cast<unsigned long long>(ms.images >> 20), kind_mib(1), kind_n(1), kind_mib(2), kind_n(2),
-                     static_cast<unsigned long long>(ms.heaps >> 20),
-                     static_cast<unsigned long long>(ms.heaps_mapped >> 20),
-                     static_cast<unsigned long long>((ms.device_total() - ms.buffers - ms.images - ms.heaps) >> 20),
-                     static_cast<unsigned long long>(ms.pool_blocks >> 20),
-                     static_cast<unsigned long long>(ms.pool_used >> 20),
-                     static_cast<unsigned long long>(ms.device_total() >> 20), mem_avail / 1024);
-#if defined(__ANDROID__)
-            if (vk::DriverHeapStats dh{}; vk::custom_driver_heap_stats(&dh)) {
-                MLR_LOGI(kTag, "Driver heap (MACHLATOR_DRIVER_HEAP=0 turns it off): %llu MiB in use, %llu MiB at most, %llu MiB of "
-                         "addresses, %llu threads", static_cast<unsigned long long>(dh.live_bytes >> 20),
-                         static_cast<unsigned long long>(dh.peak_bytes >> 20),
-                         static_cast<unsigned long long>(dh.reach_bytes >> 20),
-                         static_cast<unsigned long long>(dh.thread_heaps));
-            }
-#endif
-        }
+        log_gpu_memory(mem_avail);
         static uint64_t s_prev_tlv = 0;
         static uint64_t s_prev_big_n = 0, s_prev_big_bytes = 0;
         const loader::TlvStats tlv = loader::tlv_stats();
