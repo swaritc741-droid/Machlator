@@ -1,14 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Themed icon: a crescent moon over a tower, the same shapes as the colour icon. -->
+<!-- Themed icon: a chip outline with an M, the same shapes as the colour icon. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
     <path
-        android:pathData="M54,22 A14,14 0 1,0 54,50 A11,11 0 1,1 54,22 Z"
+        android:pathData="M34,34 L74,34 L74,74 L34,74 Z M38,38 L38,70 L70,70 L70,38 Z"
+        android:fillType="evenOdd"
         android:fillColor="#FFFFFF" />
     <path
-        android:pathData="M36,80 L36,62 L42,52 L48,62 L48,56 L54,44 L60,56 L60,62 L66,52 L72,62 L72,80 Z"
+        android:pathData="M43,64 L43,44 L47,44 L54,56 L61,44 L65,44 L65,64 L61,64 L61,52 L54,64 L47,52 L47,64 Z"
         android:fillColor="#FFFFFF" />
 </vector>
