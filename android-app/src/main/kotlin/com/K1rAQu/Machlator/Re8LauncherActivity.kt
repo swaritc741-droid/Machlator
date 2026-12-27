@@ -100,7 +100,7 @@ class Re8LauncherActivity : Activity() {
 
     private fun title(sp: Float) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        addView(text("RESIDENT EVIL", sp * 0.55f, color = 0xFFE01B24.toInt(), spacing = 0.12f))
+        addView(text("PROJECT", sp * 0.55f, color = 0xFFE01B24.toInt(), spacing = 0.12f))
         addView(text("VILLAGE", sp, spacing = 0.06f))
     }
 
@@ -110,7 +110,7 @@ class Re8LauncherActivity : Activity() {
         addView(text("TAP TO START", 20f, spacing = 0.3f), FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
             .apply { bottomMargin = dp(64) })
-        addView(text("UNOFFICIAL MALI FORK · PRE-RELEASE · BUGS ARE EXPECTED", 11f, false, 0x99FFFFFF.toInt()),
+        addView(text("FOR THE MAC VERSION OF RESIDENT EVIL VILLAGE YOU OWN · PRE-RELEASE · BUGS ARE EXPECTED", 11f, false, 0x99FFFFFF.toInt()),
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(18) })
         setOnClickListener {
@@ -145,7 +145,7 @@ class Re8LauncherActivity : Activity() {
         status = text("", 13f, spacing = 0.1f)
         addView(status, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(32), dp(22)) })
-        addView(text("UNOFFICIAL FORK OF MACHLATOR FOR MALI GPUS · NOT AFFILIATED WITH CAPCOM", 10f, false, 0x77FFFFFF.toInt()),
+        addView(text("PROJECT VILLAGE · FORK OF MACHLATOR FOR MALI GPUS · NOT AFFILIATED WITH CAPCOM", 10f, false, 0x77FFFFFF.toInt()),
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.START).apply { setMargins(dp(56), 0, 0, dp(8)) })
     }
@@ -209,9 +209,10 @@ class Re8LauncherActivity : Activity() {
 
     private fun about() {
         val body = TextView(this).apply {
-            text = "Resident Evil Village for Mali, version ${versionName()}\n\n" +
-                "An unofficial fork of Machlator for Mali GPUs (Pixel 9a, Mali-G715 and kin). Runs the Mac version of the " +
-                "game you own; no game files are included.\n\n" +
+            text = "Project Village, version ${versionName()}\n\n" +
+                "An unofficial fork of Machlator for Mali GPUs (tested on a Pixel 9a, Mali-G715). It runs the Mac version of " +
+                "Resident Evil Village that you own, directly on the phone: no game files are included, and it is not " +
+                "affiliated with or endorsed by Capcom.\n\n" +
                 "Credits\n• Machlator: K1rAQu and contributors (the original creator)\n" +
                 "• Mali fork: swaritc741-droid\n• Built with Claude (Anthropic)\n\n" +
                 "Source code\n$REPO_FORK\nOriginal: $REPO_ORIGINAL\n\nResident Evil is a trademark of Capcom. " +

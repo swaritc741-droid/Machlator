@@ -35,7 +35,7 @@
          all https. -->
     <application
         android:name=".MachlatorApp"
-        android:label="RE8 Village"
+        android:label="Project Village"
         android:largeHeap="true"
         android:usesCleartextTraffic="true"
         android:icon="@mipmap/ic_launcher"

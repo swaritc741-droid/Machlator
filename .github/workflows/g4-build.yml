@@ -1,4 +1,4 @@
-# Builds the Ludashi APK of this branch. No release, no secrets.
+# Builds the APK of this branch; publishes a release when RELEASE_TAG names a new tag. Only the default GITHUB_TOKEN.
 name: G4 build
 on:
   workflow_dispatch:
@@ -7,6 +7,8 @@ on:
 jobs:
   apk:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -47,3 +49,15 @@ jobs:
           name: Machlator-ludashi
           path: work/Machlator-ludashi.apk
           if-no-files-found: error
+
+      # A release is made only when RELEASE_TAG names a tag that does not exist yet: edit that file and push.
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(cat RELEASE_TAG 2>/dev/null || true)
+          [ -n "$tag" ] || exit 0
+          if gh release view "$tag" >/dev/null 2>&1; then echo "release $tag exists"; exit 0; fi
+          cp work/Machlator-ludashi.apk "Project-Village-${tag#v}.apk"
+          gh release create "$tag" "Project-Village-${tag#v}.apk" --target "$GITHUB_SHA" \
+            --title "Project Village ${tag#v}" --notes-file RELEASE_NOTES.md --prerelease
