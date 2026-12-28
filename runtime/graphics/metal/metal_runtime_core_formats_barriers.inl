@@ -111,16 +111,9 @@ bool format_supports_storage(VkFormat fmt) {
 }
 
 // sRGB formats and their UNORM bit-compatible twin (Metal's *_sRGB <-> plain pixel-format views). The same pairs are
-// the two-entry format list of vk::VkContext::create_image.
+// the two-entry format list of vk::VkContext::create_image (vk::format_blocks::srgb_pair).
 VkFormat srgb_to_unorm(VkFormat f) {
     switch (f) {
-        case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
-        case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
-        case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
-        case VK_FORMAT_BC2_SRGB_BLOCK: return VK_FORMAT_BC2_UNORM_BLOCK;
-        case VK_FORMAT_BC3_SRGB_BLOCK: return VK_FORMAT_BC3_UNORM_BLOCK;
-        case VK_FORMAT_BC7_SRGB_BLOCK: return VK_FORMAT_BC7_UNORM_BLOCK;
-        case VK_FORMAT_ASTC_4x4_SRGB_BLOCK: return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;  // BC stored as ASTC (bcn)
         // R8Unorm_sRGB / RG8Unorm_sRGB (MTL 11 / 31): the game views R8Unorm_sRGB textures as R8Unorm (usage 0, no
         // PixelFormatView; Metal allows sRGB <-> UNORM views without it). Until 0.1.63 the pair was missing, the image
         // was not MUTABLE_FORMAT and the view kept the sRGB format, so the shader read sRGB-decoded (darker) values
@@ -129,21 +122,13 @@ VkFormat srgb_to_unorm(VkFormat f) {
         // textures new_texture_plain gives the sRGB format itself.
         case VK_FORMAT_R8_SRGB: return VK_FORMAT_R8_UNORM;
         case VK_FORMAT_R8G8_SRGB: return VK_FORMAT_R8G8_UNORM;
-        default: return f;
+        default: return vk::format_blocks::is_srgb(f) ? vk::format_blocks::srgb_pair(f) : f;
     }
 }
 // The other member of `f`'s sRGB / UNORM pair (srgb_to_unorm), or `f` itself when it has none.
 VkFormat srgb_twin(VkFormat f) {
-    switch (f) {
-        case VK_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_SRGB;
-        case VK_FORMAT_B8G8R8A8_UNORM: return VK_FORMAT_B8G8R8A8_SRGB;
-        case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: return VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
-        case VK_FORMAT_BC2_UNORM_BLOCK: return VK_FORMAT_BC2_SRGB_BLOCK;
-        case VK_FORMAT_BC3_UNORM_BLOCK: return VK_FORMAT_BC3_SRGB_BLOCK;
-        case VK_FORMAT_BC7_UNORM_BLOCK: return VK_FORMAT_BC7_SRGB_BLOCK;
-        case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: return VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
-        default: return srgb_to_unorm(f);
-    }
+    const VkFormat other = vk::format_blocks::srgb_pair(f);
+    return other != f ? other : srgb_to_unorm(f);
 }
 bool formats_view_compatible(VkFormat a, VkFormat b) {
     return a == b || srgb_to_unorm(a) == srgb_to_unorm(b);

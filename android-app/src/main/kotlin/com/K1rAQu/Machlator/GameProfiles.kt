@@ -10,6 +10,8 @@ object GameProfiles {
     const val PALWORLD = "palworld"
     const val POE = "pathofexile"
     const val POE2 = "pathofexile2"
+    const val ACSHADOWS = "acshadows"
+    const val DEATHSTRANDING = "deathstranding"
 
     /**
      * When memory is saved: the longest side of a texture, whether the game's heaps are backed only where used (up to
@@ -42,8 +44,8 @@ object GameProfiles {
     fun hasOwnKeyboardLayout(id: String?): Boolean = id == CP2077
 
     /** Groups of switches in "Game graphics" (GameGraphics; Cyberpunk 2077's presets, Palworld's view distance, the shadows
-     *  and plants of Path of Exile 2). */
-    fun hasGraphicsGroups(id: String?): Boolean = id == CP2077 || id == PALWORLD || id == POE2
+     *  and plants of Path of Exile 2, the ground of Assassin's Creed Shadows, the texture filtering of Death Stranding). */
+    fun hasGraphicsGroups(id: String?): Boolean = id == CP2077 || id == PALWORLD || id == POE2 || id == ACSHADOWS || id == DEATHSTRANDING
 
     /** Settings of its own at all: the game's page has a section for them, the same as the panel's page in the game. */
     fun hasSettings(id: String?): Boolean = hasGraphicsGroups(id) || hasPopulation(id) || hasOwnGamepadSwitch(id)
@@ -58,7 +60,7 @@ object GameProfiles {
     fun hasOwnGamepadSwitch(id: String?): Boolean = id == POE || id == POE2
 
     /** The in-game "Game graphics" page holds this profile's own settings and is named "Game profile" / "Profile". */
-    fun graphicsPageIsProfile(id: String?): Boolean = id == POE || id == POE2
+    fun graphicsPageIsProfile(id: String?): Boolean = id == POE || id == POE2 || id == ACSHADOWS || id == DEATHSTRANDING
 
     /** Its "Memory for the game" setting, with its own text; up to 0.4.12 it was the only game with one (a global one). */
     fun hasOwnMemoryText(id: String?): Boolean = id == CP2077
@@ -143,6 +145,15 @@ object GameProfiles {
 
     /** Baldur's Gate 3: the changes its profile (runtime/profiles/bg3) makes to the game's code can be turned off. */
     fun isBaldursGate3(bundleId: String): Boolean = bundleId.startsWith("com.larian.bg3", ignoreCase = true)
+
+    /** Death Stranding: its main thread waits for work in a command queue of its own (MACHLATOR_QUEUE_AHEAD, on by its profile). */
+    fun isDeathStranding(bundleId: String): Boolean = bundleId.startsWith("com.505games.deathstranding", ignoreCase = true)
+
+    /**
+     * NBA 2K Arcade of any year: where the CPU sees graphics memory without its cache (no Snapdragon does), its profile
+     * (runtime/profiles/nba2k) gives the game's large buffer ordinary memory.
+     */
+    fun isNba2k(bundleId: String): Boolean = bundleId.startsWith("com.2ksports.nba2k", ignoreCase = true)
 
     /** Cronos: The New Dawn: with Turnip its profile (runtime/profiles/cronos) turns some of the Debug switches on. */
     fun isCronos(bundleId: String): Boolean = bundleId.equals("com.bloober.Cronos", ignoreCase = true)

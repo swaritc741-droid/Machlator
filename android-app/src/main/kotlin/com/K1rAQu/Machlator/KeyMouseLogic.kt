@@ -115,6 +115,12 @@ class MouseLogic(private val out: KeyMouseSink) {
         private val BUTTONS = arrayOf(1 to 0, 2 to 1, 4 to 2, 8 to 3, 16 to 4)
         /** One step of the mouse is this part of the picture's height: 800 steps an inch cross a wide screen in three inches. */
         private const val STEPS_PER_HEIGHT = 1080f
+
+        /**
+         * A stylus's side buttons (MotionEvent.BUTTON_STYLUS_PRIMARY / SECONDARY; some give BUTTON_SECONDARY) as a mouse's:
+         * the first is the right one, the second the middle one.
+         */
+        fun stylusButtons(state: Int): Int = (if (state and (32 or 2) != 0) 2 else 0) or (if (state and 64 != 0) 4 else 0)
     }
 
     /** The game has locked its cursor (nativeGetCursorMode() == 2); set before every event. */

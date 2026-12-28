@@ -173,7 +173,7 @@ object FilePanels {
             .setTitle(str(if (folder) R.string.this_folder_cannot_be_used else R.string.this_file_cannot_be_used))
             .setMessage(str(if (folder) R.string.the_phone_does_not_let_the_2 else R.string.the_game_needs_an_ordinary_file) +
                 "\n\n" + refused.joinToString("\n"))
-            .setPositiveButton("OK", null)
+            .setPositiveButton(str(android.R.string.ok), null)
             .show()
     }
 }

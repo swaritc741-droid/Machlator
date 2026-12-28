@@ -140,8 +140,11 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
 #ifdef FFX_FRAMEINTERPOLATION_BIND_SRV_MLR_HUD_MASK
     // Machlator: the interface is in both frames. The scene's colour is never taken from under it: from the other frame
     // where only one of the two positions lies on it; where both do, the scene stays as the current frame has it (between
-    // the letters of a text; filled from the surroundings it would be a blur). Optical flow is left out there: it follows
-    // the interface.
+    // the letters of a text; filled from the surroundings it would be a blur). The other frame serves only where it shows
+    // this place: with the place outside the screen the interface came out twice, the second time shifted towards the
+    // screen's edge, and with something in front of it a piece of that thing's outline was left on what it uncovered
+    // (a character standing still while the camera turns). Such a pixel is a hole. Optical flow is left out there: it
+    // follows the interface.
     FfxBoolean bMlrNoFlow = false;
     if (bMlrHud)
     {
@@ -152,13 +155,12 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
             fInterpolatedColor = LoadCurrentBackbuffer(FfxInt32x2(iPxPos));
             fInPaintingWeight  = 0.0f;
         }
-        else if (bPrevHud && fCurrColorGame.fBilinearWeightSum > 0.0f)
+        else if (bPrevHud || bCurrHud)
         {
-            fInterpolatedColor = fCurrColorGame.fRaw;
-        }
-        else if (bCurrHud && fPrevColorGame.fBilinearWeightSum > 0.0f)
-        {
-            fInterpolatedColor = fPrevColorGame.fRaw;
+            fInterpolatedColor = bPrevHud ? fCurrColorGame.fRaw : fPrevColorGame.fRaw;
+            const FfxFloat32 fShown = bPrevHud ? fDisocclusionFactor.y * fCurrColorGame.fBilinearWeightSum
+                                               : fDisocclusionFactor.x * fPrevColorGame.fBilinearWeightSum;
+            fInPaintingWeight = fShown > 0.0f ? 0.0f : 1.0f;
         }
         bMlrNoFlow = bPrevHud || bCurrHud || MlrTouchesHud(fUvInScreenSpace + ofMv.fMotionVector * fUvLetterBoxScale) ||
                      MlrTouchesHud(fUvInScreenSpace - ofMv.fMotionVector * fUvLetterBoxScale);

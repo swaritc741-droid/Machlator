@@ -2,6 +2,7 @@
 
 #include "../core/logger.hpp"
 #include "../core/thread_annotations.hpp"
+#include "../core/uncached_memory.hpp"
 
 #include <linux/futex.h>
 #include <sys/auxv.h>
@@ -861,6 +862,14 @@ void unfair_lock_note_flags(uint32_t flags, const void* caller) noexcept {
 
 void unfair_lock_lock(uint32_t* word, uint32_t flags, const void* caller) noexcept {
     unfair_lock_note_flags(flags, caller);
+    if (core::uncached::holds(word)) {
+        if (core::uncached::cas(word, 0u, 1u)) return;
+        bump(g_lock_counters.contended);
+        const int saved = errno;
+        while (core::uncached::rmw(word, [](uint32_t) { return 2u; }) != 0) futex_wait(word, 2, nullptr);
+        errno = saved;
+        return;
+    }
     auto* a = reinterpret_cast<std::atomic<uint32_t>*>(word);
     uint32_t expected = 0;
     if (a->compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed)) return;
@@ -901,6 +910,7 @@ void unfair_lock_lock(uint32_t* word, uint32_t flags, const void* caller) noexce
 }
 
 bool unfair_lock_trylock(uint32_t* word) noexcept {
+    if (core::uncached::holds(word)) return core::uncached::cas(word, 0u, 1u);
     auto* a = reinterpret_cast<std::atomic<uint32_t>*>(word);
     uint32_t expected = 0;
     return a->compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed);
@@ -908,7 +918,9 @@ bool unfair_lock_trylock(uint32_t* word) noexcept {
 
 void unfair_lock_unlock(uint32_t* word) noexcept {
     auto* a = reinterpret_cast<std::atomic<uint32_t>*>(word);
-    if (a->exchange(0, std::memory_order_release) == 2) {
+    const uint32_t was = core::uncached::holds(word) ? core::uncached::rmw(word, [](uint32_t) { return 0u; })
+                                                     : a->exchange(0, std::memory_order_release);
+    if (was == 2) {
         const int saved = errno;
         futex_wake(word, 1);
         errno = saved;

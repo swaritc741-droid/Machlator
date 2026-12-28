@@ -772,6 +772,7 @@ void thread_main(RecordOptions options) {
     f.microphone = options.microphone;
     const char* const through_surface = std::getenv("MACHLATOR_RECORD_SURFACE");
     f.surface = through_surface && through_surface[0] == '1';
+    f.processor = !f.surface && media::recorder::g_on_processor.load(std::memory_order_relaxed);
     std::string why;
     VkFormat like = VK_FORMAT_UNDEFINED;
     Target t;
@@ -789,7 +790,8 @@ void thread_main(RecordOptions options) {
         } else {
             // Never larger than the picture is, even sides (an encoder's smallest step).
             const uint32_t side = std::min(e.width, e.height);
-            const double k = options.short_side && options.short_side < side ? static_cast<double>(options.short_side) / side : 1.0;
+            double k = options.short_side && options.short_side < side ? static_cast<double>(options.short_side) / side : 1.0;
+            if (f.processor) k *= media::processor_share(static_cast<uint32_t>(e.width * k), static_cast<uint32_t>(e.height * k));
             t.ext = {static_cast<uint32_t>(std::lround(e.width * k / 2.0)) * 2, static_cast<uint32_t>(std::lround(e.height * k / 2.0)) * 2};
         }
     }

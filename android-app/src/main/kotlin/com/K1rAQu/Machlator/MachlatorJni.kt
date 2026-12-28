@@ -160,6 +160,20 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetCloudUploadSink(present: Boolean)
 
+    /** The runtime restarts the Steam host so Valve's client reads the Remote Storage files it just wrote. */
+    @Volatile private var cloudHostRefresher: (() -> Boolean)? = null
+
+    fun attachCloudHostRefresh(refresher: () -> Boolean) {
+        cloudHostRefresher = refresher
+        nativeSetCloudHostRefreshSink(true)
+    }
+
+    @JvmStatic
+    fun cloudRefreshHost(): Boolean = runCatching { cloudHostRefresher?.invoke() ?: false }.getOrDefault(false)
+
+    @JvmStatic
+    external fun nativeSetCloudHostRefreshSink(present: Boolean)
+
     /** The player quit: the saves go to Steam Cloud. [done]: the game said it is over (nativeQuitState). Blocks; off the UI thread. */
     @JvmStatic
     external fun nativeCloudUpload(done: Boolean)
@@ -317,6 +331,13 @@ object MachlatorJni {
     external fun nativeGetPerfStats(outStats: LongArray)
 
     /**
+     * The graphics chip's clock in MHz, measured by the runtime while this is asked for once a second; 0 when it is not known.
+     * For phones that let no app read it ([GpuClock.readable]).
+     */
+    @JvmStatic
+    external fun nativeMeasuredGpuClock(): Int
+
+    /**
      * Full-HUD "Pipelines" row. out (13): [0] graphics compiles running, [1] compute compiles running, [2] urgent queue,
      * [3] background queue, [4] done from the driver's cache, [5] compiled from scratch, [6] AIR->SPIR-V translations,
      * [7] waits of game threads, [8] their time in ns, [9] draws left out, [10] last compile time in 0.1 ms, [11] game
@@ -456,6 +477,14 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetNpuFiles(dir: String, arch: String)
 
+    /** The network of the frame generator NFRU ([NfruFile.path]), "" = none. Before the game starts. */
+    @JvmStatic
+    external fun nativeSetNfruFile(path: String)
+
+    /** The folder with Swift's libraries for macOS, for Mac programs written in Swift. Before the game starts. */
+    @JvmStatic
+    external fun nativeSetSwiftLibraries(dir: String)
+
     // FSR 4 Lite: out (3): [0] MtlfxUpscaler.LITE_*, [1] / [2] its GPU / NPU time in µs (0 = not measured yet). Returns why it
     // cannot run, or what the NPU does.
     @JvmStatic
@@ -520,9 +549,10 @@ object MachlatorJni {
     external fun nativeSetDisplaySize(width: Int, height: Int)
 
     // The screen recorder: every picture as it is shown (generated frames too) and the game's sound into the MP4 at [path].
-    // [shortSide]: rows of the video, 0 = as on the screen. False: one is under way, or the game has no GPU device yet.
+    // [shortSide]: rows of the video, 0 = as on the screen. [onProcessor]: Android's own H.264 encoder, else the phone's. False: one is under way, or the game has no GPU device yet.
     @JvmStatic
-    external fun nativeStartRecording(path: String, shortSide: Int, quality: Int, hevc: Boolean, microphone: Boolean): Boolean
+    external fun nativeStartRecording(path: String, shortSide: Int, quality: Int, onProcessor: Boolean, hevc: Boolean,
+        microphone: Boolean): Boolean
 
     // Ends it; waits up to [waitMs] for the file to be complete.
     @JvmStatic
@@ -638,6 +668,11 @@ object MachlatorJni {
     // resolution in percent (25..100); the mode (performance or quality chain).
     @JvmStatic
     external fun nativeSetFrameGen(multiplier: Int, flowPercent: Int, performance: Boolean)
+
+    // Whether the runtime repairs the frames LSFG and FSR 3.1 make: fewer artifacts for more GPU load. Before the game starts
+    // or while it runs.
+    @JvmStatic
+    external fun nativeSetFrameGenRepair(on: Boolean)
 
     // Which engine makes those frames: 0 = LSFG, 1 = AMD FSR 3.1 (built in, no Lossless.dll; it works while the game
     // runs its MetalFX upscaler, makes one frame per game frame and treats x3 as x2). Before the game starts (the

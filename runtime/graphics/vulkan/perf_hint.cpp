@@ -658,7 +658,7 @@ void set_legacy_measure(bool legacy) {
     MLR_LOGI(kTag, "ADPF: measure %s", legacy ? kLegacyMeasureText : kMeasureText);
 }
 
-void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period_ns) {
+void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period_ns, int32_t game_tid) {
     // The setting changes while the game runs (configure from the UI thread); the session is only touched here.
     static bool s_applied_efficient = false;
     static bool s_state_logged = false;
@@ -701,7 +701,7 @@ void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period
                  !g_api.prefer_efficiency ? "API 35 call missing" : eff == 0 ? "ok" : "failed");
     }
     s_applied_efficient = efficient;
-    g_commit_tid.store(static_cast<int32_t>(gettid()), std::memory_order_relaxed);
+    g_commit_tid.store(game_tid ? game_tid : static_cast<int32_t>(gettid()), std::memory_order_relaxed);
     const int64_t wait = g_wait_ns.exchange(0, std::memory_order_relaxed);
     if (g_last_ns == 0 || now_ns - g_last_ns > kGapNs) {
         g_last_ns = now_ns;

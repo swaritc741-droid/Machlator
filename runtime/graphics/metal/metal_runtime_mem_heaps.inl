@@ -113,12 +113,15 @@ struct Block {
     vk::VkContext::HeapRange range;
     std::vector<uint32_t> chunk_ids;
 };
+using Pieces = HeapPieces<vk::VkContext::PlacedMemory>;
 struct Heap {
     VkDeviceSize declared = 0, chunk = 0, block_bytes = 0;
     bool dead = false;  // the game released the MTLHeap; resources made from it may live on
     bool placement = false;  // MTLHeapTypePlacement: buffers at the game's offsets in one block per memory type
     bool sparse = false;     // ... backed only where the game places buffers (VkContext::sparse_heaps, place_sparse)
     bool own_buffer = false;  // ... its own buffer is alive (heap_own_buffer)
+    bool in_pieces = false;   // ... with memory only around its buffers, not one block of the whole size (place_piece)
+    Pieces pieces;
     std::vector<std::unique_ptr<Block>> blocks;
     // Diagnostics ("Heap memory per heap"): creation order, MTLStorageMode, resources alive, bytes of ranges they hold;
     // new blocks beyond the declared size because the heap's resources already filled it (Metal would have answered
@@ -134,6 +137,7 @@ struct Heap {
 struct Placed {
     std::shared_ptr<Heap> heap;
     Block* block = nullptr;
+    Pieces::Piece* piece = nullptr;  // instead of `block`: Heap::in_pieces
     VkDeviceSize off = 0, size = 0;
     bool returned = false;  // makeAliasable gave the range back
     Desc desc;
@@ -156,6 +160,10 @@ struct Stats {
     // block allocation / mapping failed; device addresses not at block base + offset.
     uint64_t pheaps = 0, pblocks = 0, pblock_bytes = 0, plive = 0, pplaced = 0;
     uint64_t pfb_tex = 0, pfb_align = 0, pfb_end = 0, pfb_alloc = 0, pbda_bad = 0;
+    // ... in pieces: heaps alive and their declared bytes, pieces alive and their memory; over the run: pieces made, buffers
+    // put into a live one, and pieces made although a live one has some of their bytes.
+    uint64_t cheaps = 0, cdeclared = 0, cpieces = 0, cpiece_bytes = 0, cmade = 0, cshared = 0, capart = 0;
+    uint64_t crest_bytes = 0, cagain = 0;  // pieces without a buffer that stay a moment; taken again (run)
     // Textures at the game's offsets (g_tex_place): alive / bytes alive / run; kept their own memory instead because
     // the image is larger than what heapTextureSizeAndAlign told the game, its alignment does not allow the offset,
     // the heap has no block of a memory type the image can use yet, or compression cannot be turned off.
@@ -453,7 +461,81 @@ void queue_idle_chunk_locked(const std::shared_ptr<Heap>& h, Block* b, size_t c,
     g_idle_chunk_count.store(g_idle_chunks.size(), std::memory_order_relaxed);
 }
 
+// Pieces of placement heaps (place_piece) whose last buffer went: kept for kRestMs and kRestFrames, at most kRestBytes of them,
+// for the next buffer at their place. Sniper Elite 4 makes two private buffers of 16 MiB anew every frame: without this each
+// would get other memory, cleared by the GPU, and none of what was written there before.
+struct RestingPiece {
+    std::shared_ptr<Heap> heap;
+    Pieces::Piece* piece = nullptr;
+    uint64_t serial = 0;
+    uint32_t rests = 0;
+    std::chrono::steady_clock::time_point since;
+    uint64_t frame = 0;
+};
+constexpr int64_t kRestMs = 2000, kRestMostMs = 10000;
+constexpr uint64_t kRestFrames = 4, kRestBytes = 128ULL << 20;
+std::deque<RestingPiece> g_resting;       // oldest first (g_mtx); a piece that is in use again has a dead entry here
+std::atomic<size_t> g_resting_count{0};   // its size, read without the lock
+
+void free_piece_locked(vk::VkContext::PlacedMemory& mem) {
+    if (g_st.cpieces) --g_st.cpieces;
+    g_st.cpiece_bytes -= std::min<uint64_t>(g_st.cpiece_bytes, mem.bytes);
+    g_vk->free_placed(mem);
+}
+void end_rest_locked(const RestingPiece& r) {
+    vk::VkContext::PlacedMemory mem;
+    if (!r.heap->pieces.expire(r.piece, r.serial, r.rests, mem)) return;
+    g_st.crest_bytes -= std::min<uint64_t>(g_st.crest_bytes, mem.bytes);
+    free_piece_locked(mem);
+}
+void leave_piece_locked(const std::shared_ptr<Heap>& h, Pieces::Piece* piece) {
+    if (h->dead) {
+        vk::VkContext::PlacedMemory mem;
+        if (h->pieces.leave(piece, mem)) free_piece_locked(mem);
+        return;
+    }
+    if (!Pieces::rest(piece)) return;
+    g_st.crest_bytes += piece->mem.bytes;
+    g_resting.push_back({h, piece, piece->serial, piece->rests, std::chrono::steady_clock::now(),
+                         g_present_count.load(std::memory_order_relaxed)});
+    while (g_st.crest_bytes > kRestBytes && !g_resting.empty()) {
+        end_rest_locked(g_resting.front());
+        g_resting.pop_front();
+    }
+    g_resting_count.store(g_resting.size(), std::memory_order_relaxed);
+}
+// A buffer comes into a live piece.
+void enter_piece_locked(Pieces::Piece* piece) {
+    if (piece->bound == 0 && piece->rests != 0) {
+        g_st.crest_bytes -= std::min<uint64_t>(g_st.crest_bytes, piece->mem.bytes);
+        ++g_st.cagain;
+    }
+    Pieces::enter(piece);
+}
+// The memory of pieces that have rested long enough, or (`all`) of every one that rests: an allocation has failed.
+void give_back_pieces(bool all) {
+    if (g_resting_count.load(std::memory_order_relaxed) == 0) return;
+    const auto now = std::chrono::steady_clock::now();
+    const uint64_t frame = g_present_count.load(std::memory_order_relaxed);
+    std::lock_guard lk(g_mtx);
+    while (!g_resting.empty()) {
+        const RestingPiece& r = g_resting.front();
+        const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - r.since).count();
+        if (!all && (ms < kRestMs || (frame - r.frame < kRestFrames && ms < kRestMostMs))) break;
+        end_rest_locked(r);
+        g_resting.pop_front();
+    }
+    g_resting_count.store(g_resting.size(), std::memory_order_relaxed);
+}
+
 void unplace_locked(Placed& p) {
+    if (Pieces::Piece* const piece = std::exchange(p.piece, nullptr)) {
+        if (p.heap->res) --p.heap->res;
+        if (g_st.plive) --g_st.plive;
+        leave_piece_locked(p.heap, piece);
+        p.heap.reset();
+        return;
+    }
     if (!p.block) return;
     Block& b = *p.block;
     if (p.heap->res) --p.heap->res;
@@ -675,6 +757,104 @@ bool place_fixed_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPlaceRe
     out.memory = blk->mem;
     out.offset = off;
     out.mapped = blk->mapped ? static_cast<uint8_t*>(blk->mapped) + off : nullptr;
+    return true;
+}
+
+// Placement heaps in pieces (MACHLATOR_HEAP_PIECES=1; the Unreal Engine module turns it on for its games, a profile for one
+// game). Unreal Engine 5
+// makes heaps of 1 GiB and puts thousands of small buffers and its textures into them at its own offsets. The textures have
+// memory of their own here, so a block of the heap's size held almost nothing: Cronos: The New Dawn had 5125 MiB in five
+// blocks for 640 MiB of buffers and asked for a sixth when the phone had 850 MiB left (issue 221). Making such a block also
+// stopped the thread that asked for one second. Here a buffer gets a place in the memory of a live piece that it lies whole
+// inside of, or a new piece of its own size and a little around it (metal_runtime_heap_pieces.hpp). What this cannot do is
+// hand data from a buffer that has been gone for a while (RestingPiece) to the next one at its place, or through a buffer over the whole heap that comes after
+// the small ones: Death Stranding and Assassin's Creed Shadows live by that, so heaps stay in one block for every game that
+// does not ask.
+bool pieces_on() {
+    static const bool s_on = [] {
+        const char* v = std::getenv("MACHLATOR_HEAP_PIECES");
+        return v && v[0] == '1';
+    }();
+    return s_on;
+}
+// Clears a new piece that is larger than the buffer it is made for: the pool's memory held something else before, and the
+// buffers that come into the piece later are not cleared. False: it cannot be (the piece must be the buffer's alone then).
+bool clear_piece(const vk::VkContext::PlacedMemory& mem, VkDeviceSize size) {
+    if (mem.mapped) {
+        std::memset(mem.mapped, 0, static_cast<size_t>(size));
+        return true;
+    }
+    VkBuffer whole = VK_NULL_HANDLE;
+    VkDeviceSize off = 0, bytes = 0;
+    if (!g_vk->suballoc_range(mem.suballoc, whole, off, bytes)) return false;
+    LegacyExclusive legacy(kExBufferZero);
+    std::lock_guard init_lock(g_init_mtx);
+    init_zero_locked(whole, off, bytes, bytes);  // before every later submission (flush_init_locked)
+    return true;
+}
+// `lk` holds g_mtx; it is let go while memory is being made.
+bool place_piece(std::unique_lock<std::mutex>& lk, const std::shared_ptr<Heap>& hp, const vk::MemoryPlaceRequest& r,
+                 vk::MemoryPlacement& out) {
+    const VkDeviceSize off = t_fixed_off, size = r.req.size;
+    const VkDeviceSize align = std::max<VkDeviceSize>(1, r.req.alignment);
+    const auto usable = [&](const Pieces::Piece& p) {
+        return p.mem.mem_type == r.mem_type && (!r.need_map || p.mem.mapped) && (p.mem.offset + (off - p.at)) % align == 0;
+    };
+    bool cleared = true;  // or it holds a live buffer's data: the caller clears nothing
+    Pieces::Piece* piece = hp->pieces.find(off, size, usable);
+    if (piece) {
+        ++g_st.cshared;
+    } else {
+        // Up to the block's end as place_fixed_locked has it: the last buffer's requirement may reach over the heap's.
+        Pieces::Range range = hp->pieces.room(off, size, hp->declared);
+        lk.unlock();
+        VkMemoryRequirements req = r.req;
+        req.size = range.size;
+        req.alignment = std::max<VkDeviceSize>(align, Pieces::kUnit);
+        vk::VkContext::PlacedMemory mem;
+        const bool made = g_vk->allocate_placed(req, r.mem_type, r.need_map, mem);
+        if (made && range.size != size) {
+            if (!clear_piece(mem, range.size)) range = {off, size};
+        }
+        cleared = range.size != size;
+        lk.lock();
+        // Another thread may have made room for this buffer's bytes in the meantime: both must see the same ones.
+        if (Pieces::Piece* const other = made ? hp->pieces.find(off, size, usable) : nullptr) {
+            g_vk->free_placed(mem);
+            piece = other;
+            cleared = true;
+            ++g_st.cshared;
+        } else if (!made) {
+            ++g_st.pfb_alloc;
+            return false;
+        } else {
+            ++g_st.cpieces;
+            g_st.cpiece_bytes += mem.bytes;
+            ++g_st.cmade;
+            if (hp->pieces.touches(off, size)) ++g_st.capart;
+            piece = hp->pieces.add(mem, range);
+        }
+    }
+    enter_piece_locked(piece);
+    t_over_alias = cleared;
+    t_last_handle = 0;
+    auto [it, inserted] = g_placed.try_emplace(r.handle);
+    if (!inserted) unplace_locked(it->second);
+    Placed p;
+    p.heap = hp;
+    p.piece = piece;
+    p.off = off;
+    p.size = size;
+    p.fixed = true;
+    it->second = std::move(p);
+    add_span_locked(*hp, r.handle, off, size, 'B', Desc{});
+    ++hp->res;
+    ++g_st.plive;
+    ++g_st.pplaced;
+    g_any.store(true, std::memory_order_relaxed);
+    out.memory = piece->mem.memory;
+    out.offset = piece->mem.offset + (off - piece->at);
+    out.mapped = piece->mem.mapped ? static_cast<uint8_t*>(piece->mem.mapped) + (off - piece->at) : nullptr;
     return true;
 }
 
@@ -1278,18 +1458,18 @@ void note_bda(uint64_t handle, uint64_t addr) {
     if (!handle || !addr || !g_any.load(std::memory_order_relaxed)) return;
     std::lock_guard lk(g_mtx);
     auto it = g_placed.find(handle);
-    if (it == g_placed.end() || !it->second.fixed || !it->second.block) return;
-    if (it->second.block->sparse && !it->second.block->range) return;
-    Block& b = *it->second.block;
+    if (it == g_placed.end() || !it->second.fixed || (!it->second.block && !it->second.piece)) return;
+    if (it->second.block && it->second.block->sparse && !it->second.block->range) return;
+    uint64_t& known = it->second.piece ? it->second.piece->base_bda : it->second.block->base_bda;
     const uint64_t base = addr - it->second.off;
-    if (b.base_bda == 0) {
-        b.base_bda = base;
-    } else if (b.base_bda != base) {
+    if (known == 0) {
+        known = base;
+    } else if (known != base) {
         if (g_st.pbda_bad++ < 8) {
             MLR_LOGE(kTag, "Placement heap %u: buffer at +0x%llx has device address 0x%llx, not block base 0x%llx + "
                      "offset: the game's addresses miss it", it->second.heap ? it->second.heap->id : 0,
                      static_cast<unsigned long long>(it->second.off), static_cast<unsigned long long>(addr),
-                     static_cast<unsigned long long>(b.base_bda));
+                     static_cast<unsigned long long>(known));
         }
     }
 }
@@ -1435,6 +1615,31 @@ void note_tex_span(const void* heap, uint64_t handle, uint64_t off, uint64_t siz
     add_span_locked(*hit->second, handle, off, size, 'T', d);
 }
 
+// The live textures of placement heaps by their place, for the next one like them there: it gets their image
+// (metal_runtime_heap_twins.hpp). A leaf lock.
+std::mutex g_twins_mtx;
+HeapTwins<MlrMTLTexture> g_twins;
+std::atomic<uint64_t> g_twins_made{0};
+
+PlacedTexture placed_texture(const MlrMTLTextureDescriptor* d) {
+    const auto one = [](uint64_t v) { return std::max<uint64_t>(v, 1); };
+    return {d->texture_type, d->pixel_format, d->usage, d->resource_options, one(d->width), one(d->height), one(d->depth),
+            one(d->mipmap_level_count), one(d->array_length), one(d->sample_count), d->swizzle};
+}
+void list_texture(const void* heap, uint64_t off, MlrMTLTexture* t, const MlrMTLTextureDescriptor* d) {
+    std::lock_guard lk(g_twins_mtx);
+    g_twins.add(heap, off, t, placed_texture(d));
+    t->listed_heap = heap;
+}
+void listed_texture_gone(const MlrMTLTexture* t) {
+    std::lock_guard lk(g_twins_mtx);
+    g_twins.gone(t->listed_heap, t->heap_offset, t);
+}
+void listed_heap_gone(const void* heap) {
+    std::lock_guard lk(g_twins_mtx);
+    g_twins.heap_gone(heap);
+}
+
 // A texture bound at the game's offset in its placement heap's block (g_tex_place): counted inside the heap, not as
 // memory of its own next to it.
 bool is_fixed_tex(uint64_t handle) {
@@ -1462,7 +1667,7 @@ uint64_t fixed_offset(uint64_t handle) {
 // MemoryPlacer::place (ctx = the MTLHeap).
 bool place(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out) {
     if (r.sparse) return place_sparse(ctx, r, out);
-    std::lock_guard lk(g_mtx);
+    std::unique_lock lk(g_mtx);
     t_over_alias = false;
     auto hit = g_heaps.find(ctx);
     if (hit == g_heaps.end()) {
@@ -1482,6 +1687,7 @@ bool place(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out)
         ++g_st.pfb_tex;
         return false;
     }
+    if (h.in_pieces && r.is_buffer && t_fixed) return place_piece(lk, hp, r, out);
     if (h.placement) return place_fixed_locked(hp, r, out);
     const VkDeviceSize gran = g_vk->buffer_image_granularity();
     const VkDeviceSize align = std::max<VkDeviceSize>(std::max<VkDeviceSize>(1, r.req.alignment), gran);
@@ -1556,7 +1762,7 @@ bool place(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out)
         }
         unplace_locked(it->second);
     }
-    it->second = Placed{hp, blk, off, size, false};
+    it->second = Placed{hp, blk, nullptr, off, size, false};
     ++h.res;
     h.held += size;
     h.peak_held = std::max(h.peak_held, h.held);
@@ -1604,7 +1810,7 @@ Placed take(uint64_t handle) {
 
 // After it was destroyed: its range (unless makeAliasable gave it back already) and its hold on the block.
 void give_back(Placed& p) {
-    if (!p.block) return;
+    if (!p.block && !p.piece) return;
     std::lock_guard lk(g_mtx);
     unplace_locked(p);
 }
@@ -1725,10 +1931,21 @@ void heap_gone_locked(std::unordered_map<const void*, std::shared_ptr<Heap>>::it
     g_heaps.erase(it);
     if (h->placement) {
         if (g_st.pheaps) --g_st.pheaps;
+        if (h->in_pieces) {
+            if (g_st.cheaps) --g_st.cheaps;
+            g_st.cdeclared -= std::min<uint64_t>(g_st.cdeclared, h->declared);
+        }
     } else if (g_st.heaps) {
         --g_st.heaps;
     }
     h->dead = true;
+    if (h->in_pieces) {
+        for (const RestingPiece& r : g_resting) {
+            if (r.heap == h) end_rest_locked(r);
+        }
+        std::erase_if(g_resting, [&](const RestingPiece& r) { return r.heap == h; });
+        g_resting_count.store(g_resting.size(), std::memory_order_relaxed);
+    }
     // Blocks nothing is bound to go now; the others when their last resource does (each Placed keeps the Heap).
     std::vector<Block*> idle;
     for (auto& b : h->blocks) {
@@ -1752,6 +1969,16 @@ void heap_created(const void* heap, uint64_t type, uint64_t size, uint64_t stora
         h->cache = cache;
         h->placement = true;
         h->sparse = g_vk && g_vk->sparse_heaps();  // place_sparse
+        h->in_pieces = pieces_on() && !h->sparse && !tex_place_on();
+        if (h->in_pieces) {
+            ++g_st.cheaps;
+            g_st.cdeclared += size;
+            static bool s_said = false;
+            if (!std::exchange(s_said, true)) {
+                MLR_LOGI(kTag, "Placement heaps in pieces: memory only where the game has a buffer (MACHLATOR_HEAP_PIECES=0: the "
+                         "whole heap at once)");
+            }
+        }
         g_heaps.emplace(heap, std::move(h));
         ++g_st.pheaps;
         return;
@@ -2076,6 +2303,10 @@ void log_stats(double secs) {
         ov = g_ov;
     }
     auto mib = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
+    if (const uint64_t twins = g_twins_made.load(std::memory_order_relaxed)) {
+        MLR_LOGI(kTag, "Placement heap textures made again over a live one like them (run): %llu, each with that one's image",
+                 static_cast<unsigned long long>(twins));
+    }
     if (ov.textures && !g_perf_diag) {
         MLR_LOGI(kTag, "Placement heap textures at the game's offsets (run): %llu (what they lie over is counted with performance "
                  "diagnostics)", static_cast<unsigned long long>(ov.textures));
@@ -2096,6 +2327,15 @@ void log_stats(double secs) {
                  static_cast<unsigned long long>(s.pfb_tex), static_cast<unsigned long long>(s.pfb_align),
                  static_cast<unsigned long long>(s.pfb_end), static_cast<unsigned long long>(s.pfb_alloc),
                  static_cast<unsigned long long>(s.pbda_bad));
+    }
+    if (s.cheaps || s.cmade) {
+        MLR_LOGI(kTag, "Placement heaps in pieces: %llu heaps, %.1f MiB declared, %.1f MiB of memory in %llu pieces (%.1f MiB without "
+                 "a buffer, kept a moment for the next one) | run: %llu pieces made, %llu buffers inside a live one, %llu into one "
+                 "that was kept, %llu pieces over a part of a live one (apart from it)",
+                 static_cast<unsigned long long>(s.cheaps), mib(s.cdeclared), mib(s.cpiece_bytes),
+                 static_cast<unsigned long long>(s.cpieces), mib(s.crest_bytes), static_cast<unsigned long long>(s.cmade),
+                 static_cast<unsigned long long>(s.cshared), static_cast<unsigned long long>(s.cagain),
+                 static_cast<unsigned long long>(s.capart));
     }
     if (s.sblocks || s.splaced || s.sfb_align || s.sfb_end || s.sfb_alloc || s.sfb_other) {
         MLR_LOGI(kTag, "Sparse placement heaps (runtime switch) %.1fs: %llu blocks, %.1f MiB declared, %.1f MiB backed in "

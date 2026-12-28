@@ -1,0 +1,51 @@
+# Small checks that run on every pull request and push to main: the launcher string check,
+# the source checks that need neither a compiler nor a phone, and the network host test.
+# The larger PC tests (which build the runtime with clang / zig / kotlinc) are not here yet,
+# see CONTRIBUTING.md.
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+
+jobs:
+  strings:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Launcher string check
+        run: python3 tools/launcher_strings.py
+
+  source-checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Signal stack check
+        run: python3 tests/test_loader/run_signal_stack_test.py
+      - name: Shader translator id check
+        run: python3 tests/test_shaders/translator_id_test.py
+
+  nethost:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Machlator Host protocol test
+        run: python3 tests/test_nethost/run_nethost_test.py --work "$PWD/work/net_test"

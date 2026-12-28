@@ -209,6 +209,7 @@ class LoadingView(ctx: Context, game: GameEntry?, store: String = "", art: Boole
     private var shownStage = 0
     private var stageSince = 0L
     private var stageDone = 0
+    private var stageCut = false  // the time of this stage ends before its count does
     private var skippableSince = 0L
     private var skipState = SkipState.NONE
 
@@ -404,6 +405,7 @@ class LoadingView(ctx: Context, game: GameEntry?, store: String = "", art: Boole
             shownStage = stage
             stageSince = now
             stageDone = done
+            stageCut = false
         }
         stageText.text = if (ending) str(R.string.finishing_what_is_in_work) else when (stage) {
             1 -> str(R.string.preparing_shaders)
@@ -416,12 +418,17 @@ class LoadingView(ctx: Context, game: GameEntry?, store: String = "", art: Boole
         // Whichever comes first: the last of them or the end of the time the start gives them.
         val limited = (stage == 5 || stage == 1) && most > 0
         val waited = (now - stageSince).toFloat()
-        val share = maxOf(done.toFloat() / total.coerceAtLeast(1), if (limited) waited / (waited + most * 1000f) else 0f)
+        val doneShare = done.toFloat() / total.coerceAtLeast(1)
+        val timeShare = if (limited) waited / (waited + most * 1000f) else 0f
+        val share = maxOf(doneShare, timeShare)
+        // The bar tells the time then, and "1784 / 11827" under 82 % looked like a mistake: the start does not wait for all.
+        if (timeShare > doneShare + 0.1f) stageCut = true
         bar.fraction = if (counted) share else -1f
         val time = duration(secs)
         shareText.text = if (counted) "${(share * 100f).toInt()} %" else ""
         // No "0 s": the first second looks exactly like the launcher's own picture of the start ([starting]).
-        detailText.text = if ((stage == 5 || limited) && counted) "$done / $total" + timeLeft(done, total, most)
+        val count = if (stageCut) str(R.string.done_so_far, done) else "$done / $total"
+        detailText.text = if ((stage == 5 || limited) && counted) count + timeLeft(done, total, most)
             else if (counted) "$done / $total · $time" else if (secs > 0) time else ""
         hintText.text = if (ending) str(R.string.the_game_starts_as_soon_as)
         else when (stage) {
@@ -431,6 +438,7 @@ class LoadingView(ctx: Context, game: GameEntry?, store: String = "", art: Boole
             else if (stage == 5) str(R.string.done_once_so_that_fire_smoke) +
                 if (skip != null) str(R.string.the_start_waits_only_for_a) else ""
             else if (skip == null) str(R.string.done_once_for_what_the_game)
+            else if (stageCut) str(R.string.the_start_waits_only_for_a).trim()
             else str(R.string.done_once_for_a_game_without)
             3, 4 -> if (secs >= 20) str(R.string.a_large_game_takes_a_minute) else ""
             else -> ""

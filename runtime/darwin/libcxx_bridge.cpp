@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../core/uncached_memory.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "darwin_abi.hpp"
 #include "darwin_crt.hpp"
@@ -993,6 +994,7 @@ extern void* ndk_zti_istream[] __asm__("_ZTINSt6__ndk113basic_istreamIcNS_11char
 extern void* ndk_zti_ostream[] __asm__("_ZTINSt6__ndk113basic_ostreamIcNS_11char_traitsIcEEEE");
 extern void* ndk_zti_iostream[] __asm__("_ZTINSt6__ndk114basic_iostreamIcNS_11char_traitsIcEEEE");
 extern void* ndk_zti_ios_fail[] __asm__("_ZTINSt6__ndk18ios_base7failureE");
+extern void* ndk_zti_ios_base[] __asm__("_ZTINSt6__ndk18ios_baseE");
 extern void* ndk_ztv_istream[] __asm__("_ZTVNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEEE");
 extern void* ndk_ztv_dom_err[] __asm__("_ZTVSt12domain_error");
 extern void* ndk_ztv_len_err[] __asm__("_ZTVSt12length_error");
@@ -1014,6 +1016,7 @@ void _ZNSt6__ndk18ios_base5clearEj(void*, unsigned int);
 void _ZNSt6__ndk18ios_base33__set_badbit_and_consider_rethrowEv(void*);
 DarwinLocalePod _ZNKSt6__ndk18ios_base6getlocEv(const void*);
 void* _ZNSt6__ndk19basic_iosIcNS_11char_traitsIcEEED2Ev(void*);
+void* _ZNSt6__ndk18ios_baseD2Ev(void*);
 void* _ZNSt6__ndk113basic_ostreamIcNS_11char_traitsIcEEE3putEc(void*, char);
 void* _ZNSt6__ndk113basic_ostreamIcNS_11char_traitsIcEEE5flushEv(void*);
 void* _ZNSt6__ndk113basic_ostreamIcNS_11char_traitsIcEEE5writeEPKcl(void*, const char*, long);
@@ -1370,6 +1373,22 @@ void d_future_void_get(DarwinPromiseVoid* self) {
     d_assoc_sub_state_copy(s);
 }
 struct DarwinStrPod {
+#ifdef MLR_TEST_GUEST_X86_64  // see DarwinString
+    union {
+        struct {
+            size_t cap_is_long;
+            size_t size;
+            char* data;
+        } l;
+        struct {
+            uint8_t size_and_flag;
+            char data[23];
+        } s;
+    };
+    bool is_long() const noexcept { return (s.size_and_flag & 1u) != 0; }
+    size_t length() const noexcept { return is_long() ? l.size : static_cast<size_t>(s.size_and_flag >> 1); }
+    void set_short_length(size_t n) noexcept { s.size_and_flag = static_cast<uint8_t>(n << 1); }
+#else
     union {
         struct {
             char* data;
@@ -1383,6 +1402,8 @@ struct DarwinStrPod {
     };
     bool is_long() const noexcept { return (s.size_and_flag & 0x80u) != 0; }
     size_t length() const noexcept { return is_long() ? l.size : static_cast<size_t>(s.size_and_flag & 0x7Fu); }
+    void set_short_length(size_t n) noexcept { s.size_and_flag = static_cast<uint8_t>(n & 0x7Fu); }
+#endif
     const char* c_str() const noexcept { return is_long() ? (l.data ? l.data : "") : s.data; }
     char* data_mut() noexcept { return is_long() ? l.data : s.data; }
 };
@@ -1417,7 +1438,7 @@ void dstr_grow_by_impl(void (*reserve_fn)(S*, size_t), S* self, size_t old_cap, 
     if (pod->is_long()) {
         pod->l.size = new_sz;
     } else {
-        pod->s.size_and_flag = static_cast<uint8_t>(new_sz & 0x7Fu);
+        pod->set_short_length(new_sz);
     }
     d[new_sz] = '\0';
 }
@@ -1438,7 +1459,7 @@ DarwinStrPod d_locale_name(const void* /*loc*/) {
     DarwinStrPod out{};
     out.s.data[0] = 'C';
     out.s.data[1] = '\0';
-    out.s.size_and_flag = 1;
+    out.set_short_length(1);
     return out;
 }
 
@@ -1624,6 +1645,12 @@ DarwinString* dstr_append_sub(DarwinString* self, const DarwinString* other, siz
     if (pos > osz) std::__throw_out_of_range("basic_string");
     const std::string part(other->data() + pos, std::min(n, osz - pos));  // `other` may be `self`
     return dstr_append_n(self, part.data(), part.size());
+}
+DarwinString* dstr_insert_sub(DarwinString* self, size_t at, const DarwinString* other, size_t pos, size_t n) {
+    const size_t osz = other->size();
+    if (pos > osz || at > self->size()) std::__throw_out_of_range("basic_string");
+    const std::string part(other->data() + pos, std::min(n, osz - pos));  // `other` may be `self`
+    return dstr_insert_n(self, at, part.data(), part.size());
 }
 DarwinString* dstr_insert_fill(DarwinString* self, size_t pos, size_t n, char c) {
     const std::string fill(n, c);
@@ -2259,6 +2286,7 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__18ios_base33__set_badbit_and_consider_rethrowEv", &_ZNSt6__ndk18ios_base33__set_badbit_and_consider_rethrowEv);
     reg("__ZNKSt3__18ios_base6getlocEv", &_ZNKSt6__ndk18ios_base6getlocEv);
     reg("__ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev", &ThisReturning<&_ZNSt6__ndk19basic_iosIcNS_11char_traitsIcEEED2Ev>::call);
+    reg("__ZNSt3__18ios_baseD2Ev", &ThisReturning<&_ZNSt6__ndk18ios_baseD2Ev>::call);
     reg("__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE3putEc", &_ZNSt6__ndk113basic_ostreamIcNS_11char_traitsIcEEE3putEc);
     reg("__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5flushEv", &_ZNSt6__ndk113basic_ostreamIcNS_11char_traitsIcEEE5flushEv);
     reg("__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5writeEPKcl", &_ZNSt6__ndk113basic_ostreamIcNS_11char_traitsIcEEE5writeEPKcl);
@@ -2315,6 +2343,7 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZTINSt3__113basic_ostreamIcNS_11char_traitsIcEEEE", ndk_zti_ostream);
     reg("__ZTINSt3__114basic_iostreamIcNS_11char_traitsIcEEEE", ndk_zti_iostream);
     reg("__ZTINSt3__18ios_base7failureE", ndk_zti_ios_fail);
+    reg("__ZTINSt3__18ios_baseE", ndk_zti_ios_base);
     reg("__ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED0Ev", &_ZNSt6__ndk114basic_iostreamIcNS_11char_traitsIcEEED0Ev);
     reg("__ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED1Ev", &ThisReturning<&_ZNSt6__ndk114basic_iostreamIcNS_11char_traitsIcEEED1Ev>::call);
     reg("__ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED2Ev", &ThisReturning<&_ZNSt6__ndk114basic_iostreamIcNS_11char_traitsIcEEED2Ev>::call);
@@ -2378,8 +2407,19 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZTVNSt3__115basic_streambufIcNS_11char_traitsIcEEEE", ndk_ztv_streambuf);
     reg("__ZTTNSt3__118basic_stringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE", ndk_ztt_sstream);
     reg("__ZNSt3__119__shared_weak_countD2Ev", &ThisReturning<&ndk_shared_weak_dtor>::call);
-    reg("__ZNSt3__119__shared_weak_count14__release_weakEv", &ndk_shared_weak_release);
-    reg("__ZNSt3__119__shared_weak_count4lockEv", &ndk_shared_weak_lock);
+    // The counters of a shared_ptr: { vptr; owners - 1; weak owners - 1 }. The game's own code changes them too, so in uncached
+    // GPU memory both have to go through the same lock (core/uncached_memory.hpp).
+    reg("__ZNSt3__119__shared_weak_count14__release_weakEv", +[](void* count) {
+        int64_t* const weak = static_cast<int64_t*>(count) + 2;
+        if (!core::uncached::holds(weak)) return ndk_shared_weak_release(count);
+        if (core::uncached::rmw(weak, [](int64_t v) { return v - 1; }) != 0) return;
+        (*reinterpret_cast<void (***)(void*)>(count))[4](count);  // __on_zero_shared_weak, behind two destructors and two others
+    });
+    reg("__ZNSt3__119__shared_weak_count4lockEv", +[](void* count) -> void* {
+        int64_t* const owners = static_cast<int64_t*>(count) + 1;
+        if (!core::uncached::holds(owners)) return ndk_shared_weak_lock(count);
+        return core::uncached::rmw(owners, [](int64_t v) { return v == -1 ? v : v + 1; }) == -1 ? nullptr : count;
+    });
     reg("__ZNKSt3__119__shared_weak_count13__get_deleterERKSt9type_info", &ndk_shared_weak_get_deleter);
     reg("__ZNSt3__112__get_sp_mutEPKv", &ndk_get_sp_mut);
     reg("__ZNSt3__18__sp_mut4lockEv", &ndk_sp_mut_lock);
@@ -2574,6 +2614,7 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKcm", &dstr_assign_n);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEmc", &dstr_append_fill);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendERKS5_mm", &dstr_append_sub);
+    reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmRKS5_mm", &dstr_insert_sub);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmmc", &dstr_insert_fill);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertENS_11__wrap_iterIPKcEEc",
         &dstr_insert_iter_char);

@@ -132,6 +132,8 @@ struct Source {
     AMediaExtractor* ex = nullptr;
     AMediaDataSource* ds = nullptr;
     uintptr_t ds_key = 0;
+    std::shared_ptr<ByteSource> read_from;        // set while the extractor reads through the callbacks
+    std::shared_ptr<std::atomic<bool>> read_stop;
     ~Source() {
         if (ds_key) {
             std::lock_guard<std::mutex> lk(g_open_bytes_mu);
@@ -187,26 +189,34 @@ struct Source {
         });
         AMediaDataSource_setClose(ds, +[](void*) {});
         const media_status_t s = AMediaExtractor_setDataSourceCustom(ex, ds);
+        read_from = bytes;
+        read_stop = stop;
         if (s == AMEDIA_OK && AMediaExtractor_getTrackCount(ex) > 0) return true;
         // The platform's extractor found nothing through the callbacks although the bytes read here are a movie
         // (Paralives, 0.3.36: an H.264 + AAC MP4 of 80 MB, 0 tracks). What it asked for goes to the log, and the same
         // bytes are handed to it as a file descriptor: a sealed in-memory copy, made once per asset.
-        {
-            std::shared_ptr<ReadStats> st;
-            {
-                std::lock_guard<std::mutex> lk(g_open_bytes_mu);
-                st = g_open_bytes[ds_key]->stats;
-            }
-            const int64_t fn = st->first_fail_n.load();
-            MLR_LOGW(kTag, "movie: the extractor %s through the resource loader (status %d; %u reads up to byte %lld of %lld, "
-                     "%u size queries, %u short reads, first at %lld: %lld asked, %lld given); trying an in-memory copy",
-                     s == AMEDIA_OK ? "found no tracks" : "refused the data", int(s), st->reads.load(),
-                     static_cast<long long>(st->max_end.load()), static_cast<long long>(bytes->size(stop.get())),
-                     st->sizes.load(), st->fails.load(), static_cast<long long>(st->first_fail_at.load()),
-                     static_cast<long long>(fn / 1000000), static_cast<long long>(fn % 1000000 - 1));
-        }
+        log_callback_trouble(s == AMEDIA_OK ? "found no tracks" : "refused the data", s);
         const int copy = memory_copy_of(bytes, stop, err);
-        if (copy < 0) return false;
+        return copy >= 0 && open_copy(copy, err);
+    }
+    void log_callback_trouble(const char* what, media_status_t s) {
+        std::shared_ptr<ReadStats> st;
+        {
+            std::lock_guard<std::mutex> lk(g_open_bytes_mu);
+            st = g_open_bytes[ds_key]->stats;
+        }
+        const int64_t fn = st->first_fail_n.load();
+        MLR_LOGW(kTag, "movie: the extractor %s through the resource loader (status %d; %u reads up to byte %lld of %lld, "
+                 "%u size queries, %u short reads, first at %lld: %lld asked, %lld given); trying an in-memory copy",
+                 what, int(s), st->reads.load(), static_cast<long long>(st->max_end.load()),
+                 static_cast<long long>(read_from->size(read_stop.get())), st->sizes.load(), st->fails.load(),
+                 static_cast<long long>(st->first_fail_at.load()), static_cast<long long>(fn / 1000000),
+                 static_cast<long long>(fn % 1000000 - 1));
+    }
+    // The extractor again, on an in-memory copy of the bytes (a descriptor this takes over).
+    bool open_copy(int copy, std::string* err) {
+        read_from.reset();
+        read_stop.reset();
         AMediaExtractor_delete(ex);
         ex = AMediaExtractor_new();
         fd = copy;
@@ -239,6 +249,32 @@ struct Source {
     }
     // The first track whose MIME type starts with `prefix` ("video/", "audio/"), selected; -1 if none.
     int select(const char* prefix, AMediaFormat** fmt_out, std::string* mime_out) {
+        const int track = select_track(prefix, fmt_out, mime_out);
+        if (track < 0 || !read_from || AMediaExtractor_getSampleTrackIndex(ex) >= 0) return track;
+        if (read_stop && read_stop->load(std::memory_order_acquire)) return track;
+        // The track is known, and not even its first sample comes through the callbacks: the decoder would be told that
+        // the movie ended, and the game waits for its first picture for good (issue 123, SpongeBob: Patty Pursuit, Unity,
+        // a movie inside an asset bundle: "0 pictures, 0 lost", a black screen). The in-memory copy here too.
+        log_callback_trouble("gives no sample of a track it found", AMEDIA_OK);
+        std::string why;
+        const int copy = memory_copy_of(read_from, read_stop, &why);
+        if (copy < 0) {
+            MLR_LOGW(kTag, "movie: %s", why.c_str());
+            return track;
+        }
+        AMediaFormat_delete(*fmt_out);
+        *fmt_out = nullptr;
+        if (!open_copy(copy, &why)) {
+            MLR_LOGW(kTag, "movie: %s", why.c_str());
+            return -1;
+        }
+        const int again = select_track(prefix, fmt_out, mime_out);
+        if (again >= 0 && AMediaExtractor_getSampleTrackIndex(ex) < 0) {
+            MLR_LOGW(kTag, "movie: no sample of this track (%s) in the in-memory copy either", prefix);
+        }
+        return again;
+    }
+    int select_track(const char* prefix, AMediaFormat** fmt_out, std::string* mime_out) {
         const size_t n = AMediaExtractor_getTrackCount(ex);
         for (size_t i = 0; i < n; ++i) {
             AMediaFormat* f = AMediaExtractor_getTrackFormat(ex, i);
@@ -264,6 +300,11 @@ bool feed_decoder(AMediaCodec* codec, AMediaExtractor* ex, bool* input_eos) {
     uint8_t* buf = AMediaCodec_getInputBuffer(codec, static_cast<size_t>(ii), &cap);
     const ssize_t n = buf ? AMediaExtractor_readSampleData(ex, buf, cap) : -1;
     if (n < 0) {
+        // The end of the track, unless a sample is there and could not be read.
+        if (AMediaExtractor_getSampleTrackIndex(ex) >= 0) {
+            MLR_LOGW(kTag, "movie: the sample at %.3f s was not read (%lld bytes, the decoder's buffer takes %zu); the track ends here",
+                     AMediaExtractor_getSampleTime(ex) / 1e6, static_cast<long long>(AMediaExtractor_getSampleSize(ex)), cap);
+        }
         AMediaCodec_queueInputBuffer(codec, static_cast<size_t>(ii), 0, 0, 0, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
         *input_eos = true;
         return false;

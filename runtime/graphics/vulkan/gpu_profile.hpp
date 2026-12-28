@@ -82,6 +82,27 @@ struct DriverVersion {
     }
 };
 
+// Mistakes of Arm's own driver, each with the versions it is in, and what the runtime does to keep clear of them. The list was
+// compared with the public notes of MaliBridge (facts only, no code of it); the ones that concern ways of drawing or formats
+// the runtime does not use are left out. MACHLATOR_ARM_FIXES=0 turns all of them off.
+struct ArmDriverFixes {
+    // A wait that a signal interrupts answers with an error it may not give (patient_waits.hpp). Every version.
+    bool retry_waits = false;
+    // Dynamic depth, stencil and culling state that was set before a pipeline was bound is lost at the next draw. Arm 3809538.
+    bool resend_state = false;
+    // vkCmdBindVertexBuffers2 with several bindings takes the strides of the wrong ones.
+    bool single_vertex_bindings = false;
+    // The dynamic cull mode leaves out points and lines too.
+    bool no_cull_of_lines = false;
+    // Bit operations on integer vectors put together of parts or constants come out wrong. Arm 3843237.
+    bool scalar_bit_ops = false;
+    // min / max with zero of a value picked from constants becomes the other one. Arm 3779215.
+    bool fold_zero_limits = false;
+    bool any() const {
+        return retry_waits || resend_state || single_vertex_bindings || no_cull_of_lines || scalar_bit_ops || fold_zero_limits;
+    }
+};
+
 // Choices that depend on whose GPU or driver it is and not on what it offers: each only keeps something out or picks
 // between ways that work.
 struct GpuPolicy {
@@ -95,6 +116,7 @@ struct GpuPolicy {
     bool ubo_cbuffers_exact = false;
     // Ray queries stay out unless a marker asks for them: both Mali runs with them lost the device.
     bool ray_query_needs_marker = false;
+    ArmDriverFixes arm;
 };
 
 struct GpuProfile {
@@ -354,6 +376,19 @@ inline void driver_version(const GpuFacts& f, GpuProfile& p) {
     }
 }
 
+// `csf`: the GPU takes command streams (v10 and newer), not jobs. An unknown version gets the first one only.
+inline ArmDriverFixes arm_fixes_for(const DriverVersion& v, bool csf) {
+    ArmDriverFixes f;
+    f.retry_waits = true;
+    if (!v.known()) return f;
+    f.resend_state = !v.at_least(44, 1) || (!csf && v.at_least(46) && !v.at_least(51));
+    f.single_vertex_bindings = !v.at_least(48);
+    f.no_cull_of_lines = !v.at_least(52);
+    f.scalar_bit_ops = v.at_least(18) && !v.at_least(53);
+    f.fold_zero_limits = v.at_least(38, 1) && !v.at_least(51);  // r49 without it, but for its beta: the change is exact
+    return f;
+}
+
 }  // namespace profile_detail
 
 inline GpuProfile make_gpu_profile(const GpuFacts& f) {
@@ -373,6 +408,7 @@ inline GpuProfile make_gpu_profile(const GpuFacts& f) {
     p.policy.ubo_cbuffers = p.qualcomm_driver() || p.mali();
     p.policy.ubo_cbuffers_exact = p.mali();
     p.policy.ray_query_needs_marker = p.mali();
+    if (p.arm_driver()) p.policy.arm = profile_detail::arm_fixes_for(p.version, p.mali_csf());
     return p;
 }
 
@@ -432,6 +468,21 @@ inline std::string profile_text(const GpuProfile& p) {
     return s;
 }
 
+// "interrupted waits, state after a pipeline"; "" = none.
+inline std::string arm_fixes_text(const ArmDriverFixes& f) {
+    std::string s;
+    const auto add = [&s](bool on, const char* what) {
+        if (on) s += (s.empty() ? "" : ", ") + std::string(what);
+    };
+    add(f.retry_waits, "interrupted waits");
+    add(f.resend_state, "state after a pipeline");
+    add(f.single_vertex_bindings, "vertex strides");
+    add(f.no_cull_of_lines, "culled lines");
+    add(f.scalar_bit_ops, "bit operations on vectors");
+    add(f.fold_zero_limits, "limits of zero");
+    return s;
+}
+
 // What translated shaders and the runtime cannot do without, as the device offers it.
 struct GpuOffers {
     uint32_t api_major = 0, api_minor = 0;
@@ -450,6 +501,7 @@ enum class GpuProblem : uint32_t {
     kNoInt64 = 2,       // no 64-bit integers in shaders
     kNoBindless = 3,    // no buffer addresses or descriptor arrays, 8- or 16-bit integers
     kOldVulkan = 4,     // below 1.3: no dynamic depth, stencil and culling state
+    kNoWindow = 5,      // the chosen driver cannot draw into the game's window: the phone's own is in use
 };
 
 // What the player can do about it, in the launcher's numbers.

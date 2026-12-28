@@ -8,10 +8,14 @@ import android.widget.LinearLayout
 class HudPage(private val activity: Activity, private val ui: UiKit, private val onChanged: () -> Unit) {
     private fun load() = HudSettings.load(activity.filesDir)
 
+    /** Everything a game on this phone can show. */
+    private val offered = HudItem.offered(fromPc = true, fsr4Lite = true, gpuClock = GpuClock.phone.offered)
+
     fun summary(): String {
         val hud = load()
         if (!hud.on) return str(R.string.off_2)
-        return HudItem.values().filter { it in hud.items }.joinToString(", ") { it.title() }
+        val separator = if (L10n.language == L10n.ZH_CN) "、" else ", "
+        return offered.filter { it in hud.items }.joinToString(separator) { it.title() }
     }
 
     fun fill(col: LinearLayout) {
@@ -35,7 +39,7 @@ class HudPage(private val activity: Activity, private val ui: UiKit, private val
         col.addView(ui.section(str(R.string.hud_shows)))
         var watts = HudItem.POWER in hud.items
         val shows = ArrayList<View>()
-        shows += hudChecks(activity, ui, hud, HudItem.values().toList(), 2) {
+        shows += hudChecks(activity, ui, hud, offered, 2) {
             save()
             // How the watts are counted is asked only while they are shown.
             if (watts != (HudItem.POWER in hud.items)) { watts = !watts; onChanged() }

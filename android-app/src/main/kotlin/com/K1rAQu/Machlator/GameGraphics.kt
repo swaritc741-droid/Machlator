@@ -22,6 +22,8 @@ object GameGraphics {
     const val PROFILE_CP2077 = GameProfiles.CP2077
     const val PROFILE_PALWORLD = GameProfiles.PALWORLD
     const val PROFILE_POE2 = GameProfiles.POE2
+    const val PROFILE_ACSHADOWS = GameProfiles.ACSHADOWS
+    const val PROFILE_DEATHSTRANDING = GameProfiles.DEATHSTRANDING
     private const val FT = "Developer/FeatureToggles"
     private const val SH = "Rendering/Shadows"
 
@@ -125,7 +127,7 @@ object GameGraphics {
             Level("OFF", R.string.gfx_level_off, R.string.gfx_hint_no_hair_decals_or_weather_about, off("Hair", "DynamicDecals", "RainMap", "Weather", "RuntimeTangentUpdate")),
             ULTRA,
         )),
-    ) + palworldGroups() + poe2Groups()
+    ) + palworldGroups() + poe2Groups() + acShadowsGroups() + deathStrandingGroups()
 
     /** The groups of one game: only they are shown and applied while it runs. */
     fun groupsFor(profileId: String): List<Group> = groups.filter { it.profile == profileId }
@@ -204,6 +206,27 @@ object GameGraphics {
         ), profile = PROFILE_POE2, atStart = true),
     )
 
+    // ---- Assassin's Creed Shadows (owner, 2026-12-26) -------------------------------------------------------------------
+    // Its ground is the dearest thing the graphics chip draws there, at any picture size: "ground" is the most parts the edge
+    // of a piece of it is cut into (runtime/profiles/acshadows; the game asks for up to 8).
+    private fun acShadowsGroups(): List<Group> = listOf(
+        Group("acs_ground", R.string.gfx_group_ground, listOf(
+            Level("SIMPLER", R.string.gfx_level_simpler, R.string.gfx_hint_ground_half_as_finely, listOf(Op("start", "ground", FLOAT, 0, 4f))),
+            Level("GAME", R.string.gfx_level_game, R.string.gfx_hint_weather_as_the_game_set_it, emptyList()),
+        ), profile = PROFILE_ACSHADOWS, atStart = true),
+    )
+
+    // ---- Death Stranding (owner, 2026-12-26) ----------------------------------------------------------------------------
+    // The game asks for anisotropic filtering of up to 4x and has no setting for it. The runtime holds its samplers back
+    // (runtime/graphics/metal/metal_runtime_sampler_limit.hpp), at once and in the middle of the game.
+    private fun deathStrandingGroups(): List<Group> = listOf(
+        Group("ds_aniso", R.string.gfx_group_aniso, listOf(
+            Level("OFF", R.string.gfx_level_off, R.string.gfx_hint_aniso_off, scene("anisotropy", 1)),
+            Level("2X", R.string.gfx_level_t_2x, R.string.gfx_hint_aniso_2x, scene("anisotropy", 2)),
+            Level("GAME", R.string.gfx_level_game, R.string.gfx_hint_aniso_game, emptyList()),
+        ), profile = PROFILE_DEATHSTRANDING),
+    )
+
     // ---- population: a slider instead of an on / off group --------------------------------------------------
 
     /**
@@ -252,10 +275,10 @@ object GameGraphics {
 
     /**
      * Applies the saved level of every group of the running game ([profileId]). False while the game is not ready
-     * for it; true at once for a game without groups.
+     * for it; true at once for a game without groups, or with none but those that apply at the start.
      */
     fun applyAll(live: LiveSettings, profileId: String): Boolean {
-        val mine = groupsFor(profileId)
+        val mine = groupsFor(profileId).filter { !it.atStart }
         if (mine.isEmpty()) return true
         if (!MachlatorJni.nativeGameVarsReady()) return false
         for (g in mine) {

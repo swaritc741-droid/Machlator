@@ -11,6 +11,9 @@
 // range only the first 48 bytes are used.
 // Compiled offline to SPIR-V and embedded as bcn_decode.spv.inc:
 //   glslc --target-env=vulkan1.1 -O0 -mfmt=num bcn_decode.comp -o bcn_decode.spv.inc
+//   glslc --target-env=vulkan1.1 -O0 -mfmt=num -DBCN_SMALL bcn_decode.comp -o bcn_small.spv.inc
+// The second one is a shader of its own for BC4, BC5 and unsigned BC6H alone, which writes EAC and ASTC HDR blocks
+// (bcn_small.glsl), where the driver samples those.
 // (-O0: with -O the loops come out unrolled, five times the size; Mesa's compiler makes the same code of both.)
 // Private arrays indexed by anything but a constant live in memory on Mali (load / store) and on Adreno (scratch), so
 // there are none: endpoints and palettes are vectors, the loops over the 16 texels are unrolled, index bits are shifted
@@ -118,6 +121,7 @@ uint weight_of(uvec2 scale, uint i) { return (i * scale.x + scale.y) >> 16u; }
 uint g_tex[16];
 uint g_tex_ba[16];
 
+#ifndef BCN_SMALL
 // --- BC1 / BC2 / BC3 colour ----------------------------------------------------------------------------------------
 uvec3 rgb565(uint c) {
     uint r = (c >> 11u) & 31u, g = (c >> 5u) & 63u, b = c & 31u;
@@ -250,6 +254,8 @@ void decode_bc7() {
     }
 }
 
+#endif  // BCN_SMALL
+
 // --- BC6H -----------------------------------------------------------------------------------------------------------
 int bc6_unquantize(int v, uint n, bool is_signed) {
     if (is_signed) {
@@ -350,6 +356,36 @@ void decode_bc6(bool is_signed) {
     }
 }
 
+#ifdef BCN_SMALL
+#include "bcn_small.glsl"
+
+void main() {
+    uvec3 id = gl_GlobalInvocationID;
+    if (id.x >= pc.blocks_x || id.y >= pc.blocks_y) return;
+    const bool one = pc.mode == kModeBC4U || pc.mode == kModeBC4S;  // 8 bytes a block, before and after
+    const uint size = one ? 8u : 16u;
+    Words src = Words(pc.src + uint64_t(id.z) * pc.src_slice + uint64_t(id.y) * pc.src_row + uint64_t(id.x) * size);
+    OutWords dst = OutWords(pc.dst + uint64_t(id.z) * pc.dst_slice + uint64_t(id.y) * pc.dst_row + uint64_t(id.x) * size);
+    g_blk = one ? uvec4(src.w[0], src.w[1], 0u, 0u) : uvec4(src.w[0], src.w[1], src.w[2], src.w[3]);
+    uvec4 blk = uvec4(0u);
+    if (pc.mode == kModeBC6U) {
+        decode_bc6(false);
+        blk = astc_hdr_encode();
+    } else {
+        const bool is_signed = pc.mode == kModeBC4S || pc.mode == kModeBC5S;
+        [[dont_unroll]] for (uint c = 0u; c < (one ? 1u : 2u); ++c) {
+            const uvec2 e = eac_encode(c == 0u ? g_blk.xy : g_blk.zw, is_signed);
+            if (c == 0u) blk.xy = e;
+            else blk.zw = e;
+        }
+    }
+    dst.w[0] = blk.x;
+    dst.w[1] = blk.y;
+    if (one) return;
+    dst.w[2] = blk.z;
+    dst.w[3] = blk.w;
+}
+#else
 // --- ASTC output (kAstcOut) -----------------------------------------------------------------------------------------
 #include "astc_encode.glsl"
 
@@ -424,3 +460,4 @@ void main() {
         }
     }
 }
+#endif  // BCN_SMALL

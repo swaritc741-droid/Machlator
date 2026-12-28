@@ -342,14 +342,14 @@ class DmgInstallUi(
         AlertDialog.Builder(activity)
             .setTitle(str(R.string.this_game_will_not_run))
             .setMessage(str(R.string.in_this_image_is_built_for, found.name, cpu))
-            .setPositiveButton("OK", null)
+            .setPositiveButton(str(android.R.string.ok), null)
             .setNeutralButton(str(R.string.install_anyway)) { _, _ -> place(image, found) }
             .show()
     }
 
     private fun problem(title: String, text: String) {
         DmgLog.i(activity, "shown: $title: ${text.replace('\n', ' ')}")
-        AlertDialog.Builder(activity).setTitle(title).setMessage(text).setPositiveButton("OK", null).show()
+        AlertDialog.Builder(activity).setTitle(title).setMessage(text).setPositiveButton(str(android.R.string.ok), null).show()
     }
 
     /** A version of the program that is installed where the image's one goes. */
@@ -391,7 +391,7 @@ class DmgInstallUi(
                 else AlertDialog.Builder(activity)
                     .setTitle(str(R.string.already_there))
                     .setMessage(str(R.string.exists_remove_it_first_add_it, dest.absolutePath))
-                    .setPositiveButton("OK", null)
+                    .setPositiveButton(str(android.R.string.ok), null)
                     .setNeutralButton(str(R.string.another_folder)) { _, _ -> elsewhere(image, found) }
                     .show()
             }

@@ -34,6 +34,11 @@ struct SelNameHash {
     size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
 };
 using MethodTable = std::unordered_map<std::string, IMP, SelNameHash, std::equal_to<>>;
+// A method of a storage class for objects without its storage (set_storage_class): `adapter` stands in for `own`.
+struct ForeignMethod {
+    IMP own = nullptr;
+    IMP adapter = nullptr;
+};
 
 // An instance variable added at run time with class_addIvar (objc2's ClassBuilder, Rust's AccessKit in Godot).
 // `alignment` is the log2 of the byte alignment, as objc/runtime.h asks; `offset` is from the start of the object.
@@ -71,7 +76,7 @@ struct ObjcClass {
     std::atomic<bool> pool_managed{false};
     // For a class that is not pool-managed: an instance the game autoreleases becomes owed to the pool, as one a
     // convenience constructor made (autorelease_owed): released with the pool once a use that keeps no pointer vouched
-    // for it, left as before otherwise. NSString and NSMutableString (set_owed_on_autorelease).
+    // for it, left as before otherwise. NSString, NSData, their mutable kinds and NSDictionary (set_owed_on_autorelease).
     std::atomic<bool> owed_on_autorelease{false};
     // Classes of the game's images (register_macho_objc_metadata): their own .cxx_construct / .cxx_destruct and
     // -dealloc (the compiler's C++ / ARC ivar constructors and destructors, the class's own clean-up), and whether
@@ -91,13 +96,28 @@ struct ObjcClass {
     // cycle on, objc_alloc / +alloc / +new send them as objc4 does.
     bool custom_alloc = false;
     bool custom_alloc_with_zone = false;
+    // A class of the runtime from this one up, NSObject aside, has a +alloc of its own: its instances are larger than an
+    // isa or need constructing. objc_alloc, +new and class_createInstance send it, life cycle switch or not.
+    bool host_alloc = false;
     bool from_game = false;  // registered from a game image (register_macho_objc_metadata)
     bool game_memory = false;  // its instances lie in memory of the game's own allocator (add_game_memory_root)
+    // Programs written in Swift (set_raw_class_identity): the class object in the image, which is what the program sees
+    // of this class; whether its objects count their references themselves (Swift's own do); a class made at run time
+    // whose name is asked for when it is needed.
+    void* raw = nullptr;
+    bool own_count = false;
+    bool name_pending = false;
     // True only between objc_allocateClassPair and objc_registerClassPair: the window in which class_addIvar is allowed.
     bool dynamic_unregistered = false;
     // Ivars added to a dynamic class before it is registered (class_addIvar). They follow the superclass's instance
     // size, in the order added, and are never changed once the class is in use. A deque: Ivar is a pointer to one.
     std::deque<ObjcIvar> ivars;
+    // Class clusters (set_storage_class). A storage class has primitives, and an adapter for each of its other methods
+    // that reads the storage. Of a program's class: whether it is a foreign one, for the state of the tables it was found in.
+    bool made_by_program = false;  // objc_allocateClassPair
+    std::vector<SEL> primitives;
+    std::unordered_map<std::string, ForeignMethod, SelNameHash, std::equal_to<>> foreign_methods;
+    std::atomic<uint64_t> foreign_state{0};
 };
 
 // Method cache statistics of objc_msgSend (slow-path lookups = cache misses, entries = cached (isa, SEL) pairs).
@@ -114,20 +134,68 @@ struct ObjcSuper {
     ObjcClass* super_class = nullptr;
 };
 
-// Registers a host shim Objective-C class and its metaclass (e.g. NSObject, NSString, NSWindow, MTLDevice).
+// Registers a host shim Objective-C class and its metaclass (e.g. NSObject, NSString, NSWindow, MTLDevice). A class there
+// is already comes back as it is, with room for instance_size bytes if it had less: some names are registered early and
+// bare, for the program's class references, and get what is behind them later.
 ObjcClass* register_class(
     const char* name,
     ObjcClass* superclass,
     size_t instance_size = sizeof(ObjcObject));
 
+// An instance of `cls`, and of the runtime's classes below it, has at least `instance_size` bytes.
+void widen_class(ObjcClass* cls, size_t instance_size);
+
 void register_method(ObjcClass* cls, const char* sel_name, IMP imp);
 void register_class_method(ObjcClass* cls, const char* sel_name, IMP imp);
+
+// --- Class clusters: a program's own NSArray, NSString ... -----------------------------------------------------------
+// The runtime's methods read an NSArray as the C++ structure they made it as. A program may bring a class of its own
+// below NSArray that keeps its items elsewhere and answers only the cluster's primitive methods (-count and
+// -objectAtIndex:): documented Foundation, rare in games, and what every array, string and dictionary of Swift's is.
+// Such an object has none of that structure, and in Swift's case not even the room for it.
+// set_storage_class: `cls` is a class whose methods read a structure, and these are the cluster's primitives. A class of the
+// program below it that answers all of them itself is a foreign one; one that does not still has the structure
+// (it inherits what reads it) and is treated as ever.
+// set_foreign_method: what a foreign receiver gets in place of the method `own` of `cls`. Decided where a message's method
+// is looked up, so it costs nothing where there is no such class: the look-up's result is cached by the receiver's class.
+void set_storage_class(ObjcClass* cls, std::initializer_list<const char*> primitives);
+void set_foreign_method(ObjcClass* cls, const char* sel_name, IMP own, IMP adapter);
+// Whether `obj` is an instance of such a class. Asked wherever a container comes in as an argument, so first of all whether
+// there is any: a flag, set for good when the first message to such an object has its method looked up (its -init), and
+// from the start in a program with Swift's libraries, whose objects need no message to exist.
+inline std::atomic<bool> g_foreign_seen{false};
+inline bool foreign_seen() { return g_foreign_seen.load(std::memory_order_relaxed); }
+bool is_foreign(const void* obj);
+// Whether a class of the program, from obj's own up, has a method `sel` (not one it gets from the runtime's classes).
+bool has_own_method(const void* obj, const char* sel);
+// The runtime's own method behind `sel` for this object, whatever its classes below have; nullptr without one.
+IMP storage_method(const void* obj, SEL sel);
+// The method instances of `cls` answer `sel` with; nullptr without one.
+IMP method_of_class(const ObjcClass* cls, SEL sel);
 
 // True when `cls` is a class object the runtime created itself (register_class, the NSObject roots,
 // objc_allocateClassPair). normalize_class() hands back a pointer it does not know unchanged (a raw class object of a
 // guest image, a stale value); the class-chain walks ask this before they read `cls->methods`, so foreign memory is
 // never read as a class. No Man's Sky 4.70 died exactly there (mac-experiment/recon/02-fault-2026-12-17.md).
 bool is_host_class(const void* cls);
+
+// Swift reads its classes itself: the class object of the image, with the method table behind it, is the type's metadata,
+// an object's first word leads there, and types are told apart by that address. For a program with Swift's libraries the
+// classes of all images therefore keep their own addresses towards the program: isa of an instance, class references,
+// what objc_getClass, -class and class_getSuperclass answer. The runtime's functions take either pointer, as they always
+// did (normalize_class). Off for every other program: class references are rewritten to the runtime's classes. Set
+// before the first image is registered.
+void set_raw_class_identity(bool on);
+bool raw_class_identity();
+// The pointer the program knows this class by: the image's class object in such a program, the class itself otherwise.
+ObjcClass* guest_class(ObjcClass* cls);
+// The runtime's class of a pointer the program gave (the opposite of guest_class).
+ObjcClass* host_class(const void* cls);
+// The class's name; one made at run time without a name gets it here (Swift's generic classes).
+const char* class_name(ObjcClass* cls);
+// objc_getClass: the runtime's classes and the images', then whoever has set a hook (Swift finds a type by its mangled
+// name). As the program knows it; nullptr without a class.
+ObjcClass* find_class_for_program(const char* name);
 
 ObjcClass* lookup_class(const char* name);
 // Classes of the game's images whose own instance methods include `sel` (not inherited), in name order.
@@ -182,6 +250,20 @@ T* make_object(ObjcClass* cls, Args&&... args) {
     return obj;
 }
 
+// The instances of `cls` are C++ objects of type T, also those the program makes itself: the class has T's size, +alloc and
+// +allocWithZone: construct a T, and with them everything that allocates (ObjcClass::host_alloc). A class whose methods
+// read their receiver as a structure needs this or its size at register_class: an NSAttributedString the program had made
+// with objc_alloc was 8 bytes long, and -initWithString:attributes: wrote its text over the header of the heap block
+// behind it (NBA 2K26, up to 0.6.42).
+template <typename T>
+void set_object_type(ObjcClass* cls) {
+    if (!cls) return;
+    widen_class(cls, sizeof(T));
+    register_class_method(cls, "alloc", reinterpret_cast<IMP>(+[](ObjcClass* c, SEL) -> void* { return make_object<T>(c); }));
+    register_class_method(cls, "allocWithZone:",
+                          reinterpret_cast<IMP>(+[](ObjcClass* c, SEL, void*) -> void* { return make_object<T>(c); }));
+}
+
 // --- Autorelease pools --------------------------------------------------------------------------------------------
 // Per-thread pool stack with objc4 semantics: objc_autoreleasePoolPush / Pop, NSAutoreleasePool (init = push,
 // release / drain = pop) and -autorelease. An object autoreleased on a thread with no pool is released when the
@@ -199,7 +281,8 @@ ObjcObject* retain_autorelease(ObjcObject* obj, const void* ra);
 // vouched for it in the meantime (vouch_unkept). Otherwise it stays, as every such object did before 0.3.65. Nothing
 // happens on a thread with no pool open, with autorelease off or on the legacy paths. Returns obj.
 ObjcObject* autorelease_owed(ObjcObject* obj);
-// Called by a host method that reads `obj` and keeps no pointer to it (-setLabel: on a Metal object). Any pointer.
+// Called by a host method that reads `obj` and keeps no pointer to it (-setLabel: on a Metal object, -[NSData bytes]). Any
+// pointer.
 void vouch_unkept(void* obj);
 // Called where host code stores `obj` by plain pointer, without a reference of its own: it is not released by its pool.
 void keep_owed(void* obj);

@@ -41,7 +41,7 @@ void set_frame_tick_ns(int64_t ns);
 // From the thread that commits a command buffer / hands a frame to the screen. `gpu_busy_total_ns`: GPU time since
 // the start; `paced_period_ns`: the runtime's own frame limit, 0 without one.
 void note_commit() noexcept;
-void note_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period_ns) noexcept;
+void note_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period_ns, int tid = 0) noexcept;  // tid: the game's thread, 0 = this one
 
 // From the completion thread: the GPU stood idle for `ns` because the game's next command buffer was not there yet (the
 // runtime's own pacing waits left out).

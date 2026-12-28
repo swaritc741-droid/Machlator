@@ -32,6 +32,43 @@
 // while the probed frame itself rendered clean, and for a while after it the picture stayed clean. So since 0.1.187
 // there are no automatic probes (up to 0.1.186 four per run, one every 20 s; their code was removed in 0.1.232): they
 // would hide exactly such hazards. Read a clean probe of a broken picture as "the probe's synchronization fixes it".
+// --- Descriptor tables (diagnostics only) ----------------------------------------------------------------------------------
+// A program whose shaders came through Apple's shader converter binds one top-level argument buffer: a list of addresses of
+// tables with 24-byte entries {address, resource id, metadata}. Its place in the argument table is the program's choice: 2
+// in the converter's own header, 16 in Decima (Death Stranding, 2026-12-27: with 2 alone every probe of it said "no top-level
+// argument buffer"). The tables are read on the CPU, as they are when the draw or dispatch is encoded.
+namespace desc_tables {
+constexpr uint32_t kPlaces[] = {2, 16};
+constexpr uint32_t kTops = 16;     // tables named in the top-level buffer
+constexpr uint32_t kEntries = 64;  // entries read of each
+inline bool is_texture(uint64_t id) { return id >= 0x10000001ULL && id - 0x10000001ULL < kMaxBindlessTextures; }
+inline bool is_sampler(uint64_t id) { return id >= 0x20000001ULL && id - 0x20000001ULL < kMaxBindlessSamplers; }
+// use(byte offset in the top-level buffer, entry, id) for every texture and sampler id, of the first place that has any;
+// false ends that table. Returns whether there was one. Caller holds no buffer or bindless lock.
+template <class Use>
+bool each(const StageArgs& a, Use&& use) {
+    for (const uint32_t place : kPlaces) {
+        const uint64_t top = a.buffers[place];
+        if (!top) continue;
+        bool any = false;
+        for (uint32_t q = 0; q < kTops; ++q) {
+            uint64_t table = 0;
+            if (!read_gpu_qword(top + 8ull * q, table)) break;
+            if (!table) continue;
+            for (uint32_t i = 0; i < kEntries; ++i) {
+                uint64_t id = 0;
+                if (!read_gpu_qword(table + 24ull * i + 8, id)) break;
+                if (!is_texture(id) && !is_sampler(id)) continue;
+                any = true;
+                if (!use(8 * q, i, id)) break;
+            }
+        }
+        if (any) return true;
+    }
+    return false;
+}
+}  // namespace desc_tables
+
 // --- Pass skipping (0.1.96, white outline hunt) -------------------------------------------------------------------------
 // <log dir>/machlator_skip_passes: words (spaces / lines; '#' starts a comment) naming shaders whose work is dropped:
 // a draw whose fragment or vertex function, or a dispatch whose kernel, has that name ("materialPS") or whose tag starts
@@ -188,6 +225,12 @@ namespace tex_dump {
 void poll(const std::string& dir);
 void on_present(uint64_t fnum);
 }  // namespace tex_dump
+// What chosen draws are fed (metal_runtime_diag_draw_inputs.inl, included after this file).
+namespace draw_inputs {
+void poll(const std::string& dir);
+void on_present(uint64_t frame);
+void on_probe(uint64_t frame);
+}  // namespace draw_inputs
 // A game profile's scheduled watch (metal_runtime_diag_watch.inl, included after this file): its windows and logging.
 namespace diag_watch {
 void on_present(uint64_t fnum);
@@ -280,9 +323,12 @@ struct DpPass {
     const void* cb = nullptr;
     uint64_t submit_seq = 0;
     uint32_t pass = 0, w = 0, h = 0;
+    uint32_t queries = 0;  // in the pool
     std::vector<DpDraw> draws;
 };
-constexpr uint32_t kDpQueries = 128;  // draws counted per pass
+constexpr uint32_t kDpQueries = 128;         // draws counted per pass in a probe of a diagnostic
+constexpr uint32_t kDpQueriesAsked = 1024;  // and in one that was asked for (Death Stranding: 180 to 900 in one pass)
+constexpr size_t kDpLine = 1700;            // characters of draws per PIXELS line: the log cuts a line at 2047
 constexpr uint32_t kDpMaxPasses = 256;
 constexpr uint32_t kDpMinW = 256;
 std::vector<DpPass> g_dp;  // guarded by g_mtx
@@ -305,12 +351,14 @@ void dp_pass_begin(MlrMTLRenderCommandEncoder* enc, MlrMTLCommandBuffer* cb, boo
     if (!g_armed || !(g_on_demand || g_detail) || g_dp.size() >= kDpMaxPasses) return;  // not in a diagnostic's own probes
     VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     qci.queryType = VK_QUERY_TYPE_OCCLUSION;
-    qci.queryCount = kDpQueries;
+    const uint32_t queries = g_on_demand ? kDpQueriesAsked : kDpQueries;
+    qci.queryCount = queries;
     VkQueryPool qp = VK_NULL_HANDLE;
     if (vkCreateQueryPool(g_vk->device(), &qci, nullptr, &qp) != VK_SUCCESS) return;
-    vkCmdResetQueryPool(cb->cmd, qp, 0, kDpQueries);
+    vkCmdResetQueryPool(cb->cmd, qp, 0, queries);
     DpPass p;
     p.pool = qp;
+    p.queries = queries;
     p.cb = cb;
     p.pass = enc->probe_pass;
     p.w = w;
@@ -320,8 +368,9 @@ void dp_pass_begin(MlrMTLRenderCommandEncoder* enc, MlrMTLCommandBuffer* cb, boo
     enc->dp_pool = qp;
 }
 
-// Around one draw, inside the pass, under enc->rec's recording lock.
-void dp_draw_begin(MlrMTLRenderCommandEncoder* enc, const char* what, uint64_t count) {
+// Around one draw, inside the pass, under enc->rec's recording lock. `mesh` tells draws with the same shaders apart: the
+// index buffer (last digits of its object) and offset, base vertex, instances and the first of them.
+void dp_draw_begin(MlrMTLRenderCommandEncoder* enc, const char* what, uint64_t count, const std::string& mesh = {}) {
     if (!enc->dp_pass || enc->vis_active || enc->dp_active || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE) {
         return;
     }
@@ -355,11 +404,16 @@ void dp_draw_begin(MlrMTLRenderCommandEncoder* enc, const char* what, uint64_t c
             state += st;
         }
     }
-    state += "]";
+    if (v.bias_enable) {  // constant / slope / clamp as Vulkan got them
+        std::snprintf(st, sizeof(st), " bias%g/%g/%g", static_cast<double>(v.bias[0]), static_cast<double>(v.bias[2]),
+                      static_cast<double>(v.bias[1]));
+        state += st;
+    }
+    state += "]" + mesh;
     std::lock_guard lock(g_mtx);
     if (enc->dp_pass > g_dp.size()) return;
     DpPass& p = g_dp[enc->dp_pass - 1];
-    if (p.pool != enc->dp_pool || p.draws.size() >= kDpQueries) return;
+    if (p.pool != enc->dp_pool || p.draws.size() >= p.queries) return;
     const uint32_t q = static_cast<uint32_t>(p.draws.size());
     DpDraw d;
     if (enc->parallel_child) d.what = "sub" + std::to_string(enc->parallel_idx) + " ";
@@ -570,41 +624,39 @@ void watch_remove(MlrMTLTexture* t) {
 void record(MlrMTLCommandBuffer* cb, MlrMTLTexture* tex, uint32_t mip, uint32_t layer, const std::string& what,
             bool changes_only, uint32_t slice) MLR_REQUIRES(g_vk_cmd_mtx);
 
-// Texture ids a stage can reach through the game's descriptor tables (Metal shader converter layout): every
-// qword of the top-level argument buffer (index 2) that points into an MTLBuffer is read as a table of 24-byte
-// {address, resource id, metadata} entries, and the live bindless texture ids found there are listed as
-// "+<top-level offset>[<entry>]=<id>:<VkFormat>:<w>x<h>". The argument buffers bind almost every texture the
-// game uses, so this is what shows which images a dispatch or draw reads and writes. Diagnostics only: the CPU
-// view of the tables at encode time. Caller holds no Vulkan or bindless lock.
+// Texture ids a stage can reach through the game's descriptor tables (desc_tables): the live bindless texture ids found
+// there are listed as "+<top-level offset>[<entry>]=<id>:<VkFormat>:<w>x<h>", at most 20 of a table. The argument buffers
+// bind almost every texture the game uses, so this is what shows which images a dispatch or draw reads and writes.
+// Diagnostics only. Caller holds no Vulkan or bindless lock.
 std::string bound_textures(const StageArgs& a) {
-    const uint64_t top = a.buffers[2];
-    if (!top) return " (no top-level argument buffer)";
     std::string out;
     std::vector<uint64_t> seen;
-    for (uint32_t q = 0; q < 16 && out.size() < 900; ++q) {
-        uint64_t table = 0;
-        if (!read_gpu_qword(top + 8ull * q, table)) break;
-        if (!table) continue;
-        for (uint32_t i = 0; i < 32 && out.size() < 900; ++i) {
-            uint64_t id = 0;
-            if (!read_gpu_qword(table + 24ull * i + 8, id)) break;
-            if (id < 0x10000001ULL || id - 0x10000001ULL >= kMaxBindlessTextures) continue;
-            SlotDiag d;
-            {
-                std::lock_guard lock(g_bindless_mtx);
-                const SlotDiag* p = slot_diag_locked(id);
-                if (!p || p->state != 1) continue;
-                d = *p;
-            }
-            const uint64_t key = (static_cast<uint64_t>(q) << 40) ^ id;
-            if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
-            seen.push_back(key);
-            char b[80];
-            std::snprintf(b, sizeof(b), " +%u[%u]=%llx:%u:%ux%u", 8 * q, i, static_cast<unsigned long long>(id), d.vk_fmt,
-                          d.w, d.h);
-            out += b;
+    uint32_t table = ~0u, listed = 0;
+    const bool there = desc_tables::each(a, [&](uint32_t offset, uint32_t entry, uint64_t id) {
+        if (offset != table) {
+            table = offset;
+            listed = 0;
         }
-    }
+        if (out.size() >= 900 || listed >= 20) return false;
+        if (!desc_tables::is_texture(id)) return true;
+        SlotDiag d;
+        {
+            std::lock_guard lock(g_bindless_mtx);
+            const SlotDiag* p = slot_diag_locked(id);
+            if (!p || p->state != 1) return true;
+            d = *p;
+        }
+        const uint64_t key = (static_cast<uint64_t>(offset) << 40) ^ id;
+        if (std::find(seen.begin(), seen.end(), key) != seen.end()) return true;
+        seen.push_back(key);
+        ++listed;
+        char b[80];
+        std::snprintf(b, sizeof(b), " +%u[%u]=%llx:%u:%ux%u", offset, entry, static_cast<unsigned long long>(id), d.vk_fmt,
+                      d.w, d.h);
+        out += b;
+        return true;
+    });
+    if (!there) return " (no descriptor tables with textures)";
     return out.empty() ? " (no live texture ids in the descriptor tables)" : out;
 }
 
@@ -656,14 +708,14 @@ void record(MlrMTLCommandBuffer* cb, MlrMTLTexture* tex, uint32_t mip, uint32_t 
     const VkImageLayout cur = tex->vk_img.current_layout;
     if (cur == VK_IMAGE_LAYOUT_UNDEFINED) return;  // contents undefined: nothing to sample
     const VkFormat fmt = tex->vk_img.format;
-    uint32_t blk_bytes = 4, blk_dim = 1;
-    vk_format_block_info(fmt, blk_bytes, blk_dim);
+    const auto blk = vk_format_block_info(fmt);
+    const uint32_t blk_bytes = blk.bytes;
     const bool is3d = tex->img_3d || tex->vk_img.depth > 1;
     if (is3d) {
         if (slice == ~0u && layer > 0) slice = layer;  // an attachment slice of a 3D render target
         layer = 0;
     }
-    if (blk_dim != 1 || blk_bytes > kSampleStride || mip >= tex->vk_img.mip_levels || layer >= tex->vk_img.array_layers) {
+    if (blk.block() || blk_bytes > kSampleStride || mip >= tex->vk_img.mip_levels || layer >= tex->vk_img.array_layers) {
         return;
     }
     const uint32_t md = is3d ? std::max(1u, tex->vk_img.depth >> mip) : 1u;
@@ -840,23 +892,12 @@ void collect_bound(const StageArgs& a, const char* stage, BoundSet& set) {
     for (uint32_t i = 0; i < 16; ++i) {
         if (a.samplers[i] != 0) add(smps, a.samplers[i], st + "s" + std::to_string(i));
     }
-    if (const uint64_t top = a.buffers[2]) {
-        for (uint32_t q = 0; q < 16; ++q) {
-            uint64_t table = 0;
-            if (!read_gpu_qword(top + 8ull * q, table)) break;
-            if (!table) continue;
-            for (uint32_t i = 0; i < 32; ++i) {
-                uint64_t id = 0;
-                if (!read_gpu_qword(table + 24ull * i + 8, id)) break;
-                const std::string w = st + "+" + std::to_string(8 * q) + "[" + std::to_string(i) + "]";
-                if (id >= 0x10000001ULL && id - 0x10000001ULL < kMaxBindlessTextures) {
-                    add(tex, static_cast<uint32_t>(id - 0x10000001ULL), w);
-                } else if (id >= 0x20000001ULL && id - 0x20000001ULL < kMaxBindlessSamplers) {
-                    add(smps, static_cast<uint32_t>(id - 0x20000001ULL), w);
-                }
-            }
-        }
-    }
+    desc_tables::each(a, [&](uint32_t offset, uint32_t entry, uint64_t id) {
+        const std::string w = st + "+" + std::to_string(offset) + "[" + std::to_string(entry) + "]";
+        if (desc_tables::is_texture(id)) add(tex, static_cast<uint32_t>(id - 0x10000001ULL), w);
+        else add(smps, static_cast<uint32_t>(id - 0x20000001ULL), w);
+        return true;
+    });
     if (tex.empty()) {
         // A program that writes its descriptor blocks itself: resource ids lie among the words of its argument buffers.
         for (uint32_t i = 0; i < 31; ++i) {
@@ -1170,9 +1211,9 @@ void rd_capture(MlrMTLCommandBuffer* cb, MlrMTLTexture* tex, uint32_t mip, uint3
     const VkFormat fmt = tex->vk_img.format;
     if (fmt == VK_FORMAT_S8_UINT) return;
     const bool depth = vk_format_is_depth(fmt);
-    uint32_t blk_bytes = 4, blk_dim = 1;
-    vk_format_block_info(fmt, blk_bytes, blk_dim);
-    if (blk_dim != 1 || mip >= tex->vk_img.mip_levels || layer >= tex->vk_img.array_layers) return;
+    const auto blk = vk_format_block_info(fmt);
+    const uint32_t blk_bytes = blk.bytes;
+    if (blk.block() || mip >= tex->vk_img.mip_levels || layer >= tex->vk_img.array_layers) return;
     const uint32_t texel =
         depth ? ((fmt == VK_FORMAT_D16_UNORM || fmt == VK_FORMAT_D16_UNORM_S8_UINT) ? 2u : 4u) : blk_bytes;
     if (texel == 0 || texel > 16) return;
@@ -1332,19 +1373,10 @@ void rd_table_slots(const StageArgs& a, uint32_t* slots, uint32_t& n, uint32_t c
     for (uint32_t i = 0; i < 64; ++i) {
         if (a.textures[i] != 0) add(a.textures[i]);
     }
-    const uint64_t top = a.buffers[2];
-    if (!top) return;
-    for (uint32_t q = 0; q < 16; ++q) {
-        uint64_t table = 0;
-        if (!read_gpu_qword(top + 8ull * q, table)) break;
-        if (!table) continue;
-        for (uint32_t i = 0; i < 32; ++i) {
-            uint64_t id = 0;
-            if (!read_gpu_qword(table + 24ull * i + 8, id)) break;
-            if (id < 0x10000001ULL || id - 0x10000001ULL >= kMaxBindlessTextures) continue;
-            add(static_cast<uint32_t>(id - 0x10000001ULL));
-        }
-    }
+    desc_tables::each(a, [&](uint32_t, uint32_t, uint64_t id) {
+        if (desc_tables::is_texture(id)) add(static_cast<uint32_t>(id - 0x10000001ULL));
+        return true;
+    });
 }
 
 // After a compute encoder of a dumped frame: the watched storage textures its dispatches bind. Caller holds
@@ -1467,7 +1499,7 @@ void on_commit(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_submit_mtx) {
     }
 }
 
-// The probed frame is done (caller holds g_mtx): one PIXELS line per 16 draws of every counted pass, in queue order.
+// The probed frame is done (caller holds g_mtx): the draws of every counted pass in PIXELS lines, in queue order.
 void dp_flush(uint64_t frame, uint64_t done) {
     if (g_dp.empty()) return;
     std::stable_sort(g_dp.begin(), g_dp.end(), [](const DpPass& a, const DpPass& b) {
@@ -1493,6 +1525,7 @@ void dp_flush(uint64_t frame, uint64_t done) {
             zero += pz;
             std::string line;
             char b[64];
+            uint32_t first = 1;
             for (uint32_t i = 0; i < n; ++i) {
                 line += " | #" + std::to_string(i + 1) + " " + p.draws[i].what;
                 if (p.draws[i].count) {
@@ -1501,11 +1534,12 @@ void dp_flush(uint64_t frame, uint64_t done) {
                 }
                 std::snprintf(b, sizeof(b), " -> %llu", static_cast<unsigned long long>(res[i]));
                 line += b;
-                if ((i + 1) % 16 == 0 || i + 1 == n) {
+                if (i + 1 == n || (i + 2 - first) % 16 == 0 || line.size() + p.draws[i + 1].what.size() + 48 > kDpLine) {
                     MLR_LOGI(kTag, "PIXELS f=%llu pass#%u %ux%u draws %u-%u of %u (%u with 0 samples)%s%s",
-                             static_cast<unsigned long long>(frame), p.pass, p.w, p.h, i / 16 * 16 + 1, i + 1, n, pz,
+                             static_cast<unsigned long long>(frame), p.pass, p.w, p.h, first, i + 1, n, pz,
                              vr == VK_SUCCESS ? "" : " [results not ready]", line.c_str());
                     line.clear();
+                    first = i + 2;
                 }
             }
         }
@@ -1667,18 +1701,23 @@ std::string log_dir() {
 }
 
 // <log dir>/machlator_dump_shaders: tags of shaders ("cs:0cfe97d691a6", as in the "GPU top" lines), apart by blanks or lines.
-// The file is taken away, and the AIR and SPIR-V of each go to the dump folder.
+// The file is taken away, and the AIR and SPIR-V of each go to the dump folder: at once, or when the game makes the shader, so the
+// file may be there before the game starts. poll_thread only.
 constexpr const char* kDumpCommandFile = "machlator_dump_shaders";
 void dump_asked_shaders(const std::string& dir) {
+    static std::vector<std::string> s_waiting;
     const std::string path = dir + "/" + kDumpCommandFile;
     std::vector<std::string> tags;
-    {
-        std::ifstream f(path);
-        if (!f) return;
+    if (std::ifstream f(path); f) {
         for (std::string tag; tags.size() < 64 && f >> tag;) tags.push_back(tag);
     }
-    if (::unlink(path.c_str()) != 0) return;  // else it would be asked for twice a second
-    for (const std::string& tag : tags) dump_shader_by_tag(tag, "asked for");
+    // A file that cannot be taken away would be asked for twice a second.
+    if (!tags.empty() && ::unlink(path.c_str()) == 0) s_waiting = std::move(tags);
+    else tags.clear();
+    if (s_waiting.empty()) return;
+    const size_t before = s_waiting.size();
+    std::erase_if(s_waiting, [](const std::string& tag) { return dump_shader_by_tag(tag, "asked for", /*quiet=*/true); });
+    if (s_waiting.size() != before) MLR_LOGI(kTag, "Shaders asked for: %zu written, %zu not made by the game yet", before - s_waiting.size(), s_waiting.size());
 }
 
 // Watches <log dir>/machlator_probe twice a second: takes its first line as the label, deletes the file and asks
@@ -1707,6 +1746,7 @@ void poll_thread() {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         pass_skip::poll(dir);
         tex_dump::poll(dir);
+        draw_inputs::poll(dir);
         dump_asked_shaders(dir);
         if (stopped) continue;
         if (n >= kMaxOnDemand) {
@@ -1825,7 +1865,8 @@ void probe_if_planned(uint64_t fnum) {
 // The game panel's "Probe the next frame" (0.2.27): an on-demand probe like the command file's, asked for directly, so
 // that it works without the Debug tab's performance diagnostics (the command file is watched only with them). `dir` =
 // the folder of this run's log, where the dump file goes. False when a request is already pending.
-bool request_on_demand(const std::string& raw_label, const std::string& dir) {
+// `who`: what asked for it, for the log (flash_probe asks when a part of the picture turns white).
+bool request_on_demand(const std::string& raw_label, const std::string& dir, const char* who = "the game panel") {
     std::string label;
     for (char ch : raw_label) {
         const unsigned char c = static_cast<unsigned char>(ch);
@@ -1846,8 +1887,8 @@ bool request_on_demand(const std::string& raw_label, const std::string& dir) {
     g_req_label = label;
     g_req_rd = false;
     g_req_auto_cap = 0;
-    MLR_LOGI(kTag, "PROBE: \"%s\" requested from the game panel: the next frame with draws is probed (PROBE / PROBETEX / "
-             "PIXELS lines here, texels in %s/machlator_probe_f<frame>_%s.txt)", label.c_str(), g_dir.c_str(),
+    MLR_LOGI(kTag, "PROBE: \"%s\" requested from %s: the next frame with draws is probed (PROBE / PROBETEX / "
+             "PIXELS lines here, texels in %s/machlator_probe_f<frame>_%s.txt)", label.c_str(), who, g_dir.c_str(),
              label.c_str());
     return true;
 }
@@ -1935,6 +1976,7 @@ void on_present(uint64_t fnum, uint64_t total_draws) {
     }
     probe_if_planned(fnum);
     tex_dump::on_present(fnum);    // its own lock, before g_mtx
+    draw_inputs::on_present(fnum);
     diag_watch::on_present(fnum);  // likewise
     std::lock_guard lock(g_mtx);
     const uint64_t draws = total_draws - g_prev_draws;
@@ -1952,6 +1994,7 @@ void on_present(uint64_t fnum, uint64_t total_draws) {
     if (g_armed) {
         const uint64_t frame = g_frame.load(std::memory_order_relaxed);
         if (fnum < frame + 4) return;
+        if (g_on_demand && fnum == frame + 4) draw_inputs::on_probe(frame);
         const uint64_t done = g_completed_seq.load(std::memory_order_acquire);
         bool ready = true;
         for (const Rec& r : g_recs) {
@@ -2148,11 +2191,13 @@ void on_present(uint64_t fnum, uint64_t total_draws) {
 // usage, storage mode and tracked layout; per level min / max / mean per channel (all texels, or every k-th above 1M),
 // the share of all-zero texels and a hash of the level's bytes; per texture buffer its first N values and min / max /
 // zero share over up to 64K elements. Words after the tag: "max=N" dumps (default 2, at most 16, one per frame),
-// "vals=N" values per texture buffer (default 16, at most 256). Diagnostic: a dump adds barriers and copies to the
-// command buffer of the draw, and that render pass ends under the exclusive recording lock.
+// "vals=N" values per texture buffer (default 16, at most 256). "when=white": not now, but one dump each time a part of the
+// picture turns white (flash_probe) and one when it is over, "max" pairs of them; what wrote every level of the textures is
+// kept from then on (tex_hist). Diagnostic: a dump adds barriers and copies to the command buffer of the draw, and that render
+// pass ends under the exclusive recording lock.
 namespace tex_dump {
 constexpr const char* kFile = "machlator_texdump";
-constexpr uint32_t kMaxItems = 32;           // textures + texture buffers per dump
+constexpr uint32_t kMaxItems = 64;           // textures + texture buffers per dump
 constexpr uint64_t kBudget = 96ull << 20;    // readback bytes per dump
 constexpr uint64_t kTbufMaxElems = 65536;    // texture buffer elements read (statistics)
 constexpr uint64_t kStatUnits = 1ull << 20;  // texels (blocks) of a level above which every k-th one is decoded
@@ -2173,7 +2218,8 @@ struct ImgRec {
     VkImage image = VK_NULL_HANDLE;  // key of its write history (tex_hist); never dereferenced after recording
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     uint32_t w = 0, h = 0, d = 0, mips = 0, layers = 0, layer = 0, view_mip = 0, view_levels = 0;
-    uint32_t unit = 0, blk = 1;  // bytes of a texel (block) and the block side
+    uint32_t unit = 0;  // bytes of a texel (block)
+    vk::format_blocks::Shape blk;
     int layout = 0;
     std::vector<Level> levels;
 };
@@ -2195,6 +2241,9 @@ bool g_stopped = false;                       // poll thread only
 // Guarded by g_mtx.
 std::string g_tag;
 uint32_t g_left = 0, g_vals = 16, g_seq = 0;
+std::string g_white_tag;  // when=white
+uint32_t g_white_left = 0;
+bool g_white_dumped = false;
 uint64_t g_last_frame = ~0ULL;
 std::string g_pend_what;
 std::vector<Item> g_pend;
@@ -2217,6 +2266,7 @@ void poll(const std::string& dir) {
     if (!f) return;
     std::string tag;
     uint32_t max = 2, vals = 16;
+    bool white = false;
     char line[256];
     while (std::fgets(line, sizeof(line), f)) {
         char* save = nullptr;
@@ -2226,6 +2276,8 @@ void poll(const std::string& dir) {
                 max = static_cast<uint32_t>(std::strtoul(s.c_str() + 4, nullptr, 10));
             } else if (s.rfind("vals=", 0) == 0) {
                 vals = static_cast<uint32_t>(std::strtoul(s.c_str() + 5, nullptr, 10));
+            } else if (s == "when=white") {
+                white = true;
             } else if (tag.empty()) {
                 tag = s;
             }
@@ -2243,9 +2295,17 @@ void poll(const std::string& dir) {
     max = std::clamp<uint32_t>(max, 1, 16);
     vals = std::clamp<uint32_t>(vals, 1, 256);
     std::lock_guard lock(g_mtx);
+    g_vals = vals;
+    if (white) {
+        g_white_tag = tag;
+        g_white_left = max;
+        tex_hist::g_on.store(true, std::memory_order_relaxed);
+        MLR_LOGI(kTag, "TEXDUMP: %s is dumped when a part of the picture turns white and when that is over, %u time(s)",
+                 tag.c_str(), max);
+        return;
+    }
     g_tag = tag;
     g_left = max;
-    g_vals = vals;
     g_on.store(true, std::memory_order_relaxed);
     MLR_LOGI(kTag, "TEXDUMP: armed for %s: %u dump(s), at most one per frame, %u values per texture buffer", tag.c_str(),
              max, vals);
@@ -2259,6 +2319,19 @@ void arm_auto(const std::string& tag, uint32_t max, const char* why) {
     g_left = std::clamp<uint32_t>(g_left + max, 1, 16);
     g_on.store(true, std::memory_order_relaxed);
     MLR_LOGI(kTag, "TEXDUMP: armed automatically for %s (%s): %u dump(s) left", tag.c_str(), why ? why : "", g_left);
+}
+
+// flash_probe: a part of the picture turned white (`over` = false), or it is as it was before.
+void on_white(bool over) {
+    std::string tag;
+    {
+        std::lock_guard lock(g_mtx);
+        if (g_white_tag.empty() || (over ? !g_white_dumped : g_white_left == 0)) return;
+        if (!over) --g_white_left;
+        g_white_dumped = !over;
+        tag = g_white_tag;
+    }
+    arm_auto(tag, 1, over ? "the white patch is over" : "a part of the picture turned white");
 }
 
 bool matches(const MlrMTLFunction* fn, const std::string& want) {
@@ -2296,20 +2369,12 @@ void on_draw(MlrMTLRenderCommandEncoder* enc, const char* what) {
     for (uint32_t i = 0; i < 64; ++i) {
         if (a.textures[i] != 0) add(a.textures[i], "t" + std::to_string(i));
     }
-    if (const uint64_t top = a.buffers[2]) {
-        for (uint32_t q = 0; q < 16; ++q) {
-            uint64_t table = 0;
-            if (!read_gpu_qword(top + 8ull * q, table)) break;
-            if (!table) continue;
-            for (uint32_t i = 0; i < 32; ++i) {
-                uint64_t id = 0;
-                if (!read_gpu_qword(table + 24ull * i + 8, id)) break;
-                if (id < 0x10000001ULL || id - 0x10000001ULL >= kMaxBindlessTextures) continue;
-                add(static_cast<uint32_t>(id - 0x10000001ULL),
-                    "+" + std::to_string(8 * q) + "[" + std::to_string(i) + "]");
-            }
+    desc_tables::each(a, [&](uint32_t offset, uint32_t entry, uint64_t id) {
+        if (desc_tables::is_texture(id)) {
+            add(static_cast<uint32_t>(id - 0x10000001ULL), "+" + std::to_string(offset) + "[" + std::to_string(entry) + "]");
         }
-    }
+        return true;
+    });
     std::vector<Item> items;
     {
         std::lock_guard lock(g_bindless_mtx);
@@ -2429,7 +2494,8 @@ void after_pass(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_vk_cmd_mtx) {
         r.layer = is_3d ? 0u : t->view_base_layer;
         const VkImageLayout cur = layout_now(img);
         r.layout = static_cast<int>(cur);
-        vk_format_block_info(img.format, r.unit, r.blk);
+        r.blk = vk_format_block_info(img.format);
+        r.unit = r.blk.bytes;
         if (img.image == VK_NULL_HANDLE) {
             r.note = "no image";
         } else if (t->is_swapchain_image) {
@@ -2442,7 +2508,7 @@ void after_pass(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_vk_cmd_mtx) {
             r.note = "image has no TRANSFER_SRC usage: not read";
         } else if (cur == VK_IMAGE_LAYOUT_UNDEFINED) {
             r.note = "tracked layout UNDEFINED (never written): not read";
-        } else if (r.unit == 0 || r.blk == 0) {
+        } else if (r.unit == 0) {
             r.note = "unknown texel size: not read";
         } else if (std::find(seen.begin(), seen.end(), std::make_pair(img.image, r.layer)) != seen.end()) {
             r.note = "same image and layer as an earlier entry: not read again";
@@ -2454,7 +2520,7 @@ void after_pass(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_vk_cmd_mtx) {
                 l.w = std::max(1u, img.width >> m);
                 l.h = std::max(1u, img.height >> m);
                 l.d = is_3d ? std::max(1u, img.depth >> m) : 1u;
-                l.bytes = static_cast<uint64_t>((l.w + r.blk - 1) / r.blk) * ((l.h + r.blk - 1) / r.blk) * r.unit * l.d;
+                l.bytes = r.blk.bytes_of(l.w, l.h) * l.d;
                 if (!place(l.bytes, r.unit, l.off)) {
                     r.note = "levels from " + std::to_string(m) + " on not read (readback budget)";
                     break;
@@ -2670,7 +2736,7 @@ void on_present(uint64_t fnum) {
             }
             if (!data) continue;
             for (const Level& l : r.levels) {
-                const std::string st = unit_stats(r.fmt, r.unit, r.blk == 1, data + l.off, l.bytes);
+                const std::string st = unit_stats(r.fmt, r.unit, !r.blk.block(), data + l.off, l.bytes);
                 MLR_LOGI(kTag, "TEXDUMP #%u %s   mip %u %ux%u%s: %s", n, r.where.c_str(), l.mip, l.w, l.h,
                          l.d > 1 ? (std::string("x") + std::to_string(l.d)).c_str() : "", st.c_str());
             }

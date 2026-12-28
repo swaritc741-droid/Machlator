@@ -36,6 +36,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <thread>
 #include <cctype>
 #include <cerrno>
@@ -64,6 +65,13 @@
 #include "darwin_libarchive.hpp"
 #include "thread_policy.hpp"
 #include "../vfs/net_vfs.hpp"
+
+extern "C" {  // compiler-rt
+_Complex double __muldc3(double, double, double, double);
+_Complex double __divdc3(double, double, double, double);
+_Complex float __mulsc3(float, float, float, float);
+_Complex float __divsc3(float, float, float, float);
+}
 
 namespace machlator::darwin {
 extern "C" FILE* darwin_fopen(const char* path, const char* mode);
@@ -676,6 +684,23 @@ ThreadSlot* slot_get(int32_t tid) {
     return nullptr;
 }
 
+#if !defined(__aarch64__)
+// The PC bench (tests/test_swift): a thread parks, its registers are not read.
+void suspend_handler(int, siginfo_t*, void*) {
+    const int saved_errno = errno;
+    ThreadSlot* s = slot_find(static_cast<int32_t>(syscall(SYS_gettid)));
+    if (s) {
+        const uint32_t gen = s->resume_gen.load(std::memory_order_acquire);
+        s->regs_dirty = s->fp_dirty = s->have_fp = false;
+        s->parked.store(1, std::memory_order_release);
+        futex_wake(&s->parked, 8);
+        while (s->resume_gen.load(std::memory_order_acquire) == gen) futex_wait(&s->resume_gen, gen);
+        s->parked.store(0, std::memory_order_release);
+        futex_wake(&s->parked, 8);
+    }
+    errno = saved_errno;
+}
+#else
 void suspend_handler(int, siginfo_t*, void* uc_raw) {
     const int saved_errno = errno;
     ThreadSlot* s = slot_find(static_cast<int32_t>(syscall(SYS_gettid)));
@@ -741,6 +766,7 @@ void suspend_handler(int, siginfo_t*, void* uc_raw) {
     futex_wake(&s->parked, 8);
     errno = saved_errno;
 }
+#endif
 
 void install_suspend_handler() {
     static std::once_flag s_once;
@@ -1008,6 +1034,7 @@ int mach_thread_get_state(uint32_t port, int flavor, uint32_t* state, uint32_t* 
     if (tid == static_cast<int32_t>(gettid())) {
         // The calling thread's own state: what it is at this call (macOS gives the state at the kernel entry).
         ThreadSlot me;
+#if defined(__aarch64__)
         __asm__ volatile(
             "stp x19, x20, [%0, #152]\n"
             "stp x21, x22, [%0, #168]\n"
@@ -1022,6 +1049,7 @@ int mach_thread_get_state(uint32_t port, int flavor, uint32_t* state, uint32_t* 
             :
             : "r"(me.regs)
             : "x9", "memory");
+#endif
         return fill_state(me, flavor, state, count);
     }
     std::unique_lock lock(g_suspend_mtx);
@@ -1333,6 +1361,26 @@ bool find_mapping(uintptr_t addr, MapInfo& out) {
     return found;
 }
 
+// [addr, addr + len) is private memory that can be read and not written, all of one protection: a copy of it cannot be told from
+// a second mapping, as long as it stays so.
+bool only_read(uintptr_t addr, size_t len, int* prot) {
+    FILE* f = std::fopen("/proc/self/maps", "re");
+    if (!f) return false;
+    char line[512];
+    uintptr_t next = addr;
+    while (next < addr + len && std::fgets(line, sizeof(line), f)) {
+        unsigned long lo = 0, hi = 0;
+        char perms[8] = {};
+        if (std::sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) != 3 || hi <= next) continue;
+        const int p = PROT_READ | (perms[2] == 'x' ? PROT_EXEC : 0);
+        if (lo > next || perms[0] != 'r' || perms[1] == 'w' || perms[3] == 's' || (next != addr && p != *prot)) break;
+        *prot = p;
+        next = hi;
+    }
+    std::fclose(f);
+    return next >= addr + len;
+}
+
 // mach_vm_remap(target, *address, size, mask, flags, src_task, src_address, copy, *cur_prot, *max_prot, inheritance)
 int mach_vm_remap_impl(uint32_t, uint64_t* address, uint64_t size, uint64_t mask, int flags, uint32_t,
                        uint64_t src, int copy, int* cur_prot, int* max_prot, int) {
@@ -1357,8 +1405,15 @@ int mach_vm_remap_impl(uint32_t, uint64_t* address, uint64_t size, uint64_t mask
             return kKernSuccess;
         }
     }
+    // Code and constants shared with a second address (.NET compiled ahead of time makes the entries it hands to C that way: pages
+    // of stubs from its own program, each beside a page of data; Hytale, 2026-12-26: refused, the game took it for a lack of memory
+    // and closed). Linux has no second mapping of private memory, and here none is needed.
     MapInfo mi;
-    if (!find_mapping(src_page, mi) || src_page + len > mi.hi) return kInvalidAddress;
+    if (!copy && only_read(src_page, len, &mi.prot)) {
+        copy = 1;
+    } else if (!find_mapping(src_page, mi) || src_page + len > mi.hi) {
+        return kInvalidAddress;
+    }
     void* dst = MAP_FAILED;
     if (want && (flags & kOverwrite) && (copy || mi.shared)) core::before_unmap(want, len);
     cold::Change change(want, want && (flags & kOverwrite) ? len : 0);
@@ -1367,7 +1422,10 @@ int mach_vm_remap_impl(uint32_t, uint64_t* address, uint64_t size, uint64_t mask
         dst = ::mmap(want, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | fixed, -1, 0);
         if (dst == MAP_FAILED) return kNoSpace;
         std::memcpy(dst, reinterpret_cast<void*>(src_page), len);
-        ::mprotect(dst, len, mi.prot);
+        if (mi.prot & PROT_EXEC) __builtin___clear_cache(static_cast<char*>(dst), static_cast<char*>(dst) + len);
+        if (::mprotect(dst, len, mi.prot) != 0) {
+            MLR_LOGW(kTag, "mach_vm_remap: %zu bytes at %p stay without their protection (%d): errno %d", len, dst, mi.prot, errno);
+        }
     } else if (mi.shared) {
         // A shared mapping: mremap with old size 0 maps the same pages a second time.
         const int mflags = MREMAP_MAYMOVE | (want ? MREMAP_FIXED : 0);
@@ -1375,8 +1433,8 @@ int mach_vm_remap_impl(uint32_t, uint64_t* address, uint64_t size, uint64_t mask
                    : ::mremap(reinterpret_cast<void*>(src_page), 0, len, mflags);
         if (dst == MAP_FAILED) return kNoSpace;
     } else {
-        MLR_LOGW(kTag, "mach_vm_remap(share 0x%llx, %llu bytes) from %s: private anonymous memory cannot be mapped "
-                 "twice on Linux (KERN_FAILURE); the caller's fallback is used",
+        MLR_LOGW(kTag, "mach_vm_remap(share 0x%llx, %llu bytes) from %s: private memory that is written to cannot be mapped "
+                 "twice on Linux: KERN_FAILURE",
                  static_cast<unsigned long long>(src), static_cast<unsigned long long>(size),
                  caller_text(__builtin_return_address(0)).c_str());
         return kKernFailure;
@@ -1386,6 +1444,112 @@ int mach_vm_remap_impl(uint32_t, uint64_t* address, uint64_t size, uint64_t mask
     if (cur_prot) *cur_prot = mi.prot;
     if (max_prot) *max_prot = PROT_READ | PROT_WRITE | PROT_EXEC;
     return kKernSuccess;
+}
+
+// --- this process's figures -------------------------------------------------------------------------------------------
+// proc_pid_rusage(pid, flavor, rusage_info_v<flavor>*): .NET's Process and Environment.CpuUsage. Of this process only; what Linux
+// does not count stays 0.
+int proc_pid_rusage_impl(int pid, int flavor, void* out) {
+    static constexpr size_t kSizes[] = {96, 144, 160, 232, 296, 304, 464};
+    if (flavor < 0 || flavor > 6 || !out) {
+        set_err(kDarwinEINVAL);
+        return -1;
+    }
+    if (pid != getpid()) {
+        set_err(kDarwinESRCH);
+        return -1;
+    }
+    uint64_t v[58] = {};  // rusage_info_v6; a uuid of two words first
+    static_assert(sizeof(v) == 464);
+    rusage ru{};
+    ::getrusage(RUSAGE_SELF, &ru);
+    const auto ns = [](const timeval& t) { return static_cast<uint64_t>(t.tv_sec) * 1000000000u + static_cast<uint64_t>(t.tv_usec) * 1000u; };
+    v[2] = ns(ru.ru_utime);
+    v[3] = ns(ru.ru_stime);
+    v[6] = static_cast<uint64_t>(ru.ru_majflt);
+    if (FILE* f = std::fopen("/proc/self/statm", "re")) {
+        unsigned long long size = 0, resident = 0, shared = 0;
+        if (std::fscanf(f, "%llu %llu %llu", &size, &resident, &shared) == 3) {
+            const uint64_t page = static_cast<uint64_t>(getpagesize());
+            v[8] = resident * page;
+            v[9] = (resident - std::min(resident, shared)) * page;  // phys_footprint: without what belongs to files
+        }
+        std::fclose(f);
+    }
+    static const uint64_t s_started = [] {  // in mach_absolute_time's ticks: nanoseconds here
+        unsigned long long ticks = 0;
+        if (FILE* f = std::fopen("/proc/self/stat", "re")) {
+            char line[1024] = {};
+            if (std::fgets(line, sizeof(line), f)) {
+                const char* at = std::strrchr(line, ')');  // the name before it may hold spaces; field 22 is the start
+                for (int field = 2; at && field < 22; ++field) at = std::strchr(at + 1, ' ');
+                if (at) ticks = std::strtoull(at + 1, nullptr, 10);
+            }
+            std::fclose(f);
+        }
+        timespec up{}, mono{};
+        ::clock_gettime(CLOCK_BOOTTIME, &up);
+        ::clock_gettime(CLOCK_MONOTONIC, &mono);
+        const auto of = [](const timespec& t) { return static_cast<int64_t>(t.tv_sec) * 1000000000 + t.tv_nsec; };
+        const int64_t start = static_cast<int64_t>(ticks) * (1000000000 / std::max(1L, ::sysconf(_SC_CLK_TCK)));
+        return static_cast<uint64_t>(std::max<int64_t>(1, of(mono) - (of(up) - start)));
+    }();
+    v[10] = s_started;
+    v[34] = v[9];  // lifetime_max_phys_footprint (v4): at least what there is now
+    std::memcpy(out, v, kSizes[flavor]);
+    return 0;
+}
+
+// setattrlist(path, attrlist*, buffer, size, options): a file's times. .NET sets a creation time with it, which a Linux file system
+// does not keep: taken and dropped, as a Mac does with a disk that has none.
+struct DarwinAttrList {
+    uint16_t bitmapcount, reserved;
+    uint32_t common, vol, dir, file, fork;
+};
+// `set_times` with two times to leave alone: whether the file is there (utimensat does not look then).
+int set_attributes(const DarwinAttrList* al, const void* buf, size_t size, const std::function<int(const timespec*)>& set_times) {
+    constexpr uint32_t kCreated = 0x200, kModified = 0x400, kChanged = 0x800, kAccessed = 0x1000, kBackup = 0x2000;
+    if (!al || !buf || al->bitmapcount != 5) {
+        set_err(kDarwinEINVAL);
+        return -1;
+    }
+    if ((al->common & ~(kCreated | kModified | kChanged | kAccessed | kBackup)) || al->vol || al->dir || al->file || al->fork) {
+        MLR_LOGW(kTag, "setattrlist: attributes 0x%x/0x%x/0x%x/0x%x/0x%x are not supported (ENOTSUP)", al->common, al->vol, al->dir,
+                 al->file, al->fork);
+        set_err(kDarwinENOTSUP);
+        return -1;
+    }
+    timespec t[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}};
+    size_t at = 0;
+    for (const uint32_t bit : {kCreated, kModified, kChanged, kAccessed, kBackup}) {  // the order in the buffer
+        if (!(al->common & bit)) continue;
+        DarwinTimespec d{};
+        if (at + sizeof(d) > size) {
+            set_err(kDarwinEINVAL);
+            return -1;
+        }
+        std::memcpy(&d, static_cast<const char*>(buf) + at, sizeof(d));
+        at += sizeof(d);
+        if (bit == kModified) t[1] = ts_from_darwin(d);
+        if (bit == kAccessed) t[0] = ts_from_darwin(d);
+    }
+    return set_times(t) == 0 ? 0 : fail_host();
+}
+int setattrlist_impl(const char* path, const DarwinAttrList* al, const void* buf, size_t size, uint32_t options) {
+    const std::string host = remap_darwin_path(path);
+    note_host_path_changed(host);
+    const int flags = (options & 1 /* FSOPT_NOFOLLOW */) ? AT_SYMLINK_NOFOLLOW : 0;
+    return set_attributes(al, buf, size, [&](const timespec* t) {
+        struct stat st {};
+        if (t[0].tv_nsec == UTIME_OMIT && t[1].tv_nsec == UTIME_OMIT) return ::fstatat(AT_FDCWD, host.c_str(), &st, flags);
+        return ::utimensat(AT_FDCWD, host.c_str(), t, flags);
+    });
+}
+int fsetattrlist_impl(int fd, const DarwinAttrList* al, const void* buf, size_t size, uint32_t) {
+    return set_attributes(al, buf, size, [&](const timespec* t) {
+        struct stat st {};
+        return t[0].tv_nsec == UTIME_OMIT && t[1].tv_nsec == UTIME_OMIT ? ::fstat(fd, &st) : ::futimens(fd, t);
+    });
 }
 
 // --- file calls -------------------------------------------------------------------------------------------------------
@@ -1463,6 +1627,35 @@ int getfsstat_impl(DarwinStatfs* buf, int bytes, int) {
     const int r = fstatfs_impl(fd, buf);
     ::close(fd);
     return r == 0 ? 1 : -1;
+}
+
+// getmntinfo(&list, flags): the same list in memory of the library's own.
+int getmntinfo_impl(DarwinStatfs** list, int flags) {
+    static DarwinStatfs s_root;
+    if (!list) {
+        set_err(kDarwinEFAULT);
+        return 0;
+    }
+    *list = &s_root;
+    return std::max(getfsstat_impl(&s_root, sizeof(s_root), flags), 0);  // 0 with errno for a failure
+}
+
+// The groups of a user: the one asked about, no more. Android's own (inet, sdcard_rw ...) say nothing to a Mac program.
+int getgrouplist_impl(const char*, int base, int* groups, int* count) {
+    if (!count) return -1;
+    const bool room = groups && *count >= 1;
+    if (room) groups[0] = base;
+    *count = 1;
+    return room ? 0 : -1;
+}
+int getgroups_impl(int size, gid_t* groups) {
+    if (size == 0) return 1;
+    if (size < 0 || !groups) {
+        set_err(size < 0 ? kDarwinEINVAL : kDarwinEFAULT);
+        return -1;
+    }
+    groups[0] = getgid();
+    return 1;
 }
 
 int mkstemps_impl(char* tmpl, int suffix) {
@@ -3285,6 +3478,8 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
         // mach_absolute_time's units here are nanoseconds (mach_timebase_info 1/1).
         return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
     });
+    // mach_error(text, code): the text and what the code means, to stderr. In the log here.
+    reg(sys, "_mach_error", +[](const char* text, int code) { MLR_LOGW(kTag, "mach_error: %s (0x%x)", text ? text : "", code); });
     reg(sys, "_mach_error_string", +[](int kr) -> const char* {
         switch (kr) {
             case 0: return "(os/kern) successful";
@@ -3576,6 +3771,25 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_endutxent", +[]() {});
     reg(sys, "_getutxent", +[]() -> void* { return nullptr; });
     reg(sys, "_proc_listpids", +[](uint32_t, uint32_t, void*, int) -> int { return 0; });
+    // proc_listallpids(pids, bytes): the count; without a buffer an estimate that leaves room, as macOS does (.NET asks again for as
+    // long as the list fills its array). An app sees only itself.
+    reg(sys, "_proc_listallpids", +[](int* pids, int bytes) -> int {
+        if (!pids) return 21;
+        if (bytes < static_cast<int>(sizeof(int))) return 0;
+        pids[0] = getpid();
+        return 1;
+    });
+    reg(sys, "_proc_pid_rusage", &proc_pid_rusage_impl);
+    reg(sys, "_setattrlist", &setattrlist_impl);
+    reg(sys, "_fsetattrlist", &fsetattrlist_impl);
+    // A dispatch queue's thread may get a signal meant for the process: always so here.
+    reg(sys, "_dispatch_allow_send_signals", +[](int) -> int { return 0; });
+    reg(sys, "_CCCryptorReset", +[](void*, const void*) -> int { return -4301; });  // no cryptor is ever made (kCCParamError)
+    // The compiler's helpers for complex numbers.
+    reg(sys, "___muldc3", &__muldc3);
+    reg(sys, "___mulsc3", &__mulsc3);
+    reg(sys, "___divdc3", &__divdc3);
+    reg(sys, "___divsc3", &__divsc3);
     reg(sys, "_utimes", &utimes_impl);
     reg(sys, "_futimes", &futimes_impl);
     reg(sys, "_futimens", &futimens_impl);
@@ -3589,6 +3803,19 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     // What the Mono runtime of FNA games imports beyond the rest (Terraria, 0.4.91 log: each an "UNRESOLVED import",
     // whose stub answers 0; isxdigit was called at once, as Mono reads an assembly's public key token).
     reg(sys, "_getfsstat", &getfsstat_impl);
+    // What .NET's runtime for programs built ahead of time (NativeAOT) imports beyond the rest (Hytale, log 184027).
+    reg(sys, "_getmntinfo", &getmntinfo_impl);
+    reg(sys, "_getgrouplist", &getgrouplist_impl);
+    reg(sys, "_getgroups", &getgroups_impl);
+    reg(sys, "_getgroups$DARWIN_EXTSN", &getgroups_impl);
+    reg(sys, "_setgroups", +[](int, const gid_t*) -> int {
+        set_err(1);  // EPERM: only the superuser may
+        return -1;
+    });
+    reg(sys, "_getsid", +[](pid_t pid) -> pid_t {
+        const pid_t r = ::getsid(pid);
+        return r >= 0 ? r : static_cast<pid_t>(fail_host());
+    });
     reg(sys, "_mkstemps", &mkstemps_impl);
     reg(sys, "_getpeereid", &getpeereid_impl);
     reg(sys, "_sendfile", &sendfile_impl);

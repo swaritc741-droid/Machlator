@@ -7,6 +7,7 @@
 #include "thread_policy.hpp"
 #include "../core/device_info.hpp"
 #include "../core/logger.hpp"
+#include "../core/uncached_memory.hpp"
 
 #include <fcntl.h>
 #include <linux/futex.h>
@@ -43,6 +44,33 @@ namespace machlator::darwin {
 namespace {
 
 constexpr int64_t kReadySig = 0x4D324452LL;  // "MlrR"
+// A mutex or read-write lock in uncached GPU memory (core/uncached_memory.hpp), where the atomics of bionic's would fault:
+// the host's object stands in ordinary memory, and the game's holds its address.
+constexpr int64_t kAwaySig = 0x4D324441LL;
+
+// The host's object for the lock `l` that is about to be made, and what its signature will be.
+template <class Host, class Lock>
+std::pair<Host*, int64_t> new_place(Lock* l) {
+    if (!core::uncached::holds(l)) return {reinterpret_cast<Host*>(l->opaque), kReadySig};
+    auto* const h = new Host;
+    std::memcpy(l->opaque, &h, sizeof(h));
+    return {h, kAwaySig};
+}
+// The host's object of a lock with the signature `sig`; null when it has none yet.
+template <class Host, class Lock>
+Host* place_of(Lock* l, int64_t sig) {
+    if (sig == kReadySig) return reinterpret_cast<Host*>(l->opaque);
+    if (sig != kAwaySig) return nullptr;
+    Host* h = nullptr;
+    std::memcpy(&h, l->opaque, sizeof(h));
+    return h;
+}
+// After the host's object was destroyed.
+template <class Host, class Lock>
+void drop_place(Lock* l, Host* h) {
+    if (l->sig == kAwaySig) delete h;
+    l->sig = 0;
+}
 
 static_assert(sizeof(pthread_mutex_t) <= sizeof(DarwinPthreadMutex::opaque),
               "Bionic pthread_mutex_t must fit inside DarwinPthreadMutex::opaque");
@@ -93,12 +121,13 @@ constexpr int64_t kDarwinRecursiveMutexSigInit = 0x32AAABA2;
 
 // The game's locks come through ensure_* at every call. Making the host's object is the rare case and stays out of line, so
 // that the usual one is a load and a compare in the caller, without a call and a stack frame of its own.
-[[gnu::noinline, gnu::cold]] void make_mutex(DarwinPthreadMutex* m) {
+[[gnu::noinline, gnu::cold]] pthread_mutex_t* make_mutex(DarwinPthreadMutex* m) {
     auto* sig_atomic = reinterpret_cast<std::atomic<int64_t>*>(&m->sig);
+    if (sig_atomic->load(std::memory_order_acquire) == kAwaySig) return place_of<pthread_mutex_t>(m, kAwaySig);
     std::lock_guard lock(g_lazy_init_mutex);
     const int64_t sig = sig_atomic->load(std::memory_order_relaxed);
-    if (sig == kReadySig) return;
-    auto* native = reinterpret_cast<pthread_mutex_t*>(m->opaque);
+    if (auto* const there = place_of<pthread_mutex_t>(m, sig)) return there;
+    const auto [native, ready] = new_place<pthread_mutex_t>(m);
     int type = PTHREAD_MUTEX_NORMAL;
     if (sig == kDarwinRecursiveMutexSigInit) type = PTHREAD_MUTEX_RECURSIVE;
     if (sig == kDarwinErrorCheckMutexSigInit) type = PTHREAD_MUTEX_ERRORCHECK;
@@ -117,11 +146,12 @@ constexpr int64_t kDarwinRecursiveMutexSigInit = 0x32AAABA2;
                      static_cast<void*>(m));
         }
     }
-    sig_atomic->store(kReadySig, std::memory_order_release);
+    sig_atomic->store(ready, std::memory_order_release);
+    return native;
 }
 
 inline pthread_mutex_t* ensure_mutex(DarwinPthreadMutex* m) {
-    if (reinterpret_cast<std::atomic<int64_t>*>(&m->sig)->load(std::memory_order_acquire) != kReadySig) make_mutex(m);
+    if (reinterpret_cast<std::atomic<int64_t>*>(&m->sig)->load(std::memory_order_acquire) != kReadySig) return make_mutex(m);
     return reinterpret_cast<pthread_mutex_t*>(m->opaque);
 }
 
@@ -166,15 +196,19 @@ int cond_wait_until(DarwinPthreadCond* c, DarwinPthreadMutex* m, clockid_t clock
 #endif
 }
 
-[[gnu::noinline, gnu::cold]] void make_rwlock(DarwinPthreadRwlock* rw) {
+[[gnu::noinline, gnu::cold]] pthread_rwlock_t* make_rwlock(DarwinPthreadRwlock* rw) {
+    auto* sig_atomic = reinterpret_cast<std::atomic<int64_t>*>(&rw->sig);
+    if (sig_atomic->load(std::memory_order_acquire) == kAwaySig) return place_of<pthread_rwlock_t>(rw, kAwaySig);
     std::lock_guard lock(g_lazy_init_mutex);
-    if (rw->sig == kReadySig) return;
-    pthread_rwlock_init(reinterpret_cast<pthread_rwlock_t*>(rw->opaque), nullptr);
-    reinterpret_cast<std::atomic<int64_t>*>(&rw->sig)->store(kReadySig, std::memory_order_release);
+    if (auto* const there = place_of<pthread_rwlock_t>(rw, rw->sig)) return there;
+    const auto [native, ready] = new_place<pthread_rwlock_t>(rw);
+    pthread_rwlock_init(native, nullptr);
+    sig_atomic->store(ready, std::memory_order_release);
+    return native;
 }
 
 inline pthread_rwlock_t* ensure_rwlock(DarwinPthreadRwlock* rw) {
-    if (reinterpret_cast<std::atomic<int64_t>*>(&rw->sig)->load(std::memory_order_acquire) != kReadySig) make_rwlock(rw);
+    if (reinterpret_cast<std::atomic<int64_t>*>(&rw->sig)->load(std::memory_order_acquire) != kReadySig) return make_rwlock(rw);
     return reinterpret_cast<pthread_rwlock_t*>(rw->opaque);
 }
 
@@ -262,15 +296,17 @@ extern "C" int darwin_pthread_mutex_init(DarwinPthreadMutex* m, const DarwinPthr
     std::memset(m, 0, sizeof(*m));
     const pthread_mutexattr_t* nattr =
         (attr && attr->sig == kReadySig) ? reinterpret_cast<const pthread_mutexattr_t*>(attr->opaque) : nullptr;
-    int r = pthread_mutex_init(reinterpret_cast<pthread_mutex_t*>(m->opaque), nattr);
-    if (r == 0) m->sig = kReadySig;
+    const auto [native, ready] = new_place<pthread_mutex_t>(m);
+    int r = pthread_mutex_init(native, nattr);
+    if (r == 0) m->sig = ready;
     return linux_errno_to_darwin(r);
 }
 
 extern "C" int darwin_pthread_mutex_destroy(DarwinPthreadMutex* m) {
-    if (!m || m->sig != kReadySig) return 0;
-    int r = pthread_mutex_destroy(reinterpret_cast<pthread_mutex_t*>(m->opaque));
-    if (r == 0) m->sig = 0;  // EBUSY: it is held and stays the mutex it is
+    auto* const native = m ? place_of<pthread_mutex_t>(m, m->sig) : nullptr;
+    if (!native) return 0;
+    int r = pthread_mutex_destroy(native);
+    if (r == 0) drop_place(m, native);  // EBUSY: it is held and stays the mutex it is
     return linux_errno_to_darwin(r);
 }
 
@@ -395,15 +431,17 @@ extern "C" int darwin_pthread_rwlock_init(DarwinPthreadRwlock* rw, const DarwinP
     std::memset(rw, 0, sizeof(*rw));
     const pthread_rwlockattr_t* nattr =
         (attr && attr->sig == kReadySig) ? reinterpret_cast<const pthread_rwlockattr_t*>(attr->opaque) : nullptr;
-    int r = pthread_rwlock_init(reinterpret_cast<pthread_rwlock_t*>(rw->opaque), nattr);
-    if (r == 0) rw->sig = kReadySig;
+    const auto [native, ready] = new_place<pthread_rwlock_t>(rw);
+    int r = pthread_rwlock_init(native, nattr);
+    if (r == 0) rw->sig = ready;
     return linux_errno_to_darwin(r);
 }
 
 extern "C" int darwin_pthread_rwlock_destroy(DarwinPthreadRwlock* rw) {
-    if (!rw || rw->sig != kReadySig) return 0;
-    int r = pthread_rwlock_destroy(reinterpret_cast<pthread_rwlock_t*>(rw->opaque));
-    if (r == 0) rw->sig = 0;
+    auto* const native = rw ? place_of<pthread_rwlock_t>(rw, rw->sig) : nullptr;
+    if (!native) return 0;
+    int r = pthread_rwlock_destroy(native);
+    if (r == 0) drop_place(rw, native);
     return linux_errno_to_darwin(r);
 }
 
@@ -514,6 +552,11 @@ extern "C" int darwin_pthread_attr_getstacksize(const DarwinPthreadAttr* attr, s
     return linux_errno_to_darwin(pthread_attr_getstacksize(native_attr(attr), sz));
 }
 
+extern "C" int darwin_pthread_attr_getstack(const DarwinPthreadAttr* attr, void** base, size_t* sz) {
+    if (!attr || !base || !sz) return kDarwinEINVAL;
+    return linux_errno_to_darwin(pthread_attr_getstack(native_attr(attr), base, sz));
+}
+
 extern "C" int darwin_pthread_attr_getdetachstate(const DarwinPthreadAttr* attr, int* state) {
     if (!attr || !state) return kDarwinEINVAL;
     int bstate = PTHREAD_CREATE_JOINABLE;
@@ -579,6 +622,12 @@ extern "C" int darwin_pthread_attr_setschedpolicy(DarwinPthreadAttr* attr, int p
                  static_cast<void*>(attr), pol, darwin_sched_policy_name(pol), name, __builtin_return_address(0),
                  kSchedLogLimit);
     }
+    return 0;
+}
+
+extern "C" int darwin_pthread_attr_getschedpolicy(const DarwinPthreadAttr* attr, int* pol) {
+    if (!attr || !pol) return kDarwinEINVAL;
+    *pol = attr_sched(attr).policy;
     return 0;
 }
 
@@ -1504,7 +1553,7 @@ void legacy_unfair_lock_lock(uint32_t* lock) {
 }  // namespace
 
 extern "C" void darwin_os_unfair_lock_lock_with_flags(uint32_t* lock, uint32_t options) {
-    if (legacy_sync()) {
+    if (legacy_sync() && !core::uncached::holds(lock)) {
         unfair_lock_note_flags(options, __builtin_return_address(0));
         legacy_unfair_lock_lock(lock);
         return;

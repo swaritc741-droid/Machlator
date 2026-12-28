@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <vector>
 
+#include <string>
+
 #include "../../runtime/graphics/metal/indexed_draw_split.hpp"
 
 namespace ds = machlator::gfx::metal::draw_split;
@@ -145,6 +147,7 @@ TEST(DrawSplit, Decision) {
     using ds::Marker;
     using ds::Mode;
     constexpr uint32_t v25 = (25u << 22) | (3u << 12);  // Mesa 25.3.0 as Turnip packs it
+    constexpr uint32_t v27 = 27u << 22;                 // kTurnipFixedVersion: first release with the fix
     // Automatic: only Turnip on Adreno 830.
     EXPECT_EQ(ds::decide(Marker::Absent, false, true, 0x830, v25).mode, Mode::SplitWait);
     EXPECT_EQ(ds::decide(Marker::Absent, false, true, 0x825, v25).mode, Mode::Off);
@@ -156,9 +159,57 @@ TEST(DrawSplit, Decision) {
     // Version gate: below the fixed version on, from it off.
     EXPECT_EQ(ds::decide(Marker::Absent, false, true, 0x830, v25, v25 + 1).mode, Mode::SplitWait);
     EXPECT_EQ(ds::decide(Marker::Absent, false, true, 0x830, v25, v25).mode, Mode::Off);
-    EXPECT_EQ(ds::decide(Marker::Absent, false, true, 0x830, UINT32_MAX - 1).mode, Mode::SplitWait);  // every version
+    EXPECT_EQ(ds::decide(Marker::Absent, false, true, 0x830, v27).mode, Mode::Off);      // Mesa 27.0.0 has the fix
+    EXPECT_EQ(ds::decide(Marker::Absent, false, true, 0x830, v27 - 1).mode, Mode::SplitWait);  // devel of it does not prove
     // Marker: forces on anywhere, "nowait" drops the barrier, "off" wins.
     EXPECT_EQ(ds::decide(Marker::On, false, false, 0x825, v25).mode, Mode::SplitWait);
     EXPECT_EQ(ds::decide(Marker::On, true, true, 0x830, v25).mode, Mode::Split);
     EXPECT_EQ(ds::decide(Marker::Off, false, true, 0x830, v25).mode, Mode::Off);
+    // The driverInfo string proves the fix where the packed version cannot (devel builds).
+    EXPECT_EQ(ds::decide(Marker::Absent, false, true, 0x830, v25, ds::kTurnipFixedVersion, false,
+                         "Mesa 27.0.0-devel (git-b6d490eaa1)")
+                  .mode,
+              Mode::Off);
+    EXPECT_EQ(ds::decide(Marker::Absent, false, true, 0x830, v25, ds::kTurnipFixedVersion, false,
+                         "Mesa 27.0.0-devel (git-unknown99)")
+                  .mode,
+              Mode::SplitWait);
+    // The launcher switch still wins over a fixed driver, both ways.
+    EXPECT_EQ(ds::decide(Marker::On, false, true, 0x830, v27).mode, Mode::SplitWait);
+    EXPECT_EQ(ds::decide(Marker::Off, false, true, 0x830, v25).mode, Mode::Off);
+}
+
+TEST(DrawSplit, DriverFixed) {
+    // Releases: the fix is in 27.0.0 and everything after.
+    EXPECT_TRUE(ds::driver_fixed("Mesa 27.0.0"));
+    EXPECT_TRUE(ds::driver_fixed("Mesa 27.0.0 (git-anything)"));
+    EXPECT_TRUE(ds::driver_fixed("Mesa 27.2.1"));
+    EXPECT_TRUE(ds::driver_fixed("Mesa 28.0.0"));
+    EXPECT_FALSE(ds::driver_fixed("Mesa 26.3.1"));
+    EXPECT_FALSE(ds::driver_fixed("Mesa 25.0.7"));
+    // Devel series: past 27.0.0 is post-branch, hence post-fix; 27.0.0-devel itself is indeterminate.
+    EXPECT_TRUE(ds::driver_fixed("Mesa 27.1.0-devel (git-unknown99)"));
+    EXPECT_TRUE(ds::driver_fixed("Mesa 28.0.0-devel (git-unknown99)"));
+    EXPECT_FALSE(ds::driver_fixed("Mesa 27.0.0-devel (git-unknown99)"));
+    // Known post-fix main commits, prefix-matched either way.
+    EXPECT_TRUE(ds::driver_fixed("Mesa 27.0.0-devel (git-b6d490eaa1)"));
+    EXPECT_TRUE(ds::driver_fixed("Mesa 27.0.0-devel (git-b6d490eaa1cbd28eed1432a4684b7064a423f099)"));
+    EXPECT_TRUE(ds::driver_fixed("Mesa 27.0.0-devel (git-b6d490ea)"));
+    // The other builds players use; one from before the fix.
+    for (const char* hash : {"da3f9ea9b1", "dbfb907dbf", "856efacd5c", "3d8cf514ed", "ec5742c870", "874418e5f7", "3782594234"}) {
+        EXPECT_TRUE(ds::driver_fixed((std::string("Mesa 27.0.0-devel (git-") + hash + ")").c_str())) << hash;
+    }
+    EXPECT_FALSE(ds::driver_fixed("Mesa 27.0.0-devel (git-2648b2059f)"));
+    // A short common prefix must not false-positive.
+    EXPECT_FALSE(ds::driver_fixed("Mesa 27.0.0-devel (git-b6d490ff)"));
+    // Garbage and absence are unfixed, never a crash.
+    EXPECT_FALSE(ds::driver_fixed(nullptr));
+    EXPECT_FALSE(ds::driver_fixed(""));
+    EXPECT_FALSE(ds::driver_fixed("git-"));
+    EXPECT_FALSE(ds::driver_fixed("Mesa"));
+    EXPECT_FALSE(ds::driver_fixed("Mesa "));
+    EXPECT_FALSE(ds::driver_fixed("turnip"));
+    // Non-devel suffixes of a release do not make it a devel build.
+    EXPECT_TRUE(ds::driver_fixed("Mesa 27.0.0-rc1"));
+    EXPECT_TRUE(ds::driver_fixed("Mesa 27.0.0 (release)"));
 }

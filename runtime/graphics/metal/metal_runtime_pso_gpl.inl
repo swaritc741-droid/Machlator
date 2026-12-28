@@ -458,10 +458,47 @@ std::atomic<uint64_t> g_gpl_optimized{0};    // full compiles published in pso->
 std::atomic<uint64_t> g_gpl_opt_ns{0};
 std::atomic<uint64_t> g_gpl_variant_fills{0};  // pass-format / depth-clamp variants: full compile only for the cache
 
+// A driver that ended the process inside a link (note_link_crashed, metal_runtime_core_state.inl): this game's pipelines are
+// compiled in full with that driver from then on. The file goes with the game's shaders, and another version of the driver
+// has another name.
+//
+// A driver that keeps refusing links is on its way there. HITMAN with Qualcomm's 512.891.17: 21 links refused of 272 in one
+// run and 31 of 163 in the next, the first of them in the first second, and both runs ended inside a link 20 s after the
+// start. The same driver refuses 1 - 3 % of the links of other games and goes on. So from the eighth refusal on, if they
+// are more than one in twenty, it is as if it had crashed (links_refused_too_often, metal_runtime_link_rule.hpp).
+std::atomic<bool> g_links_given_up{false};
+bool links_crashed_before() {
+    static const bool crashed = [] {
+        if (g_debug_opts.pso_library_dir.empty()) return false;
+        VkPhysicalDeviceProperties p{};
+        vkGetPhysicalDeviceProperties(g_vk->physical_device(), &p);
+        std::snprintf(g_link_crash_file, sizeof(g_link_crash_file), "%s/links_crashed_%x_%x", g_debug_opts.pso_library_dir.c_str(),
+                      p.vendorID, p.driverVersion);
+        if (::access(g_link_crash_file, F_OK) != 0) return false;
+        MLR_LOGW(kTag, "Pipeline libraries: off, this driver failed at links of this game's pipelines in an earlier run (%s)", g_link_crash_file);
+        return true;
+    }();
+    return crashed || g_links_given_up.load(std::memory_order_relaxed);
+}
+void note_link_refused() {
+    static std::atomic<uint64_t> s_refused{0};
+    const uint64_t refused = s_refused.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t linked = g_gpl_linked.load(std::memory_order_relaxed);
+    if (!::machlator::metal::links_refused_too_often(refused, linked) || g_links_given_up.exchange(true)) return;
+    MLR_LOGW(kTag, "Pipeline libraries: off, the driver refused %llu links and made %llu: this game's pipelines are compiled whole from "
+             "now on", static_cast<unsigned long long>(refused), static_cast<unsigned long long>(linked));
+    if (!g_link_crash_file[0]) return;
+    if (const int fd = ::open(g_link_crash_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); fd >= 0) {
+        static constexpr char kWhy[] = "refused too many links\n";
+        (void)!::write(fd, kWhy, sizeof(kWhy) - 1);
+        ::close(fd);
+    }
+}
+
 bool gpl_on() {
     return g_debug_opts.pipeline_library && g_vk && g_vk->supports_pipeline_library() &&
            g_vk->pipeline_library_fast_linking() && g_vk->supports_cache_control() && !t_psolib_warmup &&
-           !g_gbuffer_null_fs && !g_gbuffer_null_vs && !g_gbuffer_raster_discard;
+           !g_gbuffer_null_fs && !g_gbuffer_null_vs && !g_gbuffer_raster_discard && !links_crashed_before();
 }
 
 // A stable name for a function's shader: the hash of its SPIR-V, so that functions with the same shader share their part
@@ -731,8 +768,9 @@ VkPipeline gpl_link(MlrMTLFunction* vs_fn, MlrMTLFunction* fs_fn, bool raster, c
                                       });
     if (!vi_lib || !pr_lib || !fs_lib || !fo_lib) {
         if (g_gpl_failed.fetch_add(1, std::memory_order_relaxed) < 8) {
-            MLR_LOGW(kTag, "Pipeline libraries: a part failed (vi=%d vs=%d fs=%d out=%d) for vs=%s fs=%s; compiled in "
-                     "full", vi_lib ? 1 : 0, pr_lib ? 1 : 0, fs_lib ? 1 : 0, fo_lib ? 1 : 0, fn_tag(vs_fn), fn_tag(fs_fn));
+            MLR_LOGW(kTag, "Pipeline libraries: a part failed (vi=%d vs=%d fs=%d out=%d) for vs=%s %s fs=%s %s; compiled in "
+                     "full", vi_lib ? 1 : 0, pr_lib ? 1 : 0, fs_lib ? 1 : 0, fo_lib ? 1 : 0, fn_name_or(vs_fn, "?"),
+                     trace_fn_tag(vs_fn).c_str(), fn_name_or(fs_fn, "?"), trace_fn_tag(fs_fn).c_str());
         }
         return VK_NULL_HANDLE;
     }
@@ -747,7 +785,7 @@ VkPipeline gpl_link(MlrMTLFunction* vs_fn, MlrMTLFunction* fs_fn, bool raster, c
     VkPipeline pipe = VK_NULL_HANDLE;
     InflightPipeline* inflight = inflight_begin();
     if (inflight) {
-        std::snprintf(inflight->desc, sizeof(inflight->desc), "graphics linked from pipeline libraries vs=%s(%zu w) %s "
+        std::snprintf(inflight->desc, sizeof(inflight->desc), kLinkInFlight "vs=%s(%zu w) %s "
                       "fs=%s(%zu w) %s", fn_name_or(vs_fn, "?"), fn_words(vs_fn), trace_fn_tag(vs_fn).c_str(),
                       fn_name_or(fs_fn, "?"), fn_words(fs_fn), trace_fn_tag(fs_fn).c_str());
         inflight_set_stage(inflight, 0, vs_fn);
@@ -761,16 +799,18 @@ VkPipeline gpl_link(MlrMTLFunction* vs_fn, MlrMTLFunction* fs_fn, bool raster, c
     g_pipeline_compile_ns.fetch_add(static_cast<uint64_t>(dt), std::memory_order_relaxed);
     if (r != VK_SUCCESS) {
         if (g_gpl_failed.fetch_add(1, std::memory_order_relaxed) < 8) {
-            MLR_LOGW(kTag, "Pipeline libraries: link failed (%d) for vs=%s fs=%s; compiled in full",
-                     static_cast<int>(r), fn_tag(vs_fn), fn_tag(fs_fn));
+            MLR_LOGW(kTag, "Pipeline libraries: link failed (%d) for vs=%s %s fs=%s %s (vertex outputs 0x%x, read "
+                     "0x%x); compiled in full", static_cast<int>(r), fn_name_or(vs_fn, "?"), trace_fn_tag(vs_fn).c_str(),
+                     fn_name_or(fs_fn, "?"), trace_fn_tag(fs_fn).c_str(), link.written, fs_fn->frag_input_mask);
         }
+        note_link_refused();
         return VK_NULL_HANDLE;
     }
     const uint64_t n = g_gpl_linked.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 3) {
         MLR_LOGI(kTag, "Pipeline libraries: linked pipeline #%llu in %.2f ms (vs=%s fs=%s); the full compile follows "
                  "in the background", static_cast<unsigned long long>(n), static_cast<double>(dt) * 1e-6,
-                 fn_tag(vs_fn), fn_tag(fs_fn));
+                 fn_name_or(vs_fn, "?"), fn_name_or(fs_fn, "?"));
     }
     return pipe;
 }

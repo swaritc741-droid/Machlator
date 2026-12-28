@@ -67,7 +67,7 @@ void* cf_dict_create_mutable(void*, long, const void* key_callbacks, const void*
 // The copy holds its values as the source does (it was made with the same callbacks).
 void* cf_dict_create_mutable_copy(void*, long, const void* source) {
     if (!source || cf_kind_of(source) != CfKind::kDictionary) return nullptr;
-    const auto* s = static_cast<const CFDictObj*>(source);
+    const Readable<CFDictObj> s(source);
     auto* d = static_cast<CFDictObj*>(cf_dict_create_mutable(nullptr, 0, nullptr, nullptr));
     d->keys = s->keys;
     d->kv = s->kv;
@@ -112,6 +112,10 @@ void cf_dict_put(void* dict, const void* key, const void* value, bool replace) {
         cf_log_once_per_class("CFDictionarySetValue on a non-dictionary (ignored)", dict, __builtin_return_address(0));
         return;
     }
+    if (is_foreign_storage<CFDictObj>(dict)) {
+        if (key && value && (replace || !ask(dict, MLR_SEL("objectForKey:"), key))) ask<void>(dict, MLR_SEL("setObject:forKey:"), value, key);
+        return;
+    }
     auto* d = static_cast<CFDictObj*>(dict);
     if (!key && d->keys == CfKeys::kObjects) return;
     const std::string k = cf_key_to_put(d, key);
@@ -131,17 +135,23 @@ void cf_dict_set_value(void* d, const void* k, const void* v) { cf_dict_put(d, k
 void cf_dict_add_value(void* d, const void* k, const void* v) { cf_dict_put(d, k, v, false); }
 bool cf_dict_contains_key(void* dict, const void* key) {
     if (!dict || cf_kind_of(dict) != CfKind::kDictionary) return false;
+    if (is_foreign_storage<CFDictObj>(dict)) return key && ask(dict, MLR_SEL("objectForKey:"), key);
     if (!key && static_cast<CFDictObj*>(dict)->keys == CfKeys::kObjects) return false;
     return static_cast<CFDictObj*>(dict)->kv.count(cf_key_in(dict, key)) != 0;
 }
 void cf_dict_remove_value(void* dict, const void* key) {
     if (!dict || cf_kind_of(dict) != CfKind::kDictionary) return;
+    if (is_foreign_storage<CFDictObj>(dict)) {
+        if (key) ask<void>(dict, MLR_SEL("removeObjectForKey:"), key);
+        return;
+    }
     auto* d = static_cast<CFDictObj*>(dict);
     if (!key && d->keys == CfKeys::kObjects) return;
     dict_erase(d, cf_key_in(d, key));
 }
 void cf_dict_remove_all(void* dict) {
     if (!dict || cf_kind_of(dict) != CfKind::kDictionary) return;
+    if (is_foreign_storage<CFDictObj>(dict)) return ask<void>(dict, MLR_SEL("removeAllObjects"));
     dict_clear(static_cast<CFDictObj*>(dict));
 }
 // The applier gets a key that is a string, a number or data as a new object (the store has their contents); kept alive
@@ -149,7 +159,8 @@ void cf_dict_remove_all(void* dict) {
 void cf_dict_apply(void* dict, void (*applier)(const void*, const void*, void*), void* ctx) {
     if (!dict || !applier || cf_kind_of(dict) != CfKind::kDictionary) return;
     std::vector<std::pair<void*, void*>> items;
-    const DictStore& store = static_cast<CFDictObj*>(dict)->kv;
+    const Readable<CFDictObj> d(dict);
+    const DictStore& store = d->kv;
     for (const auto& kv : store) {
         void* plain = nullptr;
         items.emplace_back(cf_plain_key_value(kv.first, &plain) ? plain : key_object(store, kv.first), kv.second);
@@ -197,11 +208,13 @@ bool cf_equal(const void* a, const void* b) {
     // Collections and data by contents, as CFEqual compares them (Unity 6's TLS compares the subject and issuer name
     // arrays SecCertificateCopyValues gives to tell self-signed roots).
     if (ka == CfKind::kData && kb == CfKind::kData) {
-        return static_cast<const CFDataObj*>(a)->bytes == static_cast<const CFDataObj*>(b)->bytes;
+        const Readable<CFDataObj> x(a), y(b);
+        return x->bytes == y->bytes;
     }
     if (ka == CfKind::kArray && kb == CfKind::kArray) {
-        const auto& x = static_cast<const CFArrayObj*>(a)->items;
-        const auto& y = static_cast<const CFArrayObj*>(b)->items;
+        const Readable<CFArrayObj> of_a(a), of_b(b);
+        const auto& x = of_a->items;
+        const auto& y = of_b->items;
         if (x.size() != y.size()) return false;
         for (size_t i = 0; i < x.size(); ++i) {
             if (!cf_equal(x[i], y[i])) return false;
@@ -209,8 +222,9 @@ bool cf_equal(const void* a, const void* b) {
         return true;
     }
     if (ka == CfKind::kDictionary && kb == CfKind::kDictionary) {
-        const auto& x = static_cast<const CFDictObj*>(a)->kv;
-        const auto& y = static_cast<const CFDictObj*>(b)->kv;
+        const Readable<CFDictObj> of_a(a), of_b(b);
+        const auto& x = of_a->kv;
+        const auto& y = of_b->kv;
         if (x.size() != y.size()) return false;
         for (const auto& [k, v] : x) {
             auto it = y.find(k);
@@ -395,26 +409,23 @@ std::string ns_describe(const void* obj) {
         }
         case CfKind::kArray: {
             std::string s = "(";
-            const auto* a = static_cast<const CFArrayObj*>(obj);
+            const Readable<CFArrayObj> a(obj);
             for (size_t i = 0; i < a->items.size(); ++i) s += (i ? ", " : "") + ns_describe(a->items[i]);
             return s + ")";
         }
         default: break;
     }
-    const auto* o = static_cast<const objc::ObjcObject*>(obj);
     // A game class with its own -description (NSObject's answers the same text as below, no recursion).
-    if (o->isa && o->isa->name) {
-        for (auto* c = o->isa; c && c != objc::lookup_class("NSObject"); c = c->superclass) {
-            if (c->methods.count("description")) {
-                using Fn = void* (*)(const void*, objc::SEL);
-                void* d = reinterpret_cast<Fn>(&objc::mlr_objc_msgSend)(obj, objc::register_selector("description"));
-                if (d && cf_is_string(d)) return cf_string_utf8(d);
-                break;
-            }
+    static const objc::ObjcClass* const s_root = objc::lookup_class("NSObject");
+    for (auto* c = objc::object_class(obj); c && c != s_root; c = class_above(c)) {
+        if (c->methods.count("description")) {
+            void* d = ask(obj, MLR_SEL("description"));
+            if (d && cf_is_string(d)) return cf_string_utf8(d);
+            break;
         }
     }
     char b[160];
-    std::snprintf(b, sizeof(b), "<%s: %p>", o->isa && o->isa->name ? o->isa->name : "?", obj);
+    std::snprintf(b, sizeof(b), "<%s: %p>", objc_class_name(obj), obj);
     return b;
 }
 
@@ -585,6 +596,32 @@ bool key_is_made(const void* key) {
     return kind == CfKind::kString || kind == CfKind::kNumber || kind == CfKind::kData;
 }
 
+bool objects_equal(const void* a, const void* b);
+
+// Containers within containers, and objects that say themselves what they are equal to: as Foundation has it, in a program
+// with Swift's libraries, which compares its own arrays and dictionaries with ours. Not in objects_equal itself, which
+// is to stay small enough to be built into the loops over a container's items.
+[[gnu::noinline]] bool equal_by_content(const void* a, const void* b, CfKind ka, CfKind kb) {
+    if (ka == CfKind::kArray && kb == CfKind::kArray) {
+        const Readable<CFArrayObj> x(a), y(b);
+        return std::equal(x->items.begin(), x->items.end(), y->items.begin(), y->items.end(),
+                          [](const void* i, const void* k) { return objects_equal(i, k); });
+    }
+    if (ka == CfKind::kDictionary && kb == CfKind::kDictionary) {
+        const Readable<CFDictObj> x(a), y(b);
+        return x->kv.size() == y->kv.size() && std::all_of(x->kv.begin(), x->kv.end(), [&](const auto& entry) {
+            const auto it = cf_key_needs_object(entry.first) ? y->kv.find(object_key(y->kv, key_object(x->kv, entry.first)))
+                                                             : y->kv.find(entry.first);
+            return it != y->kv.end() && objects_equal(entry.second, it->second);
+        });
+    }
+    return ka == CfKind::kOther && ask<bool>(a, MLR_SEL("isEqual:"), b);
+}
+[[gnu::noinline]] bool equal_data(const void* a, const void* b) {
+    const Readable<CFDataObj> x(a), y(b);
+    return x->bytes == y->bytes;
+}
+
 bool objects_equal(const void* a, const void* b) {
     if (a == b) return true;
     if (!a || !b) return false;
@@ -592,10 +629,8 @@ bool objects_equal(const void* a, const void* b) {
     if (ka == CfKind::kString && kb == CfKind::kString) return strings_equal(a, b);
     const bool na = ka == CfKind::kNumber || ka == CfKind::kBoolean, nb = kb == CfKind::kNumber || kb == CfKind::kBoolean;
     if (na && nb) return cf_dictionary_key(a) == cf_dictionary_key(b);
-    if (ka == CfKind::kData && kb == CfKind::kData) {
-        return static_cast<const CFDataObj*>(a)->bytes == static_cast<const CFDataObj*>(b)->bytes;
-    }
-    return false;
+    if (ka == CfKind::kData && kb == CfKind::kData) return equal_data(a, b);
+    return objc::raw_class_identity() && equal_by_content(a, b, ka, kb);  // false in every other program, as it always was
 }
 
 std::string host_path(const void* ns_path) { return cf_string_utf8(ns_path); }
@@ -843,25 +878,29 @@ bool pref_encode(void* v, std::string& out, int depth = 0) {
             payload = cf_string_utf8(v);
             break;
         case CfKind::kData: {
-            const auto* d = static_cast<const CFDataObj*>(v);
+            const Readable<CFDataObj> d(v);
             kind = 5;
             payload.assign(reinterpret_cast<const char*>(d->bytes.data()), d->bytes.size());
             break;
         }
-        case CfKind::kArray:
+        case CfKind::kArray: {
             kind = 6;
-            for (void* item : static_cast<CFArrayObj*>(v)->items) {
+            const Readable<CFArrayObj> a(v);
+            for (void* item : a->items) {
                 if (!pref_encode(item, payload, depth + 1)) return false;
             }
             break;
-        case CfKind::kDictionary:
+        }
+        case CfKind::kDictionary: {
             kind = 7;
-            for (auto& [k, item] : static_cast<CFDictObj*>(v)->kv) {
+            const Readable<CFDictObj> d(v);
+            for (auto& [k, item] : d->kv) {
                 put_u32(payload, k.size());
                 payload += k;
                 if (!pref_encode(item, payload, depth + 1)) return false;
             }
             break;
+        }
         default: {
             static objc::ObjcClass* const s_date = objc::lookup_class("NSDate");
             if (!s_date || static_cast<objc::ObjcObject*>(v)->isa != s_date) return false;
@@ -1165,6 +1204,12 @@ extern "C" void* compat_fw_cf_str_with_format_impl(void*, void*, void* fmt, cons
 // -[NSMutableString appendFormat:] (Project Zomboid's JavaAppLauncher builds the JVM's class path with it).
 extern "C" void compat_fw_mstr_append_format(void*, objc::SEL, void*, ...);
 extern "C" void compat_fw_mstr_append_format_impl(void* self, objc::SEL, void* fmt, const uint64_t* va) {
+    if (self && is_foreign_string(static_cast<objc::ObjcObject*>(self))) {
+        void* const more = make_nsstring(ns_format(cf_string_utf8(fmt).c_str(), va));
+        ask<void>(self, MLR_SEL("appendString:"), more);
+        ns_value_release(more);
+        return;
+    }
     if (!is_mutable_string(self)) return;
     static_cast<CFStringObj*>(self)->utf8 += ns_format(cf_string_utf8(fmt).c_str(), va);
 }
@@ -1494,9 +1539,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     using objc::ObjcObject;
     using objc::SEL;
     ObjcClass* nsobj = objc::lookup_class("NSObject");
-    auto cls_or_new = [&](const char* name, ObjcClass* super, size_t size = 0) {
-        ObjcClass* c = objc::lookup_class(name);
-        if (!c) c = size ? objc::register_class(name, super, size) : objc::register_class(name, super);
+    auto cls_or_new = [&](const char* name, ObjcClass* super, size_t size = sizeof(ObjcObject)) {
+        ObjcClass* c = objc::register_class(name, super, size);
         resolver.register_host_symbol(std::string("_OBJC_CLASS_$_") + name, c);
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;
@@ -1509,7 +1553,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(nsobj, "hash", +[](ObjcObject* self, SEL) -> uint64_t { return reinterpret_cast<uintptr_t>(self) >> 4; });
     M(nsobj, "description", +[](ObjcObject* self, SEL) -> void* {
         char b[160];
-        std::snprintf(b, sizeof(b), "<%s: %p>", self && self->isa && self->isa->name ? self->isa->name : "?", self);
+        std::snprintf(b, sizeof(b), "<%s: %p>", objc_class_name(self), self);
         return make_nsstring(b);
     });
     M(nsobj, "debugDescription", +[](ObjcObject* self, SEL) -> void* { return make_nsstring(ns_describe(self)); });
@@ -1529,7 +1573,9 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(nsobj, "retainCount", +[](ObjcObject*, SEL) -> uint64_t { return 1; });
     M(nsobj, "dealloc", +[](ObjcObject*, SEL) {});  // [super dealloc] of the game's classes; memory is freed by release
     M(nsobj, "zone", +[](ObjcObject*, SEL) -> void* { return nullptr; });
-    M(nsobj, "isMemberOfClass:", +[](ObjcObject* self, SEL, ObjcClass* c) -> bool { return self && self->isa == c; });
+    M(nsobj, "isMemberOfClass:", +[](ObjcObject* self, SEL, ObjcClass* c) -> bool {
+        return self && (self->isa == c || (objc::raw_class_identity() && objc::object_class(self) == objc::host_class(c)));
+    });
     // Up to 0.5.63 nothing conformed to anything. A program that keeps textures, buffers and pipelines in one table and
     // tells them apart by [object conformsToProtocol:@protocol(MTLTexture)] took none of them for a texture.
     M(nsobj, "conformsToProtocol:", +[](ObjcObject* self, SEL, void* p) -> bool { return self && objc::class_conforms(objc::object_class(self), p); });
@@ -1568,8 +1614,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return std::hash<std::string_view>{}(cf_string_view(self, made));  // the same number as of a std::string
     });
     M(s, "description", +[](void* self, SEL) -> void* { return self; });
-    M(s, "copy", +[](void* self, SEL) -> void* { return make_nsstring(cf_string_utf8(self)); });
-    M(s, "mutableCopy", +[](void* self, SEL) -> void* {
+    MLR_CONTAINER_METHOD(s, "copy", +[](void* self, SEL) -> void* { return make_nsstring(cf_string_utf8(self)); });
+    MLR_CONTAINER_METHOD(s, "mutableCopy", +[](void* self, SEL) -> void* {
         return make_string_of_class(g_cls_nsmutablestring, cf_string_utf8(self));
     });
     M(s, "precomposedStringWithCanonicalMapping", +[](void* self, SEL) -> void* { return self; });
@@ -1596,11 +1642,11 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             return u ? objc::autorelease_owed(make_string_of_class(c, u)) : nullptr;
         });
         M(ms, "initWithCapacity:", +[](void* self, SEL, uint64_t) -> void* { return str_init(self, ""); });
-        M(ms, "appendString:", +[](void* self, SEL, void* o) {
+        MLR_CONTAINER_METHOD(ms, "appendString:", +[](void* self, SEL, void* o) {
             if (is_mutable_string(self)) static_cast<CFStringObj*>(self)->utf8 += cf_string_utf8(o);
         });
         M(ms, "appendFormat:", &compat_fw_mstr_append_format);
-        M(ms, "setString:", +[](void* self, SEL, void* o) {
+        MLR_CONTAINER_METHOD(ms, "setString:", +[](void* self, SEL, void* o) {
             if (is_mutable_string(self)) static_cast<CFStringObj*>(self)->utf8 = cf_string_utf8(o);
         });
         // Range edits in UTF-16 units; out-of-range requests are clamped and logged (Foundation would raise).
@@ -1619,13 +1665,13 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             u.replace(loc, len, utf8_to_utf16(with));
             o->utf8 = utf16_to_utf8(u.data(), u.size());
         };
-        M(ms, "insertString:atIndex:", +[](void* self, SEL, void* o, uint64_t i) {
+        MLR_CONTAINER_METHOD(ms, "insertString:atIndex:", +[](void* self, SEL, void* o, uint64_t i) {
             edit(self, i, 0, cf_string_utf8(o), "insertString:atIndex:");
         });
-        M(ms, "deleteCharactersInRange:", +[](void* self, SEL, uint64_t loc, uint64_t len) {
+        MLR_CONTAINER_METHOD(ms, "deleteCharactersInRange:", +[](void* self, SEL, uint64_t loc, uint64_t len) {
             edit(self, loc, len, std::string(), "deleteCharactersInRange:");
         });
-        M(ms, "replaceCharactersInRange:withString:", +[](void* self, SEL, uint64_t loc, uint64_t len, void* o) {
+        MLR_CONTAINER_METHOD(ms, "replaceCharactersInRange:withString:", +[](void* self, SEL, uint64_t loc, uint64_t len, void* o) {
             edit(self, loc, len, cf_string_utf8(o), "replaceCharactersInRange:withString:");
         });
         M(ms, "UTF8String", +[](void* self, SEL) -> const char* {
@@ -1662,9 +1708,10 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return str_init(self, c ? utf16_to_utf8(c, n) : std::string());
     });
     M(s, "initWithData:encoding:", +[](void* self, SEL, void* data, uint64_t enc) -> void* {
+        objc::vouch_unkept(data);
         std::string out;
         if (data && cf_kind_of(data) == CfKind::kData) {
-            const auto* d = static_cast<const CFDataObj*>(data);
+            const Readable<CFDataObj> d(data);
             if (!decode_bytes(d->bytes.data(), d->bytes.size(), enc, &out)) out.assign(d->bytes.begin(), d->bytes.end());
         }
         return str_init(self, out);
@@ -1726,7 +1773,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         new (&d->bytes) std::vector<uint8_t>(out.begin(), out.end());
         objc::set_object_dtor(d, &cf_data_obj_dtor);
         d->bytes.resize(d->bytes.size() + unit, 0);
-        objc::autorelease_object(reinterpret_cast<objc::ObjcObject*>(d));
+        objc::autorelease_object(d);
+        objc::vouch_unkept(d);  // the text is there until the pool closes, as on a Mac
         return reinterpret_cast<const char*>(d->bytes.data());
     });
     M(s, "lengthOfBytesUsingEncoding:", +[](void* self, SEL, uint64_t enc) -> uint64_t {
@@ -1918,10 +1966,15 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         auto* d = static_cast<CFDataObj*>(objc::alloc_object(g_cls_nsdata, sizeof(CFDataObj)));
         new (&d->bytes) std::vector<uint8_t>(out.begin(), out.end());
         objc::set_object_dtor(d, &cf_data_obj_dtor);
-        return d;
+        return objc::autorelease_fresh(d);  // up to 0.6.46 with a reference that was nobody's: each stayed
     });
     M(s, "canBeConvertedToEncoding:", +[](void*, SEL, uint64_t) -> bool { return true; });
 
+    // The methods of the containers are registered so that they also serve a program's own kinds (frameworks_foreign.inl).
+#undef M
+#undef CM
+#define M(cls, sel, ...) MLR_CONTAINER_METHOD(cls, sel, __VA_ARGS__)
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, MLR_READING_CONTAINERS(__VA_ARGS__))
     // --- NSNumber ------------------------------------------------------------------------------------------------
     ObjcClass* n = g_cls_nsnumber;
     CM(n, "numberWithBool:", +[](ObjcClass*, SEL, bool v) -> void* { return v ? g_cf_boolean_true_ptr : g_cf_boolean_false_ptr; });
@@ -2028,7 +2081,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         auto* r = new_array();
         if (self) r->items = self->items;
         if (o) r->items.push_back(o);
-        return objc::autorelease_object(own_if_mutable(r));
+        return handed_out(own_if_mutable(r));
     });
     M(a, "arrayByAddingObjectsFromArray:", +[](CFArrayObj* self, SEL, CFArrayObj* o) -> void* {
         auto* r = new_array();
@@ -2036,7 +2089,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         if (o && cf_kind_of(o) == CfKind::kArray) {
             r->items.insert(r->items.end(), o->items.begin(), o->items.end());
         }
-        return objc::autorelease_object(own_if_mutable(r));
+        return handed_out(own_if_mutable(r));
     });
     M(a, "componentsJoinedByString:", +[](CFArrayObj* self, SEL, void* sep) -> void* {
         std::string out;
@@ -2203,7 +2256,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     });
     ObjcClass* md = g_cls_nsmutable_dict;
     // Through dict_put / dict_erase / dict_clear: an owning dictionary (made by the game) retains its values.
-    M(md, "removeObjectForKey:", +[](CFDictObj* self, SEL, void* k) { if (self && k) dict_erase(self, cf_dictionary_key(k)); });
+    M(md, "removeObjectForKey:", +[](CFDictObj* self, SEL, void* k) { if (self && k) dict_erase(self, object_key(self->kv, k)); });
     M(md, "removeAllObjects", +[](CFDictObj* self, SEL) { if (self) dict_clear(self); });
     M(md, "setValue:forKey:", &nsdict_setObjectForKey);
     M(md, "setObject:forKeyedSubscript:", &nsdict_setObjectForKey);
@@ -2213,6 +2266,10 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         for (const auto& [k, v] : add) dict_put(self, k, v, add.held_key(k));
     });
 
+#undef M
+#undef CM
+#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
     // --- NSFileManager (through the game's own stat / mkdir: path remapping and letter case) -------------------
     ObjcClass* fm = g_cls_nsfilemanager;
     M(fm, "fileExistsAtPath:", +[](void*, SEL, void* p) -> bool {
@@ -2388,6 +2445,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
 
     // --- NSError -------------------------------------------------------------------------------------------------
     ObjcClass* er = g_cls_nserror;
+    objc::set_storage_class(er, {"domain", "code", "userInfo"});
     CM(er, "errorWithDomain:code:userInfo:", +[](ObjcClass*, SEL, void* dom, int64_t code, void* info) -> void* {
         return make_error(dom, code, info);
     });
@@ -2410,7 +2468,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         auto it = g_errors.find(self);
         return it == g_errors.end() ? nullptr : it->second.user_info;
     });
-    M(er, "localizedDescription", +[](void* self, SEL) -> void* {
+    MLR_CONTAINER_METHOD(er, "localizedDescription", +[](void* self, SEL) -> void* {
         ErrorInfo info;
         {
             std::lock_guard lock(g_err_mtx);
@@ -2418,7 +2476,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             if (it != g_errors.end()) info = it->second;
         }
         if (info.user_info && cf_kind_of(info.user_info) == CfKind::kDictionary) {
-            auto& kv = static_cast<CFDictObj*>(info.user_info)->kv;
+            const Readable<CFDictObj> d(info.user_info);
+            auto& kv = d->kv;
             auto it = kv.find("NSLocalizedDescription");
             if (it != kv.end()) return it->second;
         }
@@ -2781,6 +2840,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     CM(loc, "systemLocale", +[](ObjcClass* c, SEL) -> void* { return fw_msg(c, "currentLocale"); });
     CM(loc, "autoupdatingCurrentLocale", +[](ObjcClass* c, SEL) -> void* { return fw_msg(c, "currentLocale"); });
     CM(loc, "localeWithLocaleIdentifier:", +[](ObjcClass* c, SEL, void*) -> void* { return fw_msg(c, "currentLocale"); });
+    M(loc, "initWithLocaleIdentifier:", +[](void* self, SEL, void*) -> void* { return self; });
     // The phone's language and region (darwin::system_locale: the launcher's MACHLATOR_LOCALE).
     CM(loc, "preferredLanguages", +[](ObjcClass*, SEL) -> void* {
         auto* r = new_array();
@@ -2822,7 +2882,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     CM(loc, "localeIdentifierFromComponents:", +[](ObjcClass*, SEL, void* dict) -> void* {
         std::string id;
         if (cf_kind_of(dict) == CfKind::kDictionary) {
-            const auto& kv = static_cast<CFDictObj*>(dict)->kv;
+            const Readable<CFDictObj> d(dict);
+            const auto& kv = d->kv;
             const auto part = [&](const char* k) {
                 const auto it = kv.find(k);
                 return it == kv.end() ? std::string() : cf_string_utf8(it->second);
@@ -2846,6 +2907,18 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     });
     M(loc, "languageCode", +[](void*, SEL) -> void* { return make_nsstring(darwin::system_locale().language); });
     M(loc, "countryCode", +[](void*, SEL) -> void* { return make_nsstring(darwin::system_locale().country); });
+    // How the language is written, where it is more than one way (nil otherwise): games ask it to tell the two Chinese apart.
+    static const auto s_script = [](void) -> void* {
+        const darwin::SystemLocale& l = darwin::system_locale();
+        for (size_t a = 0; a < l.tag.size();) {
+            const size_t b = std::min(l.tag.find('-', a), l.tag.size());
+            if (a && b - a == 4) return make_nsstring(l.tag.substr(a, 4));
+            a = b + 1;
+        }
+        if (l.language != "zh") return nullptr;
+        return make_nsstring(l.country == "TW" || l.country == "HK" || l.country == "MO" ? "Hant" : "Hans");
+    };
+    M(loc, "scriptCode", +[](void*, SEL) -> void* { return s_script(); });
     // languageIdentifier (macOS 13+): the language with its script / region parts, BCP 47 ("en-US"). Control asks it.
     M(loc, "languageIdentifier", +[](void*, SEL) -> void* {
         const auto& l = darwin::system_locale();
@@ -2862,6 +2935,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         const darwin::SystemLocale& l = darwin::system_locale();
         if (k == "kCFLocaleLanguageCodeKey" || k == "languageCode") return make_nsstring(l.language);
         if (k == "kCFLocaleCountryCodeKey" || k == "countryCode") return make_nsstring(l.country);
+        if (k == "kCFLocaleScriptCodeKey") return s_script();
         if (k == "currency") return make_nsstring(l.currency);
         if (k == "currencySymbol") return make_nsstring(l.currency_symbol);
         if (k == "decimal") return make_nsstring(l.decimal_separator);
@@ -3020,13 +3094,13 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         if (k) defaults_put(cf_string_utf8(k), nullptr);
 
     });
-    M(ud, "registerDefaults:", +[](void*, SEL, CFDictObj* dict) {
+    M(ud, "registerDefaults:", MLR_READING_CONTAINERS(+[](void*, SEL, CFDictObj* dict) {
         if (!dict || cf_kind_of(dict) != CfKind::kDictionary) return;
         std::lock_guard lock(g_defaults_mtx);
         for (auto& [k, v] : dict->kv) {
             if (v && !g_registered_defaults.count(k)) g_registered_defaults.emplace(k, pref_keep(v));
         }
-    });
+    }));
     M(ud, "synchronize", +[](void*, SEL) -> bool { return defaults_save(); });
     // Unity's PlayerPrefs (UnityPlayer.dylib: setFloat:forKey:, dictionaryRepresentation for HasKey / DeleteAll).
     M(ud, "setFloat:forKey:", +[](void*, SEL, float v, void* k) {
@@ -3664,7 +3738,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             auto& h = r.headers;
             h.clear();
             if (fields && cf_kind_of(fields) == CfKind::kDictionary) {
-                for (const auto& [k, v] : static_cast<CFDictObj*>(fields)->kv) {
+                const Readable<CFDictObj> d(fields);
+                for (const auto& [k, v] : d->kv) {
                     if (v && cf_is_string(v)) h[k] = kept(r, v);
                 }
             }
@@ -4127,6 +4202,10 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             else if (reserve_cap > 0) d->bytes.reserve(reserve_cap);
             return d;
         };
+#undef M
+#undef CM
+#define M(cls, sel, ...) MLR_CONTAINER_METHOD(cls, sel, __VA_ARGS__)
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, MLR_READING_CONTAINERS(__VA_ARGS__))
     if (g_cls_nsdata) {
         CM(g_cls_nsdata, "data", +[](ObjcClass* c, SEL) -> void* {
             auto* d = static_cast<CFDataObj*>(objc::alloc_object(c ? c : g_cls_nsdata, sizeof(CFDataObj)));
@@ -4144,6 +4223,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                    objects_equal(self, other);
         });
         M(g_cls_nsdata, "base64EncodedStringWithOptions:", +[](CFDataObj* self, SEL, uint64_t opts) -> void* {
+            objc::vouch_unkept(self);
             static constexpr char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
             if (!self || self->bytes.empty()) return objc::autorelease_object(static_cast<ObjcObject*>(make_nsstring("")));
             const size_t line_len = (opts & 1u) ? 64u : ((opts & 2u) ? 76u : 0u);
@@ -4247,6 +4327,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             return init_data_buf(self, 0, cap);
         });
         M(g_cls_nsmutable_data, "mutableBytes", +[](CFDataObj* self, SEL) -> void* {
+            objc::vouch_unkept(self);  // as -bytes
             return (self && !self->bytes.empty()) ? self->bytes.data() : nullptr;
         });
         M(g_cls_nsmutable_data, "setLength:", +[](CFDataObj* self, SEL, size_t len) {
@@ -4258,6 +4339,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             self->bytes.insert(self->bytes.end(), p, p + len);
         });
         M(g_cls_nsmutable_data, "appendData:", +[](CFDataObj* self, SEL, CFDataObj* other) {
+            objc::vouch_unkept(other);
             if (!self || !other || cf_kind_of(other) != CfKind::kData || other->bytes.empty()) return;
             if (other == self) {
                 std::vector<uint8_t> copy = self->bytes;
@@ -4267,6 +4349,10 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             }
         });
     }
+#undef M
+#undef CM
+#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
     // -[NSUserDefaults initWithSuiteName:] (0x1081e1f38): the suite's defaults are the standard ones (one domain here,
     // not kept between runs either way). The +alloc'ed receiver is dropped; the shared object is returned retained,
     // since the caller owns what -init returns and releases it.
@@ -4524,6 +4610,27 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             d->abs_time = abs_time;
             return objc::autorelease_owed(d);
         };
+        // -init is now, on a Mac as well.
+        M(dt, "init", +[](NSDateObj* self, SEL) -> void* {
+            if (self) self->abs_time = reference_date_now();
+            return self;
+        });
+        M(dt, "initWithTimeIntervalSinceNow:", +[](NSDateObj* self, SEL, double s) -> void* {
+            if (self) self->abs_time = reference_date_now() + s;
+            return self;
+        });
+        M(dt, "initWithTimeIntervalSinceReferenceDate:", +[](NSDateObj* self, SEL, double s) -> void* {
+            if (self) self->abs_time = s;
+            return self;
+        });
+        M(dt, "initWithTimeIntervalSince1970:", +[](NSDateObj* self, SEL, double s) -> void* {
+            if (self) self->abs_time = s - kReferenceDateUnix;
+            return self;
+        });
+        M(dt, "initWithTimeInterval:sinceDate:", +[](NSDateObj* self, SEL, double s, const NSDateObj* other) -> void* {
+            if (self) self->abs_time = (other ? other->abs_time : reference_date_now()) + s;
+            return self;
+        });
         CM(dt, "dateWithTimeIntervalSinceReferenceDate:", +[](ObjcClass* c, SEL, double s) -> void* { return new_date(c, s); });
         CM(dt, "dateWithTimeIntervalSince1970:", +[](ObjcClass* c, SEL, double s) -> void* { return new_date(c, s - kReferenceDateUnix); });
         M(dt, "dateByAddingTimeInterval:", +[](NSDateObj* self, SEL, double s) -> void* { return new_date(self->isa, self->abs_time + s); });
@@ -4576,6 +4683,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             return objc::autorelease_fresh(d);
         });
         M(g_cls_nsdata, "subdataWithRange:", +[](CFDataObj* self, SEL, uint64_t loc, uint64_t len) -> void* {
+            objc::vouch_unkept(self);
             auto* d = static_cast<CFDataObj*>(objc::alloc_object(g_cls_nsdata, sizeof(CFDataObj)));
             new (&d->bytes) std::vector<uint8_t>();
             objc::set_object_dtor(d, &cf_data_obj_dtor);
@@ -5114,10 +5222,18 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     // JLI_Launch was found; nil came back and the launcher crashed later on). -raise ends the game with the name and
     // the reason in the log, as +raise:format: does: no Objective-C exception is thrown across the runtime.
     struct ExceptionObj : ObjcObject {
-        void* name;
-        void* reason;
-        void* user_info;
+        void* name = nullptr;
+        void* reason = nullptr;
+        void* user_info = nullptr;
     };
+    objc::set_object_type<ExceptionObj>(exc);
+    M(exc, "initWithName:reason:userInfo:", +[](ExceptionObj* e, SEL, void* name, void* reason, void* info) -> void* {
+        if (!e) return nullptr;
+        e->name = name ? fw_msg(name, "copy") : nullptr;
+        e->reason = reason ? fw_msg(reason, "copy") : nullptr;
+        e->user_info = info;
+        return e;
+    });
     CM(exc, "exceptionWithName:reason:userInfo:", +[](ObjcClass* c, SEL, void* name, void* reason, void* info) -> void* {
         auto* e = static_cast<ExceptionObj*>(objc::alloc_object(c, sizeof(ExceptionObj)));
         e->name = name ? fw_msg(name, "copy") : nullptr;
@@ -5148,6 +5264,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
 
 }  // namespace
 
+void register_swift_containers(loader::SymbolResolver& resolver);  // frameworks_swift.inl
+
 void register_foundation_extras(loader::SymbolResolver& resolver) {
     register_foundation_extras_impl(resolver);
     register_app_extras(resolver);
@@ -5155,6 +5273,7 @@ void register_foundation_extras(loader::SymbolResolver& resolver) {
     register_property_lists(resolver);
     register_foundation_more(resolver);
     register_controls(resolver);
+    if (objc::raw_class_identity()) register_swift_containers(resolver);
     auto reg_cf = [&](const char* name, auto ptr) {
         resolver.register_host_library_symbol("CoreFoundation", name, reinterpret_cast<void*>(ptr));
     };

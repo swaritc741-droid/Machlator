@@ -130,7 +130,9 @@ void encode_wait(MlrMTLCommandBuffer* cb, void* event, uint64_t value, bool in_f
         }
     }
     objc::retain_object(ev);
-    const EventUse use{&ev->value, value, in_front ? 0 : cb->chunk_n, true, ev};
+    // Not cut: the chunk waits as a whole, and with it the compute work it draws the results of. Their memory is everybody's, and
+    // what goes in between may write there (mesh_fallback). No event was encoded between the two, the pass was open.
+    const EventUse use{&ev->value, value, in_front ? 0 : mesh_fallback::first_chunk(cb), true, ev};
     uses.insert(in_front ? uses.begin() : uses.end(), use);
 }
 
@@ -329,6 +331,7 @@ void log_uses(const MlrMTLCommandBuffer* cb, const std::vector<EventUse>* uses) 
 // now or once what it waits for is.
 bool admit(MlrMTLCommandBuffer* cb) {
     if (g_used.load(std::memory_order_acquire) == 0) return true;
+    queue_ahead::wait_empty();  // it holds nothing once events are used
     std::unique_ptr<std::vector<EventUse>> uses{std::exchange(cb->ev_uses, nullptr)};
     if (g_perf_diag) log_uses(cb, uses.get());
     // The present worker shows what was committed before, whichever queue that came from.

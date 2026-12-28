@@ -301,39 +301,19 @@ static void sound() {
     }
 }
 
-// Two encoders at the beginning of a recording: pictures at `shown` a second, finished at `block` and `cpu` a second after
-// `late` seconds. Returns the choice and when it was made.
-static int contest(double shown, double block, double cpu, double late, double* at = nullptr, double ends_at = 1e9) {
-    EncoderContest c;
-    for (int ms = 0; ms < 20000; ms += 8) {
-        const double t = ms * 1e-3;
-        const auto n = [&](double rate, double from) { return static_cast<uint64_t>(std::max(0.0, (t - from) * rate)); };
-        const uint64_t given = n(shown, 0.0);
-        const int k = c.look(static_cast<int64_t>(ms) * 1'000'000, given, std::min(given, n(block, late)), std::min(given, n(cpu, 0.05)), t >= ends_at);
-        if (k >= 0) {
-            if (at) *at = t;
-            return k;
-        }
+// What the encoder on the processor takes of a picture: all of 1080p, no side past 2048, no more than 8192 blocks.
+static void shares() {
+    CHECK(processor_share(1920, 1080) == 1.0 && processor_share(1080, 1920) == 1.0 && processor_share(1576, 720) == 1.0);
+    for (const auto& p : {std::pair{2800u, 1272u}, {1272u, 2800u}, {1920u, 1200u}, {2048u, 1536u}, {3168u, 1440u}, {2560u, 1600u}, {2048u, 1080u}}) {
+        const double k = processor_share(p.first, p.second);
+        const auto w = static_cast<uint32_t>(std::lround(p.first * k / 2.0)) * 2, h = static_cast<uint32_t>(std::lround(p.second * k / 2.0)) * 2;
+        CHECK(k < 1.0 && std::max(w, h) <= 2048 && ((w + 15) / 16) * ((h + 15) / 16) <= 8192);
+        CHECK(std::max(w, h) >= 2030 || w * h > 1'900'000);  // and no smaller than it has to be
     }
-    return -1;
-}
-
-static void contests() {
-    double at = 0.0;
-    CHECK(contest(37, 19.3, 100, 0.22, &at) == 1 && at > 2.1 && at < 2.3);  // log 212135: 19 of 37 pictures a second, the processor goes on
-    CHECK(contest(37, 9.4, 100, 0.3) == 1);  // an encoder at 9 of 37
-    CHECK(contest(37, 220, 100, 0.22) == 0 && contest(60, 59, 100, 0.22) == 0);  // an encoder that keeps up stays
-    CHECK(contest(60, 40, 42, 0.2) == 0);  // both too slow and much the same: the phone's
-    CHECK(contest(60, 30, 50, 0.2) == 1);  // both too slow: the better one
-    CHECK(contest(37, 19.3, 0, 0.2) == 0);  // nothing from the processor's
-    CHECK(contest(8, 4, 100, 0.2, &at) == 1 && at > 2.8 && at < 3.2);  // few pictures: it looks for longer
-    CHECK(contest(1, 0.5, 100, 0.2, &at) == 0 && at < 6.1);  // hardly any (a loading screen): the phone's, and not later than that
-    CHECK(contest(37, 19.3, 100, 0.22, &at, 0.5) == 0 && at < 0.6);  // the recording ends at once
-    CHECK(contest(37, 19.3, 100, 0.22, &at, 1.8) == 1 && at < 1.9);  // it ends while they are counted
 }
 
 int main() {
-    contests();
+    shares();
     pictures();
     times();
     beats();

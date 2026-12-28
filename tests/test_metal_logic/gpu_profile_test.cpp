@@ -184,6 +184,35 @@ void policies() {
     check(!o.robust_buffers && !o.ubo_cbuffers && !o.ubo_cbuffers_exact && !o.ray_query_needs_marker, "others");
 }
 
+// Arm's own mistakes: which versions have them, and that no other driver is touched.
+void arm_fixes() {
+    constexpr uint32_t kCsf = 0xc8700000, kJobs = 0x92041010;  // Immortalis-G720, Mali-G68
+    const auto arm = [](uint32_t id, uint32_t major, uint32_t minor) {
+        return of(kArm, id, 9, "", major << 22 | minor << 12).policy.arm;
+    };
+    for (const GpuProfile& p : {of(kQcom, 0x44030000, 18, ""), of(kQcom, 0x44030000, 8, "", 0x8037b009), of(kArm, kCsf, 20, "", 0x06863063),
+                                of(0x10005, 0, 13, "")}) {
+        check(!p.policy.arm.any() && arm_fixes_text(p.policy.arm).empty(), "only Arm's own driver has Arm's mistakes");
+    }
+    const ArmDriverFixes r38 = arm(kCsf, 38, 1), r49 = arm(kCsf, 49, 1), r49j = arm(kJobs, 49, 1), r54 = arm(kCsf, 54, 0);
+    check(r38.retry_waits && r38.resend_state && r38.single_vertex_bindings && r38.no_cull_of_lines && r38.scalar_bit_ops &&
+              r38.fold_zero_limits, "r38p1 has all of them");
+    check(!arm(kCsf, 38, 0).fold_zero_limits && !arm(kCsf, 17, 0).scalar_bit_ops && arm(kCsf, 18, 0).scalar_bit_ops, "where two begin");
+    check(r49.retry_waits && !r49.resend_state && !r49.single_vertex_bindings && r49.no_cull_of_lines && r49.scalar_bit_ops &&
+              r49.fold_zero_limits, "r49p1");
+    check(r49j.resend_state && !arm(kJobs, 45, 0).resend_state && !arm(kJobs, 51, 0).resend_state && arm(kJobs, 50, 0).resend_state,
+          "the state again: GPUs that take jobs have it once more in r46 - r50");
+    check(arm(kCsf, 44, 0).resend_state && !arm(kCsf, 44, 1).resend_state, "until r44p1");
+    check(arm(kCsf, 47, 0).single_vertex_bindings && !arm(kCsf, 48, 0).single_vertex_bindings, "strides until r48");
+    check(arm(kCsf, 51, 0).no_cull_of_lines && !arm(kCsf, 52, 0).no_cull_of_lines, "lines until r52");
+    check(arm(kCsf, 52, 0).scalar_bit_ops && !arm(kCsf, 53, 0).scalar_bit_ops && !arm(kCsf, 51, 0).fold_zero_limits, "where two end");
+    check(r54.retry_waits && arm_fixes_text(r54) == "interrupted waits", arm_fixes_text(r54));
+    check(arm_fixes_text(r38) == "interrupted waits, state after a pipeline, vertex strides, culled lines, bit operations on vectors, "
+                                 "limits of zero", arm_fixes_text(r38));
+    const ArmDriverFixes none = of(kArm, kCsf, 9, "").policy.arm;  // a version of 0.0.0
+    check(none.retry_waits && !none.resend_state && !none.scalar_bit_ops, "an unknown version");
+}
+
 void requirements() {
     GpuOffers all{1, 3, true, true, true, true, true, true, true, true, true};
     check(check_offers(all).problem == GpuProblem::kNone && check_offers(all).missing.empty(), "everything there");
@@ -215,6 +244,7 @@ void requirements() {
     check(advice_for(of(0x10005, 0, 13, "")) == GpuAdvice::kNone, "others: none");
     check(problem_code(GpuProblem::kNoInt64, GpuAdvice::kTurnip) == 0x102, "the launcher's number");
     check(problem_code(GpuProblem::kNone, GpuAdvice::kTurnip) == 0, "no problem, no advice");
+    check(problem_code(GpuProblem::kNoWindow, GpuAdvice::kOtherBuild) == 0x305, "the driver that refused the window");
 }
 }  // namespace
 
@@ -225,6 +255,7 @@ int main() {
     mali();
     versions();
     policies();
+    arm_fixes();
     requirements();
     std::printf("gpu_profile: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

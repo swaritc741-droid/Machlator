@@ -151,7 +151,8 @@ int32_t ssl_set_alpn(void* ctx, const void* names) {
     auto* c = ssl_of(ctx);
     if (!c || !names || cf_kind_of(names) != CfKind::kArray) return tls::kErrParam;
     c->s.options.alpn.clear();
-    for (void* it : static_cast<const CFArrayObj*>(names)->items) c->s.options.alpn.push_back(cf_string_utf8(it));
+    const Readable<CFArrayObj> list(names);
+    for (void* it : list->items) c->s.options.alpn.push_back(cf_string_utf8(it));
     return 0;
 }
 int32_t ssl_copy_alpn(void* ctx, void** names) {
@@ -289,6 +290,15 @@ void register_secure_transport(loader::SymbolResolver& resolver, objc::ObjcClass
         reg(name, +[](void*, uint8_t) -> int32_t { return 0; });
     }
     reg("_SSLSetTrustedRoots", &ssl_set_trusted_roots);
+    // The names of the authorities a server takes a client's certificate from: none is sent, so none are told.
+    reg("_SSLCopyDistinguishedNames", +[](void* ctx, void** names) -> int32_t {
+        if (!ssl_of(ctx) || !names) return tls::kErrParam;
+        *names = nullptr;
+        return 0;
+    });
+    // Of a server's side only: whether it asks its clients for a certificate, and from whom.
+    reg("_SSLSetClientSideAuthenticate", +[](void* ctx, int) -> int32_t { return ssl_of(ctx) ? 0 : tls::kErrParam; });
+    reg("_SSLSetCertificateAuthorities", +[](void* ctx, const void*, uint8_t) -> int32_t { return ssl_of(ctx) ? 0 : tls::kErrParam; });
     reg("_SSLSetCertificate", +[](void*, const void* certs) -> int32_t {
         if (certs && net_log_first("tls client certificate")) {
             MLR_LOGW(kNetTag, "Secure Transport: the program gave a client certificate: not sent");

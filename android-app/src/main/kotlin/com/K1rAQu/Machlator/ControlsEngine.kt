@@ -916,6 +916,8 @@ class ControlsEngine(private val sink: ControlSink) {
     private var cursorButton = -1        // mouse button held by the cursor finger, -1 = none yet
     private var cursorPending = false     // waiting CLICK_DELAY_MS before pressing (a second finger means scroll)
     private var cursorPressAt = 0L
+    private var cursorTapped = false      // the finger has left before the click: a quick tap
+    private var cursorTap: Tap? = null    // its click, as long as the button is down
     private var scrollPointer = -1
     private var scrollLastY = 0f
     private var scrollAccum = 0f
@@ -923,6 +925,22 @@ class ControlsEngine(private val sink: ControlSink) {
 
     /** Fingers on the controls now. */
     val pointerCount: Int get() = pointers.size
+
+    /** A quick tap waits as long as a slow one, and its button is down for [CLICK_MS]: up to 0.6.49 it went down and up at once. */
+    private fun clickCursorButton(now: Long) {
+        cursorPending = false
+        cursorTapped = false
+        tap(ControlAction.mouse(if (rmbArmed) 1 else 0), CLICK_MS, now)
+        cursorTap = taps.last()
+        rmbArmed = false
+    }
+
+    /** The finger is back before that click is over: it ends where it was made, and not as a drag to the new place. */
+    private fun endQuickTap(now: Long) {
+        if (cursorTapped) clickCursorButton(now)
+        cursorTap?.let { if (taps.remove(it)) hold(it.action, false) }
+        cursorTap = null
+    }
 
     private fun pressCursorButton() {
         cursorPending = false
@@ -1219,6 +1237,7 @@ class ControlsEngine(private val sink: ControlSink) {
             return
         }
         if (cursorPointer == -1 && scrollPointer < 0) {
+            endQuickTap(now)
             cursorPointer = id
             cursorDownX = x
             cursorDownY = y
@@ -1364,8 +1383,8 @@ class ControlsEngine(private val sink: ControlSink) {
             return
         }
         if (id == cursorPointer) {
-            if (cursorPending && !cancelled) pressCursorButton()  // a quick tap: press now, release right after
-            cursorPending = false
+            cursorTapped = cursorPending && !cancelled  // the click comes in its time (tickNow)
+            if (!cursorTapped) cursorPending = false
             releaseCursorButton()
             cursorPointer = -1
         }
@@ -1422,7 +1441,9 @@ class ControlsEngine(private val sink: ControlSink) {
 
     private fun tickNow(now: Long, dtMs: Long) {
         val dt = dtMs / 1000f
-        if (cursorPending && now >= cursorPressAt) pressCursorButton()
+        if (cursorPending && now >= cursorPressAt) {
+            if (cursorTapped) clickCursorButton(now) else pressCursorButton()
+        }
         for (it in items) {
             val e = it.el
             if (repeats(it)) {
@@ -1569,6 +1590,7 @@ class ControlsEngine(private val sink: ControlSink) {
         gyroY = 0f
         cursorButton = -1
         cursorPending = false
+        cursorTapped = false
         cursorPointer = -1
         scrollPointer = -1
         lookPointer = -1

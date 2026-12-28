@@ -12,6 +12,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 
 #include "lsfg_alpha.hpp"
 #include "lsfg_beta.hpp"
@@ -20,6 +21,7 @@
 #include "lsfg_gamma.hpp"
 #include "lsfg_generate.hpp"
 #include "lsfg_mipmaps.hpp"
+#include "lsfg_settle.hpp"
 
 namespace lsfg {
 
@@ -46,10 +48,12 @@ public:
     void SetTarget(const Device& device, size_t generation_count, size_t generation,
                    uint32_t target, VkImageView view) {
         generate.SetTarget(device, LsfgGenerationSlot(generation_count, generation), target, view);
+        if (Settles()) settle->SetTarget(device, LsfgGenerationSlot(generation_count, generation), target, view);
     }
 
     void ForgetTargets() {
         generate.ForgetTargets();
+        if (settle) settle->ForgetTargets();
     }
 
     [[nodiscard]] LsfgImage& Input(uint64_t frame_count) {
@@ -62,6 +66,13 @@ public:
 
     [[nodiscard]] bool Valid() const {
         return valid;
+    }
+
+    // Machlator: whether the generated frames are checked and repaired (LsfgSettle, made when it is first wanted). Not while
+    // a command buffer is being recorded.
+    void UseSettle(const Device& device, bool on);
+    [[nodiscard]] bool Settles() const {
+        return settle_on && settle;
     }
 
 private:
@@ -77,6 +88,9 @@ private:
     std::array<LsfgGamma, LSFG_MIP_LEVELS> gamma;
     std::array<LsfgDelta, LSFG_DELTA_INSTANCES> delta;
     LsfgGenerate generate;
+    std::unique_ptr<LsfgSettle> settle;
+    bool settle_on{};
+    bool settle_tried{};
     bool valid{};
 };
 

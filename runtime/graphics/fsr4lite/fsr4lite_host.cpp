@@ -67,6 +67,7 @@ struct Api {
 std::mutex g_mtx;
 bool g_tried = false, g_open = false;
 Api g_api;
+NpuNet g_npu_net;
 std::string g_error, g_npu_dir;
 
 void engine_log(int prio, const char* tag, const char* msg) {
@@ -96,7 +97,10 @@ bool open(std::string* why) {
             g_open = bind(lib, g_api.set_log, "fsr4l_set_log") && bind(lib, g_api.create, "fsr4l_create") &&
                      bind(lib, g_api.ready, "fsr4l_ready") && bind(lib, g_api.reason, "fsr4l_reason") &&
                      bind(lib, g_api.npu_state, "fsr4l_npu_state") && bind(lib, g_api.record, "fsr4l_record") &&
-                     bind(lib, g_api.destroy, "fsr4l_destroy");
+                     bind(lib, g_api.destroy, "fsr4l_destroy") && bind(lib, g_npu_net.open, "npunet_open") &&
+                     bind(lib, g_npu_net.error, "npunet_error") && bind(lib, g_npu_net.buffer, "npunet_buffer") &&
+                     bind(lib, g_npu_net.run, "npunet_run") && bind(lib, g_npu_net.awake, "npunet_awake") &&
+                     bind(lib, g_npu_net.close, "npunet_close");
             if (g_open) g_api.set_log(&engine_log);
         }
         if (!g_open) MLR_LOGE(kTag, "FSR 4 Lite: %s", g_error.c_str());
@@ -123,6 +127,14 @@ void set_npu_files(const std::string& dir, const std::string& arch) {
 bool npu_files() {
     std::lock_guard lock(g_mtx);
     return !g_npu_dir.empty();
+}
+
+const NpuNet* npu_net(std::string* dir, std::string* why) {
+    if (!open(why)) return nullptr;
+    std::lock_guard lock(g_mtx);
+    *dir = g_npu_dir;
+    if (dir->empty()) *why = "the NPU's files are not installed";
+    return dir->empty() ? nullptr : &g_npu_net;
 }
 
 std::shared_ptr<Context> build(vk::VkContext* vk, uint32_t out_w, uint32_t out_h, bool depth_reversed) {
@@ -192,6 +204,10 @@ void destroy(std::shared_ptr<Context> c) {
 
 void set_npu_files(const std::string&, const std::string&) {}
 bool npu_files() { return false; }
+const NpuNet* npu_net(std::string*, std::string* why) {
+    *why = "the NPU is used by the Android build only";
+    return nullptr;
+}
 std::shared_ptr<Context> build(vk::VkContext*, uint32_t out_w, uint32_t out_h, bool depth_reversed) {
     auto c = std::make_shared<Context>();
     c->w = out_w;

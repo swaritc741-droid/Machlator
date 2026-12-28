@@ -109,10 +109,7 @@ void join_split_arrays(AirModule& mod) {
                 auto bits_of = [&](const AirValue& s) -> uint64_t {
                     if (s.is_null || s.is_undef) return 0;
                     if (et.kind != AirType::Float) return s.u_val;
-                    const float f = static_cast<float>(s.f_val);
-                    uint32_t b = 0;
-                    std::memcpy(&b, &f, 4);
-                    return b;
+                    return narrow_double(s.f_val);
                 };
                 if (nothing) {
                 } else if (!v.data_words.empty()) {

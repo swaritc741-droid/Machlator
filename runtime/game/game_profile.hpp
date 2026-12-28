@@ -61,7 +61,8 @@ public:
         return false;
     }
     // What -[NSBundle bundleIdentifier] answers to the game. The real id by default; a profile whose game was brought
-    // up with another one (its caches and settings folders are named after it) keeps that.
+    // up with another one (its caches and settings folders are named after it) keeps that. Empty: the id of this copy of
+    // the game, for a profile that serves several.
     virtual const char* reported_bundle_id() const { return bundle_id(); }
     virtual const char* display_name() const = 0;     // for the log banner
     virtual const char* bundle_name() const = 0;      // "<Name>.app" inside the game folder

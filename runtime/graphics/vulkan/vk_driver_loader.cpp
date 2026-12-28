@@ -434,16 +434,8 @@ void log_refused_calls() {
                  static_cast<unsigned long long>(memory.count), memory.last_error, strerror(memory.last_error), memory.last_call);
     }
 }
-}  // namespace
 
-void log_kgsl_state() {
-    if (custom_driver_hal_loaded()) {
-        log_refused_calls();
-        if (const uint64_t n = custom_driver_faults_survived()) {
-            MLR_LOGE(kTag, "GPU faults before this one that the kernel got over and the game went on after: %llu",
-                     static_cast<unsigned long long>(n));
-        }
-    }
+std::vector<int> kgsl_descriptors() {
     std::vector<int> fds;
     if (DIR* d = opendir("/proc/self/fd")) {
         while (const dirent* e = readdir(d)) {
@@ -455,6 +447,36 @@ void log_kgsl_state() {
         }
         closedir(d);
     }
+    return fds;
+}
+}  // namespace
+
+int kgsl_faults_counted() {
+    int all = -1;
+    std::vector<bool> seen(kgsl::kMaxContextId + 1);
+    for (const int fd : kgsl_descriptors()) {
+        for (uint32_t id = 1; id <= kgsl::kMaxContextId; ++id) {
+            if (seen[id]) continue;
+            kgsl::ContextFaults f{};
+            kgsl::ContextProperty p{reinterpret_cast<uint64_t>(&f), sizeof(f), kgsl::kContextPropFaults, id};
+            kgsl::DeviceGetProperty q{kgsl::kPropContextProperty, &p, sizeof(p)};
+            if (ioctl(fd, kgsl::kGetProperty, &q) != 0) continue;
+            seen[id] = true;
+            all = std::max(all, 0) + f.faults;
+        }
+    }
+    return all;
+}
+
+void log_kgsl_state() {
+    if (custom_driver_hal_loaded()) {
+        log_refused_calls();
+        if (const uint64_t n = custom_driver_faults_survived()) {
+            MLR_LOGE(kTag, "GPU faults before this one that the kernel got over and the game went on after: %llu",
+                     static_cast<unsigned long long>(n));
+        }
+    }
+    const std::vector<int> fds = kgsl_descriptors();
     if (fds.empty()) return;  // not an Adreno
     int contexts = 0, faulted = 0, error = 0;
     g_faulted.clear();

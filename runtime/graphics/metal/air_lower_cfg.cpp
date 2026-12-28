@@ -918,6 +918,14 @@ bool AirLowering::plan_control_flow() {
                     shared_merge_conflict = true;
                     break;
                 }
+                // The arms of h meet nowhere (one of them returns), and the other goes on to m: it leaves h's construct, whose merge
+                // is the block nobody reaches, for the outer one's merge, which only a loop's may be left for. spirv-val: "exits the
+                // selection headed by ..., but not via a structured exit"; Mesa: "Unable to identify branch type", so Turnip
+                // refused the pipeline (Elden Ring through nxnative, 2026-12-26: `if (a) { ...; if (b) return; } ...`).
+                if (sel_merge_bb[h] == mod.num_bbs && fwd_reach(h)[m]) {
+                    shared_merge_conflict = true;
+                    break;
+                }
             }
         }
     }

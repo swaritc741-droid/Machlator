@@ -40,12 +40,7 @@ R call_block(void* blk, A... args) {
     void* fn = *reinterpret_cast<void**>(static_cast<uint8_t*>(blk) + 0x10);
     return reinterpret_cast<R (*)(void*, A...)>(fn)(blk, args...);
 }
-bool chain_has(const objc::ObjcClass* cls, const char* sel) {
-    for (; cls; cls = cls->superclass) {
-        if (cls->methods.find(std::string_view(sel)) != cls->methods.end()) return true;
-    }
-    return false;
-}
+bool chain_has(const objc::ObjcClass* cls, const char* sel) { return objc::method_of_class(cls, sel) != nullptr; }
 // Only where nothing answers yet.
 void add_method(objc::ObjcClass* cls, const char* sel, objc::IMP imp) {
     if (cls && !chain_has(cls, sel)) objc::register_method(cls, sel, imp);
@@ -133,12 +128,7 @@ int compare16(const std::u16string& a, const std::u16string& b, uint64_t opts) {
 }
 bool in_set(const CharSetObj* set, char16_t c) { return set && set->has(c); }
 // The method a class chain answers `sel` with (the class's own methods first).
-void* find_imp(const objc::ObjcClass* c, objc::SEL sel) {
-    for (; c && sel; c = c->superclass) {
-        if (auto it = c->methods.find(std::string_view(sel)); it != c->methods.end()) return it->second;
-    }
-    return nullptr;
-}
+void* find_imp(const objc::ObjcClass* c, objc::SEL sel) { return objc::method_of_class(c, sel); }
 
 // =====================================================================================================================
 // Files, by the game's paths
@@ -408,6 +398,7 @@ std::unordered_map<std::string, void*>& set_items(SetObj* s) {
     }
     return *s->items;
 }
+objc::ObjcClass* set_class(bool editable) { return editable ? g_cls_nsmutableset : g_cls_nsset; }
 bool is_set(const void* o) { return o && g_cls_nsset && class_is_kind(objc::object_class(o), g_cls_nsset); }
 std::string set_key(const void* o) {
     if (std::string text; cf_value_key(o, &text)) return text;
@@ -423,10 +414,18 @@ bool game_equality(const void* o) {
 void* set_member(SetObj* s, const void* o, std::string* key = nullptr) {
     if (!s || !o) return nullptr;
     auto& items = set_items(s);
-    std::string k = set_key(o);
+    const bool own = objc::raw_class_identity() && set_key(o)[0] == '\x01' && game_equality(o);
+    std::string k = own ? own_equality_key(o, [&](const std::string& text) -> const void* {
+        const auto it = items.find(text);
+        return it != items.end() ? it->second : nullptr;
+    }) : set_key(o);
     if (auto it = items.find(k); it != items.end()) {
         if (key) *key = std::move(k);
         return it->second;
+    }
+    if (own) {
+        if (key) *key = std::move(k);
+        return nullptr;
     }
     if (game_equality(o)) {
         for (auto& [ik, v] : items) {
@@ -439,14 +438,20 @@ void* set_member(SetObj* s, const void* o, std::string* key = nullptr) {
     return nullptr;
 }
 void set_add(SetObj* s, void* o) {
-    if (!s || !o || set_member(s, o)) return;
-    set_items(s).emplace(set_key(o), retain_any(o));
+    std::string k;  // where it belongs, if it is told by its own -isEqual: (object_key)
+    if (!s || !o || set_member(s, o, &k)) return;
+    set_items(s).emplace(k.empty() ? set_key(o) : k, retain_any(o));
 }
 void set_remove(SetObj* s, const void* o) {
     std::string k;
     if (!set_member(s, o, &k)) return;
     auto& items = set_items(s);
     void* v = items[k];
+    if (k.starts_with(kOwnEquality)) {
+        const std::string last = last_with_hash(k, [&](const std::string& text) { return items.count(text) != 0; });
+        items[k] = items[last];
+        k = last;
+    }
     items.erase(k);
     release_any(v);
 }
@@ -464,17 +469,29 @@ SetObj* new_set(objc::ObjcClass* cls) {
 // The objects of an array, a set or anything that answers -allObjects.
 std::vector<void*> objects_of(const void* c) {
     if (!c) return {};
-    if (is_set(c)) {
-        std::vector<void*> out;
-        for (auto& kv : set_items(static_cast<SetObj*>(const_cast<void*>(c)))) out.push_back(kv.second);
-        return out;
-    }
-    if (cf_kind_of(c) == CfKind::kArray) return static_cast<const CFArrayObj*>(c)->items;
+    if (is_set(c)) return objects_in_set(c);
+    if (cf_kind_of(c) == CfKind::kArray) return Readable<CFArrayObj>(c)->items;
     if (fw_responds(c, "allObjects")) {
         void* a = fw_msg(c, "allObjects");
-        if (cf_kind_of(a) == CfKind::kArray) return static_cast<CFArrayObj*>(a)->items;
+        if (cf_kind_of(a) == CfKind::kArray) return Readable<CFArrayObj>(a)->items;
     }
     return {};
+}
+std::vector<void*> objects_in_set(const void* set) {
+    const Readable<SetObj> s(set);
+    std::vector<void*> out;
+    for (auto& kv : set_items(s)) out.push_back(kv.second);
+    return out;
+}
+// The member of `set`, an NSSet of any kind, equal to `o`.
+void* member_of(const void* set, const void* o) {
+    if (is_foreign_storage<SetObj>(set)) return o ? ask(set, MLR_SEL("member:"), o) : nullptr;
+    return set_member(static_cast<SetObj*>(const_cast<void*>(set)), o);
+}
+void* set_of_objects(const std::vector<void*>& objects, bool editable) {
+    SetObj* s = new_set(set_class(editable));
+    for (void* o : objects) set_add(s, o);
+    return s;
 }
 void* set_with(objc::ObjcClass* cls, const std::vector<void*>& objects) {
     SetObj* s = new_set(cls);
@@ -868,10 +885,17 @@ void* cf_key_object(const DictStore& kv, const std::string& k, bool* made) {
 bool cf_is_ns_set(const void* obj) { return is_set(obj); }
 std::vector<void*> cf_ns_set_objects(const void* set) { return is_set(set) ? objects_of(set) : std::vector<void*>(); }
 void* cf_ns_set_member(const void* set, const void* value) {
-    return is_set(set) ? set_member(static_cast<SetObj*>(const_cast<void*>(set)), value) : nullptr;
+    return is_set(set) ? member_of(set, value) : nullptr;
 }
 void cf_ns_set_change(void* set, void* value, CfSetChange what) {
     if (!is_set(set)) return;
+    if (is_foreign_storage<SetObj>(set)) {
+        switch (what) {
+            case CfSetChange::kAdd: return ask<void>(set, MLR_SEL("addObject:"), value);
+            case CfSetChange::kRemove: return ask<void>(set, MLR_SEL("removeObject:"), value);
+            case CfSetChange::kClear: return ask<void>(set, MLR_SEL("removeAllObjects"));
+        }
+    }
     auto* s = static_cast<SetObj*>(set);
     switch (what) {
         case CfSetChange::kAdd: set_add(s, value); break;
@@ -892,9 +916,8 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
     using objc::ObjcObject;
     using objc::SEL;
     ObjcClass* nsobj = objc::lookup_class("NSObject");
-    auto cls_or_new = [&](const char* name, ObjcClass* super, size_t size = 0) {
-        ObjcClass* c = objc::lookup_class(name);
-        if (!c) c = size ? objc::register_class(name, super, size) : objc::register_class(name, super);
+    auto cls_or_new = [&](const char* name, ObjcClass* super, size_t size = sizeof(ObjcObject)) {
+        ObjcClass* c = objc::register_class(name, super, size);
         resolver.register_host_symbol(std::string("_OBJC_CLASS_$_") + name, c);
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;
@@ -1262,7 +1285,8 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             return text16(t);
         });
         AM(s, "getCharacters:range:", +[](void* self, SEL, char16_t* out, uint64_t loc, uint64_t len) {
-            const std::u16string t = cf_string_utf16(self);
+            std::u16string made;
+            const std::u16string_view t = string_units(self, made);
             const NsRange r = clamp_range({loc, len}, t.size());
             if (out) std::memcpy(out, t.data() + r.location, r.length * 2);
         });
@@ -1279,7 +1303,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             const std::string e = cf_string_utf8(ext);
             return new_text(e.empty() ? t : t + "." + e);
         });
-        ACM(s, "pathWithComponents:", +[](ObjcClass*, SEL, CFArrayObj* parts) -> void* {
+        ACM(s, "pathWithComponents:", MLR_READING_CONTAINERS(+[](ObjcClass*, SEL, CFArrayObj* parts) -> void* {
             std::string t;
             for (void* p : parts ? parts->items : std::vector<void*>()) {
                 const std::string c = cf_string_utf8(p);
@@ -1290,7 +1314,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                 t = t.empty() ? c : join(t, c);
             }
             return new_text(t);
-        });
+        }));
         // Contents of files and web addresses. The encoding asked for is the one the bytes are read as.
         static void* (*const string_from)(void*, uint64_t, void**) = +[](void* where, uint64_t enc, void** error) -> void* {
             std::vector<uint8_t> bytes;
@@ -1333,6 +1357,15 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         }
     }
 
+    // The methods of the containers are registered so that they also serve a program's own kinds (frameworks_foreign.inl).
+#undef M
+#undef CM
+#undef AM
+#undef ACM
+#define M(cls, sel, ...) MLR_CONTAINER_METHOD(cls, sel, __VA_ARGS__)
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, MLR_READING_CONTAINERS(__VA_ARGS__))
+#define AM(cls, sel, ...) do { if ((cls) && !chain_has(cls, sel)) MLR_CONTAINER_METHOD(cls, sel, __VA_ARGS__); } while (0)
+#define ACM(cls, sel, ...) add_class_method(cls, sel, MLR_READING_CONTAINERS(__VA_ARGS__))
     // --- NSArray / NSMutableArray --------------------------------------------------------------------------------
     {
         ObjcClass* a = g_cls_nsarray;
@@ -1380,7 +1413,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                 const NsRange g = clamp_range({loc, len}, self->items.size());
                 for (uint64_t i = g.location; i < g.location + g.length; ++i) arr_insert(r, r->items.size(), self->items[i]);
             }
-            return objc::autorelease_object(r);
+            return handed_out(r);
         });
         static void (*const sort_by_selector)(std::vector<void*>&, SEL) = +[](std::vector<void*>& v, SEL sel) {
             std::stable_sort(v.begin(), v.end(), [sel](void* x, void* y) {
@@ -1394,7 +1427,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                 if (sel) sort_by_selector(v, sel);
                 for (void* o : v) arr_insert(r, r->items.size(), o);
             }
-            return objc::autorelease_object(r);
+            return handed_out(r);
         });
         AM(ma, "sortUsingSelector:", +[](CFArrayObj* self, SEL, SEL sel) {
             if (self && sel) sort_by_selector(self->items, sel);
@@ -1412,7 +1445,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             for (void* o : self ? std::vector<void*>(self->items) : std::vector<void*>()) {
                 if (fw_msg<bool>(pred, "evaluateWithObject:", o)) arr_insert(r, r->items.size(), o);
             }
-            return objc::autorelease_object(r);
+            return handed_out(r);
         });
         AM(a, "lastIndexOfObject:", +[](CFArrayObj* self, SEL, void* o) -> uint64_t {
             for (size_t i = self ? self->items.size() : 0; i-- > 0;) {
@@ -1571,7 +1604,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             }
         });
         AM(g_cls_nsmutable_dict, "removeObjectsForKeys:", +[](CFDictObj* self, SEL, CFArrayObj* keys) {
-            for (void* k : self && keys ? keys->items : std::vector<void*>()) dict_erase(self, cf_dictionary_key(k));
+            for (void* k : self && keys ? keys->items : std::vector<void*>()) dict_erase(self, object_key(self->kv, k));
         });
     }
 
@@ -1581,6 +1614,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         g_cls_nsmutableset = cls_or_new("NSMutableSet", g_cls_nsset, sizeof(SetObj));
         ObjcClass* s = g_cls_nsset;
         ObjcClass* ms = g_cls_nsmutableset;
+        objc::set_storage_class(s, {"count", "member:", "objectEnumerator"});
         for (ObjcClass* c : {s, ms}) {
             CM(c, "alloc", +[](ObjcClass* cls, SEL) -> void* { return new_set(cls); });
             CM(c, "allocWithZone:", +[](ObjcClass* cls, SEL, void*) -> void* { return new_set(cls); });
@@ -1663,13 +1697,13 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         });
         M(s, "isSubsetOfSet:", +[](SetObj* self, SEL, void* other) -> bool {
             for (void* o : objects_of(self)) {
-                if (!is_set(other) || !set_member(static_cast<SetObj*>(other), o)) return false;
+                if (!is_set(other) || !member_of(other, o)) return false;
             }
             return true;
         });
         M(s, "intersectsSet:", +[](SetObj* self, SEL, void* other) -> bool {
             for (void* o : objects_of(self)) {
-                if (is_set(other) && set_member(static_cast<SetObj*>(other), o)) return true;
+                if (is_set(other) && member_of(other, o)) return true;
             }
             return false;
         });
@@ -1730,7 +1764,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         });
         M(ms, "intersectSet:", +[](SetObj* self, SEL, void* other) {
             for (void* o : objects_of(self)) {
-                if (!is_set(other) || !set_member(static_cast<SetObj*>(other), o)) set_remove(self, o);
+                if (!is_set(other) || !member_of(other, o)) set_remove(self, o);
             }
         });
         M(ms, "setSet:", +[](SetObj* self, SEL, void* other) {
@@ -1746,7 +1780,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         ACM(g_cls_nsarray, "arrayWithSet:", +[](ObjcClass*, SEL, void* set) -> void* {
             auto* r = new_owning_array();
             for (void* o : objects_of(set)) arr_insert(r, r->items.size(), o);
-            return objc::autorelease_object(r);
+            return handed_out(r);
         });
     }
 
@@ -1835,30 +1869,37 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             });
         }
         AM(d, "initWithData:", +[](void* self, SEL, CFDataObj* other) -> void* {
+            objc::vouch_unkept(other);
             return init_from(self, other ? other->bytes : std::vector<uint8_t>());
         });
         ACM(d, "dataWithData:", +[](ObjcClass*, SEL, CFDataObj* other) -> void* {
+            objc::vouch_unkept(other);
             return objc::autorelease_fresh(other ? new_data(other->bytes.data(), other->bytes.size()) : new_data(nullptr, 0));
         });
         for (const char* sel : {"writeToFile:atomically:", "writeToURL:atomically:"}) {
             AM(d, sel, +[](CFDataObj* self, SEL, void* where, bool atomic) -> bool {
+                objc::vouch_unkept(self);
                 return self && write_location(where, self->bytes.data(), self->bytes.size(), atomic, nullptr);
             });
         }
         for (const char* sel : {"writeToFile:options:error:", "writeToURL:options:error:"}) {
             AM(d, sel, +[](CFDataObj* self, SEL, void* where, uint64_t opts, void** error) -> bool {
+                objc::vouch_unkept(self);
                 return self && write_location(where, self->bytes.data(), self->bytes.size(), (opts & 1) != 0, error);
             });
         }
         AM(d, "getBytes:length:", +[](CFDataObj* self, SEL, void* out, uint64_t n) {
+            objc::vouch_unkept(self);  // read, as -bytes
             if (self && out) std::memcpy(out, self->bytes.data(), std::min<uint64_t>(n, self->bytes.size()));
         });
         AM(d, "getBytes:range:", +[](CFDataObj* self, SEL, void* out, uint64_t loc, uint64_t len) {
+            objc::vouch_unkept(self);
             if (!self || !out) return;
             const NsRange r = clamp_range({loc, len}, self->bytes.size());
             std::memcpy(out, self->bytes.data() + r.location, r.length);
         });
         AM(d, "getBytes:", +[](CFDataObj* self, SEL, void* out) {
+            objc::vouch_unkept(self);
             if (self && out) std::memcpy(out, self->bytes.data(), self->bytes.size());
         });
         AM(d, "enumerateByteRangesUsingBlock:", +[](CFDataObj* self, SEL, void* blk) {
@@ -1917,6 +1958,14 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         });
     }
 
+#undef M
+#undef CM
+#undef AM
+#undef ACM
+#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define AM(cls, sel, ...) add_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define ACM(cls, sel, ...) add_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
     // --- NSFileManager -------------------------------------------------------------------------------------------
     {
         ObjcClass* fm = g_cls_nsfilemanager;
@@ -2059,11 +2108,12 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             make_dirs(cf_string_utf8(t), true);
             return objc::autorelease_object(static_cast<ObjcObject*>(nsurl_fileURLWithPath(g_cls_nsurl, nullptr, t)));
         });
-        AM(fm, "createFileAtPath:contents:attributes:", +[](void*, SEL, void* path, CFDataObj* data, void*) -> bool {
+        AM(fm, "createFileAtPath:contents:attributes:", MLR_READING_CONTAINERS(+[](void*, SEL, void* path, CFDataObj* data, void*) -> bool {
+            objc::vouch_unkept(data);
             const bool ok = write_location(path, data ? data->bytes.data() : nullptr, data ? data->bytes.size() : 0, true, nullptr);
             if (!ok) MLR_LOGW(kTag, "-[NSFileManager createFileAtPath:'%s'] failed", host_path(path).c_str());
             return ok;
-        });
+        }));
         AM(fm, "contentsAtPath:", +[](void*, SEL, void* path) -> void* {
             std::vector<uint8_t> bytes;
             if (!read_location(path, &bytes, nullptr)) return nullptr;
@@ -2075,7 +2125,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             if (!a) fail(error, errno, false, "attributes of " + host_path(path));
             return a;
         });
-        AM(fm, "setAttributes:ofItemAtPath:error:", +[](void*, SEL, CFDictObj* attrs, void* path, void** error) -> bool {
+        AM(fm, "setAttributes:ofItemAtPath:error:", MLR_READING_CONTAINERS(+[](void*, SEL, CFDictObj* attrs, void* path, void** error) -> bool {
             if (error) *error = nullptr;
             if (!attrs || cf_kind_of(attrs) != CfKind::kDictionary) return true;
             const auto it = attrs->kv.find("NSFilePosixPermissions");
@@ -2083,7 +2133,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                 return fail(error, errno, true, "permissions of " + host_path(path));
             }
             return true;  // dates and owners stay as they are
-        });
+        }));
         AM(fm, "createSymbolicLinkAtPath:withDestinationPath:error:", +[](void*, SEL, void* path, void* target, void** error) -> bool {
             if (error) *error = nullptr;
             const std::string at = host_of(path);
@@ -2139,20 +2189,20 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                 const std::string t = "mlr-bookmark:" + host_path(self);
                 return objc::autorelease_object(new_data(reinterpret_cast<const uint8_t*>(t.data()), t.size()));
             });
-            AM(c, "resourceValuesForKeys:error:", +[](void* self, SEL, CFArrayObj* keys, void** error) -> void* {
+            AM(c, "resourceValuesForKeys:error:", MLR_READING_CONTAINERS(+[](void* self, SEL, CFArrayObj* keys, void** error) -> void* {
                 auto* r = static_cast<CFDictObj*>(make_owning_dict(new_dict()));
                 for (void* k : keys ? keys->items : std::vector<void*>()) {
                     void* v = nullptr;
-                    if (fw_msg<bool>(self, "getResourceValue:forKey:error:", &v, k, error) && v) dict_put(r, cf_dictionary_key(k), v, k);
+                    if (fw_msg<bool>(self, "getResourceValue:forKey:error:", &v, k, error) && v) dict_put(r, object_key(r->kv, k), v, k);
                 }
                 return objc::autorelease_object(r);
-            });
+            }));
             AM(c, "setResourceValue:forKey:error:", +[](void*, SEL, void*, void*, void** error) -> bool {
                 if (error) *error = nullptr;
                 return true;
             });
         }
-        ACM(g_cls_nsurl, "URLByResolvingBookmarkData:options:relativeToURL:bookmarkDataIsStale:error:",
+        ACM(g_cls_nsurl, "URLByResolvingBookmarkData:options:relativeToURL:bookmarkDataIsStale:error:", MLR_READING_CONTAINERS(
             +[](ObjcClass*, SEL, CFDataObj* data, uint64_t, void*, bool* stale, void** error) -> void* {
                 if (stale) *stale = false;
                 const std::string t = data ? std::string(data->bytes.begin(), data->bytes.end()) : std::string();
@@ -2161,7 +2211,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                     return nullptr;
                 }
                 return objc::autorelease_object(static_cast<ObjcObject*>(nsurl_fileURLWithPath(g_cls_nsurl, nullptr, make_nsstring(t.substr(13)))));
-            });
+            }));
         ACM(g_cls_nsurl, "fileURLWithPathComponents:", +[](ObjcClass*, SEL, void* parts) -> void* {
             return objc::autorelease_object(static_cast<ObjcObject*>(nsurl_fileURLWithPath(
                 g_cls_nsurl, nullptr, fw_msg(g_cls_nsstring, "pathWithComponents:", parts))));
@@ -2435,12 +2485,13 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         AM(ud, "arrayForKey:", +[](void* self, SEL, void* k) -> void* { return of_kind(self, k, CfKind::kArray); });
         AM(ud, "dictionaryForKey:", +[](void* self, SEL, void* k) -> void* { return of_kind(self, k, CfKind::kDictionary); });
         AM(ud, "stringArrayForKey:", +[](void* self, SEL, void* k) -> void* {
-            auto* a = static_cast<CFArrayObj*>(of_kind(self, k, CfKind::kArray));
+            void* const found = of_kind(self, k, CfKind::kArray);
+            const Readable<CFArrayObj> a(found);
             if (!a) return nullptr;
             for (void* o : a->items) {
                 if (!cf_is_string(o)) return nullptr;
             }
-            return a;
+            return found;
         });
         AM(ud, "URLForKey:", +[](void* self, SEL, void* k) -> void* {
             void* v = fw_msg(self, "objectForKey:", k);
@@ -2462,8 +2513,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         ObjcClass* stream = cls_or_new("NSStream", nsobj);
         g_cls_input_stream = cls_or_new("NSInputStream", stream, sizeof(InputStreamObj));
         ObjcClass* in = g_cls_input_stream;
-        CM(in, "alloc", +[](ObjcClass* c, SEL) -> void* { return objc::make_object<InputStreamObj>(c); });
-        CM(in, "allocWithZone:", +[](ObjcClass* c, SEL, void*) -> void* { return objc::make_object<InputStreamObj>(c); });
+        objc::set_object_type<InputStreamObj>(in);
         static void* (*const file_stream)(InputStreamObj*, void*) = +[](InputStreamObj* s, void* where) -> void* {
             if (!s) return nullptr;
             const std::string t = host_path(where);
@@ -2476,21 +2526,23 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         };
         M(in, "initWithURL:", +[](InputStreamObj* self, SEL, void* url) -> void* { return file_stream(self, url); });
         M(in, "initWithFileAtPath:", +[](InputStreamObj* self, SEL, void* p) -> void* { return file_stream(self, p); });
-        M(in, "initWithData:", +[](InputStreamObj* self, SEL, CFDataObj* d) -> void* {
+        M(in, "initWithData:", MLR_READING_CONTAINERS(+[](InputStreamObj* self, SEL, CFDataObj* d) -> void* {
+            objc::vouch_unkept(d);
             if (self && d) self->data = d->bytes;
             return self;
-        });
+        }));
         for (const char* sel : {"inputStreamWithURL:", "inputStreamWithFileAtPath:"}) {
             CM(in, sel, +[](ObjcClass* c, SEL, void* where) -> void* {
                 auto* s = objc::make_object<InputStreamObj>(c);
                 return objc::autorelease_object(static_cast<ObjcObject*>(file_stream(s, where)));
             });
         }
-        CM(in, "inputStreamWithData:", +[](ObjcClass* c, SEL, CFDataObj* d) -> void* {
+        CM(in, "inputStreamWithData:", MLR_READING_CONTAINERS(+[](ObjcClass* c, SEL, CFDataObj* d) -> void* {
+            objc::vouch_unkept(d);
             auto* s = objc::make_object<InputStreamObj>(c);
             if (d) s->data = d->bytes;
             return objc::autorelease_object(s);
-        });
+        }));
         M(in, "open", +[](InputStreamObj* self, SEL) {
             if (!self || self->status != 0) return;
             if (!self->path.empty()) {

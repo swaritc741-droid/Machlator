@@ -27,7 +27,19 @@
 namespace machlator {
 namespace {
 
-std::mutex g_log_mutex;
+// The writer thread, and every other thread that logs, goes on while the process ends and its static destructors run. So
+// nothing they use here is ever destroyed: Bionic ends a program that locks a destroyed mutex ("pthread_mutex_lock called on a
+// destroyed mutex"), and a program that had ended itself in good order looked like a crash (about one end in a hundred).
+template <typename T>
+union Kept {
+    T v;
+    constexpr Kept() : v() {}
+    ~Kept() {}
+};
+constinit Kept<std::mutex> k_log_mutex, k_recent_mutex, k_q_mtx, k_write_mtx;
+Kept<std::string> k_early, k_q_file, k_q_logcat;
+
+std::mutex& g_log_mutex = k_log_mutex.v;
 LogSinkFn g_custom_sink = nullptr;
 std::atomic<LogLevel> g_min_level{LogLevel::Info};  // read by every log_msg call, without a lock
 std::atomic<int> g_log_fd{-1};
@@ -37,13 +49,13 @@ bool g_also_logcat = true;
 // Until 0.5.29 they reached logcat only, so how the previous game process ended was missing from the log of every game
 // whose start took longer than the launcher needed to find that out (all of Dead Island 2's). Guarded by g_log_mutex.
 constexpr size_t kEarlyBytes = 64 * 1024;
-std::string g_early;
+std::string& g_early = k_early.v;
 bool g_file_was_open = false;
 
 // Small ring of recent lines for the on-screen overlay (independent of the file sink).
 constexpr int kRecentLines = 16;
 constexpr size_t kRecentLineLen = 192;
-std::mutex g_recent_mutex;
+std::mutex& g_recent_mutex = k_recent_mutex.v;
 char g_recent[kRecentLines][kRecentLineLen];
 uint64_t g_recent_count = 0;
 
@@ -119,17 +131,17 @@ int logcat_prio(LogLevel level) {
 //
 // Queue layout: g_q_file holds the finished file lines; g_q_logcat holds logcat records
 // [level byte][tag]\0[message]\0. g_write_mtx serialises draining (batches reach the file in queue order).
-std::mutex g_q_mtx;
+std::mutex& g_q_mtx = k_q_mtx.v;
 // Never destroyed: the writer waits on it while the process ends. Made when first asked for: another file's static
 // initialiser may log before this file's own initialisers have run.
 std::condition_variable& queue_cv() {
     static auto& cv = *new std::condition_variable;
     return cv;
 }
-std::string g_q_file;    // guarded by g_q_mtx
-std::string g_q_logcat;  // guarded by g_q_mtx
+std::string& g_q_file = k_q_file.v;      // guarded by g_q_mtx
+std::string& g_q_logcat = k_q_logcat.v;  // guarded by g_q_mtx
 bool g_writer_idle = false;  // guarded by g_q_mtx: the writer sleeps until a line comes
-std::mutex g_write_mtx;
+std::mutex& g_write_mtx = k_write_mtx.v;
 std::atomic<bool> g_writing{false};  // a drained batch is being written (flush_log_from_crash waits for it)
 std::once_flag g_writer_once;
 constexpr size_t kQueueWakeBytes = 64 * 1024;          // wake the writer early above this
@@ -340,8 +352,8 @@ bool log_first_time(const char* key) {
     if (!key) return false;
     uint64_t h = 0xcbf29ce484222325ULL;
     for (const char* p = key; *p; ++p) h = (h ^ static_cast<uint8_t>(*p)) * 0x100000001b3ULL;
-    static std::mutex s_mtx;
-    static std::unordered_set<uint64_t> s_seen;
+    static auto& s_mtx = *new std::mutex;
+    static auto& s_seen = *new std::unordered_set<uint64_t>;
     std::lock_guard lock(s_mtx);
     if (s_seen.size() >= 65536) return false;
     return s_seen.insert(h).second;

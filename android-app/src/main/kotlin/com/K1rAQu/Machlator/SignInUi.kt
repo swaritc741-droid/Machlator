@@ -255,7 +255,7 @@ class SignInUi(private val activity: Activity, private val ui: UiKit) {
             textSize = 13f
             typeface = Ui.MEDIUM
             setPadding(0, dp(6), 0, 0)
-            setOnClickListener { AlertDialog.Builder(activity).setTitle(title).setMessage(details().ifEmpty { "-" }).setPositiveButton("OK", null).show() }
+            setOnClickListener { AlertDialog.Builder(activity).setTitle(title).setMessage(details().ifEmpty { "-" }).setPositiveButton(str(android.R.string.ok), null).show() }
         })
     }
 

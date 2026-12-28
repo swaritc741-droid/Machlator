@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -271,13 +272,21 @@ struct Frame {  // a command buffer of the game
         cb.cmd = begun(pool);
         g_cmd_handles[&cb] = {};
     }
+    std::vector<VkCommandBuffer> cmds;  // submitted
     // What the commit submits, in this order.
     std::vector<float> done() {
+        commit(picture.buffer);
+        return completed(picture);
+    }
+    void commit(VkBuffer to) {
         VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
                                 VK_IMAGE_LAYOUT_GENERAL, 0, 0, img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         vkCmdPipelineBarrier(cb.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
         const VkBufferImageCopy copy{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {kSize, kSize, 1}};
-        vkCmdCopyImageToBuffer(cb.cmd, img, VK_IMAGE_LAYOUT_GENERAL, picture.buffer, 1, &copy);
+        vkCmdCopyImageToBuffer(cb.cmd, img, VK_IMAGE_LAYOUT_GENERAL, to, 1, &copy);
+        // cb_host_barrier_locked
+        const VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+        vkCmdPipelineBarrier(cb.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
         CHECK(vkEndCommandBuffer(cb.cmd));
         CmdOwnedHandles h = std::move(g_cmd_handles[&cb]);
         g_cmd_handles.erase(&cb);
@@ -288,12 +297,15 @@ struct Frame {  // a command buffer of the game
         si.commandBufferCount = static_cast<uint32_t>(h.prior_cmds.size());
         si.pCommandBuffers = h.prior_cmds.data();
         CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+        cmds = std::move(h.prior_cmds);
+        ++g_present_count;
+    }
+    std::vector<float> completed(const vk::VkAllocatedBuffer& from) {
         CHECK(vkQueueWaitIdle(queue));
         for (objc::ObjcObject* o : cb.keep) objc::release_object(o);
         EXPECT(!cb.mesh_work);
-        vkFreeCommandBuffers(dev, pool, si.commandBufferCount, si.pCommandBuffers);
-        ++g_present_count;
-        const auto* const p = static_cast<const float*>(picture.mapped);
+        vkFreeCommandBuffers(dev, pool, static_cast<uint32_t>(cmds.size()), cmds.data());
+        const auto* const p = static_cast<const float*>(from.mapped);
         return {p, p + kSize * kSize * 4};
     }
 };
@@ -531,6 +543,7 @@ int main(int argc, char** argv) {
         p.end();
         EXPECT(ended_for() - ended == (frame == 0 ? 1 : 0));
         EXPECT(f.cb.chunk_n == 2);  // what was before, the compute work
+        EXPECT(mesh_fallback::first_chunk(&f.cb) == 1);  // a wait for an event that comes now holds that back too
         EXPECT(f.done() == both);
     }
     // A pass that has a place and no such draw: nothing goes there.
@@ -540,7 +553,7 @@ int main(int argc, char** argv) {
         EXPECT(p.place);
         p.rect();
         p.end();
-        EXPECT(f.cb.chunk_n == 1);
+        EXPECT(f.cb.chunk_n == 1 && mesh_fallback::first_chunk(&f.cb) == 1);
         EXPECT(f.done() == corner);
     }
     // Contents that are not stored: the draw is left out once.
@@ -584,8 +597,40 @@ int main(int argc, char** argv) {
             EXPECT(p.mesh() == "");
             p.end();
         }
-        EXPECT(f.cb.chunk_n == 4);
+        EXPECT(f.cb.chunk_n == 4 && mesh_fallback::first_chunk(&f.cb) == 3);
+        EXPECT(start_next_chunk_locked(&f.cb, false) && mesh_fallback::first_chunk(&f.cb) == 5);
         EXPECT(f.done() == both);
+    }
+    // Command buffers recorded at the same time, in the queue at the same time: all in the one arena, each with its own picture. The
+    // draws of one are more than the other's, so that what they leave there is elsewhere.
+    {
+        const auto arena = mesh_fallback::g_arena;
+        const int there = ctx.buffers;
+        constexpr int kMany = 6;
+        vk::VkAllocatedBuffer to[kMany];
+        std::unique_ptr<Frame> f[kMany];
+        std::unique_ptr<Pass> p[kMany];
+        for (int i = 0; i < kMany; ++i) {
+            ctx.create_buffer(picture.size, any, 6, to[i]);
+            f[i] = std::make_unique<Frame>();
+            p[i] = std::make_unique<Pass>(*f[i], 1, true);
+            if (i % 2) p[i]->rect();
+        }
+        for (int k = 0; k < 3; ++k) {
+            for (int i = 0; i < kMany; ++i) {
+                if (k <= i % 3) EXPECT(p[i]->mesh() == "");
+            }
+        }
+        for (int i = 0; i < kMany; ++i) {
+            EXPECT(f[i]->cb.mesh_work->arenas.size() == 1 && f[i]->cb.mesh_work->arenas[0] == arena);
+            p[i]->end();
+        }
+        for (int i = 0; i < kMany; ++i) f[i]->commit(to[i].buffer);
+        for (int i = 0; i < kMany; ++i) {
+            EXPECT(f[i]->completed(to[i]) == (i % 2 ? both : alone));
+            ctx.destroy_buffer(to[i]);
+        }
+        EXPECT(mesh_fallback::g_arena == arena && ctx.buffers - there <= kMany);  // their heads' memory, some of it new
     }
     // A parallel encoder: three threads, each with a secondary command buffer.
     // With the payloads' places in it the first arena is too small for all 24 draws: that is said, and a later one is large enough.
@@ -640,8 +685,39 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < alone.size(); ++i) EXPECT(alone[i] == 0 || got[i] == alone[i]);  // the first draw has its memory
         }
         groups[0] = before;
-        EXPECT(mesh_fallback::g_sizes.for_draw(1) > MeshArenaSize::kLeast || mesh_fallback::g_sizes[1].next() > MeshArenaSize::kLeast ||
-           mesh_fallback::g_sizes[2].next() > MeshArenaSize::kLeast);
+        EXPECT(mesh_fallback::g_plan.next() > MeshArenaPlan::kLeast);
+        // A larger one becomes everybody's while others are on the way with the one before it, which goes with the last of them.
+        mesh_fallback::g_plan = {};
+        const std::weak_ptr<mesh_fallback::Arena> before_it = mesh_fallback::g_arena;
+        std::deque<std::unique_ptr<Frame>> way;
+        size_t arenas = 0;
+        const auto count = [&] {
+            size_t n = 0;
+            for (const auto& [at, size] : g_ranges) n += size >= MeshArenaPlan::kLeast;
+            arenas = std::max(arenas, n);
+        };
+        for (int frame = 0; frame < 9; ++frame) {
+            Frame& f = *way.emplace_back(std::make_unique<Frame>());
+            Pass p(f, 1, true);
+            groups[0] = frame < 3 ? before : 700;
+            for (uint32_t k = 0; k < (frame < 3 ? 1 : many); ++k) EXPECT(p.mesh() == "");
+            p.end();
+            f.commit(picture.buffer);
+            count();
+            if (way.size() > 2) {
+                way.front()->completed(picture);
+                way.pop_front();
+                count();
+            }
+        }
+        while (!way.empty()) {
+            const auto got = way.front()->completed(picture);
+            way.pop_front();
+            for (size_t i = 0; i < alone.size(); ++i) EXPECT(alone[i] == 0 || got[i] == alone[i]);
+        }
+        groups[0] = before;
+        EXPECT(before_it.expired() && arenas <= 3 && mesh_fallback::g_arena.use_count() == 1);
+        count();
     }
     // One that is never committed gives its memory back, and nothing keeps any once no such draw comes for a while.
     {

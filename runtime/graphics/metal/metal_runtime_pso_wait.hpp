@@ -13,6 +13,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace machlator::gfx::metal {
 
@@ -42,10 +43,16 @@ struct CompileSlot {
 // Builds (one per slot) done by a few threads, or by a thread that needs one before they got to it. While a pass waits
 // the frame stands still and leaves its cores free, so more of the threads work then (set_limits).
 //
-// A Build may have two functions more, both called under the pool's lock:
+// A Build may have three functions more, all called under the pool's lock:
 //   uint64_t urgency() const   which of the builds of rank kWanted goes first: the largest, of those alike the oldest.
 //                              Without it the one most draws are left out for now;
-//   void begun(BuildRank)      a thread takes it now, at this rank.
+//   void begun(BuildRank)      a thread takes it now, at this rank;
+//   uint64_t size() const      how much there is to compile, in any measure (0 = not known), asked once. With it the small
+//                              ones do not wait behind the largest: when as many builds as there may usually be have gone on
+//                              for long (set_long_build), one thread more does those less than half as large as any of them.
+//                              RE Village's scene stayed empty on a Mali: the driver (PanVK) took 16 s and more for one of
+//                              its fragment shaders, both threads were inside such ones, and 1800 others waited behind them,
+//                              most of them a matter of milliseconds (log 003451, 2026-12-28).
 template <typename Build, typename Result>
 class CompilePool {
 public:
@@ -70,6 +77,7 @@ public:
         // were asked for, built in spare time, went away unbuilt; and how many there are now.
         std::atomic<uint64_t> aside{0}, aside_wanted{0}, aside_built{0}, aside_gone{0};
         std::atomic<uint32_t> aside_now{0};
+        std::atomic<uint64_t> beside{0};  // begun beside builds that took long, because they are much smaller
     };
     Stats stats;
 
@@ -94,6 +102,29 @@ public:
     void set_ahead_of_need(uint32_t most) {
         std::lock_guard lock(mtx_);
         spare_most_ = most;
+    }
+
+    // After how long a build counts as one that takes long.
+    void set_long_build(std::chrono::nanoseconds ns) {
+        std::lock_guard lock(mtx_);
+        long_ = ns;
+        work_cv_.notify_all();
+    }
+    // Those of the threads' builds that have taken that long already: how many, the time of the oldest and its size.
+    struct LongBuilds {
+        uint32_t n = 0;
+        std::chrono::nanoseconds oldest{0};
+        uint64_t size = 0;
+    };
+    LongBuilds long_builds() {
+        std::lock_guard lock(mtx_);
+        LongBuilds l;
+        const auto now = std::chrono::steady_clock::now();
+        for (const Job* job : lanes_) {
+            if (now - job->begun_at < long_) continue;
+            if (l.n++ == 0) l.oldest = now - job->begun_at, l.size = job->size;  // lanes_ is in the order they were begun
+        }
+        return l;
     }
 
     // Builds queued or begun.
@@ -236,22 +267,21 @@ public:
         delete dropped;
     }
 
-    // The pool's thread number `index`: builds until stop(), the ones from `usual` on only while more may work.
+    // The pool's thread number `index`: builds until stop(), the ones from `usual` on only while more may work, or beside
+    // builds that take long.
     void work(uint32_t index) {
         for (;;) {
             Job* job = nullptr;
             {
                 std::unique_lock lock(mtx_);
-                work_cv_.wait(lock, [this, index] { return stopped_ || (any_job() && index < limit()) || spare_job(index); });
-                if (stopped_) return;
-                if (any_job()) {
-                    job = next_job();
-                } else {
-                    job = queue(BuildRank::kAside).back();
-                    job->spare = true;
-                    --spare_left_;
+                while (!stopped_ && !(job = choose(index))) {
+                    // Nobody tells when a build has taken long: this thread looks for itself while something is queued.
+                    if (kSized && any_job()) work_cv_.wait_for(lock, std::max<std::chrono::nanoseconds>(long_ / 4, std::chrono::milliseconds(1)));
+                    else work_cv_.wait(lock);
                 }
+                if (stopped_) return;
                 begin(job);
+                lanes_.push_back(job);
             }
             if (!job->spare) stats.by_pool.fetch_add(1, std::memory_order_relaxed);
             run(job);
@@ -281,14 +311,19 @@ public:
     }
 
 private:
+    static constexpr bool kSized = requires(const Build& b) { b.size(); };
     struct Job : CompileJobBase {
-        explicit Job(Build&& b) : build(std::move(b)) {}
+        explicit Job(Build&& b) : build(std::move(b)) {
+            if constexpr (kSized) size = build.size();
+        }
         Build build;
+        uint64_t size = 0;
         Slot* slot = nullptr;  // null = its owner went away
         void* owner = nullptr;
         bool running = false;
         bool spare = false;  // begun in spare time: nobody has asked for it
         std::chrono::steady_clock::time_point wanted_at{};  // the first draw left out for want of it; zero = none
+        std::chrono::steady_clock::time_point begun_at{};
     };
 
     // All of these under mtx_.
@@ -303,7 +338,46 @@ private:
                !hurry_.load(std::memory_order_relaxed) && (!hooks_.spare_time || hooks_.spare_time());
     }
     void from_aside() { stats.aside_wanted.fetch_add(1, std::memory_order_relaxed), stats.submitted.fetch_add(1, std::memory_order_relaxed); }
-    Job* next_job() {
+    // What thread `index` does now; null = nothing.
+    Job* choose(uint32_t index) {
+        if (!any_job()) {
+            if (!spare_job(index)) return nullptr;
+            Job* job = queue(BuildRank::kAside).back();
+            job->spare = true;
+            --spare_left_;
+            return job;
+        }
+        const bool may = index < limit();
+        if (const LongOnes l = long_ones(); l.under && (may || l.all)) {
+            if (Job* job = next_job(l.under)) {
+                if (job->size && job->size < l.under) stats.beside.fetch_add(1, std::memory_order_relaxed);
+                return job;
+            }
+        }
+        return may ? next_job() : nullptr;
+    }
+    // Have as many builds as there may usually be taken long already? Then `under`: what is smaller goes ahead of the others
+    // now; `all`: none of the threads does such a one yet.
+    struct LongOnes {
+        uint64_t under = 0;
+        bool all = false;
+    };
+    LongOnes long_ones() const {
+        if (!kSized || lanes_.size() < usual_) return {};
+        const auto now = std::chrono::steady_clock::now();
+        size_t n = 0;
+        uint64_t least = UINT64_MAX;
+        for (const Job* job : lanes_) {
+            if (now - job->begun_at < long_) continue;
+            ++n;
+            if (job->size) least = std::min(least, job->size);
+        }
+        if (n < usual_ || least == UINT64_MAX) return {};
+        return {least / 2, n == lanes_.size()};
+    }
+    // `under`: only one of a known size below that, but for what a pass needs; 0 = any.
+    Job* next_job(uint64_t under = 0) {
+        const auto fits = [under](const Job* job) { return under == 0 || (job->size != 0 && job->size < under); };
         if (auto& needed = queue(BuildRank::kNeeded); !needed.empty()) return needed.front();
         if (auto& wanted = queue(BuildRank::kWanted); !wanted.empty()) {
             Job* best = nullptr;
@@ -317,14 +391,15 @@ private:
                     u = job->slot->asks.load(std::memory_order_relaxed);
                     job->slot->asks.store(static_cast<uint32_t>(u / 2), std::memory_order_relaxed);
                 }
-                if (best && u <= most) continue;
+                if (!fits(job) || (best && u <= most)) continue;
                 best = job;
                 most = u;
             }
-            return best;
+            if (best || !under) return best;
         }
         auto& created = queue(BuildRank::kCreated);
-        return created.empty() ? nullptr : created.front();
+        const auto it = std::find_if(created.begin(), created.end(), fits);
+        return it == created.end() ? nullptr : *it;
     }
     uint32_t limit() {
         if (waiting_ || !queue(BuildRank::kNeeded).empty() || hurry_.load(std::memory_order_relaxed)) return most_;
@@ -361,6 +436,7 @@ private:
         if (!job->spare && job->slot->rank.load(std::memory_order_relaxed) == BuildRank::kAside) from_aside();
         take_out(job);
         job->running = true;
+        job->begun_at = std::chrono::steady_clock::now();
         ++running_;
         if (job->spare) ++spare_running_;
         stats.running.store(running_ - spare_running_, std::memory_order_relaxed);
@@ -380,6 +456,7 @@ private:
         {
             std::lock_guard lock(mtx_);
             --running_;
+            std::erase(lanes_, job);
             if (spare) {
                 --spare_running_;
                 stats.aside_built.fetch_add(1, std::memory_order_relaxed);
@@ -418,6 +495,8 @@ private:
     static_assert(static_cast<size_t>(BuildRank::kAside) == 0);  // any_job, note_sizes
     std::deque<Job*> queues_[kRanks];  // not begun, by rank
     uint32_t running_ = 0, spare_running_ = 0;  // begun; of them in spare time
+    std::vector<Job*> lanes_;                   // begun by the pool's own threads, the oldest first
+    std::chrono::nanoseconds long_ = std::chrono::seconds(1);
     uint32_t spare_left_ = 0, spare_most_ = 0;  // builds of those set aside that may still be done in spare time
     uint32_t waiting_ = 0;  // threads inside wait()
     uint32_t usual_ = UINT32_MAX, most_ = UINT32_MAX, ahead_ = UINT32_MAX;

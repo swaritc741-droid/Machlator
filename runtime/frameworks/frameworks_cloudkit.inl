@@ -125,7 +125,7 @@ void register_cloudkit(loader::SymbolResolver& resolver) {
 #define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
     const auto value = [&](const char* name) {
         ObjcClass* c = cls(name, nsobj, sizeof(CloudValue));
-        CM(c, "alloc", +[](ObjcClass* k, SEL) -> void* { return objc::make_object<CloudValue>(k); });
+        objc::set_object_type<CloudValue>(c);
         return c;
     };
 

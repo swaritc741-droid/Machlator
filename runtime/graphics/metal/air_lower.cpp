@@ -10,12 +10,14 @@
 
 #include <exception>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include "../../core/logger.hpp"
+#include "../../core/plain_float_mode.hpp"
 #include "constexpr_sampler.hpp"
 #include "spirv_helpers.hpp"
 #include "spirv_relaxed.hpp"
@@ -275,7 +277,7 @@ uint32_t AirLowering::get_val(uint32_t vid) {
             } else if (at.kind == AirType::Half) {
                 v.spv_id = spv.const_f16_bits(static_cast<uint16_t>(v.u_val));
             } else if (at.kind == AirType::Float) {
-                v.spv_id = spv.const_f32(static_cast<float>(v.f_val));
+                v.spv_id = spv.const_f32(std::bit_cast<float>(narrow_double(v.f_val)));
             } else if (at.kind == AirType::Vector && !v.elems.empty()) {
                 std::vector<uint32_t> cs;
                 for (uint32_t e : v.elems) cs.push_back(get_val(e));
@@ -1205,6 +1207,12 @@ static bool lower_bitcode(const MetallibFunction& fn, std::vector<uint32_t>& out
 bool lower_air_bitcode_to_spirv(const MetallibFunction& fn, std::vector<uint32_t>& out_spirv,
                                 std::string& out_error, const std::vector<const MetallibFunction*>* linked,
                                 std::vector<uint32_t>* linked_uses) {
+    const PlainFloatMode plain;
+    static std::atomic<bool> s_told{false};
+    if (plain.other() && !s_told.exchange(true, std::memory_order_relaxed)) {
+        MLR_LOGI("AIR2SPV", "A thread of the game asks for shaders in a floating-point mode of its own (register %#x): they are "
+                 "translated in the ordinary one", plain.was());
+    }
     try {
         return lower_bitcode(fn, out_spirv, out_error, linked, linked_uses);
     } catch (const std::exception& e) {
@@ -1216,6 +1224,7 @@ bool lower_air_bitcode_to_spirv(const MetallibFunction& fn, std::vector<uint32_t
 
 bool lower_air_module_to_spirv(const MetallibFunction& fn, const air::AirModule& mod, std::vector<uint32_t>& out_spirv,
                                std::string& out_error) {
+    const PlainFloatMode plain;
     // MLR_MESH_BEGIN
     if (fn.stage == ShaderStage::Mesh || fn.stage == ShaderStage::Object) {
         MetallibFunction as_compute;  // as in lower_mesh_function_to_spirv

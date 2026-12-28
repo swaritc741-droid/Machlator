@@ -1163,6 +1163,7 @@ private:
     bool call_store_coherent(const AirInst& inst, const std::string& cname);
     bool call_load_coherent(const AirInst& inst, const std::string& cname);
     bool call_render_command(const AirInst& inst, const std::string& cname);
+    uint32_t constant_lane(uint32_t vid);
     bool call_simd_shuffle(const AirInst& inst, const std::string& cname);
     bool call_quad_broadcast(const AirInst& inst, const std::string& cname);
     void lower_call(const AirInst& inst);

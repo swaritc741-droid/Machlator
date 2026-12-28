@@ -429,11 +429,13 @@ bool plist_visit(const void* v, Writer& w, int depth, std::string& why) {
             return true;
         }
         case CfKind::kData: {
-            const auto& bytes = static_cast<const CFDataObj*>(v)->bytes;
+            const Readable<CFDataObj> d(v);
+            const auto& bytes = d->bytes;
             return w.data(bytes.data(), bytes.size()), true;
         }
         case CfKind::kArray: {
-            const auto& items = static_cast<const CFArrayObj*>(v)->items;
+            const Readable<CFArrayObj> a(v);
+            const auto& items = a->items;
             const auto mark = w.begin_array(items.size(), depth);
             for (const void* item : items) {
                 w.item(mark, depth);
@@ -442,7 +444,8 @@ bool plist_visit(const void* v, Writer& w, int depth, std::string& why) {
             return w.end_array(mark, depth), true;
         }
         case CfKind::kDictionary: {
-            const auto& kv = static_cast<const CFDictObj*>(v)->kv;
+            const Readable<CFDictObj> d(v);
+            const auto& kv = d->kv;
             const std::map<std::string, void*> sorted(kv.begin(), kv.end());
             const auto mark = w.begin_dict(sorted.size(), depth);
             for (const auto& [key, item] : sorted) {
@@ -645,8 +648,9 @@ void register_property_lists(loader::SymbolResolver& resolver) {
     if (!c) c = objc::register_class("NSPropertyListSerialization", objc::lookup_class("NSObject"), sizeof(objc::ObjcObject));
     resolver.register_host_symbol("_OBJC_CLASS_$_NSPropertyListSerialization", c);
     resolver.register_host_symbol("_OBJC_METACLASS_$_NSPropertyListSerialization", c->isa);
-    CM(c, "propertyListWithData:options:format:error:",
+    CM(c, "propertyListWithData:options:format:error:",MLR_READING_CONTAINERS(
        +[](ObjcClass*, SEL, CFDataObj* data, uint64_t options, uint64_t* format, void** error) -> void* {
+        objc::vouch_unkept(data);
         if (error) *error = nullptr;
         const std::string bytes = data ? std::string(data->bytes.begin(), data->bytes.end()) : std::string();
         std::string why;
@@ -657,7 +661,7 @@ void register_property_lists(loader::SymbolResolver& resolver) {
         MLR_LOGW(kTag, "NSPropertyListSerialization: %zu bytes are not a property list: %s", bytes.size(), why.c_str());
         set_cocoa_error(error, 3840, "The data couldn\xE2\x80\x99t be read because it isn\xE2\x80\x99t in the correct format. " + why);
         return nullptr;
-    });
+    }));
     CM(c, "dataWithPropertyList:format:options:error:",
        +[](ObjcClass*, SEL, void* list, uint64_t format, uint64_t, void** error) -> void* {
         if (error) *error = nullptr;
@@ -692,7 +696,8 @@ void register_property_lists(loader::SymbolResolver& resolver) {
         if (error) *error = nullptr;
         std::string bytes, why;
         if (data && cf_kind_of(data) == CfKind::kData) {
-            const auto& b = static_cast<const CFDataObj*>(data)->bytes;
+            const Readable<CFDataObj> d(data);
+            const auto& b = d->bytes;
             bytes.assign(b.begin(), b.end());
         }
         void* const v = bytes.empty() ? nullptr : read_property_list(bytes, PlistObjects(options), &why);

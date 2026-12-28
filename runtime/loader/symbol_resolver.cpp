@@ -210,9 +210,21 @@ bool SymbolResolver::lookup_tables(const std::string& base, const std::string& s
     return false;
 }
 
+// macOS has every call that may block twice: `open`, and `open$NOCANCEL`, which does the same but is no point where
+// pthread_cancel ends the thread. Nothing here ends one there, so the second name is the first. What .NET builds into a
+// program (NativeAOT) calls the second kind throughout; until 0.6.35 all but close were unresolved, and Hytale's client got 0
+// for the descriptor of every file it opened: "End of Central Directory record not found" about a sound archive.
+static std::string cancellable_name(const std::string& sym_name) {
+    static constexpr std::string_view kSuffix = "$NOCANCEL";
+    return sym_name.ends_with(kSuffix) ? sym_name.substr(0, sym_name.size() - kSuffix.size()) : std::string();
+}
+
 void* SymbolResolver::find(const std::string& lib_name, const std::string& sym_name) const {
     void* found = nullptr;
-    return lookup_tables(dylib_basename(lib_name), sym_name, found) ? found : nullptr;
+    const std::string base = dylib_basename(lib_name);
+    if (lookup_tables(base, sym_name, found)) return found;
+    const std::string plain = cancellable_name(sym_name);
+    return !plain.empty() && lookup_tables(base, plain, found) ? found : nullptr;
 }
 
 void* SymbolResolver::resolve(const std::string& lib_name, const std::string& sym_name, bool weak_import,
@@ -221,6 +233,9 @@ void* SymbolResolver::resolve(const std::string& lib_name, const std::string& sy
     if (void* found = nullptr; lookup_tables(base, sym_name, found)) return found;
     if (const LazyProvider lazy = lazy_provider_.load(std::memory_order_acquire)) {
         if (void* found = lazy(base, sym_name)) return found;
+    }
+    if (const std::string plain = cancellable_name(sym_name); !plain.empty()) {
+        if (void* found = nullptr; lookup_tables(base, plain, found)) return found;
     }
 
     if (weak_import) {

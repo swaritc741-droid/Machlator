@@ -12,6 +12,7 @@ internal object GpuProblem {
             2 -> str(R.string.gpu_problem_no_int64)
             3 -> str(R.string.gpu_problem_no_bindless)
             4 -> str(R.string.gpu_problem_old_vulkan)
+            5 -> str(R.string.gpu_problem_no_window)
             else -> return null
         }
         val advice = when (code shr 8) {

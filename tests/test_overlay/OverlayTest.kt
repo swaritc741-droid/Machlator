@@ -43,6 +43,11 @@ private fun testCatalogue() {
     val poe2 = OverlayFacts(profileId = GameProfiles.POE2)
     eq(OverlayModel.items(OverlaySection.GAME_GRAPHICS, poe2).map { it.id }, listOf("own_gamepad", "gfx_groups"), "Path of Exile 2's profile page")
     check(GameProfiles.hasSettings(GameProfiles.POE) && GameProfiles.hasSettings(GameProfiles.PALWORLD) && !GameProfiles.hasSettings(""), "who has a profile section")
+    val shadows = OverlayFacts(profileId = GameProfiles.ACSHADOWS)
+    eq(OverlayModel.items(OverlaySection.GAME_GRAPHICS, shadows).map { it.id }, listOf("gfx_groups"), "the profile page of Assassin's Creed Shadows")
+    val stranding = OverlayFacts(profileId = GameProfiles.DEATHSTRANDING)
+    eq(OverlayModel.items(OverlaySection.GAME_GRAPHICS, stranding).map { it.id }, listOf("gfx_groups"), "the profile page of Death Stranding")
+    eq(OverlayModel.title(OverlaySection.GAME_GRAPHICS, stranding), OverlayModel.title(OverlaySection.GAME_GRAPHICS, shadows), "it is named after the profile too")
     val poe = OverlayFacts(profileId = GameProfiles.POE)
     eq(OverlayModel.items(OverlaySection.GAME_GRAPHICS, poe).map { it.id }, listOf("own_gamepad"), "Path of Exile's profile page")
     eq(OverlayModel.ITEMS.first { it.id == "own_gamepad" }.apply(poe), OverlayApply.LIVE, "its switch works while the game runs")
@@ -99,20 +104,30 @@ private fun testChoices() {
     val named = OverlayFacts(mfxKnown = true, mfxNamed = true, frameGenLaunched = true)
     check(OverlayModel.spatialUpscalers(named), "MetalFX only named in the files: FSR 1 / SGSR 1")
     eq(OverlayModel.frameGenChoices(named), listOf(FrameGenChoice.OFF, FrameGenChoice.LSFG), "and no FSR 3.1 frame generation")
-    eq(OverlayModel.frameGenChoice(2, true, named), FrameGenChoice.LSFG, "a saved FSR 3.1 reads as LSFG until then")
+    eq(OverlayModel.frameGenChoice(2, 1, named), FrameGenChoice.LSFG, "a saved FSR 3.1 reads as LSFG until then")
     named.mfxUpscaler = true
     check(!OverlayModel.spatialUpscalers(named), "once it ran: MetalFX's implementation")
-    eq(OverlayModel.frameGenChoice(2, true, named), FrameGenChoice.FSR, "and the saved FSR 3.1 is back")
+    eq(OverlayModel.frameGenChoice(2, 1, named), FrameGenChoice.FSR, "and the saved FSR 3.1 is back")
     // Frame generation: FSR 3.1 only with a MetalFX upscaler; LSFG greyed out without a Lossless.dll.
     eq(OverlayModel.frameGenChoices(mfx), listOf(FrameGenChoice.OFF, FrameGenChoice.LSFG, FrameGenChoice.FSR), "all three with MetalFX")
     eq(OverlayModel.frameGenChoices(plain), listOf(FrameGenChoice.OFF, FrameGenChoice.LSFG), "no FSR 3.1 without MetalFX")
     check(OverlayModel.frameGenEnabled(FrameGenChoice.LSFG, mfx), "LSFG with a Lossless.dll")
     check(!OverlayModel.frameGenEnabled(FrameGenChoice.LSFG, plain), "LSFG greyed out without one")
     check(OverlayModel.frameGenEnabled(FrameGenChoice.OFF, plain) && OverlayModel.frameGenEnabled(FrameGenChoice.FSR, mfx), "off and FSR always")
-    eq(OverlayModel.frameGenChoice(0, true, mfx), FrameGenChoice.OFF, "multiplier 0 is off")
-    eq(OverlayModel.frameGenChoice(2, true, mfx), FrameGenChoice.FSR, "FSR engine reads as FSR")
-    eq(OverlayModel.frameGenChoice(2, true, plain), FrameGenChoice.LSFG, "an FSR this game cannot run reads as LSFG")
-    eq(OverlayModel.frameGenChoice(3, false, mfx), FrameGenChoice.LSFG, "the LSFG engine")
+    eq(OverlayModel.frameGenChoice(0, 1, mfx), FrameGenChoice.OFF, "multiplier 0 is off")
+    eq(OverlayModel.frameGenChoice(2, 1, mfx), FrameGenChoice.FSR, "FSR engine reads as FSR")
+    eq(OverlayModel.frameGenChoice(2, 1, plain), FrameGenChoice.LSFG, "an FSR this game cannot run reads as LSFG")
+    eq(OverlayModel.frameGenChoice(3, 0, mfx), FrameGenChoice.LSFG, "the LSFG engine")
+    // NFRU: the same games, on a phone with an NPU; greyed out without its files.
+    val npu = OverlayFacts(mfxKnown = true, mfxUpscaler = true, npu = true)
+    eq(OverlayModel.frameGenChoices(npu), FrameGenChoice.values().toList(), "NFRU with MetalFX and an NPU")
+    eq(OverlayModel.frameGenChoices(OverlayFacts(npu = true)), listOf(FrameGenChoice.OFF, FrameGenChoice.LSFG), "no NFRU without MetalFX")
+    check(!OverlayModel.frameGenEnabled(FrameGenChoice.NFRU, npu), "NFRU greyed out without its files")
+    check(OverlayModel.frameGenEnabled(FrameGenChoice.NFRU, OverlayFacts(mfxUpscaler = true, npu = true, nfruReady = true)), "NFRU with them")
+    eq(OverlayModel.frameGenChoice(2, 2, npu), FrameGenChoice.NFRU, "the NFRU engine")
+    eq(OverlayModel.frameGenChoice(2, 2, mfx), FrameGenChoice.FSR, "without an NPU it reads as what runs then")
+    eq(OverlayModel.frameGenChoice(2, 2, plain), FrameGenChoice.LSFG, "and without MetalFX as LSFG")
+    for (c in FrameGenChoice.values().drop(1)) eq(OverlayModel.frameGenChoice(2, c.engine, npu), c, "the number of ${c.label}")
 }
 
 /** Where the HUD stands (HudPlace.kt) on a screen 2400 x 1080 with 28 and 16 pixels kept free at the edges. */
@@ -179,7 +194,7 @@ private fun testHudItems() {
     eq(HudItem.share(12 * gb, 11 * gb), "100%", "nor more than all of it")
     eq(HudItem.share(0, 11 * gb), null, "not read")
     eq(HudItem.share(gb, 0), null, "the phone's memory is not known")
-    val usualGame = HudItem.offered(false, false)
+    val usualGame = HudItem.offered(false, false, false)
     eq(HudItem.switched(setOf(HudItem.FPS), HudItem.FPS, false, usualGame), setOf(HudItem.FPS), "the last one stays")
     eq(HudItem.switched(setOf(HudItem.FPS), HudItem.RAM, true, usualGame), setOf(HudItem.FPS, HudItem.RAM), "one more")
     // One set for all games: what this one has nothing of is kept for the others and does not count as the last one here.
@@ -187,16 +202,58 @@ private fun testHudItems() {
     eq(HudItem.here(fromPc, usualGame), setOf(HudItem.FPS), "the PC's row is not in a game of the phone")
     eq(HudItem.switched(fromPc, HudItem.FPS, false, usualGame), fromPc, "the last one of this game stays")
     eq(HudItem.switched(fromPc, HudItem.CLOCK, true, usualGame), fromPc + HudItem.CLOCK, "the PC's row stays chosen")
-    eq(HudItem.switched(fromPc, HudItem.FPS, false, HudItem.offered(true, false)), setOf(HudItem.NET), "the PC's row alone in a game from it")
+    eq(HudItem.switched(fromPc, HudItem.FPS, false, HudItem.offered(true, false, false)), setOf(HudItem.NET), "the PC's row alone in a game from it")
     eq(HudItem.here(setOf(HudItem.NET), usualGame), setOf(HudItem.FPS), "never an empty card")
     eq(HudItem.switched(setOf(HudItem.NET), HudItem.CLOCK, true, usualGame), setOf(HudItem.NET, HudItem.FPS, HudItem.CLOCK), "what is shown is what is switched")
     eq(HudItem.switched(setOf(HudItem.NET), HudItem.FPS, false, usualGame), setOf(HudItem.NET), "and it cannot be emptied either")
-    check(HudItem.NET !in HudItem.offered(false, true) && HudItem.FSR4 in HudItem.offered(false, true), "no PC, no row of it")
-    check(HudItem.NET in HudItem.offered(true, false) && HudItem.FSR4 !in HudItem.offered(true, false), "no FSR 4 Lite, no row of it")
+    check(HudItem.NET !in HudItem.offered(false, true, false) && HudItem.FSR4 in HudItem.offered(false, true, false), "no PC, no row of it")
+    check(HudItem.NET in HudItem.offered(true, false, false) && HudItem.FSR4 !in HudItem.offered(true, false, false), "no FSR 4 Lite, no row of it")
+    check(HudItem.GPU_CLOCK !in usualGame && HudItem.GPU_CLOCK in HudItem.offered(false, false, true), "the GPU's clock only where it can be read")
+    check(HudItem.GPU_CLOCK !in HudItem.DETAILED && HudGroup.of(HudItem.GPU_CLOCK) == HudGroup.GPU, "the clock stands with the GPU, for who asks for it")
     val some = setOf(HudItem.CPU_TEMP, HudItem.THREAD, HudItem.FRAME_TIME)
     eq(HudGroup.CPU.shown { it in some }, listOf(HudLabel.CPU to listOf(HudItem.CPU_TEMP), HudLabel.THREAD to listOf(HudItem.THREAD)), "a temperature without the load")
     eq(HudGroup.GPU.shown { it in some }, emptyList(), "nothing of the GPU")
     eq(HudGroup.FRAMES.shown { it in some }, listOf(HudLabel.NONE to listOf(HudItem.FRAME_TIME)), "the frame time alone")
+}
+
+/** The GPU's clock (GpuClock.kt), from files as the kernels write them. */
+private fun testGpuClock() {
+    fun phone(vararg files: Pair<String, String>): File {
+        val root = java.nio.file.Files.createTempDirectory("clock").toFile()
+        root.deleteOnExit()
+        for ((name, text) in files) File(root, name).apply { parentFile.mkdirs(); writeText(text) }
+        return root
+    }
+    val k = "sys/class/kgsl/kgsl-3d0"
+    val closed = GpuClock(phone())
+    check(!closed.readable && closed.look() == null, "a phone that lets nothing be read")
+    check(!closed.offered, "nor an Adreno: not offered")
+    val adreno825 = GpuClock(phone("dev/kgsl-3d0" to "", "$k/gpu_model" to "Adreno825\n"))
+    check(!adreno825.readable && adreno825.offered, "an Adreno 825 with closed files: the runtime measures it")
+    check(GpuClock(phone("dev/kgsl-3d0" to "")).offered, "an Adreno that does not say which: the runtime finds out")
+    check(!GpuClock(phone("dev/kgsl-3d0" to "", "$k/gpu_model" to "Adreno740v2\n")).offered, "not measured on others")
+    check(!GpuClock(phone("$k/devfreq/max_freq" to "840000000\n", "$k/freq_table_mhz" to "840 550 \n")).readable, "the highest clock is not the clock")
+    // Adreno with the kernel's books: the mean while it worked; at the first look and when it did nothing the moment's.
+    val books = phone("$k/clock_mhz" to "160\n", "$k/freq_table_mhz" to "1200 826 160 \n", "$k/gpu_clock_stats" to "1000 2000 3000 \n")
+    val adreno = GpuClock(books)
+    eq(listOf(adreno.readable, adreno.offered, adreno.look()), listOf<Any?>(true, true, 160), "the first look")
+    File(books, "$k/gpu_clock_stats").writeText("4000 3000 3000 \n")
+    eq(adreno.look(), 1107, "three parts at 1200, one at 826")
+    eq(adreno.look(), 160, "it did not work since")
+    File(books, "$k/gpu_clock_stats").writeText("10 0 0 \n")
+    eq(adreno.look(), 160, "the kernel began to count anew")
+    File(books, "$k/gpu_clock_stats").writeText("10 90 \n")
+    eq(adreno.look(), 160, "books that do not go with the levels")
+    eq(GpuClock(phone("$k/gpuclk" to "680000000\n")).look(), 680, "in Hz")
+    eq(GpuClock(phone("$k/gpuclk" to "0\n", "$k/devfreq/cur_freq" to "719000000")).look(), 719, "a sleeping one is passed over")
+    val asleep = GpuClock(phone("$k/gpuclk" to "0\n"))
+    check(asleep.readable && asleep.look() == null, "asleep: readable, nothing to say")
+    eq(GpuClock(phone("sys/kernel/gpu/gpu_clock" to "1095\n")).look(), 1095, "Samsung's")
+    val common = GpuClock(phone("sys/class/devfreq/13000000.mali/cur_freq" to "955000000\n", "sys/class/devfreq/10012000.ufs/cur_freq" to "300000000\n"))
+    eq(listOf(common.readable, common.look()), listOf<Any?>(true, 955), "a Mali under its own name, not the storage beside it")
+    eq(listOf(1_300_000L, 0L, 7L, 99_000_000_000L).map { GpuClock.mhz(it) }, listOf(1300, null, null, null), "kHz, and what is no clock")
+    eq(listOf(false, true).map { russian = it; str(R.string.hud_mhz, 826) }, listOf("826\u00A0MHz", "826\u00A0МГц"), "written")
+    russian = false
 }
 
 /** One HUD for all games (HudSettings.kt). */
@@ -241,7 +298,7 @@ private fun testHudSettings() {
     eq(File(dir, "hud_settings.properties").readText(), before, "nothing changed, nothing written")
     game.items = setOf(HudItem.NET); game.save(dir)
     eq(HudSettings.load(dir).items, setOf(HudItem.NET), "chosen in a game from the PC")
-    eq(HudSettings.load(dir).look(HudItem.offered(false, false)).items, setOf(HudItem.FPS), "a game with nothing of that shows the frame rate")
+    eq(HudSettings.load(dir).look(HudItem.offered(false, false, false)).items, setOf(HudItem.FPS), "a game with nothing of that shows the frame rate")
     val every = HudSettings.load(dir)
     every.on = false; every.items = all.toSet(); every.line = true; every.background = false; every.locked = true; every.pipelines = true
     every.save(dir)
@@ -523,6 +580,7 @@ fun main() {
     testChoices()
     testHudPlace()
     testHudItems()
+    testGpuClock()
     testHudSettings()
     testHudPower()
     testHudApart()

@@ -43,6 +43,13 @@ struct GfxBuild {
     DrawVariant variant = DrawVariant::kOwn;
     std::shared_ptr<draw_merge::Shader> merge;  // of kMerged
     std::shared_ptr<const meshdesc::Build> mesh;  // a mesh pipeline's object and mesh functions (metal_runtime_mesh_desc.inl)
+
+    // The words of its shaders, for CompilePool: the time a compile takes grows with them. 0 = not known.
+    uint64_t size() const {
+        if (mesh || !vs.fn) return 0;
+        const uint64_t v = fn_words(vs.fn), f = fs.fn ? fn_words(fs.fn) : 0;
+        return v == 0 || (fs.fn && f == 0) ? 0 : v + f;
+    }
 };
 
 // The pipeline state's build for a pass with the formats `sig`: its own, or those of the pass it is used in.

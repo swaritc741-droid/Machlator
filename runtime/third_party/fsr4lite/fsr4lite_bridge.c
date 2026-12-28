@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "fsr412_lite.h"
+#include "fsr4_qnn.h"
 #include "fsr4lite_port.h"
 
 // ---- data/: AMD's shaders, the weights and the network descriptions, as they came ----
@@ -167,3 +168,16 @@ int fsr4l_record(void *ctx, VkCommandBuffer cb, const Fsr4lFrame *f, Fsr4lResult
     res->npu = (uint32_t)npu;
     return rc == 2;
 }
+
+// ---- another network ----
+void *npunet_open(const char *npu_dir, const void *wpack, uint64_t wpack_bytes, const char *name, uint64_t bytes, const uint64_t in_offs[2],
+                  const uint64_t out_offs[2]) {
+    return wl_fsr4_qnn_init_wpack_urgent(npu_dir, (const uint8_t *)wpack, (size_t)wpack_bytes, name, name, "burst", (size_t)bytes,
+                                         in_offs, out_offs);
+}
+const char *npunet_error(void) { return wl_fsr4_qnn_last_error(); }
+void *npunet_buffer(const void *net) { return wl_fsr4_qnn_ahb((const wl_fsr4_qnn *)net); }
+void *npunet_mapped(const void *net) { return wl_fsr4_qnn_mapped((const wl_fsr4_qnn *)net); }
+int npunet_run(void *net, int slot, double *ms) { return wl_fsr4_qnn_exec_offsets_zc((wl_fsr4_qnn *)net, slot, 0, 0, 0, 0, 1, ms); }
+void npunet_awake(int on) { wl_fsr4_qnn_hold_power_mode(on ? "burst" : NULL); }
+void npunet_close(void *net) { wl_fsr4_qnn_free((wl_fsr4_qnn *)net); }

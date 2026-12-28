@@ -1,6 +1,7 @@
 // Runtime test of the thread shims (runtime/darwin/darwin_threads.cpp) on this PC: __ulock_wait / os_sync_wait_on_address
 // with and without an end, a held mutex that is destroyed, QoS classes of attributes and threads, thread handles and Mach
-// port names in key destructors and after the end, Mach semaphore names, the CPU load. Run through run_threads_test.py.
+// port names in key destructors and after the end, Mach semaphore names, the CPU load, locks in uncached GPU memory. Run through
+// run_threads_test.py.
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -10,10 +11,12 @@
 #include <set>
 #include <thread>
 #include <vector>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <time.h>
 #include "darwin/darwin_abi.hpp"
 #include "darwin/guest_pthread.hpp"
+#include "core/uncached_memory.hpp"
 using namespace machlator::darwin;
 extern "C" int __android_log_print(int, const char*, const char*, ...) { return 0; }
 namespace machlator::darwin {
@@ -27,6 +30,8 @@ int darwin_ulock_wait(uint32_t, void*, uint64_t, uint32_t); int darwin_ulock_wai
 int darwin_os_sync_wait_on_address(void*, uint64_t, size_t, uint32_t); int darwin_os_sync_wake_by_address_all(void*, size_t, uint32_t); int darwin_os_sync_wake_by_address_any(void*, size_t, uint32_t);
 int darwin_os_sync_wait_on_address_with_timeout(void*, uint64_t, size_t, uint32_t, uint32_t, uint64_t); int darwin_os_sync_wait_on_address_with_deadline(void*, uint64_t, size_t, uint32_t, uint32_t, uint64_t);
 int darwin_pthread_mutex_init(DarwinPthreadMutex*, const DarwinPthreadMutexAttr*); int darwin_pthread_mutex_destroy(DarwinPthreadMutex*); int darwin_pthread_mutex_lock(DarwinPthreadMutex*); int darwin_pthread_mutex_trylock(DarwinPthreadMutex*); int darwin_pthread_mutex_unlock(DarwinPthreadMutex*);
+int darwin_pthread_rwlock_init(DarwinPthreadRwlock*, const DarwinPthreadRwlockAttr*); int darwin_pthread_rwlock_destroy(DarwinPthreadRwlock*); int darwin_pthread_rwlock_rdlock(DarwinPthreadRwlock*); int darwin_pthread_rwlock_wrlock(DarwinPthreadRwlock*); int darwin_pthread_rwlock_unlock(DarwinPthreadRwlock*); int darwin_pthread_rwlock_trywrlock(DarwinPthreadRwlock*);
+void darwin_os_unfair_lock_lock_with_flags(uint32_t*, uint32_t); bool darwin_os_unfair_lock_trylock(uint32_t*); void darwin_os_unfair_lock_unlock(uint32_t*);
 int darwin_pthread_attr_init(DarwinPthreadAttr*); int darwin_pthread_attr_destroy(DarwinPthreadAttr*); int darwin_pthread_attr_set_qos_class_np(DarwinPthreadAttr*, int, int); int darwin_pthread_attr_get_qos_class_np(const DarwinPthreadAttr*, int*, int*);
 int darwin_pthread_set_qos_class_self_np(int, int); int darwin_pthread_get_qos_class_np(pthread_t, int*, int*);
 int darwin_mach_semaphore_create(uint32_t, uint32_t*, int, int); int darwin_mach_semaphore_destroy(uint32_t, uint32_t); int darwin_mach_semaphore_signal(uint32_t); int darwin_mach_semaphore_wait(uint32_t);
@@ -41,6 +46,38 @@ template <class T> static void pingpong(uint32_t op) {
     std::thread a([&] { for (int i = 0; i < n; ++i) { while (word.load() != 1) darwin_ulock_wait(op, &word, 0, 0); word = 0; darwin_ulock_wake(op, &word, 0); } });
     for (int i = 0; i < n; ++i) { word = 1; darwin_ulock_wake(op | 0x100, &word, 0); while (word.load() != 0) darwin_ulock_wait(op | 0x01000000, &word, 1, 0); }
     a.join(); CHECK(word == 0);
+}
+// Four threads that count under a lock.
+template <class Lock, class Unlock> static bool counts(Lock lock, Unlock unlock) {
+    int n = 0; std::vector<std::thread> v;
+    for (int t = 0; t < 4; ++t) v.emplace_back([&] { for (int i = 0; i < 20000; ++i) { lock(); ++n; unlock(); } });
+    for (auto& t : v) t.join(); return n == 80000;
+}
+// The host's locks do atomics, which uncached GPU memory may not have: there they stand somewhere else.
+static void uncached_locks() {
+    namespace un = machlator::core::uncached;
+    struct Locks { DarwinPthreadMutex made, fixed; DarwinPthreadCond c; DarwinPthreadRwlock rw, fixed_rw; uint32_t unfair; };
+    auto* const g = static_cast<Locks*>(mmap(nullptr, 1 << 21, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    CHECK(un::enable()); un::add(g, sizeof(Locks));
+    g->fixed.sig = 0x32AAABA2; g->fixed_rw.sig = 0x2DA8B3B4;  // PTHREAD_RECURSIVE_MUTEX_INITIALIZER, PTHREAD_RWLOCK_INITIALIZER
+    CHECK(darwin_pthread_mutex_init(&g->made, nullptr) == 0 && darwin_pthread_rwlock_init(&g->rw, nullptr) == 0 && darwin_pthread_cond_init(&g->c, nullptr) == 0);
+    CHECK(darwin_pthread_mutex_lock(&g->fixed) == 0 && darwin_pthread_mutex_lock(&g->fixed) == 0);
+    CHECK(darwin_pthread_mutex_unlock(&g->fixed) == 0 && darwin_pthread_mutex_unlock(&g->fixed) == 0);
+    CHECK(darwin_pthread_rwlock_rdlock(&g->fixed_rw) == 0 && darwin_pthread_rwlock_trywrlock(&g->fixed_rw) == EBUSY && darwin_pthread_rwlock_unlock(&g->fixed_rw) == 0);
+    Locks was; std::memcpy(&was, g, sizeof(was));
+    darwin_pthread_mutex_lock(&g->made); darwin_pthread_mutex_lock(&g->fixed); darwin_pthread_rwlock_wrlock(&g->rw); darwin_pthread_rwlock_rdlock(&g->fixed_rw);
+    CHECK(std::memcmp(&was, g, sizeof(was)) == 0);  // held, and nothing of it shows in the program's memory
+    CHECK(darwin_pthread_mutex_destroy(&g->made) == EBUSY && darwin_pthread_rwlock_trywrlock(&g->rw) != 0);
+    DarwinTimespec soon{0, 5000000}; CHECK(darwin_pthread_cond_timedwait_relative_np(&g->c, &g->made, &soon) == 60);
+    darwin_pthread_mutex_unlock(&g->made); darwin_pthread_mutex_unlock(&g->fixed); darwin_pthread_rwlock_unlock(&g->rw); darwin_pthread_rwlock_unlock(&g->fixed_rw);
+    CHECK(counts([&] { darwin_pthread_mutex_lock(&g->made); }, [&] { darwin_pthread_mutex_unlock(&g->made); }));
+    CHECK(counts([&] { darwin_pthread_rwlock_wrlock(&g->fixed_rw); }, [&] { darwin_pthread_rwlock_unlock(&g->fixed_rw); }));
+    CHECK(counts([&] { darwin_os_unfair_lock_lock_with_flags(&g->unfair, 0); }, [&] { darwin_os_unfair_lock_unlock(&g->unfair); }) && g->unfair == 0);
+    CHECK(darwin_os_unfair_lock_trylock(&g->unfair) && !darwin_os_unfair_lock_trylock(&g->unfair)); darwin_os_unfair_lock_unlock(&g->unfair);
+    CHECK(darwin_pthread_mutex_destroy(&g->made) == 0 && g->made.sig == 0 && darwin_pthread_mutex_destroy(&g->made) == 0);
+    CHECK(darwin_pthread_mutex_destroy(&g->fixed) == 0 && darwin_pthread_rwlock_destroy(&g->rw) == 0 && darwin_pthread_rwlock_destroy(&g->fixed_rw) == 0 && g->rw.sig == 0);
+    DarwinPthreadMutex here; darwin_pthread_mutex_init(&here, nullptr); CHECK(here.sig != 0 && darwin_pthread_mutex_lock(&here) == 0 && darwin_pthread_mutex_unlock(&here) == 0);  // everywhere else as before
+    un::remove(g); munmap(g, 1 << 21);
 }
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -107,5 +144,6 @@ int main() {
         darwin_mach_semaphore_create(0, &again, 0, 1); CHECK(again == s[0]); CHECK(darwin_mach_semaphore_signal(s[3]) != 0); CHECK(darwin_mach_semaphore_wait(again) == 0);
     }
     { uint32_t v[4], n = 4; CHECK(darwin_host_statistics(0, 3, v, &n) == 0 && n == 4 && v[2] > 0); usleep(200000); uint32_t u[4]; darwin_host_statistics(0, 3, u, &n); CHECK(u[2] > v[2]); }
+    uncached_locks();
     std::printf("%d checks, %d failed\n", g_checks.load(), g_failed.load()); _Exit(g_failed ? 1 : 0);
 }

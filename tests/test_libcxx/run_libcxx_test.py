@@ -105,6 +105,7 @@ def main() -> int:
          "-Wl,--unresolved-symbols=report-all",
          TEST_DIR / "libcxx_host.cpp", WORK / "libc_names.cpp",
          ROOT / "runtime" / "darwin" / "libcxx_bridge.cpp", ROOT / "runtime" / "darwin" / "libcxx_wide.cpp",
+         ROOT / "runtime" / "darwin" / "guest_locale.cpp",
          ROOT / "runtime" / "loader" / "symbol_resolver.cpp", "-o", host])
     files = " ".join(f"'{wsl_path(Path(a))}'" for a in sys.argv[1:])
     script = (f"d=$(mktemp -d) && cp '{wsl_path(host)}' '{wsl_path(guest)}' $d/ && chmod +x $d/host && "

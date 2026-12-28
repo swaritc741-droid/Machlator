@@ -164,7 +164,11 @@ bool Engine::needsRebuild(uint32_t width, uint32_t height, VkFormat format) cons
 bool Engine::prepare(uint32_t width, uint32_t height, VkFormat format) {
     if (unavailable_ || !shaders_) return false;
     if (width == 0 || height == 0 || format == VK_FORMAT_UNDEFINED) return false;
-    if (!needsRebuild(width, height, format)) return chain_ && chain_->Valid();
+    if (!needsRebuild(width, height, format)) {
+        if (!chain_ || !chain_->Valid()) return false;
+        chain_->UseSettle(device_, settle_);
+        return true;
+    }
 
     const float scale = effectiveFlowScale(width);
 
@@ -194,6 +198,8 @@ bool Engine::prepare(uint32_t width, uint32_t height, VkFormat format) {
     generating_ = false;
     pacer_.Reset();
     governor_.reset();
+    chain_->UseSettle(device_, settle_);
+    if (settle_ && !chain_->Settles()) LSFG_LOGW("the passes that repair the generated frames could not be built: left as LSFG draws them");
     LSFG_LOGI("chain built at %ux%u (%s), flow %ux%u scale %.2f (preset %.2f, guest %ux%u)",
               width, height, quality_ ? "quality" : "performance", (unsigned)(width * scale), (unsigned)(height * scale),
               (double)scale, (double)flowScale_,

@@ -30,6 +30,10 @@ enum class ProgramKind {
 ProgramKind probe_program(const std::string& path);
 const char* program_kind_text(ProgramKind kind);
 
+// True when the arm64 code of the Mach-O file `path` needs the library with the file name `library` ("libswiftCore.dylib")
+// to start: a dependency of its own that is not a weak one. False for a file that cannot be read.
+bool program_needs_library(const std::string& path, const std::string& library);
+
 // <key>name</key><string>value</string> of an XML property list; "" when absent or the list is binary.
 std::string xml_plist_string(const std::string& text, const std::string& key);
 

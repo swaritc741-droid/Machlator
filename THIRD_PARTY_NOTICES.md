@@ -18,14 +18,15 @@ The APK carries these texts under `assets/licenses/`:
 | `DXVK-zlib.txt` | `runtime/third_party/dxbc/LICENSE.md` |
 | `AMD-FidelityFX-MIT.txt` | `runtime/third_party/fsr3/LICENSE.txt` |
 | `AMD-FidelityFX-SDK-MIT.txt` | `runtime/third_party/fsr4lite/AMD-FidelityFX-SDK-MIT.txt` |
-| `Kotlin-Apache-2.0.txt`, `Kotlin-NOTICE.txt` | `license/LICENSE.txt` and `license/NOTICE.txt` of the Kotlin compiler used for the build |
+| `Kotlin-Apache-2.0.txt`, `Kotlin-NOTICE.txt` | `license/LICENSE.txt` and `license/NOTICE.txt` of the Kotlin compiler used for the build; the first is also the text of the Apache License for the other components under it |
 | `Steam-LIBRARIES.txt`, `Steam-*.txt` | the list in `tools/steam_libs.py` (`NOTICE`) and the licence / notice files found inside those libraries |
 
 Not part of this project, and never in the repository or the APK: the files of any game, the `Lossless.dll` of
-Lossless Scaling, Valve's Steam client, Qualcomm's QNN runtime, and any GPU driver the user installs. The user supplies
-these (the Steam client is downloaded on the phone from Valve's servers; the QNN runtime, with which FSR 4 Lite uses the
-phone's NPU, from Maven Central, where Qualcomm publishes it under the Qualcomm AI Hub Model License, once the user has
-accepted that licence). There is no Apple code either: the Metal, MetalFX, Objective-C
+Lossless Scaling, Valve's Steam client, Qualcomm's QNN runtime, Arm's NFRU network, and any GPU driver the user installs. The
+user supplies these (the Steam client is downloaded on the phone from Valve's servers; the QNN runtime, with which FSR 4 Lite
+and NFRU use the phone's NPU, from Maven Central, where Qualcomm publishes it under the Qualcomm AI Hub Model License, once the
+user has accepted that licence; the NFRU network from Arm's page on Hugging Face, under the Arm AI Model Community License, in
+the same way). There is no Apple code either: the Metal, MetalFX, Objective-C
 runtime and Darwin interfaces that the runtime provides are written from scratch.
 
 ## Summary
@@ -39,6 +40,7 @@ runtime and Darwin interfaces that the runtime provides are written from scratch
 | Qualcomm Snapdragon Game Super Resolution 1 and 2 | BSD-3-Clause | `runtime/graphics/metal/shaders/sgsr1.frag`, `sgsr2_convert.comp`, `sgsr2_upscale.comp` | yes, as SPIR-V inside `libmachlator.so` |
 | AMD FidelityFX Super Resolution 3.1: upscaler, frame interpolation, optical flow (FidelityFX SDK 1.1.4) | MIT | `runtime/third_party/fsr3/` | yes, as SPIR-V inside `libmachlator.so` |
 | FSR 4 Lite engine (AMD FSR 4.1.2 INT8 on mobile GPUs and the Hexagon NPU) | GPL-3.0; AMD's shaders and weights MIT | `runtime/third_party/fsr4lite/` | yes, as the separate `libmlr_fsr4lite.so` |
+| Passes around Arm's NFRU network, written after Arm's Neural Graphics Model Gym | Apache-2.0 | `runtime/third_party/nfru/` | yes, as SPIR-V inside `libmachlator.so`; the network itself is not |
 | AMD FidelityFX API headers (`ffx_api.h`, `ffx_api_types.h`, `ffx_upscale.h`) | MIT | `runtime/third_party/ffx_api/` (licence in `LICENSE.md` there) | no: headers only, to call Vela's FSR 4 provider, which is loaded at run time and is not part of this repository |
 | Kotlin standard library | Apache-2.0 | dexed from the Kotlin compiler distribution | yes, in `classes.dex` |
 | Libraries of the launcher's Steam client: JavaSteam and what it needs at run time (see below) | MIT, BSD, Apache-2.0 | downloaded from Maven Central by `tools/steam_libs.py`; not in the repository | yes, in `classes.dex`; zstd-jni also as `libzstd-jni-*.so` |
@@ -344,6 +346,18 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
+
+## NFRU frame generation: Apache-2.0
+
+- Where: `runtime/third_party/nfru/` (shaders) and the description of the network's layers in
+  `runtime/graphics/nfru/nfru_net.hpp`, compiled into `libmachlator.so`.
+- Origin: written for Machlator after the Python of Arm's Neural Graphics Model Gym,
+  <https://github.com/arm/neural-graphics-model-gym>. Copyright 2026 Arm Limited and/or its affiliates.
+  `runtime/third_party/nfru/README.md` says which file follows which, and what was changed.
+- Licence: Apache License, Version 2.0: `runtime/third_party/nfru/LICENSE.txt`, and in the APK
+  `assets/licenses/Kotlin-Apache-2.0.txt` (the same text).
+- The network (`nfru_v1_int8.pt`) is not included. The launcher downloads it from Arm's page on the user's request
+  (`NfruFile.kt`), under the Arm AI Model Community License.
 
 ## Kotlin standard library: Apache-2.0
 

@@ -5,6 +5,7 @@
 #include "darwin_tsd.hpp"
 #include "darwin_va.hpp"
 #include "freed_memory.hpp"
+#include "guest_locale.hpp"
 #include "guest_pthread.hpp"
 #include "sd_reads.hpp"
 #include "thread_policy.hpp"
@@ -286,6 +287,8 @@ int darwin_pthread_attr_setinheritsched(DarwinPthreadAttr*, int);
 int darwin_pthread_attr_getinheritsched(const DarwinPthreadAttr*, int*);
 int darwin_pthread_attr_setscope(DarwinPthreadAttr*, int);
 int darwin_pthread_attr_setschedpolicy(DarwinPthreadAttr*, int);
+int darwin_pthread_attr_getschedpolicy(const DarwinPthreadAttr*, int*);
+int darwin_pthread_attr_getstack(const DarwinPthreadAttr*, void**, size_t*);
 int darwin_pthread_attr_setschedparam(DarwinPthreadAttr*, const sched_param*);
 int darwin_pthread_attr_getschedparam(const DarwinPthreadAttr*, sched_param*);
 int darwin_pthread_create(pthread_t*, const DarwinPthreadAttr*, void* (*)(void*), void*);
@@ -452,7 +455,7 @@ void* darwin_aligned_alloc(size_t alignment, size_t size) {
     void* p = nullptr;
     const size_t align = std::max<size_t>(alignment, sizeof(void*));
     const size_t n = size ? size : 1;
-    const int r = posix_memalign(&p, align, n);
+    const int r = memalign_cleared(&p, align, n);
     if (r != 0) {
         *darwin___error() = linux_errno_to_darwin(r);
         return nullptr;
@@ -461,12 +464,11 @@ void* darwin_aligned_alloc(size_t alignment, size_t size) {
         g_large_malloc_count.fetch_add(1, std::memory_order_relaxed);
         g_large_malloc_bytes.fetch_add(n, std::memory_order_relaxed);
     }
-    // Zero aligned_alloc blocks: on macOS libmalloc's fresh small/nano blocks are zeroed, whereas glibc hands back
+    // Why cleared: on macOS libmalloc's fresh small/nano blocks are zeroed, whereas glibc hands back
     // recycled tcache chunks containing safe-linked mangled next pointers at +0. No Man's Sky's
     // addTemporalUpscalingEffect allocates a 16-byte struct with aligned_alloc(16, 16) without zeroing it and then
     // assigns an ARC strong pointer at +0 (which calls objc_release on the stale word -> SIGSEGV on the unmapped
     // safe-linked pointer).
-    std::memset(p, 0, n);
     return p;
 }
 
@@ -1485,7 +1487,10 @@ size_t mac_iconv(MacIconv& m, char** in, size_t* inleft, char** out, size_t* out
 
 // iconv: Bionic's (UTF-8 / 16 / 32, UCS-2 / 4, ASCII, Latin-1) plus UTF-8-MAC above; iconv_t is an opaque pointer in
 // both. A code set Bionic does not know is logged with its pair; errno values (EILSEQ 84 -> 92) are translated.
-void* darwin_iconv_open(const char* to, const char* from) {
+void* darwin_iconv_open(const char* guest_to, const char* guest_from) {
+    const std::string to_name = host_charset_name(guest_to), from_name = host_charset_name(guest_from);
+    const char* to = to_name.c_str();
+    const char* from = from_name.c_str();
     const bool to_mac = is_utf8_mac(to), from_mac = is_utf8_mac(from);
     if (to_mac || from_mac) {
         auto* m = new MacIconv();
@@ -1771,7 +1776,7 @@ void register_darwin_symbols(
         if (!r && n != 0) free_keeping_readable(p);
         return r;
     });
-    reg("_posix_memalign", &posix_memalign);
+    reg("_posix_memalign", &memalign_cleared);
     reg("_aligned_alloc", &darwin_aligned_alloc);
     reg("_memset_pattern16", &darwin_memset_pattern16);
     reg("_bzero", &darwin_bzero);
@@ -1935,6 +1940,7 @@ void register_darwin_symbols(
     reg("_ungetc", errno_synced<&std::ungetc, Fails::kMinusOne>);
     reg("_fgets", errno_synced<&std::fgets, Fails::kNull>);
     reg("_fputc", errno_synced<&std::fputc, Fails::kMinusOne>);
+    reg("_putc", errno_synced<&std::fputc, Fails::kMinusOne>);
     reg("_fputs", &darwin_fputs);
     reg("_fputws", errno_synced<&std::fputws, Fails::kMinusOne>);
     reg("_puts", errno_synced<&std::puts, Fails::kMinusOne>);
@@ -1950,6 +1956,9 @@ void register_darwin_symbols(
     reg("_snprintf", &mlr_darwin_snprintf);
     reg("_snprintf_l", &mlr_darwin_snprintf_l);
     reg("_vsnprintf", &mlr_vsnprintf_stk);
+    reg("_vsnprintf_l", +[](char* out, size_t n, void*, const char* fmt, void* args) -> int {  // the locale is not looked at
+        return reinterpret_cast<int (*)(char*, size_t, const char*, void*)>(&mlr_vsnprintf_stk)(out, n, fmt, args);
+    });
     reg("_sscanf", &mlr_darwin_sscanf);
     reg("_fscanf", &mlr_darwin_fscanf);
     reg("_vfscanf", &mlr_vfscanf_stk);
@@ -2088,11 +2097,15 @@ void register_darwin_symbols(
     reg("_wcstombs_l", +[](char* d, const wchar_t* s, size_t n, void*) -> size_t { return std::wcstombs(d, s, n); });
     reg("_mbstowcs_l", +[](wchar_t* d, const char* s, size_t n, void*) -> size_t { return std::mbstowcs(d, s, n); });
     reg("_wmemset", &std::wmemset);
+    reg("_wmemcpy", &std::wmemcpy);
+    reg("_btowc", &std::btowc);
     reg("_ldiv", +[](long a, long b) -> std::ldiv_t { return std::ldiv(a, b); });
     reg("_fnmatch", &fnmatch);
-    reg("_setlocale", errno_synced<&setlocale, Fails::kNull>);
-    reg("_newlocale", errno_synced<&newlocale, Fails::kNull>);
-    reg("_freelocale", &freelocale);
+    init_guest_locale();
+    reg("_setlocale", errno_synced<&guest_setlocale, Fails::kNull>);
+    reg("_newlocale", errno_synced<&guest_newlocale, Fails::kNull>);
+    reg("_duplocale", errno_synced<&guest_duplocale, Fails::kNull>);
+    reg("_freelocale", errno_synced<&guest_freelocale, Fails::kMinusOne>);
     reg("_uselocale", &uselocale);  // LC_GLOBAL_LOCALE is -1 in both systems
     reg("_localeconv", &localeconv);
     reg("_abort", &std::abort);
@@ -2409,6 +2422,8 @@ void register_darwin_symbols(
     reg("_mbrtowc", errno_synced<&std::mbrtowc, Fails::kErrnoSet>);
     reg("_mbsrtowcs", +[](wchar_t* d, const char** s, size_t n, mbstate_t* ps) -> size_t { return std::mbsrtowcs(d, s, n, ps); });
     reg("_wcsrtombs", +[](char* d, const wchar_t** s, size_t n, mbstate_t* ps) -> size_t { return std::wcsrtombs(d, s, n, ps); });
+    reg("_mbsnrtowcs", errno_synced<&::mbsnrtowcs, Fails::kMinusOne>);
+    reg("_wcsnrtombs", errno_synced<&::wcsnrtombs, Fails::kMinusOne>);
     // Control (0.1.60 log 155322): called at start, each was a logging stub answering 0 without writing its result.
     // The game's pthread_t is the host's (darwin_threads), so a thread's id is its kernel tid.
     reg("_pthread_threadid_np", +[](pthread_t t, uint64_t* id) -> int {
@@ -2514,6 +2529,8 @@ void register_darwin_symbols(
     reg("_pthread_attr_getinheritsched", &darwin_pthread_attr_getinheritsched);
     reg("_pthread_attr_setscope", &darwin_pthread_attr_setscope);
     reg("_pthread_attr_setschedpolicy", &darwin_pthread_attr_setschedpolicy);
+    reg("_pthread_attr_getschedpolicy", &darwin_pthread_attr_getschedpolicy);
+    reg("_pthread_attr_getstack", &darwin_pthread_attr_getstack);
     reg("_pthread_attr_setschedparam", &darwin_pthread_attr_setschedparam);
     reg("_pthread_attr_getschedparam", &darwin_pthread_attr_getschedparam);
     reg("_pthread_setschedparam", &darwin_pthread_setschedparam);

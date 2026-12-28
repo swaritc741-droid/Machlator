@@ -66,6 +66,9 @@ public:
     // performance: LSFG 3.1's performance chain (lsfg-vk v3.1p, Bannerlator's); false: its quality chain (v3.1: twice the images through the flow passes)
     void configure(uint32_t multiplier, uint32_t targetRate, float flowScale, float refreshRate, bool performance = true);
     void setRefreshRate(float refreshRate);
+    // Machlator: the generated frames are checked and repaired by two passes of our own (lsfg_settle.hpp), from
+    // the next prepare() on.
+    void setSettle(bool on) { settle_ = on; }
     void setGuestExtent(uint32_t width, uint32_t height);
 
     bool needsRebuild(uint32_t width, uint32_t height, VkFormat format) const;
@@ -132,6 +135,7 @@ private:
     float      flowScale_{1.0f};
     bool       quality_{};
     bool       builtQuality_{};
+    bool       settle_{};
 
     float    presentedRate_{};
 

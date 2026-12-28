@@ -69,17 +69,13 @@ void register_small_classes() {
     using objc::ObjcClass;
     using objc::SEL;
     ObjcClass* const nsobj = objc::lookup_class("NSObject");
-    const auto cls_for = [&](const char* name) {
-        ObjcClass* c = objc::lookup_class(name);
-        return c ? c : objc::register_class(name, nsobj);
-    };
 #define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
 #define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
 #define AM(cls, sel, ...) add_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
 
     // --- NSScanner --------------------------------------------------------------------------------------------------
-    ObjcClass* const sc = cls_for("NSScanner");
-    CM(sc, "alloc", +[](ObjcClass* c, SEL) -> void* { return objc::make_object<ScannerObj>(c); });
+    ObjcClass* const sc = objc::register_class("NSScanner", nsobj);
+    objc::set_object_type<ScannerObj>(sc);
     for (const char* sel : {"scannerWithString:", "localizedScannerWithString:"}) {
         CM(sc, sel, +[](ObjcClass* c, SEL, void* str) -> void* {
             auto* s = objc::make_object<ScannerObj>(c);
@@ -123,8 +119,8 @@ void register_small_classes() {
     });
 
     // --- NSNumberFormatter ------------------------------------------------------------------------------------------
-    ObjcClass* const nf = cls_for("NSNumberFormatter");
-    CM(nf, "alloc", +[](ObjcClass* c, SEL) -> void* { return objc::make_object<NumberFormatterObj>(c); });
+    ObjcClass* const nf = objc::register_class("NSNumberFormatter", nsobj);
+    objc::set_object_type<NumberFormatterObj>(nf);
     CM(nf, "localizedStringFromNumber:numberStyle:", +[](ObjcClass*, SEL, void* number, int64_t style) -> void* {
         NumberFormatterObj f;
         f.style = style;
@@ -143,7 +139,7 @@ void register_small_classes() {
     M(nf, "setLocale:", +[](void*, SEL, void*) {});
 
     // --- CATransaction: layers here change at once, there is nothing to group or to animate -------------------------------
-    ObjcClass* const ca = cls_for("CATransaction");
+    ObjcClass* const ca = objc::register_class("CATransaction", nsobj);
     for (const char* sel : {"begin", "commit", "flush", "lock", "unlock"}) CM(ca, sel, +[](ObjcClass*, SEL) {});
     CM(ca, "setDisableActions:", +[](ObjcClass*, SEL, bool) {});
     CM(ca, "disableActions", +[](ObjcClass*, SEL) -> bool { return true; });
@@ -157,7 +153,8 @@ void register_small_classes() {
         CFArrayObj* r = new_owning_array();
         void* info = fw_msg(self, "userInfo");
         if (info && cf_kind_of(info) == CfKind::kDictionary) {
-            const auto& kv = static_cast<CFDictObj*>(info)->kv;
+            const Readable<CFDictObj> d(info);
+            const auto& kv = d->kv;
             if (const auto it = kv.find("NSUnderlyingError"); it != kv.end()) arr_insert(r, r->items.size(), it->second);
             if (const auto it = kv.find("NSMultipleUnderlyingErrorsKey"); it != kv.end()) {
                 for (void* e : objects_of(it->second)) arr_insert(r, r->items.size(), e);
@@ -165,7 +162,8 @@ void register_small_classes() {
         }
         return objc::autorelease_object(r);
     });
-    const auto replace_bytes = +[](CFDataObj* self, SEL, NsRange range, const void* bytes, size_t len) {
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_data, "replaceBytesInRange:withBytes:length:",
+                         +[](CFDataObj* self, SEL, NsRange range, const void* bytes, size_t len) {
         if (!self) return;
         std::vector<uint8_t>& to = self->bytes;
         const size_t from = std::min<size_t>(range.location, to.size());
@@ -175,14 +173,13 @@ void register_small_classes() {
         const std::vector<uint8_t> in(p ? p : nullptr, p ? p + len : nullptr);
         to.erase(to.begin() + static_cast<ptrdiff_t>(from), to.begin() + static_cast<ptrdiff_t>(from + gone));
         to.insert(to.begin() + static_cast<ptrdiff_t>(from), in.begin(), in.end());
-    };
-    AM(g_cls_nsmutable_data, "replaceBytesInRange:withBytes:length:", replace_bytes);
-    AM(g_cls_nsmutable_data, "replaceBytesInRange:withBytes:", +[](CFDataObj* self, SEL, NsRange range, const void* bytes) {
+    });
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_data, "replaceBytesInRange:withBytes:", +[](CFDataObj* self, SEL, NsRange range, const void* bytes) {
         if (!self || !bytes || range.length == 0) return;
         if (self->bytes.size() < range.location + range.length) self->bytes.resize(range.location + range.length, 0);
         std::memmove(self->bytes.data() + range.location, bytes, range.length);
     });
-    AM(g_cls_nsmutable_data, "resetBytesInRange:", +[](CFDataObj* self, SEL, NsRange range) {
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_data, "resetBytesInRange:", +[](CFDataObj* self, SEL, NsRange range) {
         if (!self || range.length == 0) return;
         if (self->bytes.size() < range.location + range.length) self->bytes.resize(range.location + range.length, 0);
         std::memset(self->bytes.data() + range.location, 0, range.length);

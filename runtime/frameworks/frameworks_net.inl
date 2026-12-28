@@ -69,7 +69,8 @@ HostHttpRequest snapshot_request(void* req) {
     const double t = fw_msg<double>(req, "timeoutInterval");
     r.timeout_ms = (t > 0.0 && t < 3600.0) ? static_cast<int>(t * 1000.0) : 60000;
     if (void* h = fw_msg(req, "allHTTPHeaderFields"); h && cf_kind_of(h) == CfKind::kDictionary) {
-        for (const auto& [k, v] : static_cast<CFDictObj*>(h)->kv) {
+        const Readable<CFDictObj> fields(h);
+        for (const auto& [k, v] : fields->kv) {
             if (!cf_key_is_string(k)) continue;
             r.headers.emplace_back(k, cf_string_utf8(v));
         }
@@ -361,7 +362,8 @@ std::vector<T*> sec_list(const void* p, objc::ObjcClass* cls) {
     if (T* one = as_sec<T>(p, cls)) {
         out.push_back(one);
     } else if (cf_kind_of(p) == CfKind::kArray) {
-        for (void* it : static_cast<const CFArrayObj*>(p)->items) {
+        const Readable<CFArrayObj> list(p);
+        for (void* it : list->items) {
             if (T* t = as_sec<T>(it, cls)) out.push_back(t);
         }
     }
@@ -370,7 +372,8 @@ std::vector<T*> sec_list(const void* p, objc::ObjcClass* cls) {
 
 void* sec_certificate_create_with_data(void*, const void* data) {
     if (!data || cf_kind_of(data) != CfKind::kData) return nullptr;
-    const auto& bytes = static_cast<const CFDataObj*>(data)->bytes;
+    const Readable<CFDataObj> d(data);
+    const auto& bytes = d->bytes;
     if (!net::certificate_key(bytes.data(), bytes.size())) {
         MLR_LOGW(kNetTag, "SecCertificateCreateWithData: %zu bytes that are not an X.509 certificate: NULL", bytes.size());
         return nullptr;
@@ -520,6 +523,40 @@ int32_t sec_trust_get_result(void* trust, uint32_t* result) {
     if (result) *result = static_cast<uint32_t>(t->result);
     return 0;
 }
+// SecTrustCopyResult: what was found of each certificate, in the order of the chain, as "TrustResultDetails". A certificate
+// without a complaint has an empty dictionary. A failure is told of the last one, as an authority that is not trusted: the
+// phone's check gives a reason in words only. .NET reads its X509Chain from here (a chain without this is an error to it).
+void* sec_trust_copy_result(void* trust) {
+    auto* t = as_sec<SecTrustObj>(trust, g_cls_sec_trust);
+    if (!t) return nullptr;
+    std::string why;
+    const bool ok = evaluate_trust(t, why);
+    size_t n;
+    {
+        std::lock_guard lock(g_trust_mtx);
+        n = t->certs.size();
+    }
+    auto* details = new_array();
+    for (size_t i = 0; i < n; ++i) {
+        auto* d = static_cast<CFDictObj*>(make_owning_dict(new_dict()));
+        if (!ok && i + 1 == n) {
+            ns_value_retain(g_cf_boolean_false_ptr);
+            d->kv["AnchorTrusted"] = g_cf_boolean_false_ptr;
+        }
+        details->items.push_back(d);
+    }
+    make_owning_array(details);  // retains each item: drop the reference made here
+    for (void* d : details->items) objc::release_object(static_cast<objc::ObjcObject*>(d));
+    auto* result = static_cast<CFDictObj*>(make_owning_dict(new_dict()));  // its values are its own
+    result->kv["TrustResultDetails"] = details;
+    result->kv["TrustResultValue"] = new_number(ok ? 4 : 5, 0, false);
+    return result;
+}
+void* sec_no_key(void** error) {  // errSecUnimplemented as a CFError, the caller's own
+    static void* const s_domain = make_nsstring("NSOSStatusErrorDomain");
+    if (error) *error = make_error(s_domain, -4, nullptr);
+    return nullptr;
+}
 long sec_trust_count(void* trust) {
     auto* t = as_sec<SecTrustObj>(trust, g_cls_sec_trust);
     if (!t) return 0;
@@ -646,7 +683,7 @@ bool kc_true(const CFDictObj* d, const char* key) {
 }
 bool kc_parse(const void* dict, KcQuery& q) {
     if (!dict || cf_kind_of(dict) != CfKind::kDictionary) return false;
-    const auto* d = static_cast<const CFDictObj*>(dict);
+    const Readable<CFDictObj> d(dict);
     q.generic = kc_text(d, "class") == "genp";
     q.service = kc_text(d, "svce", &q.has_service);
     q.account = kc_text(d, "acct", &q.has_account);
@@ -663,7 +700,7 @@ bool kc_matches(const net::KeychainItem& it, const KcQuery& q) {
 }
 std::vector<uint8_t> kc_bytes(const void* data) {
     if (!data || cf_kind_of(data) != CfKind::kData) return {};
-    return static_cast<const CFDataObj*>(data)->bytes;
+    return Readable<CFDataObj>(data)->bytes;
 }
 void kc_log(const char* op, const KcQuery& q, int32_t status) {
     // Names only: never the stored data.
@@ -743,7 +780,7 @@ int32_t sec_item_update(const void* query, const void* changes) {
     KcQuery q, c;
     if (!kc_parse(query, q) || !changes || cf_kind_of(changes) != CfKind::kDictionary) return -50;
     if (!q.generic) return -25300;
-    const auto* cd = static_cast<const CFDictObj*>(changes);
+    const Readable<CFDictObj> cd(changes);
     std::lock_guard lock(g_kc_mtx);
     keychain_load_locked();
     kc_parse(changes, c);
@@ -946,7 +983,8 @@ void* sec_certificate_copy_values(const void* cert, const void* keys, void** err
     };
     std::vector<std::string> wanted;
     if (keys && cf_kind_of(keys) == CfKind::kArray) {
-        for (void* k : static_cast<const CFArrayObj*>(keys)->items) wanted.push_back(cf_string_utf8(k));
+        const Readable<CFArrayObj> list(keys);
+        for (void* k : list->items) wanted.push_back(cf_string_utf8(k));
     } else {
         wanted = {kOidIssuerName, kOidNotBefore, kOidNotAfter, kOidSubjectName};
     }
@@ -1040,7 +1078,8 @@ int32_t sec_keychain_search_create(const void* keychains, uint32_t item_class, c
     if (auto* k = as_sec<KeychainFileObj>(keychains, g_cls_keychain)) {
         roots = k->roots;
     } else if (keychains && cf_kind_of(keychains) == CfKind::kArray) {
-        for (void* it : static_cast<const CFArrayObj*>(keychains)->items) {
+        const Readable<CFArrayObj> list(keychains);
+        for (void* it : list->items) {
             if (auto* k2 = as_sec<KeychainFileObj>(it, g_cls_keychain)) roots = roots || k2->roots;
         }
     }
@@ -1116,6 +1155,7 @@ void register_host_net_shims(loader::SymbolResolver& resolver) {
 
     // --- NSHTTPURLResponse ---
     g_cls_http_response = cls_or_new("NSHTTPURLResponse", nsobj);
+    objc::set_object_type<HttpResponseObj>(g_cls_http_response);
     cls_or_new("NSURLResponse", nsobj);
     M(g_cls_http_response, "statusCode", +[](HttpResponseObj* self, SEL) -> int64_t { return self ? self->status : 0; });
     M(g_cls_http_response, "URL", +[](HttpResponseObj* self, SEL) -> void* {
@@ -1234,6 +1274,72 @@ void register_host_net_shims(loader::SymbolResolver& resolver) {
     reg("_SecTrustEvaluateWithError", &sec_trust_evaluate_with_error);
     reg("_SecTrustEvaluate", &sec_trust_evaluate);
     reg("_SecTrustGetTrustResult", &sec_trust_get_result);
+    reg("_SecTrustCopyResult", &sec_trust_copy_result);
+    // Whether a certificate was called back is not asked here; the policy adds no name and no use.
+    reg("_SecPolicyCreateRevocation", +[](uint64_t) -> void* { return sec_policy_create_basic(); });
+    reg("_SecCopyErrorMessageString", +[](int32_t status, void*) -> void* {
+        const char* text = status == 0       ? "No error."
+                           : status == -4    ? "Function or operation not implemented."
+                           : status == -50   ? "One or more parameters passed to a function were not valid."
+                           : status == -25294 ? "The specified keychain could not be found."
+                           : status == -25299 ? "The specified item already exists in the keychain."
+                           : status == -25300 ? "The specified item could not be found in the keychain."
+                           : status == -25307 ? "A default keychain could not be found."
+                           : status == -67843 ? "The certificate was not trusted."
+                                              : nullptr;
+        return make_nsstring(text ? std::string(text) : "OSStatus " + std::to_string(status));
+    });
+    // Keychain files, private keys and signatures: there are none here. The answer says so (errSecUnimplemented, no object),
+    // where a function that is not there would have said "done" with the caller's result left as it was.
+    reg("_SecKeychainCopyDefault", +[](void** out) -> int32_t {
+        if (out) *out = nullptr;
+        return -25307;  // errSecNoDefaultKeychain
+    });
+    reg("_SecKeychainCopySearchList", +[](void** out) -> int32_t {
+        if (out) *out = new_array();
+        return 0;
+    });
+    reg("_SecKeychainCreate", +[](const char*, uint32_t, const void*, uint8_t, void*, void** out) -> int32_t {
+        if (out) *out = nullptr;
+        return -4;
+    });
+    for (const char* name : {"_SecIdentityCopyPrivateKey", "_SecKeychainItemCopyKeychain", "_SecIdentityCopyCertificate"}) {
+        reg(name, +[](const void*, void** out) -> int32_t {
+            if (out) *out = nullptr;
+            return -25300;  // errSecItemNotFound
+        });
+    }
+    reg("_SecItemImport", +[](const void*, const void*, uint32_t*, uint32_t*, uint32_t, const void*, void*, void** items) -> int32_t {
+        if (items) *items = nullptr;
+        return -4;
+    });
+    reg("_SecItemExport", +[](const void*, uint32_t, uint32_t, const void*, void** data) -> int32_t {
+        if (data) *data = nullptr;
+        return -4;
+    });
+    for (const char* name : {"_SecKeychainUnlock", "_SecKeychainSetSettings", "_SecKeychainDelete", "_SecCertificateAddToKeychain"}) {
+        reg(name, +[]() -> int32_t { return -4; });
+    }
+    reg("_SecKeyCreateRandomKey", +[](const void*, void** error) -> void* { return sec_no_key(error); });
+    reg("_SecKeyCreateWithData", +[](const void*, const void*, void** error) -> void* { return sec_no_key(error); });
+    reg("_SecKeyCreateSignature", +[](const void*, const void*, const void*, void** error) -> void* { return sec_no_key(error); });
+    reg("_SecKeyCopyPublicKey", +[](const void*) -> void* { return nullptr; });
+    reg("_SecSignTransformCreate", +[](const void*, void** error) -> void* { return sec_no_key(error); });
+    reg("_SecTransformSetAttribute", +[](const void*, const void*, const void*, void** error) -> uint8_t { sec_no_key(error); return 0; });
+    reg("_SecTransformExecute", +[](const void*, void** error) -> void* { return sec_no_key(error); });
+    reg("_SecKeyGetBlockSize", +[](void* key) -> size_t {
+        auto* const k = as_sec<SecKeyObj>(key, g_cls_sec_key);
+        return k ? (static_cast<size_t>(k->key.bits) + 7) / 8 : 0;
+    });
+    // CFGetTypeID says the same number for an object as the function of its kind: programs tell a key from a certificate by it.
+    for (const auto& [cls, id] : std::initializer_list<std::pair<const void*, uint64_t>>{
+             {g_cls_sec_cert, 300}, {g_cls_sec_key, 302}, {g_cls_sec_policy, 304}, {g_cls_sec_trust, 305}}) {
+        register_cf_type_id(cls, id);
+    }
+    reg("_SecKeyGetTypeID", +[]() -> unsigned long { return 302; });
+    reg("_SecIdentityGetTypeID", +[]() -> unsigned long { return 303; });
+    reg("_SecPolicyGetTypeID", +[]() -> unsigned long { return 304; });
+    reg("_SecTrustGetTypeID", +[]() -> unsigned long { return 305; });
     reg("_SecTrustGetCertificateCount", &sec_trust_count);
     reg("_SecTrustGetCertificateAtIndex", &sec_trust_cert_at);
     reg("_SecTrustCopyCertificateChain", &sec_trust_copy_chain);
@@ -1287,6 +1393,33 @@ void register_host_net_shims(loader::SymbolResolver& resolver) {
     reg_text("_kSecAttrKeyTypeRSA", "42");
     reg_text("_kSecAttrKeyTypeECSECPrimeRandom", "73");
     reg_text("_kSecAttrKeyTypeEC", "73");
+    reg_text("_kSecAttrKeyClassPublic", "0");
+    reg_text("_kSecAttrKeyClassPrivate", "1");
+    reg_text("_kSecAttrIsExtractable", "extr");
+    reg_text("_kSecAttrIsSensitive", "sens");
+    reg_text("_kSecAttrIsPermanent", "perm");
+    reg_text("_kSecAttrApplicationTag", "atag");
+    reg_text("_kSecClassKey", "keys");
+    reg_text("_kSecClassCertificate", "cert");
+    reg_text("_kSecMatchItemList", "m_ItemList");
+    reg_text("_kSecMatchSearchList", "m_SearchList");
+    reg_text("_kSecUseDataProtectionKeychain", "nleg");
+    reg_text("_kSecPrivateKeyAttrs", "private");
+    reg_text("_kSecPublicKeyAttrs", "public");
+    reg_text("_kSecValueRef", "v_Ref");
+    reg_text("_kSecTransformInputAttributeName", "INPUT");
+    reg_text("_kSecInputIsAttributeName", "InputIs");
+    reg_text("_kSecInputIsDigest", "Digest");
+    reg_text("_kSecKeyAlgorithmRSASignatureRaw", "algid:sign:RSA:raw");
+    reg_text("_kSecKeyAlgorithmECDSASignatureDigestX962", "algid:sign:ECDSA:digest-X962");
+    for (const auto& [hash, bytes] : std::initializer_list<std::pair<const char*, int>>{
+             {"SHA1", 20}, {"SHA224", 28}, {"SHA256", 32}, {"SHA384", 48}, {"SHA512", 64}}) {
+        const std::string h = hash;
+        reg_text(("_kSecKeyAlgorithmRSASignatureDigestPKCS1v15" + h).c_str(), ("algid:sign:RSA:digest-PKCS1v15:" + h).c_str());
+        reg_text(("_kSecKeyAlgorithmRSASignatureDigestPSS" + h).c_str(),
+                 ("algid:sign:RSA:digest-PSS:" + h + ":" + h + ":" + std::to_string(bytes)).c_str());
+        reg_text(("_kSecKeyAlgorithmECDSASignatureDigestX962" + h).c_str(), ("algid:sign:ECDSA:digest-X962:" + h).c_str());
+    }
     // SecCertificateCopyValues / SecPolicyCopyProperties keys and values.
     reg_text("_kSecPropertyKeyType", "type");
     reg_text("_kSecPropertyKeyLabel", "label");

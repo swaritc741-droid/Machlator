@@ -112,7 +112,7 @@ class LogPanel(
                         if (!activity.isFinishing && !activity.isDestroyed) show(when {
                             s == null -> str(R.string.could_not_count)
                             s.items.isEmpty() -> str(R.string.no_logs_to_delete)
-                            else -> filesText(s.files) + ", " + sizeText(s.bytes)
+                            else -> filesText(s.files) + countComma() + sizeText(s.bytes)
                         }, any = s == null || s.items.isNotEmpty())
                     }
                 }, "mlr-logs-count").start()
@@ -279,7 +279,7 @@ class LogPanel(
         if (same()) return str(R.string.today_at, time)
         day.add(Calendar.DAY_OF_YEAR, -1)
         if (same()) return str(R.string.yesterday_at, time)
-        return java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM, Locale.forLanguageTag(L10n.language)).format(Date(at)) + ", " + time
+        return java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM, Locale.forLanguageTag(L10n.language)).format(Date(at)) + countComma() + time
     }
 
     private fun lines(): List<String> = read?.let { if (onlyProblems) it.problems else it.tail }.orEmpty()

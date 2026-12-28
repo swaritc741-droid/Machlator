@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "../../core/plain_float_mode.hpp"
 #include "../metal/metal_runtime_pso_wait.hpp"
 
 namespace machlator::gfx::mvk::late {
@@ -163,6 +164,7 @@ void discard(VkPipeline p) {
 void start_threads(Pool& pool) {
     for (uint32_t i = 0; i < g_hooks.most; ++i) {
         std::thread([&pool, i] {
+            const PlainFloatMode plain;  // it has the mode of the game's thread that started it
             t_index = static_cast<int>(i);
             if (g_hooks.thread) g_hooks.thread(i, t_urgency = 0);
             pool.work(i);

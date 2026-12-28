@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "../../core/logger.hpp"
+#include "../../core/plain_float_mode.hpp"
 #include "constexpr_sampler.hpp"
 #include "msl_lexer.hpp"
 #include "msl_parser.hpp"
@@ -6562,6 +6563,7 @@ bool list_msl_entry_points(const std::string& source, const MslOptions& opts, st
 bool compile_msl_to_air(const std::string& source, const std::string& entry, const MslOptions& opts,
                         air::AirModule& out, MetallibFunction& out_fn, std::string& err,
                         std::vector<FunctionConstantName>* constants_read) {
+    const PlainFloatMode plain;  // on_deep_stack's thread takes it over
     err.clear();
     out = air::AirModule{};
     const std::shared_ptr<const Program> prog = front_end(source, opts, err);

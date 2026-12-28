@@ -16,7 +16,8 @@
 //      (g_prep, one set per snapshot of the fg_snap ring);
 //   2. optical flow (present thread): block motion between the previous and the current colour, seven pyramid levels,
 //      and its scene change detection;
-//   3. interpolation (present thread): the game's vectors and the optical flow as two vector fields of the frame in
+//   3. interpolation (present thread): things without depth and vectors get their own way (two passes of ours, see
+//      mlr_frameinterpolation_own_motion_pass.glsl), the game's vectors and the optical flow as two vector fields of the frame in
 //      between, disocclusion from the depths, the two colours blended along them, holes filled from a colour pyramid.
 // The colour of each frame is copied into one of two images of ours (st->src), so the passes read it as stored
 // (display-encoded bytes of an sRGB texture too) and the previous frame is still there one frame later.
@@ -26,7 +27,8 @@
 //     the camera from the game's matrices, the frame copied into the interpolator's output (interpolate());
 //   * the present path (set_present_fg_engine 1) for any game that runs the MetalFX temporal upscaler: the final
 //     frame with its interface, an assumed camera as for the FSR 3.1 upscaler, the frame written into a target of
-//     fg_present and shown through the same pacing as LSFG's (present_plan() / present_record()).
+//     fg_present and shown through the same pacing as LSFG's (present_plan() / present_record()). Engine 2 there puts a
+//     neural network in the place of step 3 (metal_runtime_mtlfx_nfru.inl).
 // Without motion vectors (the game does not run the MetalFX upscaler) there is nothing to prepare and no frame is made.
 namespace fsrfg {
 
@@ -69,6 +71,12 @@ constexpr uint32_t kFiInpaint16Spv[] = {
 constexpr uint32_t kFiHudMaskSpv[] = {
 #include "shaders/fsr3fi_hud_mask.spv.inc"
 };
+constexpr uint32_t kFiOwnMotionSpv[] = {
+#include "shaders/fsr3fi_own_motion.spv.inc"
+};
+constexpr uint32_t kFiOwnSettleSpv[] = {
+#include "shaders/fsr3fi_own_settle.spv.inc"
+};
 constexpr uint32_t kOfLumaSpv[] = {
 #include "shaders/fsr3of_prepare_luma.spv.inc"
 };
@@ -95,7 +103,7 @@ constexpr uint32_t kOfScaleSpv[] = {
 // optical flow in the order of fsr3of_bindings.inc.
 enum Prog : uint32_t {
     kFiDilate, kFiSetup, kFiReconDepth, kFiGameField, kFiGamePyramid, kFiFlowField, kFiDisocclusion, kFiInterp,
-    kFiColorPyramid, kFiInpaint, kFiInterp16, kFiInpaint16, kFiHudMask,
+    kFiColorPyramid, kFiInpaint, kFiInterp16, kFiInpaint16, kFiHudMask, kFiOwnMotion, kFiOwnSettle,
     kOfLuma, kOfPyramid, kOfScdHist, kOfScdDiv, kOfSearch, kOfFilter, kOfScale,
     kProgs
 };
@@ -103,14 +111,14 @@ constexpr uint32_t kOfFirst = kOfLuma;
 constexpr const uint32_t* kSpv[kProgs] = {
     kFiDilateSpv, kFiSetupSpv,        kFiReconDepthSpv, kFiGameFieldSpv, kFiGamePyramidSpv, kFiFlowFieldSpv,
     kFiDisocclusionSpv, kFiInterpSpv, kFiColorPyramidSpv, kFiInpaintSpv, kFiInterp16Spv,   kFiInpaint16Spv,
-    kFiHudMaskSpv,
+    kFiHudMaskSpv, kFiOwnMotionSpv,   kFiOwnSettleSpv,
     kOfLumaSpv, kOfPyramidSpv,        kOfScdHistSpv,    kOfScdDivSpv,    kOfSearchSpv,      kOfFilterSpv,
     kOfScaleSpv};
 constexpr size_t kSpvBytes[kProgs] = {
     sizeof(kFiDilateSpv), sizeof(kFiSetupSpv),        sizeof(kFiReconDepthSpv), sizeof(kFiGameFieldSpv),
     sizeof(kFiGamePyramidSpv), sizeof(kFiFlowFieldSpv), sizeof(kFiDisocclusionSpv), sizeof(kFiInterpSpv),
     sizeof(kFiColorPyramidSpv), sizeof(kFiInpaintSpv), sizeof(kFiInterp16Spv),   sizeof(kFiInpaint16Spv),
-    sizeof(kFiHudMaskSpv),
+    sizeof(kFiHudMaskSpv), sizeof(kFiOwnMotionSpv),   sizeof(kFiOwnSettleSpv),
     sizeof(kOfLumaSpv), sizeof(kOfPyramidSpv),        sizeof(kOfScdHistSpv),    sizeof(kOfScdDivSpv),
     sizeof(kOfSearchSpv), sizeof(kOfFilterSpv),       sizeof(kOfScaleSpv)};
 
@@ -137,7 +145,7 @@ enum Res : uint8_t {
     kInDepth, kInMotion,                 // the game's textures (prepare only)
     kDilDepth, kDilMv, kReconPrev,       // the prepared set of the frame
     kReconInterp, kGameX, kGameY, kFlowX, kFlowY, kDisocclusion, kPyramid, kPyrMip0, kDistortion = kPyrMip0 + kPyrMips,
-    kPrevSrc, kCurSrc, kPresentSrc, kHudMask, kOutput, kFlowVector, kScdOut, kScdHist, kScdPrev, kScdTemp, kCounters,
+    kPrevSrc, kCurSrc, kPresentSrc, kHudMask, kOwnMotion, kOutput, kFlowVector, kScdOut, kScdHist, kScdPrev, kScdTemp, kCounters,
     kOfIn0, kOfLevelIn = kOfIn0 + kLevels, kOfLevelPrevIn, kOfLevelWrite, kOfLevelPrev, kOfLevelRead, kOfLevelNext,
     kCbFi, kCbPyramid, kCbOf, kLinearSampler, kPointSampler, kResCount
 };
@@ -170,6 +178,7 @@ constexpr Named kFiNames[] = {
     // bound directly to the final presented drawable (with UI) while kPrevSrc / kCurSrc hold the clean HUD-less scene.
     {"r_present_backbuffer", kPresentSrc},
     {"r_mlr_hud_mask", kHudMask}, {"rw_mlr_hud_mask", kHudMask},
+    {"r_mlr_own_motion", kOwnMotion}, {"rw_mlr_own_motion", kOwnMotion},
     {"r_output", kOutput}, {"rw_output", kOutput},
     {"r_optical_flow", kFlowVector}, {"r_optical_flow_scd", kScdOut},
     {"r_counters", kCounters}, {"rw_counters", kCounters},
@@ -228,7 +237,7 @@ static_assert(sizeof(OfConstants) == 32, "must match cbOF in ffx_opticalflow_cal
 // frame slots one block per prepare slot (cbFI of the prepare pass, written on the render thread).
 constexpr uint32_t kFrames = 16;  // ring slots: a set or a block is written again 16 frames later
 constexpr VkDeviceSize kBlock = 256;
-enum Block : uint32_t { kBlkFi, kBlkPyrGame, kBlkPyrColor, kBlkOf0, kBlocks = kBlkOf0 + kLevels };
+enum Block : uint32_t { kBlkFi, kBlkPyrGame, kBlkPyrColor, kBlkNeural, kBlkOf0, kBlocks = kBlkOf0 + kLevels };
 constexpr VkDeviceSize kFrameBytes = kBlocks * kBlock;
 constexpr VkDeviceSize frame_block(uint32_t slot, uint32_t blk) { return slot * kFrameBytes + blk * kBlock; }
 constexpr VkDeviceSize prep_block(uint32_t slot) { return kFrames * kFrameBytes + slot * kBlock; }
@@ -244,7 +253,7 @@ struct Camera {
 };
 
 // --- settings ---------------------------------------------------------------------------------------------------
-constexpr uint32_t kPresentLsfg = 0, kPresentFsr = 1;
+constexpr uint32_t kPresentLsfg = 0, kPresentFsr = 1, kPresentNeural = 2;
 constexpr uint32_t kDispatchHudMaskBit = 1u << 16;  // FFX_FRAMEINTERPOLATION_DISPATCH_MLR_HUD_MASK
 std::atomic<uint32_t> g_present_engine{kPresentLsfg};  // set_present_fg_engine
 std::atomic<bool> g_ui_hudless{true};                  // Auto-HUDLess capture before first UI Load pass (on since 0.4.17)
@@ -257,10 +266,11 @@ std::atomic<bool> g_ui_reset_pending{false};           // UI switch flipped from
 // averages 2x2 pixels (MlrHalfSizeFlow), the interpolation is told the flow's scale (FiConstants::flow_scale).
 std::atomic<bool> g_half_flow{true};
 bool set_half_flow(bool on) { return g_half_flow.exchange(on, std::memory_order_relaxed); }
-// The present path asks for FSR frame generation (the engine and a multiplier: FSR makes one frame, x3 counts as x2).
+// The present path asks for frames made here (the engine and a multiplier: both make one frame, x3 counts as x2).
 bool present_on() {
-    return g_present_engine.load(std::memory_order_relaxed) == kPresentFsr && framegen::multiplier() >= 2;
+    return g_present_engine.load(std::memory_order_relaxed) != kPresentLsfg && framegen::multiplier() >= 2;
 }
+bool neural_chosen() { return g_present_engine.load(std::memory_order_relaxed) == kPresentNeural; }
 bool hudless_wanted() {
     return g_ui_hudless.load(std::memory_order_relaxed) && present_on();
 }
@@ -343,7 +353,7 @@ bool device_supports() {
 }
 
 // Pipelines, set layouts (from the bindings tables), the descriptor rings, the uniform and counter buffers. May take a
-// second the first time (20 compute pipelines): callers run it outside the recording lock.
+// second the first time (23 compute pipelines): callers run it outside the recording lock.
 bool ensure() {
     std::lock_guard lock(g_pmtx);
     if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return false;
@@ -690,12 +700,12 @@ bool prepare_locked(MlrMTLCommandBuffer* cb, uint32_t ring, uint64_t seq, MlrMTL
         VkCommandBuffer cmd = cb->cmd;
         interp_to_home(cmd, depth);
         interp_to_home(cmd, motion);
-        // The set's old contents go (the interpolation of four frames ago read them last).
+        // The set's old contents go (the interpolation of four frames ago read and wrote them last).
         VkImageMemoryBarrier ib[3]{};
         vk::VkAllocatedImage* imgs[3] = {&pr.dil_depth, &pr.dil_mv, &pr.recon};
         for (int i = 0; i < 3; ++i) {
             ib[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            ib[i].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            ib[i].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
             ib[i].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
             ib[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             ib[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -861,6 +871,20 @@ void note_copy_write(MlrMTLTexture* dst) {
     if (newest != 0) __atomic_store_n(&dst->fg_base_seq, newest, __ATOMIC_RELEASE);
 }
 
+// The upscaler pass whose scene was copied last: a menu shows the same one again and again.
+std::atomic<uint64_t> g_hudless_seq{0};
+
+// Whether the copy of the newest upscaler pass's scene is still to be made and could be made from `tex` (scene_split asks
+// before it lets a pass be ended for it).
+bool hudless_due(const MlrMTLTexture* tex) {
+    if (!hudless_wanted() || !tex || tex->tbuf_vk != VK_NULL_HANDLE || tex->vk_img.image == VK_NULL_HANDLE) return false;
+    const uint64_t newest = g_newest_prep_seq.load(std::memory_order_acquire);
+    if (newest == 0 || g_hudless_seq.load(std::memory_order_relaxed) == newest) return false;
+    VkFormat fmt = VK_FORMAT_UNDEFINED;
+    bool out16 = false;
+    return srgb_to_unorm(tex->vk_img.format) == tex->vk_img.format && source_format(tex->vk_img.format, fmt, out16);
+}
+
 // Called right before a Render Pass with loadAction == Load and no depth/stencil begins (outside any RecGuard): copies
 // the clean tone-mapped scene out of `tex` into the current frame's Prep slot once, before UI draws on top of it.
 void maybe_capture_hudless(MlrMTLCommandBuffer* cb, MlrMTLTexture* tex) {
@@ -936,6 +960,7 @@ void maybe_capture_hudless(MlrMTLCommandBuffer* cb, MlrMTLTexture* tex) {
                              tex->vk_img.array_layers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, home);
     }
     pr.hudless_seq = seq;
+    g_hudless_seq.store(seq, std::memory_order_relaxed);
     g_stat_hudless_caught.fetch_add(1, std::memory_order_relaxed);
     __atomic_store_n(&tex->fg_hudless_seq, seq, __ATOMIC_RELEASE);
     if (tex->fg_drawable) {
@@ -1014,6 +1039,8 @@ bool tagged_prep(uint64_t seq, PrepView& v, int& miss, uint64_t& consumed) {
     return true;
 }
 
+#include "metal_runtime_mtlfx_nfru.inl"
+
 // Everything the two present-thread steps keep from frame to frame. One for both users (they never run together);
 // `owner` tells them apart, a change restarts the history.
 struct State {
@@ -1027,12 +1054,13 @@ struct State {
     vk::VkAllocatedImage out{};     // the generated frame when the caller has no target of its own (made when needed)
     bool out16 = false;
     vk::VkAllocatedImage recon_interp{}, game_x{}, game_y{}, flow_x{}, flow_y{}, disocclusion{}, pyramid{}, distortion{},
-        hud_mask{};
+        hud_mask{}, own_motion{};
     VkImageView pyr_mip[kPyrMips]{};
     uint32_t pyr_levels = 1;
     vk::VkAllocatedImage of_in[2][kLevels]{}, of_flow[2][kLevels]{}, of_vector{}, scd_hist{}, scd_prev{}, scd_temp{},
         scd_out{};
     uint32_t of_w[kLevels]{}, of_h[kLevels]{};
+    nf::Images nf{};              // the neural generator's, while it is chosen
     uint32_t frame = 0;           // AMD's resourceFrameIndex: its parity picks the ping-pong halves
     uint32_t of_frame_index = 0;  // AMD's OpticalflowConstants::frameIndex (0 after a reset)
     bool cleared = false;         // the images have been cleared once (their memory starts undefined)
@@ -1073,8 +1101,8 @@ void for_each_image(State& st, F&& f) {
     for (vk::VkAllocatedImage& m : st.src) f(m);
     f(st.out);
     for (vk::VkAllocatedImage* m : {&st.recon_interp, &st.game_x, &st.game_y, &st.flow_x, &st.flow_y, &st.disocclusion,
-                                    &st.pyramid, &st.distortion, &st.hud_mask, &st.of_vector, &st.scd_hist, &st.scd_prev,
-                                    &st.scd_temp, &st.scd_out}) {
+                                    &st.pyramid, &st.distortion, &st.hud_mask, &st.own_motion, &st.of_vector, &st.scd_hist,
+                                    &st.scd_prev, &st.scd_temp, &st.scd_out}) {
         f(*m);
     }
     for (int h = 0; h < 2; ++h) {
@@ -1083,6 +1111,7 @@ void for_each_image(State& st, F&& f) {
             f(st.of_flow[h][l]);
         }
     }
+    nf::for_each_image(st.nf, f);
 }
 
 // Hands every image and view of a state to the deferred release (after the command buffers submitted so far) and frees
@@ -1159,6 +1188,7 @@ State* ensure_state(uint32_t dw, uint32_t dh, uint32_t rw, uint32_t rh, VkFormat
               make(st->pyramid, pw, ph, VK_FORMAT_R16G16B16A16_SFLOAT, "inpainting pyramid", st->pyr_levels) &&
               make(st->distortion, 1, 1, VK_FORMAT_R8G8_UNORM, "default distortion field") &&
               make(st->hud_mask, dw, dh, VK_FORMAT_R8_UNORM, "interface mask") &&
+              make(st->own_motion, (rw + 1) / 2, (rh + 1) / 2, VK_FORMAT_R16G16B16A16_SFLOAT, "own motion") &&
               make(st->of_vector, st->of_w[0], st->of_h[0], VK_FORMAT_R16G16_SINT, "optical flow") &&
               make(st->scd_hist, 256 * 9, 1, VK_FORMAT_R32_UINT, "scene change histogram") &&
               make(st->scd_prev, 256 * 9, 1, VK_FORMAT_R32_SFLOAT, "previous scene change histogram") &&
@@ -1243,7 +1273,10 @@ void begin_images(VkCommandBuffer cmd, State* st) {
         });
         st->cleared = true;
         st->history = false;
+    } else if (!st->nf.cleared && st->nf.weights.image != VK_NULL_HANDLE) {
+        nf::for_each_image(st->nf, [&](vk::VkAllocatedImage& m) { clear_image(cmd, m); });
     }
+    st->nf.cleared = st->nf.weights.image != VK_NULL_HANDLE;
 }
 
 // The frame's colour (`image`, in TRANSFER_SRC_OPTIMAL) into the current half of st->src, bytes as they are.
@@ -1271,11 +1304,12 @@ struct Input {
     VkImageView target = VK_NULL_HANDLE;
     bool target16 = false;
     bool target_bgr = false;  // the target's bytes are copied into a BGRA texture: red and blue are stored swapped
+    nfru::Net* net = nullptr;  // the neural generator is chosen and its network ready
 };
 
 // Steps 2 and 3 for the frame copied into st->src by copy_source(): optical flow, then interpolation into in.target.
-// Caller: begin_images() and copy_source() before, the recording lock held.
-void record(VkCommandBuffer cmd, State* st, const Input& in) {
+// Caller: begin_images() and copy_source() before, the recording lock held. True: the neural network makes the frame.
+bool record(VkCommandBuffer cmd, State* st, const Input& in) {
     const bool use_hudless = in.hudless && in.present_view != VK_NULL_HANDLE;
     if (st->was_hudless != use_hudless) {
         st->was_hudless = use_hudless;
@@ -1288,6 +1322,10 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
     // After a reset there is no previous frame to compare with; the mask is cleared then and the frame is a copy.
     const bool hud_mask = in.hud_mask && !use_hudless && interpolate && !reset;
     st->of_frame_index = reset ? 0 : st->of_frame_index + 1;
+    // The neural generator needs its own pictures of the frame before; the first frame is made by the passes below.
+    const bool nf_reset = reset || !st->nf.history;
+    nfru::Turn turn;
+    const bool neural = in.net && interpolate && !nf_reset && nfru::begin(*in.net, &turn);
 
     // --- constants ---
     const uint32_t slot = g_frame_next.fetch_add(1, std::memory_order_relaxed) % kFrames;
@@ -1338,6 +1376,27 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
     c.min_max_luminance[1] = in.max_lum;
     c.output_bgr = in.target_bgr ? 1 : 0;
     std::memcpy(ubo + frame_block(slot, kBlkFi), &c, sizeof(c));
+    if (in.net) {
+        const nf::Images& im = st->nf;
+        const auto size = [](int32_t (&to)[2], uint32_t w, uint32_t h) { to[0] = static_cast<int32_t>(w), to[1] = static_cast<int32_t>(h); };
+        nf::Constants nc{};
+        size(nc.output, dw, dh);
+        size(nc.render, cw, ch);
+        size(nc.grid, im.gw, im.gh);
+        size(nc.net, im.nw, im.nh);
+        size(nc.flow, st->lw, st->lh);
+        nc.transfer = in.transfer;
+        nc.flags = (nf_reset ? nf::kFlagReset : 0u) | (hud_mask ? nf::kFlagInterface : 0u);
+        static uint32_t s_seed = 0;
+        nc.seed = ++s_seed * 0x9E3779B9u;
+        // AMD's depth clip of the upscaler, as Arm's preparation has it: how far apart two depths are apart for sure.
+        const float tx = in.cam.tan_half_fov_x, ty = tx * static_cast<float>(dh) / static_cast<float>(dw);
+        const float grid = std::hypot(static_cast<float>(im.gw), static_cast<float>(im.gh));
+        nc.clip_separation = 1.37e-5f * std::sqrt(1.0f + tx * tx + ty * ty) * grid;
+        nc.clip_power = 1.0f + 2.0f * std::min(1.0f, grid / std::hypot(1920.0f, 1080.0f));
+        nc.answer_step = in.net->answer_step;
+        std::memcpy(ubo + frame_block(slot, kBlkNeural), &nc, sizeof(nc));
+    }
     // SPD over a w x h rectangle at the origin (AMD's ffxSpdSetup).
     const auto spd = [&](uint32_t blk, uint32_t w, uint32_t h, uint32_t groups[2]) {
         groups[0] = (w - 1) / 64 + 1;
@@ -1389,6 +1448,7 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
             case kCurSrc: return st->src[odd].view;
             case kPresentSrc: return use_hudless ? in.present_view : st->src[odd].view;
             case kHudMask: return st->hud_mask.view;
+            case kOwnMotion: return st->own_motion.view;
             case kOutput: return in.target;
             case kFlowVector: return st->of_vector.view;
             case kScdOut: return st->scd_out.view;
@@ -1419,6 +1479,7 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
         const bool fi = p < kOfFirst;
         if (fi && !interpolate) continue;
         if (p == kFiHudMask && !hud_mask) continue;
+        if (neural && fi && p != kFiSetup && p != kFiHudMask && !(use_hudless && (p == kFiInpaint || p == kFiInpaint16))) continue;
         // One permutation of the two passes that store the frame, by the target's format.
         if ((p == kFiInterp || p == kFiInpaint) && in.target16) continue;
         if ((p == kFiInterp16 || p == kFiInpaint16) && !in.target16) continue;
@@ -1441,6 +1502,20 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
         }
     }
     vkUpdateDescriptorSets(g_vk->device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    if (in.net) {
+        nf::write_sets(slot, st->nf, odd, neural, in.target16, *in.net, turn.slot, [&](nf::Res r) -> VkImageView {
+            switch (r) {
+                case nf::kDilatedDepth: return in.prep.dil_depth;
+                case nf::kDilatedVectors: return in.prep.dil_mv;
+                case nf::kPrevious: return st->src[odd ^ 1u].view;
+                case nf::kCurrent: return st->src[odd].view;
+                case nf::kInterface: return st->hud_mask.view;
+                case nf::kOpticalFlow: return st->of_vector.view;
+                case nf::kSceneChange: return st->scd_out.view;
+                default: return in.target;
+            }
+        });
+    }
 
     // --- commands ---
     // AMD's clears: the optical flow's on a reset, the interpolated depth every frame (inverted depth: the farthest
@@ -1456,7 +1531,13 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
             clear_image(cmd, prev_in[l]);
         }
     }
-    if (interpolate) clear_image(cmd, st->recon_interp);
+    if (neural) {
+        for (const vk::VkAllocatedImage* m : {&st->nf.motion_code, &st->nf.flow_code, &st->nf.reached, &st->nf.reached_before}) {
+            clear_image(cmd, *m);
+        }
+    } else if (interpolate) {
+        clear_image(cmd, st->recon_interp);
+    }
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT;
@@ -1467,7 +1548,7 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
     // beside: the pass has nothing to do with the one recorded just before it (neither reads or writes an image or a buffer
     // the other writes), so there is no barrier between the two and the GPU may run them at the same time.
     constexpr bool kBeside = true;
-    const auto run = [&](uint32_t p, uint32_t inst, uint32_t gx, uint32_t gy, uint32_t gz = 1, bool beside = false) {
+    const auto wait_for_last = [&](bool beside) {
         if (!first && !beside) {
             VkMemoryBarrier pb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             pb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -1476,42 +1557,49 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
                                  0, nullptr, 0, nullptr);
         }
         first = false;
+    };
+    const auto run = [&](uint32_t p, uint32_t inst, uint32_t gx, uint32_t gy, uint32_t gz = 1, bool beside = false) {
+        wait_for_last(beside);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipe[p]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_layout[p], 0, 1, &g_sets[p][slot][inst], 0, nullptr);
         vkCmdDispatch(cmd, std::max(1u, gx), std::max(1u, gy), std::max(1u, gz));
     };
 
+    const auto run_neural = [&](nf::Prog p, uint32_t w, uint32_t h, bool beside = false) {
+        wait_for_last(beside);
+        nf::dispatch(cmd, p, slot, w, h);
+    };
+
     const uint32_t rgx = (cw + 7) / 8, rgy = (ch + 7) / 8, dgx = (dw + 7) / 8, dgy = (dh + 7) / 8;
-    // The passes of step 3 that prepare the interpolation (ffx_frameinterpolation.cpp, ffxFrameInterpolationDispatch) need
-    // the colours, the prepared set and the scene change detection, but nothing of the block search. AMD records them after
-    // it; here each runs beside one pass of the search's coarsest levels. Those are a few work groups each, one waiting for
-    // the other, and would leave the GPU idle. Call by call in AMD's order, each behind a barrier after the one before it.
+    // The first two passes of step 3 need the colours, the prepared set and the scene change detection, but nothing of the block
+    // search. AMD records them after it; here each runs beside one pass of the search's coarsest levels. Those are a few work
+    // groups each, one waiting for the other, and would leave the GPU idle. Each is behind a barrier after the one before it.
+    // The neural generator's first passes follow in the same way (the mask, too, needs what kFiSetup counts).
     uint32_t next_prepare = 0;
     const auto prepare_beside = [&] {
-        if (!interpolate) return;
         switch (next_prepare++) {
             case 0:
+                if (!interpolate) break;
                 // Also zeroes the optical-flow vector fields (one entry per 8x8 block of the flow's input), which may be
                 // wider than the render size.
                 run(kFiSetup, 0, std::max(rgx, (st->of_w[0] + 7) / 8), std::max(rgy, (st->of_h[0] + 7) / 8), 1, kBeside);
                 break;
-            // AMD: the data preparation passes run only without a reset.
             case 1:
-                if (!reset) run(kFiGameField, 0, rgx, rgy, 1, kBeside);
+                if (hud_mask) run(kFiHudMask, 0, dgx, dgy, 1, kBeside);
                 break;
             case 2:
-                if (!reset) run(kFiGamePyramid, 0, game_groups[0], game_groups[1], 1, kBeside);
+                if (in.net) run_neural(nf::kCamera, 1, 1, kBeside);
                 break;
             case 3:
-                if (!reset) run(kFiDisocclusion, 0, rgx, rgy, 1, kBeside);
+                if (in.net) run_neural(nf::kWarpMotion, st->nf.gw, st->nf.gh, kBeside);
                 break;
             case 4:
-                if (hud_mask) run(kFiHudMask, 0, dgx, dgy, 1, kBeside);
+                if (neural) run_neural(nf::kFillMotion, st->nf.gw, st->nf.gh, kBeside);
                 break;
             default: break;
         }
     };
-    static_assert(kHalfLevels >= 2, "the block search has a pass for each of the five");
+    static_assert(kHalfLevels * 3 - 1 >= 5, "the block search has a pass for each of them");
 
     // Step 2: optical flow (ffx_opticalflow.cpp, dispatch): luma of the frame, its pyramid, scene change detection,
     // then from the coarsest level down: block search, median filter, scale to the level below.
@@ -1519,7 +1607,6 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
     run(kOfPyramid, 0, (st->lw - 1) / 64 + 1, (st->lh - 1) / 64 + 1);
     run(kOfScdHist, 0, ((st->lw / 4) / 3 + 31) / 32, 16, 9, kBeside);  // reads the luma, not its pyramid
     run(kOfScdDiv, 0, 9, 3);
-    if (interpolate && !reset) run(kFiReconDepth, 0, rgx, rgy, 1, kBeside);  // needs only the prepared set
     for (int32_t l = static_cast<int32_t>(st->levels) - 1; l >= 0; --l) {
         const uint32_t w = std::max(1u, st->lw >> l), h = std::max(1u, st->lh >> l);
         run(kOfSearch, static_cast<uint32_t>(l), ((w + 3) / 4 * 16 + 63) / 64, (h + 15) / 16);
@@ -1531,22 +1618,48 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
         prepare_beside();
     }
 
-    // Step 3, the rest: the flow's vectors into their field, the frame, its holes.
-    if (interpolate) {
+    if (neural) {
+        const nf::Images& im = st->nf;
+        run_neural(nf::kWarpFlow, im.nw, im.nh);
+        run_neural(nf::kFillFlow, im.nw, im.nh);
+        run_neural(nf::kPrepare, im.nw, im.nh);
+        nf::ask(cmd, slot, *in.net, turn, im);
+        run_neural(in.target16 ? nf::kBlend16 : nf::kBlend, dw, dh, kBeside);
+        // The interface over the scene without it; no holes are left for this pass to fill.
+        if (use_hudless) run(in.target16 ? kFiInpaint16 : kFiInpaint, 0, dgx, dgy);
+        g_stat_made.fetch_add(1, std::memory_order_relaxed);
+        nf::g_stat_neural.fetch_add(1, std::memory_order_relaxed);
+    } else if (interpolate) {
+        // Step 3, the rest (ffx_frameinterpolation.cpp, ffxFrameInterpolationDispatch). AMD: the data preparation runs only
+        // without a reset.
         if (!reset) {
+            // Things that left neither depth nor vectors get their own way first: it goes into the prepared set of this frame,
+            // which nothing else reads after this.
+            // The player can do without them (framegen::set_repair).
+            if (framegen::repair()) {
+                run(kFiOwnMotion, 0, ((cw + 1) / 2 + 7) / 8, ((ch + 1) / 2 + 7) / 8);
+                run(kFiOwnSettle, 0, rgx, rgy);
+            }
+            run(kFiReconDepth, 0, rgx, rgy);
+            run(kFiGameField, 0, rgx, rgy, 1, kBeside);
             // One thread per optical flow texel (8x8 groups) over the whole level-0 field: of_w = ceil(lw / 8). Until
             // 2026-12-09 floor(dw / 8 + 7) / 8, one group column / row short when dw % 64 is 1..7 (the shader's writes
             // are bounds-checked, so the extra threads are harmless).
-            run(kFiFlowField, 0, (st->of_w[0] + 7) / 8, (st->of_h[0] + 7) / 8);
+            run(kFiFlowField, 0, (st->of_w[0] + 7) / 8, (st->of_h[0] + 7) / 8, 1, kBeside);
+            run(kFiGamePyramid, 0, game_groups[0], game_groups[1]);
+            run(kFiDisocclusion, 0, rgx, rgy);
         }
         run(in.target16 ? kFiInterp16 : kFiInterp, 0, dgx, dgy);
         run(kFiColorPyramid, 0, color_groups[0], color_groups[1]);
         run(in.target16 ? kFiInpaint16 : kFiInpaint, 0, dgx, dgy);
         g_stat_made.fetch_add(1, std::memory_order_relaxed);
+        if (neural_chosen()) nf::g_stat_instead.fetch_add(1, std::memory_order_relaxed);
     }
     g_stat_fed.fetch_add(1, std::memory_order_relaxed);
     st->frame = (st->frame + 1) % 16;  // AMD's FFX_OPTICALFLOW_MAX_QUEUED_FRAMES
     st->history = true;
+    st->nf.history = in.net != nullptr;
+    return neural;
 }
 
 // A colour format the passes can read and copy: 8-bit and 10-bit UNORM (sRGB as its UNORM twin: the copy takes the
@@ -1903,6 +2016,13 @@ void present_plan(MlrMTLTexture* src, bool& feed, bool& generate, bool& target16
                                 in.prep.hw == src->vk_img.width && in.prep.hh == src->vk_img.height &&
                                 in.prep.hudless_fmt == src_fmt);
     in.hud_mask = g_ui_mask.load(std::memory_order_relaxed);
+    if (neural_chosen()) {
+        in.net = nf::ready_net(st->dw, st->dh);
+        if (in.net && !nf::ensure_images(st->nf, *in.net)) in.net = nullptr;
+    } else {
+        nf::rest();
+        if (st->nf.weights.image != VK_NULL_HANDLE) nf::release(st->nf);
+    }
     g_pending.st = st;
     g_pending.in = in;
     g_why.store(nullptr, std::memory_order_relaxed);
@@ -1925,6 +2045,7 @@ bool present_record(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, VkImageView tar
     in.reset = note_gap(st, in.prep.seq);
     const bool use_hudless = in.hudless && in.prep.hudless_img != VK_NULL_HANDLE && src->vk_img.view != VK_NULL_HANDLE;
     const bool was_reset = in.reset || !st->history || (st->was_hudless != use_hudless);
+    bool neural = false;
     begin_images(cmd, st);
     const VkImageLayout home = src->vk_img.current_layout;
     if (use_hudless) {
@@ -1932,7 +2053,7 @@ bool present_record(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, VkImageView tar
         copy_source(cmd, st, in.prep.hudless_img, 0, 0);
         cmd_transition_image(cmd, src->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, src->vk_img.mip_levels,
                              src->vk_img.array_layers, home, VK_IMAGE_LAYOUT_GENERAL);
-        record(cmd, st, in);
+        neural = record(cmd, st, in);
         cmd_transition_image(cmd, src->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, src->vk_img.mip_levels,
                              src->vk_img.array_layers, VK_IMAGE_LAYOUT_GENERAL, home);
     } else {
@@ -1943,7 +2064,7 @@ bool present_record(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, VkImageView tar
         copy_source(cmd, st, src->vk_img.image, 0, 0);
         cmd_transition_image(cmd, src->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, src->vk_img.mip_levels,
                              src->vk_img.array_layers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, home);
-        record(cmd, st, in);
+        neural = record(cmd, st, in);
     }
     if (target != VK_NULL_HANDLE) {
         g_stat_ui_frames.fetch_add(1, std::memory_order_relaxed);
@@ -1955,8 +2076,8 @@ bool present_record(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, VkImageView tar
     if (bc_wanted(cb)) {
         cenc_finish_dispatch(cmd);  // the passes' writes before the breadcrumb (as after every compute unit)
         char d[96];
-        std::snprintf(d, sizeof(d), "FSR 3.1 frame generation %ux%u (vectors %ux%u, flow on %ux%u)%s", st->dw, st->dh,
-                      in.prep.cw, in.prep.ch, st->lw, st->lh, target == VK_NULL_HANDLE ? ", optical flow only" : "");
+        std::snprintf(d, sizeof(d), "%s frame generation %ux%u (vectors %ux%u, flow on %ux%u)%s", neural ? "NFRU" : "FSR 3.1",
+                      st->dw, st->dh, in.prep.cw, in.prep.ch, st->lw, st->lh, target == VK_NULL_HANDLE ? ", optical flow only" : "");
         breadcrumb(cb, cmd, d);  // its own unit in the GPU profile
     }
     static std::atomic<uint64_t> s_n{0};
@@ -1969,6 +2090,16 @@ bool present_record(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, VkImageView tar
                  in.hud_mask && !use_hudless ? 1 : 0,
                  was_reset ? 1 : 0,
                  target == VK_NULL_HANDLE ? "none (optical flow only)" : (in.target16 ? "RGBA16F" : "RGBA8"));
+    }
+    if (neural_chosen()) {
+        static uint64_t s_frames = 0, s_neural = 0;
+        s_neural += neural ? 1 : 0;
+        if ((neural && s_neural <= 2) || (++s_frames & 1023) == 0) {
+            int state = 0;
+            MLR_LOGI(kTag, "NFRU: %llu frames made by the network, this one %s: %s",
+                     static_cast<unsigned long long>(nf::g_stat_neural.load(std::memory_order_relaxed)), neural ? "too" : "not",
+                     nf::status(&state).c_str());
+        }
     }
     return true;
 }
@@ -2057,8 +2188,9 @@ bool fallback_tick(bool lsfg_available) {
     return lsfg_available;
 }
 
-// FSR chosen but off (multiplier 0, another engine): the notice goes.
+// FSR chosen but off (multiplier 0, another engine): the notice goes, and the network.
 void fallback_idle() {
+    nf::rest();
     g_hint.store(kHintNone, std::memory_order_relaxed);
     g_lsfg_instead.store(false, std::memory_order_relaxed);
 }
@@ -2067,30 +2199,36 @@ int hint() { return g_hint.load(std::memory_order_relaxed); }
 
 // One line for the in-game panel; "!" first marks a failure.
 std::string status_text() {
-    if (g_failed) return "! FSR 3.1: unavailable on this GPU (see the log)";
+    const bool neural = neural_chosen();
+    const std::string name = neural ? "NFRU" : "FSR 3.1";
+    if (g_failed) return "! " + name + ": unavailable on this GPU (see the log)";
     if (g_lsfg_instead.load(std::memory_order_relaxed)) {
-        return "! FSR 3.1: the game gives no motion vectors (turn on its MetalFX upscaler); LSFG makes the frames "
+        return "! " + name + ": the game gives no motion vectors (turn on its MetalFX upscaler); LSFG makes the frames "
                "meanwhile";
     }
     if (g_hint.load(std::memory_order_relaxed) == kHintNoVectors) {
-        return "! FSR 3.1: the game gives no motion vectors - turn on the MetalFX upscaler in its graphics settings";
+        return "! " + name + ": the game gives no motion vectors - turn on the MetalFX upscaler in its graphics settings";
     }
     const uint64_t made = g_stat_made.load(std::memory_order_relaxed);
     const uint64_t fed = g_stat_fed.load(std::memory_order_relaxed);
     const uint64_t left = framegen::stats().left_out;  // fg_present counts both engines there (no swapchain image)
     char buf[460];
-    if (!present_on()) {
-        std::snprintf(buf, sizeof(buf), "FSR 3.1 ready (off)");
-        return buf;
-    }
+    if (!present_on()) return name + " ready (off)";
     const char* why = g_why.load(std::memory_order_relaxed);
     if (why) {
-        std::snprintf(buf, sizeof(buf), "FSR 3.1: no frames now - %s", why);
+        std::snprintf(buf, sizeof(buf), "%s: no frames now - %s", name.c_str(), why);
         return buf;
     }
-    int len = std::snprintf(buf, sizeof(buf), "FSR 3.1 x2 running: %llu frames inserted over %llu game frames, %llu left out",
+    std::string first;
+    if (neural) {
+        int state = 0;
+        const std::string net = nf::status(&state);
+        if (state < 1) return (state < 0 ? "! NFRU: " : "NFRU: ") + net;
+        first = " | " + net;
+    }
+    int len = std::snprintf(buf, sizeof(buf), "%s x2 running: %llu frames inserted over %llu game frames, %llu left out%s", name.c_str(),
                             static_cast<unsigned long long>(made), static_cast<unsigned long long>(fed),
-                            static_cast<unsigned long long>(left));
+                            static_cast<unsigned long long>(left), first.c_str());
     if (len > 0 && static_cast<size_t>(len) < sizeof(buf)) {
         std::snprintf(buf + len, sizeof(buf) - static_cast<size_t>(len),
                       " | UI: without it %llu, held by the mask %llu of %llu",

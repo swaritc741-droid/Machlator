@@ -35,6 +35,7 @@
 #include "../core/logger.hpp"
 #include "../loader/symbol_resolver.hpp"
 #include "darwin_crt.hpp"
+#include "guest_locale.hpp"
 #include "libcxx_layout.hpp"
 
 namespace machlator::darwin {
@@ -599,12 +600,7 @@ std::locale named_locale(const char* name) {
     try {
         return std::locale(name);
     } catch (const std::runtime_error&) {
-        const auto lower = [](char c) { return c >= 'a' && c <= 'z'; };
-        const auto upper = [](char c) { return c >= 'A' && c <= 'Z'; };
-        const std::string_view n(name);
-        const bool mac_name = n.size() >= 5 && lower(n[0]) && lower(n[1]) && n[2] == '_' && upper(n[3]) && upper(n[4]) &&
-                              (n.size() == 5 || n[5] == '.' || n[5] == '@');
-        if (!mac_name) throw;
+        if (!is_mac_locale_name(name)) throw;
     }
     MLR_LOGI(kTag, "std::locale(\"%s\"): not one of Android's locales, C.UTF-8 is used", name);
     return std::locale("C.UTF-8");

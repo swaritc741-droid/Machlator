@@ -16,7 +16,7 @@ void draw_breadcrumb_locked(MlrMTLRenderCommandEncoder* enc, const char* kind, u
     }
     if (!g_draw_bc_on || !enc->cmd_buf || !bc_wanted(enc->cmd_buf)) return;
     const PFN_vkCmdWriteBufferMarkerAMD mark = g_vk->write_buffer_marker();
-    if (!mark && !g_draw_bc_record_only) return;  // Mali: records without the GPU marker (g_draw_bc_record_only)
+    if (!mark && !g_draw_bc_record_only) return;  // records without the GPU's marker (g_draw_bc_record_only)
     uint32_t seq = g_draw_bc_seq.fetch_add(1, std::memory_order_relaxed) + 1;
     if (seq == 0) seq = g_draw_bc_seq.fetch_add(1, std::memory_order_relaxed) + 1;  // 0 means "never written"
     DrawBcInfo info;
@@ -678,7 +678,12 @@ void enc_draw_indexed_impl(
         bind_vertex_buffers_locked(enc);
         if (enc->dp_pass) {
             frame_probe::dp_note_data(enc, idx_buf->vk_buf.buffer, idx_off, vk_it == VK_INDEX_TYPE_UINT16, idx_count, base_vertex);
-            frame_probe::dp_draw_begin(enc, "drawIndexed", idx_count * std::max<uint64_t>(1, inst_count));
+            char mesh[96];
+            std::snprintf(mesh, sizeof(mesh), " ib%05llx+%llu bv%lld i%llu+%llu",
+                          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(idx_buf) >> 4 & 0xFFFFF),
+                          static_cast<unsigned long long>(idx_off), static_cast<long long>(base_vertex),
+                          static_cast<unsigned long long>(inst_count), static_cast<unsigned long long>(base_inst));
+            frame_probe::dp_draw_begin(enc, "drawIndexed", idx_count * std::max<uint64_t>(1, inst_count), mesh);
         }
         if (__builtin_expect(run.host != nullptr, 0)) {
             draw_merge::record_locked(enc, run, call);
@@ -769,16 +774,22 @@ void enc_draw_indexed_impl(
 // (leave_out_empty_indirect_draws): Resident Evil Village ran for up to 14 minutes with plain indirect draws and lost
 // the GPU in an indexed indirect draw in every run with the counted ones that reached its world, with the same driver
 // file; whether the counted draw is the cause is not proven, but nobody else is known to need it.
+// Up to 0.6.32 on Turnip only. With Qualcomm's driver Assassin's Creed Shadows lost the GPU in every run we have that
+// loaded its world. In the two with breadcrumbs (2026-12-26, driver 891.17) it hung without a fault address, three or four
+// frames in a row, a few frames after the world's geometry appeared: once in the G-buffer pass of 32 indirect draws, once
+// in the full-screen pass right after three of them. The chip is the same, so the rule is the chip's, not the driver's.
+// Not proven there: with performance diagnostics "Single draws of the GPU's size" counts such arguments, and with GPU
+// breadcrumbs the report of a loss lists them.
 std::atomic<bool> g_leave_out_empty_indirect{false};
 
 bool skip_empty_indirect() {
     static const bool s_on = [] {
         const bool asked = g_leave_out_empty_indirect.load(std::memory_order_acquire);
-        const bool on = asked && g_vk->is_mesa_turnip() && g_vk->has_draw_indirect_count();
+        const bool on = asked && g_vk->gpu().adreno() && g_vk->has_draw_indirect_count();
         MLR_LOGI(kTag, "Indirect draws without vertices: %s",
                  on ? "left out by the GPU (the vertex count is the draw count)"
                  : !asked ? "drawn as they are (the usual way)"
-                          : "drawn as they are (not Turnip, or no drawIndirectCount)");
+                          : "drawn as they are (not an Adreno, or no drawIndirectCount)");
         return on;
     }();
     return s_on;
@@ -813,6 +824,7 @@ void enc_draw_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuf
         bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
     }
     if (!cmd_set_primitive_type(enc->rec, prim, no_raster)) return;
+    if (__builtin_expect(trail::g_on, 0)) trail::next_arguments(enc, ibuf->vk_buf.buffer, ioff, 16);
     apply_raster_state_locked(enc, by_class);
     bind_vertex_buffers_locked(enc);
     if (enc->dp_pass) frame_probe::dp_draw_begin(enc, "drawIndirect", 0);
@@ -858,6 +870,7 @@ void enc_draw_indexed_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, u
         bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
     }
     if (!cmd_set_primitive_type(enc->rec, prim, no_raster)) return;
+    if (__builtin_expect(trail::g_on, 0)) trail::next_arguments(enc, indbuf->vk_buf.buffer, indoff, 20);
     apply_raster_state_locked(enc, by_class);
     bind_index_buffer_locked(enc, ibuf->vk_buf.buffer, ioff, vk_it);
     bind_vertex_buffers_locked(enc);
@@ -1061,6 +1074,7 @@ void resolve_visibility_results_locked(MlrMTLRenderCommandEncoder* enc) {
                 } else {
                     const uint64_t v = s[j - 1].mode == 2 /* Counting */ ? 65536ull : 1ull;
                     vkCmdUpdateBuffer(cmd, b->vk_buf.buffer, off, sizeof(v), &v);
+                    mirrors::gpu_writes(enc->cmd_buf, b->vk_buf.buffer, off, sizeof(v));
                     ++visible;
                     shared += j - i > 1;
                 }
@@ -1078,6 +1092,7 @@ void resolve_visibility_results_locked(MlrMTLRenderCommandEncoder* enc) {
                 vkCmdCopyQueryPoolResults(cmd, p->pool, single[i].query, static_cast<uint32_t>(n), b->vk_buf.buffer,
                                           single[i].offset, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
             }
+            mirrors::gpu_writes(enc->cmd_buf, b->vk_buf.buffer, single[i].offset, uint64_t{8} * n);
             copied += static_cast<uint32_t>(n);
             ++copies;
             i += n;
@@ -1217,13 +1232,13 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
             // Run-wide draw counter (HUD, frame probe): one add per pass instead of one per draw. A parallel
             // encoder's root carries the draws of its sub-encoders (added above when each of them ended).
             g_total_draw_count.fetch_add(enc->prof_draws, std::memory_order_relaxed);
-            if (rb_trace::on()) rb_trace::pass_end(enc, static_cast<uint32_t>(enc->prof_draws));
             skin_stats::add_pass(enc);
             gbuf_log::add_pass(enc);
             lrz_stats::add_pass(enc);
             ui_audit::on_pass_end(enc);  // interface audit: the pass's line (returns at once outside its frames)
             if (enc->fg_color0) {
                 fsr_note_pass_end(enc->fg_color0, enc->fg_color0_load, enc->prof_draws);
+                scene_split::pass_ended(enc);
             }
         }
         // A frame-probe pass records into the probe's shared readback state (exclusive mode); any other pass only
@@ -1232,6 +1247,7 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
             vis_end_active_locked(enc);  // inside the pass that began it
             pass_join::end_or_leave_open_locked(enc);
             if (mesh_fallback::active()) mesh_fallback::pass_ended_locked(enc);
+            if (__builtin_expect(trail::g_on, 0)) trail::pass_ended_locked(enc);
             const bool left_more = enc->shadow3d_n != 0 || enc->resolve_n != 0 || enc->cpu_fill_n != 0 || enc->vis_buf;
             shadow3d::store(enc->cmd_buf->cmd, enc->shadow3d, enc->shadow3d_n);
             enc->shadow3d_n = 0;
@@ -1240,6 +1256,7 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
             for (uint32_t i = 0; i < enc->cpu_fill_n; ++i) tex_cpu_copy_fill_locked(enc->cmd_buf, enc->cpu_fill[i]);
             enc->cpu_fill_n = 0;
             if (g_perf_diag) batch_counts::copy_locked(enc->cmd_buf);
+            if (g_perf_diag) draw_inputs::copy_locked(enc->cmd_buf);
             if (!enc->cmd_buf->cmd.left_open) sync_test::full_barrier(enc->cmd_buf->cmd, sync_test::kRpEnd);
             resolve_visibility_results_locked(enc);
             enc->cmd_buf->enc_since_rp = 0;
@@ -1361,7 +1378,10 @@ void* make_compute_encoder(MlrMTLCommandBuffer* cb, uint64_t dispatch_type) {
     enc->concurrent = dispatch_type == 1 && concurrent_compute();
     enc->barrier_due = true;  // the state is a block of zeros
     hot_add(dispatch_type == 1 ? kHotComputeEncConcurrent : kHotComputeEncSerial);
-    if (cb) ++cb->enc_since_rp;  // render pass statistics
+    if (cb) {
+        ++cb->enc_since_rp;  // render pass statistics
+        cb->has_compute.store(true, std::memory_order_relaxed);
+    }
     note_other_work(cb);
     return adopt_cb_transient(cb, enc->obj);  // the object: what a program gets
 }
@@ -1504,7 +1524,9 @@ bool cenc_dispatch_prologue_locked(MlrMTLComputeCommandEncoder* enc, VkPipeline 
     // source and destination are the same stage), about 150 a frame in the open world. It is required whenever this
     // dispatch reads or overwrites what the previous one wrote, and which dispatches do is not known here. Measured
     // in 0.1.128 with an experiment that dropped 94 of 148 of them per frame: GPU time moved by at most 0.5 ms of
-    // 78 (docs/optimization-audit-3.md), so there is nothing to gain from tracking dispatch dependencies.
+    // 78 (docs/optimization-audit-3.md). Test build 0.6.32 did track them, for a game with 950 short dispatches a frame
+    // (Assassin's Creed Shadows): 681 of these waits became 357, the GPU time stayed as it was, and it took 14.5 ms of
+    // CPU time a frame. A wait costs 0.7 - 1.2 us on an Adreno 840, so there is nothing to gain here.
     //
     // An encoder the game made concurrent says it itself: its dispatches are independent of each other until the next
     // memoryBarrier... (Metal tracks nothing inside such an encoder). The barrier of its first dispatch holds for all of
@@ -1752,6 +1774,7 @@ bool probe_log_draw(MlrMTLRenderCommandEncoder* enc, const char* what) {
         return true;
     }
     tex_dump::on_draw(enc, what);  // machlator_texdump (returns at once unless armed)
+    draw_inputs::on_draw(enc, what);  // machlator_draw_inputs (the same)
     diag_watch::on_draw(enc);      // a game profile's scheduled watch (returns at once outside its windows)
     ui_audit::on_draw(enc);        // interface audit (returns at once outside its frames)
     if (enc && enc->active_pso && enc->probe_pass && frame_probe::rd_on()) {
@@ -1794,9 +1817,7 @@ void log_video_sized_upload(const char* how, const MlrMTLTexture* t, uint64_t w,
     // middle "rows" (h/2)*bpr lay past the game's buffer of h/4 block rows. Disco Elysium, log 203349 (0.2.12): a
     // 960x540 BC upload by replaceRegion, SIGSEGV on 'Job.Worker 5' at log_video_sized_upload while loading.
     if (t && t->vk_img.format != VK_FORMAT_UNDEFINED) {
-        uint32_t blk_bytes = 0, blk_dim = 1;
-        vk_format_block_info(t->vk_img.format, blk_bytes, blk_dim);
-        if (blk_dim > 1) return;
+        if (vk_format_block_info(t->vk_img.format).block()) return;
     }
     static std::atomic<uint32_t> s_n{0};
     const uint32_t n = s_n.fetch_add(1, std::memory_order_relaxed);
@@ -1957,29 +1978,6 @@ std::vector<BcRes> cenc_bc_resources(const MlrMTLComputeCommandEncoder* enc) {
     return out;
 }
 
-// dispatchThreadgroups:threadsPerThreadgroup:
-// Readback trace (rb_trace): one line per dispatch of the traced frames, also those dropped.
-void rbt_dispatch(const MlrMTLComputeCommandEncoder* enc, uint64_t gx, uint64_t gy, uint64_t gz, MTLSize tg,
-                  const char* what) {
-    char b[240];
-    std::snprintf(b, sizeof(b), "C cb=%p enc=%p %s %s groups=%llux%llux%llu tg=%llux%llux%llu",
-                  enc ? static_cast<const void*>(enc->cmd_buf) : nullptr, static_cast<const void*>(enc),
-                  (enc && enc->active_pso) ? trace_fn_tag(enc->active_pso->fn).c_str() : "(no pipeline state)", what,
-                  static_cast<unsigned long long>(gx), static_cast<unsigned long long>(gy),
-                  static_cast<unsigned long long>(gz), static_cast<unsigned long long>(tg.width),
-                  static_cast<unsigned long long>(tg.height), static_cast<unsigned long long>(tg.depth));
-    rb_trace::add(b);
-    // The kernels of the first traced frame go to the shader dump folder (.spv + .air.bc, once each): Death Stranding's
-    // pyramid kernels (cs:95f58d39b2f7 level 0, cs:7b1641cd6610 levels 1-6, 0.4.31 log 221815) run and leave zeros.
-    if (enc && enc->active_pso && enc->active_pso->fn && rb_trace::first_window()) {
-        dump_function_later(enc->active_pso->fn, "readback trace: dispatched in the traced frame");
-        // The kernel's argument table now (encode time), again at commit and at completion (rb_trace::resolve_args).
-        const uint64_t ab = enc->cs_args.buffers[16];
-        rb_trace::add("  args at encode: " + rb_trace::describe_args(ab));
-        rb_trace::note_args(enc->cmd_buf, trace_fn_tag(enc->active_pso->fn), ab);
-    }
-}
-
 // off960x (probe_skip): a dispatch whose grid covers exactly 960x540 while the 960x540 view is being skipped.
 bool probe_skip_dispatch(MlrMTLComputeCommandEncoder* enc, uint64_t cover_w, uint64_t cover_h, const MTLSize& tg) {
     if (!probe_skip::on() || !enc || !enc->active_pso) return false;
@@ -2027,11 +2025,10 @@ bool ao_tile_retile(MlrMTLComputeCommandEncoder* enc, MTLSize& groups, MTLSize& 
     return true;
 }
 
+// dispatchThreadgroups:threadsPerThreadgroup:
 void cenc_dispatch(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, MTLSize tg) {
     if (groups.width == 0 || groups.height == 0 || groups.depth == 0) return;  // nothing to run (up to 0.3.7: one group)
-    const bool rbt = rb_trace::on();
     if (!dispatch_groups_plausible(enc, groups.width, groups.height, groups.depth, tg)) {
-        if (rbt) rbt_dispatch(enc, groups.width, groups.height, groups.depth, tg, "DROPPED (implausible groups)");
         return;
     }
     uint32_t gx = static_cast<uint32_t>(std::max<uint64_t>(1, groups.width));
@@ -2039,7 +2036,6 @@ void cenc_dispatch(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, 
     uint32_t gz = static_cast<uint32_t>(std::max<uint64_t>(1, groups.depth));
     const uint64_t heavy_groups = static_cast<uint64_t>(gx) * gy * gz;  // before ao_tile: keep the heavy heuristic
     if (!dispatch_guard_allows(enc)) {
-        if (rbt) rbt_dispatch(enc, gx, gy, gz, tg, "DROPPED (dispatch guard)");
         return;
     }
     if (bg3fx::skip_dispatch(enc)) return;
@@ -2059,7 +2055,6 @@ void cenc_dispatch(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, 
     PushConstantsData pc{};
     const VkPipeline pipe = cenc_prepare_dispatch_args(enc, tg, region ? enc->stage_in_grid : no_grid, pc);
     if (pipe == VK_NULL_HANDLE) {
-        if (rbt) rbt_dispatch(enc, gx, gy, gz, tg, "DROPPED (no pipeline)");
         return;
     }
     const bool legacy = legacy_record_paths();
@@ -2069,7 +2064,6 @@ void cenc_dispatch(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, 
     }
     RecGuard rg(enc->cmd_buf);
     if (!legacy && !cenc_dispatch_prologue_locked(enc, pipe, pc, false)) {
-        if (rbt) rbt_dispatch(enc, gx, gy, gz, tg, "DROPPED (prologue)");
         return;
     }
     cs_tg_stats::count_direct(gx, gy, gz, tg);
@@ -2077,10 +2071,6 @@ void cenc_dispatch(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, 
     group_parts::others_locked(enc, pipe, [=](VkCommandBuffer cmd) { vkCmdDispatch(cmd, gx, gy, gz); });
     if (enc->active_pso) {
         if (g_perf_diag) cull_watch::note_dispatch(gbuf_log::fn_hash8(enc->active_pso->fn), enc->cmd_buf, enc->cs_args.buffers[16], gx, gy, gz);
-    }
-    if (rbt) rbt_dispatch(enc, gx, gy, gz, tg, "ran");
-    if (rb_trace::g_any_level_kernel.load(std::memory_order_relaxed) && enc->active_pso) {
-        rb_trace::post_after_dispatch(enc->cmd_buf->cmd, enc->cmd_buf, trace_fn_tag(enc->active_pso->fn));
     }
     enc->cmd_buf->compute_finish_pending = true;
     diag_watch::after_dispatch(enc, gx, gy, gz);  // a game profile's scheduled watch (returns at once outside its windows)
@@ -2135,10 +2125,8 @@ void cenc_dispatch_threads(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize 
     const uint32_t grid[3] = {static_cast<uint32_t>(threads.width), static_cast<uint32_t>(threads.height),
                               static_cast<uint32_t>(threads.depth)};
     PushConstantsData pc{};
-    const bool rbt = rb_trace::on();
     const VkPipeline pipe = cenc_prepare_dispatch_args(enc, tg, grid, pc);
     if (pipe == VK_NULL_HANDLE) {
-        if (rbt) rbt_dispatch(enc, threads.width, threads.height, threads.depth, tg, "threads DROPPED (no pipeline)");
         return;
     }
     const bool legacy = legacy_record_paths();
@@ -2160,10 +2148,6 @@ void cenc_dispatch_threads(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize 
     group_parts::others_locked(enc, pipe, [=](VkCommandBuffer cmd) { vkCmdDispatch(cmd, gx, gy, gz); });
     if (enc->active_pso) {
         if (g_perf_diag) cull_watch::note_dispatch(gbuf_log::fn_hash8(enc->active_pso->fn), enc->cmd_buf, enc->cs_args.buffers[16], gx, gy, gz);
-    }
-    if (rbt) rbt_dispatch(enc, threads.width, threads.height, threads.depth, tg, "threads ran (groups = threads)");
-    if (rb_trace::g_any_level_kernel.load(std::memory_order_relaxed) && enc->active_pso) {
-        rb_trace::post_after_dispatch(enc->cmd_buf->cmd, enc->cmd_buf, trace_fn_tag(enc->active_pso->fn));
     }
     enc->cmd_buf->compute_finish_pending = true;
     diag_watch::after_dispatch(enc, gx, gy, gz);

@@ -68,7 +68,7 @@ object Components {
                     if (there) AlertDialog.Builder(activity)
                         .setTitle(str(R.string.could_not_install))
                         .setMessage(why)
-                        .setPositiveButton("OK", null)
+                        .setPositiveButton(str(android.R.string.ok), null)
                         .show()
                     else Toast.makeText(app, why, Toast.LENGTH_LONG).show()
                     then(null)
@@ -156,7 +156,7 @@ object Components {
                         Toast.LENGTH_LONG).show()
                 }.onFailure { e ->
                     AlertDialog.Builder(activity).setTitle("Lossless.dll").setMessage("$name: ${e.message}")
-                        .setPositiveButton("OK", null).show()
+                        .setPositiveButton(str(android.R.string.ok), null).show()
                 }
                 then()
             }
@@ -264,12 +264,12 @@ object Components {
                 result.onSuccess { p ->
                     val warning = npuWarning(p.arch)
                     if (warning == null) Toast.makeText(activity, str(R.string.installed, p.title), Toast.LENGTH_LONG).show()
-                    else AlertDialog.Builder(activity).setTitle(p.title).setMessage(warning).setPositiveButton("OK", null).show()
+                    else AlertDialog.Builder(activity).setTitle(p.title).setMessage(warning).setPositiveButton(str(android.R.string.ok), null).show()
                 }.onFailure { e ->
                     if ((e as? NpuPacks.Refused)?.why != NpuPacks.Why.CANCELLED) AlertDialog.Builder(activity)
                         .setTitle(str(R.string.could_not_install))
                         .setMessage("$name\n\n${npuReason(e)}")
-                        .setPositiveButton("OK", null)
+                        .setPositiveButton(str(android.R.string.ok), null)
                         .show()
                 }
                 then()
@@ -334,12 +334,70 @@ object Components {
                     if (!cancelled.get()) AlertDialog.Builder(activity)
                         .setTitle(str(R.string.could_not_download))
                         .setMessage(e.message ?: e.javaClass.simpleName)
-                        .setPositiveButton("OK", null)
+                        .setPositiveButton(str(android.R.string.ok), null)
                         .show()
                 }
                 then()
             }
         }, "mlr-npu-files").start()
+    }
+
+    /** The network of the frame generator NFRU: what it is, whose and under which licence; downloaded on a yes. */
+    fun downloadNfru(activity: Activity, then: () -> Unit) {
+        AlertDialog.Builder(activity)
+            .setTitle(str(R.string.download_the_nfru_network))
+            .setMessage(str(R.string.arm_s_network_to_download, sizeText(NfruFile.BYTES), NfruFile.LICENSE_NAME))
+            .setPositiveButton(str(R.string.accept_and_download)) { _, _ -> fetchNfru(activity, then) }
+            .setNeutralButton(str(R.string.page_of_the_package)) { _, _ ->
+                runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(NfruFile.PAGE))) }
+            }
+            .setNegativeButton(str(R.string.cancel), null)
+            .show()
+    }
+
+    private fun fetchNfru(activity: Activity, then: () -> Unit) {
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val dialog = AlertDialog.Builder(activity).setTitle(str(R.string.downloading_the_nfru_network)).setMessage("0 %").setCancelable(false)
+            .setNegativeButton(str(R.string.cancel)) { _, _ -> cancelled.set(true) }
+            .show()
+        Thread({
+            var shown = 0
+            val result = runCatching {
+                NfruFile.install(activity.filesDir, cancelled = { cancelled.get() || activity.isDestroyed }) { share ->
+                    val percent = (share * 100).toInt()
+                    if (percent != shown) {
+                        shown = percent
+                        activity.runOnUiThread { if (dialog.isShowing) dialog.setMessage("$percent %") }
+                    }
+                }
+            }
+            result.onFailure { if (!cancelled.get()) StoreLog.i("MLR_STORE", "nfru network: ${Https.reason(it)}") }
+            activity.runOnUiThread {
+                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                if (dialog.isShowing) dialog.dismiss()
+                result.onSuccess {
+                    Toast.makeText(activity, str(R.string.installed, "NFRU"), Toast.LENGTH_LONG).show()
+                }.onFailure { e ->
+                    if (!cancelled.get()) AlertDialog.Builder(activity)
+                        .setTitle(str(R.string.could_not_download))
+                        .setMessage(e.message ?: e.javaClass.simpleName)
+                        .setPositiveButton(str(android.R.string.ok), null)
+                        .show()
+                }
+                then()
+            }
+        }, "mlr-nfru-file").start()
+    }
+
+    fun confirmDeleteNfru(activity: Activity, then: () -> Unit) {
+        AlertDialog.Builder(activity)
+            .setTitle(str(R.string.delete_the_nfru_network))
+            .setPositiveButton(str(R.string.delete)) { _, _ ->
+                NfruFile.delete(activity.filesDir)
+                then()
+            }
+            .setNegativeButton(str(R.string.cancel), null)
+            .show()
     }
 
     fun confirmDeleteNpu(activity: Activity, pack: NpuPacks.Pack, then: () -> Unit) {

@@ -13,6 +13,9 @@ void set_pipelines_made_for_draws(bool on);
 // This program makes its shaders long before it draws with them, and its pipelines only at the draw: the driver compiles
 // each shader in the background as soon as it is made (metal_runtime_shaders_ahead.inl).
 void compile_shaders_ahead(bool on);
+// This program's shaders count on not-a-number and the infinities (kTranslatorAbHonestNan, as MACHLATOR_HONEST_NAN=1 does for any
+// game). After the options are set, before the Vulkan device and the first shader.
+void keep_honest_nan();
 // This program asks for its drawables and shows them on a thread of its own, after the frame was recorded, and starts its
 // frames when it hears that an earlier one was shown: a frame rate limit is held where the pictures go out and not in
 // nextDrawable, and the presented handlers run after the present (limit_at_present). Before the program starts.

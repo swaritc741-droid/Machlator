@@ -423,7 +423,7 @@ class ControlsEditor(private val activity: Activity, private val onDone: () -> U
         ControlElement.Bind.WHEEL_UP -> str(R.string.mouse_wheel_up)
         ControlElement.Bind.WHEEL_DOWN -> str(R.string.mouse_wheel_down)
         ControlElement.Bind.RIGHT_CLICK_NEXT -> str(R.string.menus_the_next_tap_is_a)
-        ControlElement.Bind.MACRO, ControlElement.Bind.RADIAL -> el.steps.joinToString(if (el.chord) " + " else ", ") { it.name }
+        ControlElement.Bind.MACRO, ControlElement.Bind.RADIAL -> el.steps.joinToString(if (el.chord) " + " else listComma()) { it.name }
         ControlElement.Bind.LAYER -> str(R.string.shift_layer_other_buttons_send_their)
         ControlElement.Bind.PAD_BUTTON -> PadButtons.sign(el.codes.firstOrNull() ?: -1)
         else -> ControlTemplates.autoLabel(el.bind, el.codes)

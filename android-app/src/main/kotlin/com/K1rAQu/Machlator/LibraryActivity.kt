@@ -946,7 +946,7 @@ class LibraryActivity : Activity(), TurnedScreen {
                     AlertDialog.Builder(this)
                         .setTitle(str(R.string.this_file_cannot_be_used))
                         .setMessage(str(R.string.the_image_must_be_an_ordinary, uri))
-                        .setPositiveButton("OK", null)
+                        .setPositiveButton(str(android.R.string.ok), null)
                         .show()
                 } else {
                     dmgUi.offer(f)
@@ -972,7 +972,7 @@ class LibraryActivity : Activity(), TurnedScreen {
         AlertDialog.Builder(this)
             .setTitle(str(R.string.this_folder_cannot_be_used))
             .setMessage(str(R.string.the_phone_does_not_let_the_2) + "\n\n" + tried.ifEmpty { uri.toString() })
-            .setPositiveButton("OK", null)
+            .setPositiveButton(str(android.R.string.ok), null)
             .show()
     }
 
@@ -1011,7 +1011,7 @@ class LibraryActivity : Activity(), TurnedScreen {
             AlertDialog.Builder(this)
                 .setTitle(str(R.string.no_games_found))
                 .setMessage(str(R.string.has_no_app_folder_with_contents, folder.absolutePath, MacBundles.MAX_DEPTH))
-                .setPositiveButton("OK", null)
+                .setPositiveButton(str(android.R.string.ok), null)
                 .show()
             return
         }
@@ -1114,10 +1114,21 @@ class LibraryActivity : Activity(), TurnedScreen {
         }, ui.full(View(this), 14))
         fg.addView(ui.body(str(R.string.lsfg_lossless_scaling_3_1_inserts),
             Ui.DIM, 12f))
+        if (Components.npuPossible()) {
+            val there = NfruFile.installed(filesDir)
+            fg.addView(ui.divider())
+            fg.addView(componentRow("NFRU", if (there) str(R.string.installed_4) + sizeText(NfruFile.BYTES) else str(R.string.not_installed_nfru),
+                if (there && Components.npuPack(this) == null) str(R.string.nfru_needs_its_files) else null,
+                onDelete = if (there) ({ Components.confirmDeleteNfru(this) { showComponents() } }) else null))
+            if (!there) fg.addView(ui.ghost(str(R.string.download) + " · " + sizeText(NfruFile.BYTES)) {
+                Components.downloadNfru(this) { showComponents() }
+            }, ui.full(View(this), 14))
+            fg.addView(ui.body(str(R.string.nfru_in_short), Ui.DIM, 12f))
+        }
         col.addView(fg, ui.panelLp())
 
         val npu = ui.panel()
-        npu.addView(ui.header("", str(R.string.npu_for_fsr_4_lite), "QNN"))
+        npu.addView(ui.header("", str(R.string.npu_for_fsr_4_lite) + (if (Components.npuPossible()) " · NFRU" else ""), "QNN"))
         val npuArch = Components.npuArch()
         val packs = Components.npuPacks(this)
         val inUse = Components.npuPack(this)?.id
@@ -1217,7 +1228,7 @@ class LibraryActivity : Activity(), TurnedScreen {
             LauncherSettings.Section(SECTION_UPDATES, Icon.REFRESH, str(R.string.version_and_updates), updates::summary, updates::fill,
                 str(R.string.update_channel), str(R.string.check_at_start)),
             LauncherSettings.Section("language", Icon.LANGUAGE, str(R.string.language),
-                { L10n.LANGUAGES.first { it.first == L10n.selection }.second }, ::fillLanguage),
+                { L10n.label(L10n.selection) }, ::fillLanguage),
             LauncherSettings.Section("logs", Icon.LOG, str(R.string.logs), { str(R.string.logs_section_note) }, ::fillLogs, str(R.string.delete_all_logs)),
             LauncherSettings.Section("about", Icon.INFO, str(R.string.about), { str(R.string.about_section_note) }, ::fillAbout,
                 str(R.string.project_page), str(R.string.report_a_problem), str(R.string.support_the_project), str(R.string.licences)),
@@ -1226,7 +1237,7 @@ class LibraryActivity : Activity(), TurnedScreen {
 
     private fun fillLanguage(col: LinearLayout) {
         // A drop-down (user, 2026-12-10): the row of cells had no room for a third language.
-        col.addView(ui.rows(ui.choice(str(R.string.language), "", L10n.LANGUAGES.map { it.second },
+        col.addView(ui.rows(ui.choice(str(R.string.language), "", L10n.LANGUAGES.map { L10n.label(it.first) },
             L10n.LANGUAGES.indexOfFirst { it.first == L10n.selection }.coerceAtLeast(0), usual = 0) { i ->
             val was = L10n.language
             L10n.set(this, L10n.LANGUAGES[i].first)
@@ -1245,7 +1256,7 @@ class LibraryActivity : Activity(), TurnedScreen {
                     AlertDialog.Builder(this)
                         .setTitle(str(R.string.this_folder_cannot_be_used))
                         .setMessage("${chosen.absolutePath}: $why")
-                        .setPositiveButton("OK", null)
+                        .setPositiveButton(str(android.R.string.ok), null)
                         .show()
                 } else {
                     DmgInstallUi.setDefaultInstallDir(this, chosen)
@@ -1327,7 +1338,7 @@ class LibraryActivity : Activity(), TurnedScreen {
                     setPadding(dp(20), dp(12), dp(20), dp(12))
                 }
                 AlertDialog.Builder(this).setTitle(names[which]).setView(ScrollView(this).apply { addView(body) })
-                    .setPositiveButton("OK", null).show()
+                    .setPositiveButton(str(android.R.string.ok), null).show()
             }
             .show()
     }

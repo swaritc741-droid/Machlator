@@ -121,7 +121,7 @@ void run_driver_selftest() {
 }
 
 std::pair<uint32_t, uint32_t> texture_buffer_layout(uint64_t mtl_fmt);
-void vk_format_block_info(VkFormat fmt, uint32_t& out_block_bytes, uint32_t& out_block_dim);
+vk::format_blocks::Shape vk_format_block_info(VkFormat fmt);
 
 // Whether the device takes every texture-buffer format through views: reads (uniform texel buffers) and, with `storage`,
 // reads and writes without a format in the shader (storage texel buffers). What is missing goes to the log: one format
@@ -570,15 +570,18 @@ bool ensure_bindless_infra() {
     // bits of null_bda only, so null_bda must be kNullBufAlign-aligned: the buffer is over-allocated by one alignment
     // unit and null_bda points at the first aligned address inside it.
     constexpr VkDeviceSize kNullBufAlign = 1024 * 1024;
-    if (g_vk->create_buffer(kNullBufBytes + kNullBufAlign, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+    // Behind it: what shaders with a limit on their loops tell (loops::kRecordBytes, never read as zeros).
+    constexpr VkDeviceSize kNullBufAll = kNullBufBytes + kNullBufAlign + loops::kRecordBytes;
+    if (g_vk->create_buffer(kNullBufAll, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                                                 VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
                                                 VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, g_null_buf) &&
         g_null_buf.mapped && g_null_buf.device_address) {
-        std::memset(g_null_buf.mapped, 0, kNullBufBytes + kNullBufAlign);
+        std::memset(g_null_buf.mapped, 0, kNullBufAll);
         g_null_bda = (g_null_buf.device_address + kNullBufAlign - 1) & ~(kNullBufAlign - 1);
-        register_buffer_range(g_null_buf.device_address, kNullBufBytes + kNullBufAlign, "null-guard");
+        loops::memory_ready();
+        register_buffer_range(g_null_buf.device_address, kNullBufAll, "null-guard");
         MLR_LOGI(kTag, "Null-pointer guard buffer at 0x%llx (%llu KiB)", static_cast<unsigned long long>(g_null_bda),
                  static_cast<unsigned long long>(kNullBufBytes / 1024));
     } else {
@@ -630,6 +633,12 @@ bool ensure_bindless_infra() {
                 MLR_LOGI(kTag, "Per-draw records: on, CPU only (ARM Mali has no VK_AMD_buffer_marker, %u slots): a "
                                "DEVICE_LOST report lists the suspect pass's pipelines and the draws whose buffers held a "
                                "bad pointer (marker machlator_no_mali_draw_records turns this off)", kDrawBcSlots);
+            } else if (!g_vk->write_buffer_marker() && g_vk->is_qualcomm_driver()) {
+                g_draw_bc_info = new std::vector<DrawBcInfo>(kDrawBcSlots);
+                g_draw_bc_on = true;
+                g_draw_bc_record_only = true;
+                MLR_LOGI(kTag, "Per-draw records: on, CPU only (Qualcomm's driver has no VK_AMD_buffer_marker, %u slots): a "
+                               "DEVICE_LOST report lists the suspect pass's draws with their indirect arguments", kDrawBcSlots);
             } else if (!g_vk->write_buffer_marker()) {
                 MLR_LOGI(kTag, "Per-draw GPU breadcrumbs: unavailable (the driver has no VK_AMD_buffer_marker): a "
                                "DEVICE_LOST report names the render pass, not the draw");
@@ -1124,9 +1133,8 @@ uint32_t texture_buffer_bpp(uint64_t mtl_fmt) {
     if (const auto [bpp, kind] = texture_buffer_layout(mtl_fmt); kind != 0) return bpp;
     const VkFormat vf = mtl_pixel_format_to_vk(mtl_fmt);
     if (!texel_views_complete() || vf == VK_FORMAT_UNDEFINED) return 0;
-    uint32_t bytes = 0, dim = 0;
-    vk_format_block_info(vf, bytes, dim);
-    return dim == 1 ? bytes : 0;
+    const auto blk = vk_format_block_info(vf);
+    return blk.block() ? 0 : blk.bytes;
 }
 
 // Publishes texture buffer `tex` (backed by GPU memory at `addr`, `bytes` long) in the table.
@@ -1374,6 +1382,36 @@ void register_bindless_depth_texture_id(uint64_t gpu_id, VkImageView array_view,
 
 void write_bindless_sampler_slot(uint32_t slot, VkSampler smp, VkSampler cmp_smp);
 
+// The anisotropic samplers and the most they get (metal_runtime_sampler_limit.hpp). g_mtx is held from the question what a new
+// one gets until it is kept, so that a change of the limit finds it. It comes after g_submit_mtx and before g_bindless_mtx.
+namespace sampler_limit {
+struct Info {
+    VkSamplerCreateInfo plain, compare;  // as the game asks for them
+    bool twin = false;                   // there is a compare one
+};
+using Samplers = LimitedSamplers<Info, VkSampler>;
+std::mutex g_mtx;
+Samplers g_samplers;
+
+inline uint32_t asked(const VkSamplerCreateInfo& sci) { return static_cast<uint32_t>(sci.maxAnisotropy); }
+
+inline void give(VkSamplerCreateInfo& sci, uint32_t anisotropy) {
+    sci.anisotropyEnable = anisotropy > 1 ? VK_TRUE : VK_FALSE;
+    sci.maxAnisotropy = static_cast<float>(std::max(anisotropy, 1u));
+}
+
+inline Samplers::Pair make(const Info& info, uint32_t anisotropy) {
+    Info i = info;
+    give(i.plain, anisotropy);
+    give(i.compare, anisotropy);
+    Samplers::Pair made;
+    const VkDevice dev = g_vk->device();
+    if (vkCreateSampler(dev, &i.plain, nullptr, &made.plain) != VK_SUCCESS) return {};
+    if (i.twin && vkCreateSampler(dev, &i.compare, nullptr, &made.compare) != VK_SUCCESS) made.compare = VK_NULL_HANDLE;
+    return made;
+}
+}  // namespace sampler_limit
+
 // `smp` -> binding 1, `cmp_smp` (compareEnable variant of the same MTLSamplerState) -> binding 7. The slots from
 // kConstexprSamplerFirstSlot up belong to constexpr samplers (realize_constexpr_samplers): an MTLSamplerState id
 // reaching them stays unbound (logged once) rather than replacing a shader's built-in sampler.
@@ -1454,6 +1492,13 @@ void realize_constexpr_samplers() {
             if (sci.addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
             if (sci.addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         }
+        const bool limited = sci.anisotropyEnable == VK_TRUE;
+        const VkSamplerCreateInfo as_asked = sci;
+        std::unique_lock<std::mutex> limit_lock(sampler_limit::g_mtx, std::defer_lock);
+        if (limited) {
+            limit_lock.lock();
+            sampler_limit::give(sci, sampler_limit::g_samplers.given(sampler_limit::asked(as_asked)));
+        }
         VkSampler smp = VK_NULL_HANDLE, cmp = VK_NULL_HANDLE;
         if (vkCreateSampler(dev, &sci, nullptr, &smp) != VK_SUCCESS || smp == VK_NULL_HANDLE) {
             MLR_LOGE(kTag, "Constexpr sampler 0x%016llx (slot %u): vkCreateSampler failed: default sampler used",
@@ -1471,6 +1516,10 @@ void realize_constexpr_samplers() {
             c.compareEnable = VK_TRUE;
             c.compareOp = kCmp[cs.compare_func < 9 ? cs.compare_func : 0];
             if (vkCreateSampler(dev, &c, nullptr, &cmp) != VK_SUCCESS) cmp = VK_NULL_HANDLE;
+            if (limited) {
+                sampler_limit::Info info{as_asked, c, cmp != VK_NULL_HANDLE};
+                sampler_limit::g_samplers.add(slot, sampler_limit::asked(as_asked), info, {smp, cmp});
+            }
         }
         write_bindless_sampler_slot(slot, smp, cmp);
         MLR_LOGI(kTag, "Constexpr sampler 0x%016llx -> slot %u: %s", static_cast<unsigned long long>(bits), slot,

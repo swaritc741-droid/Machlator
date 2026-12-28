@@ -381,6 +381,16 @@ const char* foreign_library(const DriverImage& im) {
     return nullptr;
 }
 
+// Mesa's drivers for other chips are one library over the system's as well (PanVK for Mali, RADV for Xclipse), but no kernel
+// they talk to is KGSL: up to 0.6.43 both got Turnip's heap and the ioctl wrapper (logs of issues 192 and 193).
+bool is_non_kgsl_driver_name(const char* lib_name) {
+    static const char* const kNonKgsl[] = {"panfrost", "panvk", "mali", "radv", "radeon", "powervr", "lavapipe", "swiftshader"};
+    for (const char* k : kNonKgsl) {
+        if (strcasestr(lib_name, k)) return true;
+    }
+    return false;
+}
+
 void redirect_driver_heap(const DriverImage& im) {
     if (im.packed) {
         note(ANDROID_LOG_WARN, "driver heap: off, the driver's relocations are packed");
@@ -485,9 +495,20 @@ void* load_custom_driver(const char* requested, int flags, android_namespace_t* 
     }
     read_chip_id_override();
     read_fault_go_on();
-    g_answer_polls = !foreign_library(im);
-    redirect_driver_ioctl(im);
-    if (g_params.driver_heap) redirect_driver_heap(im);
+    const bool non_kgsl = is_non_kgsl_driver_name(g_driver_lib);
+    g_answer_polls = !non_kgsl && !foreign_library(im);
+    if (non_kgsl) {
+        note(ANDROID_LOG_INFO, "KGSL fault report: off (non-KGSL driver: %s)", g_driver_lib);
+    } else {
+        redirect_driver_ioctl(im);
+    }
+    if (g_params.driver_heap) {
+        if (non_kgsl) {
+            note(ANDROID_LOG_INFO, "driver heap: off, only for Turnip (non-KGSL driver: %s)", g_driver_lib);
+        } else {
+            redirect_driver_heap(im);
+        }
+    }
     return h;
 }
 

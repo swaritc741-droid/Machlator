@@ -43,6 +43,8 @@ class GpuAllocator;
 // What is wrong with the driver, for the launcher to tell the player (gpu_profile.hpp problem_code; 0 = nothing). Set by
 // VkContext::init, also when it fails; readable at any time.
 uint32_t gpu_problem();
+// The game runs on the phone's own driver because the chosen one refused the window (VkContext::window_refused).
+void note_window_refused();
 
 struct VkAllocatedBuffer {
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -157,6 +159,8 @@ public:
     void shutdown();
 
     bool create_swapchain(ANativeWindow* window, uint32_t width, uint32_t height);
+    // The last swapchain was refused, and by the driver: the window is there and so is the memory.
+    bool window_refused() const { return window_refused_; }
     // out_result (optional) receives the raw VkResult (VK_ERROR_OUT_OF_DATE_KHR, VK_ERROR_SURFACE_LOST_KHR...).
     // timeout_ns: how long to wait for a free image (default: forever, waited for in 1 s slices with a log line when
     // it takes long); on a finite timeout the result is VK_TIMEOUT / VK_NOT_READY and false is returned.
@@ -279,6 +283,17 @@ public:
     bool allocate_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out);
     void* map_block(VkDeviceMemory mem, VkDeviceSize size);  // the whole block; nullptr on failure
     void free_block(VkDeviceMemory mem, VkDeviceSize size, bool mapped);
+    // Memory for one buffer or a few that share it (a placement heap's piece): from the pools of small buffers, or an
+    // allocation of its own when it is too large for them. Counted as memory_stats().heaps. free_placed: the GPU is done with it.
+    struct PlacedMemory {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0, bytes = 0;
+        void* mapped = nullptr;  // of `offset`, when it was asked for
+        uint64_t suballoc = 0;
+        uint32_t mem_type = 0;
+    };
+    bool allocate_placed(const VkMemoryRequirements& req, uint32_t mem_type, bool map, PlacedMemory& out);
+    void free_placed(PlacedMemory& m);
     VkDeviceSize buffer_image_granularity() const { return buffer_image_granularity_; }
 
     // Metal placement heaps backed only where the game places buffers (launcher runtime switch
@@ -758,6 +773,7 @@ private:
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     VkFormat swapchain_format_ = VK_FORMAT_B8G8R8A8_UNORM;
     bool swapchain_readable_ = false;
+    bool window_refused_ = false;
     std::atomic<uint32_t> extra_swapchain_images_{0};
     VkExtent2D forced_extent_{0, 0};  // one-shot size for the next create_swapchain (recreate_swapchain(w, h))
     VkExtent2D swapchain_extent_{0, 0};
@@ -854,6 +870,7 @@ private:
     std::atomic<uint32_t> moved_stuck_{0};
     bool move_block_to(VkDeviceMemory mem, VkDeviceSize size, void* addr);
     bool placed_maps_hold();
+    void guard_uncached_memory(uint32_t vendor);
     bool gpl_fast_linking_ = false;
     bool has_cache_control_ = false;
     bool has_int_dot_ = false;

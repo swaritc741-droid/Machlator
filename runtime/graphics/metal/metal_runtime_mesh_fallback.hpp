@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <unordered_map>
 
 namespace machlator::gfx::metal {
@@ -43,63 +44,76 @@ private:
     Seen passes_, kinds_;
 };
 
-// How large the next arena is, the buffer that takes the vertices of a command buffer's mesh draws. The shaders count what they
-// asked for in vain (`missed`: there was such), so `asked` says what would have been enough, but for the threadgroups that were
-// never started and the indices of what is not there. A quarter is kept for indices (MeshArenaHead::holds): half as much again as
-// what was asked for leaves that and some room.
-class MeshArenaSize {
+// How large the arena is, the buffer that takes the tables, the vertices and the indices of a pass's mesh draws. There is one, and
+// all command buffers fill it in turn (metal_runtime_mesh_fallback.inl). Up to 0.6.44 each had its own, of a size of its own:
+// where the ground of Assassin's Creed Shadows needed a little more from second to second, every step made new ones for all command
+// buffers on the way, and the ones before them stayed for half a minute: 2.1 GiB after 50 s.
+//
+// The shaders count what they asked for in vain (`missed`: there was such), so `asked` says what would have been enough, but for
+// the threadgroups that were never started and the indices of what is not there. A quarter is kept for indices
+// (MeshArenaHead::holds): half as much again as what was asked for leaves that and some room. Few sizes, far apart: a need that
+// creeps up makes a new one two or three times in all.
+class MeshArenaPlan {
 public:
-    static constexpr uint64_t kLeast = 8ull << 20, kStep = 4ull << 20;
-    // Without fullDrawIndexUint32 a draw may name vertices up to 2^24 - 2, and one has 16 bytes at least.
-    static constexpr uint64_t kMost = 252ull << 20;
-    // Command buffers after which it may shrink to what they needed. Some 35 s of play: with 256 it shrank while the player looked
-    // at less ground, and a part of the ground was missing for a picture as soon as they turned round.
+    static constexpr uint64_t kMiB = 1ull << 20;
+    // Without fullDrawIndexUint32 a draw may name vertices up to 2^24 - 2, and one has 16 bytes at least: no more than 252 MiB.
+    static constexpr uint64_t kSizes[] = {8 * kMiB, 16 * kMiB, 32 * kMiB, 64 * kMiB, 96 * kMiB, 128 * kMiB, 192 * kMiB, 252 * kMiB};
+    static constexpr uint64_t kLeast = kSizes[0], kMost = kSizes[std::size(kSizes) - 1];
+    // Nothing is known yet of draws with large tables: what they write is several times as much.
+    static constexpr uint64_t kFirst = 96 * kMiB;
+    // Pictures with such draws after which it may shrink to what they needed, and for which a size there was no memory for is not
+    // asked for again.
     static constexpr uint32_t kWindow = 1024;
 
-    uint64_t next() const { return next_; }
-    void came_back(uint64_t bytes, uint64_t asked, bool missed) {
-        uint64_t want = asked + asked / 2;
-        if (missed) want = std::max(want, bytes * 2);
-        want = std::clamp((want + kStep - 1) / kStep * kStep, kLeast, kMost);
+    static constexpr uint64_t size_for(uint64_t bytes) {
+        for (const uint64_t s : kSizes) {
+            if (s >= bytes) return s;
+        }
+        return kMost;
+    }
+    static constexpr uint64_t room_for(uint64_t asked) { return size_for(asked + asked / 2); }
+
+    // Is one of `has` bytes right for a pass whose tables take `tables` so far?
+    bool good(uint64_t has, uint64_t tables) const { return has == next_ && has >= std::min(room_for(tables), most_); }
+    // The size of the one to make for it. 0: there is no memory for any.
+    uint64_t make(uint64_t tables, uint64_t present) {
+        if (most_ != kMost && present >= again_) {
+            most_ = kMost;
+            next_ = std::max(next_, kLeast);
+        }
+        if (room_for(tables) > next_) next_ = std::max(room_for(tables), size_for(std::min(tables * 6, kFirst)));
+        return next_ = std::min(next_, most_);
+    }
+    // There was no memory for it.
+    void refused(uint64_t size, uint64_t present) {
+        most_ = 0;
+        for (const uint64_t s : kSizes) {
+            if (s < size) most_ = s;
+        }
+        next_ = std::min(next_, most_);
+        again_ = present + kWindow;
+    }
+    // The GPU is done with a pass: it asked for so much of one of `bytes`.
+    void came_back(uint64_t bytes, uint64_t asked, bool missed, uint64_t present) {
+        uint64_t want = room_for(asked);
+        if (missed) want = std::max(want, size_for(bytes + 1));  // what was not started did not ask
+        want = std::min(want, most_);
         peak_ = std::max(peak_, want);
         next_ = std::max(next_, want);
+        if (present == last_) return;
+        last_ = present;
         if (++seen_ < kWindow) return;
-        next_ = peak_;
-        peak_ = kLeast;
+        if (peak_ * 2 <= next_) next_ = peak_;  // a new one costs a moment: not for less
+        peak_ = 0;
         seen_ = 0;
     }
-    // Is one of this size good for the next command buffer, or is memory better given back?
-    bool fits(uint64_t bytes) const { return bytes >= next_ && bytes <= next_ * 2; }
+    uint64_t next() const { return next_; }
 
 private:
-    uint64_t next_ = kLeast, peak_ = kLeast;
+    uint64_t next_ = kLeast, peak_ = 0;
+    uint64_t most_ = kMost, again_ = 0;  // what there is memory for, until that present
+    uint64_t last_ = 0;
     uint32_t seen_ = 0;
-};
-
-// The arenas are of a few sizes, told apart by the tables of the draw one is taken for. Assassin's Creed Shadows on a phone: its
-// ground's main draw has 1024 threadgroups, 16 MiB of tables, and wants up to 48 MiB; the other command buffer a frame with such
-// draws, into depth only, wants some 10. With one size for all, some 750 MiB of arenas were there at a time.
-class MeshArenaSizes {
-public:
-    static constexpr int kKinds = 3;
-    static constexpr int kind_of(uint64_t tables) { return tables < (1ull << 20) ? 0 : tables < (8ull << 20) ? 1 : 2; }
-
-    MeshArenaSize& operator[](int kind) { return size_[kind]; }
-    const MeshArenaSize& operator[](int kind) const { return size_[kind]; }
-    bool fits(uint64_t bytes) const {
-        for (const MeshArenaSize& s : size_) {
-            if (s.fits(bytes)) return true;
-        }
-        return false;
-    }
-    // What a new one gets whose first draw needs `bytes`, its tables and the arena's head.
-    uint64_t for_draw(uint64_t bytes) const {
-        const uint64_t twice = (bytes * 2 + MeshArenaSize::kStep - 1) / MeshArenaSize::kStep * MeshArenaSize::kStep;
-        return std::max(size_[kind_of(bytes)].next(), std::min(twice, MeshArenaSize::kMost));
-    }
-
-private:
-    MeshArenaSize size_[kKinds];
 };
 
 }  // namespace machlator::gfx::metal

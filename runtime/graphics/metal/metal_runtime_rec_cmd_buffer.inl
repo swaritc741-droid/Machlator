@@ -17,6 +17,13 @@ void* queue_command_buffer(MlrMTLCommandQueue* queue, objc::SEL) {
     cb->created_ns = mono_now_ns();
     cb->signals_event = false;
     cb->queue = queue;
+    // Whether a game works with one queue or several: on a Mac several run beside each other, here all go into one.
+    if (queue && !queue->used.load(std::memory_order_relaxed) && !queue->used.exchange(true, std::memory_order_relaxed)) {
+        static std::atomic<uint32_t> s_queues{0};
+        if (const uint32_t n = s_queues.fetch_add(1, std::memory_order_relaxed) + 1; n <= 8) {
+            MLR_LOGI(kTag, "Command queue %p gives its first command buffer: queue %u in use", static_cast<void*>(queue), n);
+        }
+    }
     // +0 like -[MTLCommandQueue commandBuffer]: the caller's pool owns the creation reference; from commit to
     // completion the completion queue holds one of its own (enqueue_completion).
     objc::set_object_dtor(cb, &cmd_buffer_dtor);

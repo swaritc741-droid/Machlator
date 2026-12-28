@@ -9,6 +9,13 @@ inline constexpr uint32_t kMhMagic64 = 0xFEEDFACFu;
 inline constexpr uint32_t kFatMagic = 0xCAFEBABEu;
 inline constexpr uint32_t kFatCigam = 0xBEBAFECAu;
 inline constexpr uint32_t kCpuTypeArm64 = 0x0100000Cu;
+// What the loader runs: arm64 programs. The bench of tests/test_swift is built for the PC and loads the x86-64 half of
+// the same universal libraries instead; nothing else defines this macro.
+#if defined(MLR_TEST_GUEST_X86_64)
+inline constexpr uint32_t kCpuTypeGuest = 0x01000007u;
+#else
+inline constexpr uint32_t kCpuTypeGuest = kCpuTypeArm64;
+#endif
 
 inline constexpr uint32_t kMhExecute = 0x2u;
 inline constexpr uint32_t kMhDylib = 0x6u;

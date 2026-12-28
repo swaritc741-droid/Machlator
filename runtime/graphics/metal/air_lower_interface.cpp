@@ -1475,6 +1475,15 @@ uint32_t AirLowering::fetch_stage_in(uint32_t loc, uint32_t air_t) {
     uint32_t addr = op(128 /* OpIAdd */, t_u64, {buffer_at(bits(bsr, 0, 0xFF)), u64(off)});
     addr = op(128 /* OpIAdd */, t_u64, {addr, op(132 /* OpIMul */, t_u64, {u64(idx), u64(stride)})});
     addr = sel(t_u64, ieq(n, 0), spv.const_u64(0), addr);  // not described: no read (guard_addr's null buffer)
+    // MLR_STAGE_IN_BEGIN
+    // Where the attribute may begin inside a word (kStageInAcross), the words around it are read and shifted together below.
+    // All of this is folded away for a pipeline whose attributes lie on words.
+    const uint32_t across = op(171 /* OpINotEqual */, t_bool, {bits(fmt, 8, 1), spv.const_u32(0)});
+    const uint32_t skew = sel(t_u32, across,
+                              op(113 /* OpUConvert */, t_u32, {op(199 /* OpBitwiseAnd */, t_u64, {addr, spv.const_u64(3)})}),
+                              spv.const_u32(0));
+    addr = sel(t_u64, across, op(199 /* OpBitwiseAnd */, t_u64, {addr, spv.const_u64(~3ULL)}), addr);
+    // MLR_STAGE_IN_END
 
     const AirType* at = air_t < mod.types.size() ? &mod.types[air_t] : nullptr;
     const uint32_t et = (at && at->kind == AirType::Vector && !at->elems.empty()) ? at->elems[0] : air_t;
@@ -1499,6 +1508,30 @@ uint32_t AirLowering::fetch_stage_in(uint32_t loc, uint32_t air_t) {
         const uint32_t valid = op(176 /* OpULessThan */, t_bool, {spv.const_u32(k), nwords});
         w[k] = load_word(sel(t_u64, valid, op(128 /* OpIAdd */, t_u64, {addr, spv.const_u64(4ULL * k)}), addr));
     }
+    // MLR_STAGE_IN_BEGIN
+    {
+        // One word more, where the element's bytes reach into it (never past the element).
+        const uint32_t wide = op(132 /* OpIMul */, t_u32, {nwords, spv.const_u32(4)});
+        const uint32_t bytes = sel(t_u32, is8, n, op(196 /* OpShiftLeftLogical */, t_u32,
+                                                     {n, sel(t_u32, is16, spv.const_u32(1), spv.const_u32(2))}));
+        const uint32_t past = op(172 /* OpUGreaterThan */, t_bool, {op(128 /* OpIAdd */, t_u32, {skew, bytes}), wide});
+        const uint32_t last = load_word(sel(t_u64, past, op(128 /* OpIAdd */, t_u64, {addr, u64(wide)}), addr));
+        const uint32_t down = op(132 /* OpIMul */, t_u32, {skew, spv.const_u32(8)});
+        const uint32_t up = op(199 /* OpBitwiseAnd */, t_u32,
+                               {op(130 /* OpISub */, t_u32, {spv.const_u32(32), down}), spv.const_u32(31)});
+        const uint32_t whole = ieq(skew, 0);
+        uint32_t joined[4];
+        for (uint32_t k = 0; k < 4; ++k) {
+            uint32_t next = last;
+            if (k < 3) next = sel(t_u32, op(176 /* OpULessThan */, t_bool, {spv.const_u32(k + 1), nwords}), w[k + 1], last);
+            joined[k] = sel(t_u32, whole, w[k],
+                            op(197 /* OpBitwiseOr */, t_u32, {op(194 /* OpShiftRightLogical */, t_u32, {w[k], down}),
+                                                              op(196 /* OpShiftLeftLogical */, t_u32, {next, up})}));
+        }
+        std::copy(std::begin(joined), std::end(joined), w);
+    }
+    const uint32_t packed = bits(fmt, kStageInPackedShift, 3);
+    // MLR_STAGE_IN_END
     auto field = [&](uint32_t word, uint32_t shift, uint32_t width, bool sign) {  // an 8- / 16-bit lane of a word
         uint32_t v = bits(word, shift, (1u << width) - 1u);
         if (sign) {
@@ -1535,6 +1568,19 @@ uint32_t AirLowering::fetch_stage_in(uint32_t loc, uint32_t air_t) {
             v = sel(t_f32, ieq(kind, 9), op(112 /* OpConvertUToF */, t_f32, {field(w[k / 2], 16 * (k % 2), 16, false)}), v);
             v = sel(t_f32, ieq(kind, 10), op(111 /* OpConvertSToF */, t_f32, {field(w[k / 2], 16 * (k % 2), 16, true)}), v);
             v = sel(t_f32, ieq(kind, 11), lane(hf16[k / 2], k % 2), v);
+            // MLR_STAGE_IN_BEGIN
+            {
+                const uint32_t width = k == 3 ? 2 : 10;
+                const float most = k == 3 ? 3.0f : 1023.0f, most_signed = k == 3 ? 1.0f : 511.0f;
+                const uint32_t un = op(133 /* OpFMul */, t_f32, {op(112 /* OpConvertUToF */, t_f32, {field(w[0], 10 * k, width, false)}),
+                                                                 spv.const_f32(1.0f / most)});
+                const uint32_t sn = op(133 /* OpFMul */, t_f32, {op(111 /* OpConvertSToF */, t_f32, {field(w[0], 10 * k, width, true)}),
+                                                                 spv.const_f32(1.0f / most_signed)});
+                v = sel(t_f32, ieq(packed, 1), un, v);
+                v = sel(t_f32, ieq(packed, 2), op(12 /* OpExtInst */, t_f32, {glsl_ext, 40 /* FMax */, sn, spv.const_f32(-1.0f)}), v);
+                v = sel(t_f32, ieq(packed, 3), lane(un8, k == 3 ? 3 : 2 - k), v);
+            }
+            // MLR_STAGE_IN_END
             const uint32_t present = op(176 /* OpULessThan */, t_bool, {spv.const_u32(k), n});
             lanes.push_back(sel(t_f32, present, v, spv.const_f32(k == 3 ? 1.0f : 0.0f)));
         }
@@ -1619,6 +1665,13 @@ void AirLowering::bind_parameters() {
         // MLR_MESH_END
         // A uint built-in in a `ushort` parameter ([[vertex_id]], [[instance_id]], ... may be 16-bit in Metal).
         auto load_id = [&](uint32_t var) {
+            // MLR_MENDS_BEGIN
+            // The tessellation evaluation stage has neither of the two: 0. (Loading from no variable made the module invalid.)
+            if (var == 0) {
+                if (!pm.unused) MLR_LOGW("AIR2SPV", "%s: '%s' reads as 0 in this stage", fn.name.c_str(), pm.semantic.c_str());
+                return spv.const_null(spv_t != 0 ? spv_t : t_u32);
+            }
+            // MLR_MENDS_END
             uint32_t id = spv.alloc_id();
             spv.emit_op(61 /* OpLoad */, {t_u32, id, var});
             if (spv_t != t_u32 && spv_t != 0) {
@@ -1825,6 +1878,19 @@ void AirLowering::bind_parameters() {
         } else if ((fn.stage == ShaderStage::Compute && is_compute_builtin(pm.semantic)) ||
                    (fn.stage == ShaderStage::Fragment && !pm.unused && is_fragment_lane_builtin(pm.semantic))) {
             v.spv_id = adapt_u3_to(load_compute_builtin_u3(pm.semantic), spv_t, v.type_id);
+        // MLR_MENDS_BEGIN
+        } else if (fn.stage == ShaderStage::Fragment && pm.semantic == "air.buffer" && v.type_id < mod.types.size() &&
+                   mod.types[v.type_id].kind == AirType::Pointer && mod.types[v.type_id].addrspace == 3 /* threadgroup */) {
+            // The memory of the pixel's tile, filled by a tile function earlier in the pass. Tile functions are not run
+            // here, so nothing is there: every read is 0. Its number is one of its own, not that of a buffer: taken for
+            // one, it read the constants of the draw as a list and a count of entries (Sniper Elite 4's soft shadows).
+            MLR_LOGW("AIR2SPV", "%s: threadgroup(%u) of the tile reads as 0", fn.name.c_str(), pm.location_idx);
+            v.spv_id = spv.const_u64(0);
+            v.guarded_spv_id = guard_addr(v.spv_id, &v.guard_mask);
+            v.guarded_off = 0;
+            v.guarded_root = v.guarded_spv_id;
+            v.is_physical_ptr = true;
+        // MLR_MENDS_END
         } else if ((pm.semantic == "air.buffer" || pm.semantic == "air.indirect_buffer") && pm.location_idx < 32) {
             if (pm.location_idx < kPcInlineBufs) {
                 // Push-constant copy of the table slot (see the Push Constants struct).

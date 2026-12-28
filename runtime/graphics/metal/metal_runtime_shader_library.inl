@@ -508,60 +508,61 @@ void dump_function_locked(MlrMTLFunction* fn, const char* why) {
     }
 }
 
-// The same, written by a thread of its own: the readback trace asks for every kernel of a frame at once, from the thread that
-// records it. Up to 0.6.6 they were written there: about 300 kernels, one stop of 3.5 - 6 s in each run of Assassin's Creed
-// Shadows with performance diagnostics.
-void dump_function_later(MlrMTLFunction* fn, const char* why) {
-    static std::mutex s_mtx;  // a leaf: the three below
-    static std::unordered_set<const void*> s_asked;
-    static std::vector<std::pair<MlrMTLFunction*, const char*>> s_list;
-    static bool s_running = false;
-    std::lock_guard lock(s_mtx);
-    if (!s_asked.insert(fn).second) return;
-    s_list.emplace_back(fn, why);
-    if (std::exchange(s_running, true)) return;
-    std::thread([] {
-        ::pthread_setname_np(::pthread_self(), "mlr-shader-dump");
-        for (;;) {
-            std::vector<std::pair<MlrMTLFunction*, const char*>> now;
-            {
-                std::lock_guard lock(s_mtx);
-                now.swap(s_list);
-                if (now.empty()) {
-                    s_running = false;
-                    return;
-                }
-            }
-            for (const auto& [f, reason] : now) {
-                std::lock_guard lock(g_dump_mtx);
-                dump_function_locked(f, reason);
-            }
-        }
-    }).detach();
-}
-
 // The shader GPU forensics blamed (a hang or DEVICE_LOST): its name in the log and its AIR / SPIR-V in the dump folder,
 // so the fault can be analysed off the phone (the game's shader libraries are not on the PC).
 // Also used by the frame probe for the shaders of passes whose output is all zero (`why` names the reason).
-void dump_shader_by_tag(const std::string& tag, const char* why) {
+// `quiet`: a tag without a shader is no line in the log. False: there is none (yet).
+bool dump_shader_by_tag(const std::string& tag, const char* why, bool quiet) {
     MlrMTLFunction* fn = nullptr;
+    uint64_t lib_key = 0;
     {
         std::lock_guard lock(g_fn_by_tag_mtx);
         auto it = g_fn_by_tag.find(tag);
         if (it != g_fn_by_tag.end()) fn = it->second;
+        const auto k = g_lib_key_by_tag.find(std::hash<std::string_view>{}(tag));
+        if (k != g_lib_key_by_tag.end()) lib_key = k->second;
     }
     std::lock_guard lock(g_dump_mtx);
     fn = valid_fn(fn);
+    MetallibFunction stored;
+    if ((!fn || tag != fn->trace_tag) && lib_key && ensure_dump_dir_locked() &&
+        psolib_load_fn(g_debug_opts.pso_library_dir, lib_key, stored) && !stored.bitcode.empty()) {
+        char prefix[160];
+        std::snprintf(prefix, sizeof(prefix), "%04u_%s_%s_%s", ++g_dump_seq, sanitize_file_part(stored.name).c_str(),
+                      shader_stage_tag(stored.stage), shader_hash_hex(stored).c_str());
+        const std::string base = g_debug_opts.dump_dir + "/" + prefix;
+        const bool ok = write_binary_file(base + ".air.bc", stored.bitcode.data(), stored.bitcode.size());
+        MLR_LOGW(kTag, "Shader %s (%s): the game has let it go; its AIR (%zu bytes) from the PSO library %s %s.air.bc", tag.c_str(), why,
+                 stored.bitcode.size(), ok ? "is in" : "could not be written to", base.c_str());
+        return true;
+    }
     if (!fn || tag != fn->trace_tag) {
-        MLR_LOGW(kTag, "Shader %s (%s): no live function object with this tag, its AIR / SPIR-V cannot be dumped",
-                 tag.c_str(), why);
-        return;
+        if (!quiet) MLR_LOGW(kTag, "Shader %s (%s): no live function object with this tag, its AIR / SPIR-V cannot be dumped", tag.c_str(), why);
+        return false;
     }
     MLR_LOGW(kTag, "Shader %s (%s) is '%s' (%zu SPIR-V words, AIR %zu bytes%s); dump folder: %s", tag.c_str(), why,
              fn->meta.name.c_str(), static_cast<size_t>(fn->spirv_words), fn->meta.bitcode.size(),
              fn->meta.bitcode.empty() ? " dropped, read back from the PSO library" : "",
              g_debug_opts.dump_dir.empty() ? "(none: dumps are off)" : g_debug_opts.dump_dir.c_str());
     dump_function_locked(fn, why);
+    return true;
+}
+
+// The files of a function a caller holds, whether or not its tag leads to it (dump_function_locked's names and rules).
+void dump_shader_words(const MlrMTLFunction* fn, const std::vector<uint32_t>& words, const char* why) {
+    std::lock_guard lock(g_dump_mtx);
+    if (!fn || !ensure_dump_dir_locked()) return;
+    char prefix[160];
+    std::snprintf(prefix, sizeof(prefix), "%04u_%s_%s_%s", ++g_dump_seq, sanitize_file_part(fn->meta.name).c_str(),
+                  shader_stage_tag(fn->meta.stage), shader_hash_hex(fn->meta).c_str());
+    const std::string base = g_debug_opts.dump_dir + "/" + prefix;
+    MetallibFunction stored;
+    const std::vector<uint8_t>* air = &fn->meta.bitcode;
+    if (air->empty() && fn->lib_key && psolib_load_fn(g_debug_opts.pso_library_dir, fn->lib_key, stored)) air = &stored.bitcode;
+    const bool spv_ok = !words.empty() && write_binary_file(base + ".spv", words.data(), words.size() * sizeof(uint32_t));
+    const bool air_ok = !air->empty() && write_binary_file(base + ".air.bc", air->data(), air->size());
+    MLR_LOGW(kTag, "Shader dump (%s): %s, SPIR-V %s (%zu words), AIR %s (%zu bytes)", why, base.c_str(), spv_ok ? "written" : "not there",
+             words.size(), air_ok ? "written" : "not there", air->size());
 }
 
 void dump_blamed_shader(const std::string& tag) { dump_shader_by_tag(tag, "first unfinished at a GPU fault"); }
@@ -1010,10 +1011,10 @@ MTLSizeAndAlign dev_heap_tex_size_and_align(MlrMTLDevice*, objc::SEL, MlrMTLText
 MTLSizeAndAlign heap_tex_texel_size_and_align(const MlrMTLTextureDescriptor* d) {
     constexpr uint64_t kAlign = 4096;
     if (!d) return {65536ULL, kAlign};
-    uint32_t blk_bytes = 4, blk_dim = 1;
-    vk_format_block_info(mtl_pixel_format_to_vk(d->pixel_format), blk_bytes, blk_dim);
     const uint64_t type = d->texture_type;
     const bool is_3d = type == 7;
+    const VkFormat fmt = mtl_pixel_format_to_vk(d->pixel_format);
+    const auto blk = vk_format_block_info(is_3d ? bcn::volume_format(d->pixel_format, fmt) : fmt);
     uint64_t slices = std::max<uint64_t>(1, d->array_length);
     if (type == 5 || type == 6) slices *= 6;  // Cube / CubeArray
     const uint64_t samples = std::max<uint64_t>(1, d->sample_count);
@@ -1023,8 +1024,7 @@ MTLSizeAndAlign heap_tex_texel_size_and_align(const MlrMTLTextureDescriptor* d) 
         const uint64_t w = std::max<uint64_t>(1, d->width >> m);
         const uint64_t h = std::max<uint64_t>(1, d->height >> m);
         const uint64_t dz = is_3d ? std::max<uint64_t>(1, d->depth >> m) : 1;
-        const uint64_t row = ((w + blk_dim - 1) / blk_dim) * blk_bytes;
-        total += row * ((h + blk_dim - 1) / blk_dim) * dz;
+        total += blk.bytes_of(w, h) * dz;
     }
     total *= slices * samples;
     total = (std::max<uint64_t>(total, 1) + kAlign - 1) & ~(kAlign - 1);

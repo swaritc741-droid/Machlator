@@ -28,8 +28,26 @@ void guest_free(void* p);
 // Exact Apple ARM64 std::__1::basic_string<char> layout (_LIBCPP_ABI_ALTERNATE_STRING_LAYOUT, 24 bytes)
 struct alignas(8) DarwinString {
     static constexpr size_t kShortCap = 22;
+#ifdef MLR_TEST_GUEST_X86_64  // tests/test_swift: x86-64 images, whose string is libc++'s ordinary one
+    static constexpr uint64_t kLongFlag64 = 1;
+    static constexpr uint8_t kLongFlagByte = 1;
+    static constexpr int kShortShift = 1;
+
+    union {
+        struct {
+            uint8_t size;
+            char data[23];
+        } s;
+        struct {
+            size_t cap;
+            size_t size;
+            char* data;
+        } l;
+    };
+#else
     static constexpr uint64_t kLongFlag64 = 1ULL << 63;
     static constexpr uint8_t kLongFlagByte = 0x80u;
+    static constexpr int kShortShift = 0;
 
     union {
         struct {
@@ -42,9 +60,10 @@ struct alignas(8) DarwinString {
             size_t cap;  // MSB = 1 when long
         } l;
     };
+#endif
 
     bool is_long() const { return (s.size & kLongFlagByte) != 0; }
-    size_t size() const { return is_long() ? l.size : static_cast<size_t>(s.size); }
+    size_t size() const { return is_long() ? l.size : static_cast<size_t>(s.size >> kShortShift); }
     // libc++ keeps the allocated element count in the long form's cap field, so the usable capacity is one less
     // (the terminator). Up to 0.1.132 this returned the count itself: a string the game had allocated and a bridge
     // call then filled to exactly that many characters got its terminator written one byte past the allocation.
@@ -52,7 +71,7 @@ struct alignas(8) DarwinString {
     const char* data() const { return is_long() ? l.data : s.data; }
     char* mutable_data() { return is_long() ? l.data : s.data; }
 
-    void set_short_size(size_t n) { s.size = static_cast<uint8_t>(n); }
+    void set_short_size(size_t n) { s.size = static_cast<uint8_t>(n << kShortShift); }
 
     void init_empty() {
         std::memset(this, 0, sizeof(*this));

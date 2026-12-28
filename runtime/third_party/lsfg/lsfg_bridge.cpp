@@ -55,6 +55,7 @@ char g_reason[240] = "not started";
 std::string g_dll, g_cache;
 std::unique_ptr<lsfg::Engine> g_engine;
 bool g_init_tried = false;
+std::atomic<bool> g_settle{true};
 VkTable g_table{};
 VkDevice g_dev = VK_NULL_HANDLE;
 PFN_vkDeviceWaitIdle g_wait_idle = nullptr;   // before the chain is built again: the old one's images may be in a pending command buffer
@@ -181,9 +182,12 @@ int lsfgb_init(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, VkPhysicalDevice
     return 1;
 }
 
+void lsfgb_set_settle(int on) { g_settle.store(on != 0, std::memory_order_relaxed); }
+
 int lsfgb_prepare(uint32_t w, uint32_t h, VkFormat fmt, uint32_t multiplier, float refresh_hz, float flow_scale, int performance) {
     if (!g_engine || !g_engine->valid()) return 0;
     g_engine->configure(multiplier < 2 ? 2 : multiplier, /*targetRate=*/0, flow_scale, refresh_hz, performance != 0);
+    g_engine->setSettle(g_settle.load(std::memory_order_relaxed));
     if (g_engine->needsRebuild(w, h, fmt) && g_wait_idle) g_wait_idle(g_dev);   // (the caller holds the queue lock)
     if (!g_engine->prepare(w, h, fmt)) {
         if (g_engine->unavailable()) {

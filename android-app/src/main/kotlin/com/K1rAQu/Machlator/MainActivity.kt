@@ -611,7 +611,7 @@ class MainActivity : Activity(), TurnedScreen {
     }
 
     private fun launchGame(psoWarmupOnly: Boolean = false) {
-        if (startingGame || steamWait != null) return
+        if (startingGame || steamWait != null || nxNativeWorks) return
         // One game at a time. A game that is still closing (the player has just quit it) is waited for under a window
         // of its own, and the start then goes on by itself (GameClosing); one that runs gets a word to the player.
         if (GameClosing.holdsUp(this, ui) { if (!isFinishing && !isDestroyed) launchGame(psoWarmupOnly) }) return
@@ -647,6 +647,7 @@ class MainActivity : Activity(), TurnedScreen {
             Toast.makeText(this, str(R.string.game_file_unavailable, exe.absolutePath), Toast.LENGTH_LONG).show()
             return
         }
+        if (!nxNativeReady { launchGame(psoWarmupOnly) }) return
         val driver = DriverStore.find(this, setup.driverId)
         val mesa = driver != null && driver.isMesa
         // The debug section's switch: off = none of its values reach the game.
@@ -671,6 +672,32 @@ class MainActivity : Activity(), TurnedScreen {
         val cloudSaves = steamApp > 0 && SteamStore.syncsSaves(this) && !(dbg && "MACHLATOR_CLOUD_SAVES=off" in LogStorage.parseEnvVars(setup.envVars))
         if (cloudSaves) SteamStore.writeCloudRules(this, steamApp, dataDir)
         startGameNow(psoWarmupOnly, gameRoot, exe, driver, mesa, dbg, logFile, dataDir, steamApp, cloudSaves)
+    }
+
+    /** A game NxNative made gets NxNative's engine now ([nxNativeReady]). */
+    private var nxNativeWorks = false
+    private var nxNativeDone = false
+
+    /** True when the start may go on; a game NxNative made is made ready first, off this thread, and [again] starts it then. */
+    private fun nxNativeReady(again: () -> Unit): Boolean {
+        if (!NxNativeGames.isOne(game)) return true
+        if (nxNativeDone) { nxNativeDone = false; return true }
+        nxNativeWorks = true
+        Thread({
+            val why = runCatching { NxNativeGames.ready(applicationContext, game) }.getOrElse { it.toString() }
+            runOnUiThread {
+                nxNativeWorks = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (why == null) {
+                    nxNativeDone = true
+                    again()
+                } else {
+                    launchSplash.visibility = View.GONE
+                    Toast.makeText(this, str(R.string.cannot_start) + why, Toast.LENGTH_LONG).show()
+                }
+            }
+        }, "mlr-nxnative").start()
+        return false
     }
 
     private fun startGameNow(psoWarmupOnly: Boolean, gameRoot: String, exe: File, driver: DriverStore.Driver?, mesa: Boolean,

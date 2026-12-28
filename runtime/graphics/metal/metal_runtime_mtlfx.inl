@@ -94,7 +94,7 @@ static_assert(sizeof(UpscalePush) == 80, "push constant block must match mtlfx_u
 struct RcasPush {
     int32_t out[2];
     float sharp;
-    float pad;
+    float srgb;
 };
 static_assert(sizeof(RcasPush) == 16, "push constant block must match mtlfx_rcas.comp");
 
@@ -2441,6 +2441,11 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     const uint32_t out_h = static_cast<uint32_t>(s->output->height);
 
     const bool direct_out = s->output->storage && s->output->storage_view != VK_NULL_HANDLE;
+    // The storage view of an sRGB texture is its UNORM twin, which stores what it is given: the linear result has to be
+    // encoded first. Up to 0.6.47 it was not, and the game, which decodes what it reads there, got a picture far too dark
+    // (Sniper Elite 4: the spatial scaler from RGBA8Unorm_sRGB to RGBA8Unorm_sRGB). The basic passes encode by themselves,
+    // the other upscalers go through a blit, which does.
+    const bool srgb_out = srgb_to_unorm(s->output->vk_img.format) != s->output->vk_img.format;
     if (!direct_out && !(vk_format_features(s->output->vk_img.format) & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
         return fail("output is neither a storage image nor a blit destination");
     }
@@ -2555,8 +2560,9 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
             if (fsr && !use_depth) return "the game set no depth texture";
             if (fsr && mv_fullres) return "motion vectors at output resolution";
             bool nn_ran = false;
-            if (!(fsr ? fsr3::encode(s, cb, motion, depth, direct_out, icw, ich, out_w, out_h, which == kImplFsr4, &nn_ran)
-                      : sgsr2::encode(s, cb, motion, depth, direct_out, icw, ich, out_w, out_h))) {
+            const bool direct = direct_out && !srgb_out;
+            if (!(fsr ? fsr3::encode(s, cb, motion, depth, direct, icw, ich, out_w, out_h, which == kImplFsr4, &nn_ran)
+                      : sgsr2::encode(s, cb, motion, depth, direct, icw, ich, out_w, out_h))) {
                 return "pipeline or images unavailable, see above";
             }
             s->hist_valid = false;
@@ -2616,7 +2622,7 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     rpc.out[0] = static_cast<int32_t>(out_w);
     rpc.out[1] = static_cast<int32_t>(out_h);
     rpc.sharp = kRcasSharp;
-    rpc.pad = 0.0f;
+    rpc.srgb = direct_out && srgb_out ? 1.0f : 0.0f;
 
     const uint64_t n = s->encodes++;
     (s->temporal ? g_stat_mtlfx_temporal : g_stat_mtlfx_spatial).fetch_add(1, std::memory_order_relaxed);
@@ -4441,6 +4447,7 @@ void fsr_note_drawable_backing(MlrMTLTexture* tex) { mtlfx::fsrfg::note_drawable
 void fsr_forget_drawable_backing(MlrMTLTexture* tex) { mtlfx::fsrfg::forget_drawable_backing(tex); }
 void fsr_note_image_write(MlrMTLTexture* tex) { mtlfx::fsrfg::note_image_write(tex); }
 bool fsr_hudless_wanted() { return mtlfx::fsrfg::hudless_wanted(); }
+bool fsr_hudless_due(const MlrMTLTexture* tex) { return mtlfx::fsrfg::hudless_due(tex); }
 void fsr_maybe_capture_hudless(MlrMTLCommandBuffer* cb, MlrMTLTexture* tex) {
     mtlfx::fsrfg::maybe_capture_hudless(cb, tex);
 }
@@ -4451,6 +4458,13 @@ void fsr_note_copy_write(MlrMTLTexture* dst) { mtlfx::fsrfg::note_copy_write(dst
 }  // namespace
 
 void leave_out_empty_indirect_draws() { g_leave_out_empty_indirect.store(true, std::memory_order_release); }
+// Declared by the profile that asks (a word more in metal_api.hpp would make every game translate its shaders anew).
+void end_long_loops(std::initializer_list<const char*> suspects);
+void end_long_loops(std::initializer_list<const char*> suspects) {
+    loops::g_asked.store(true, std::memory_order_release);
+    std::lock_guard lock(loops::g_mtx);
+    loops::g_suspects.insert(suspects.begin(), suspects.end());
+}
 
 void set_dispatch_guard(const uint8_t hash[6], DispatchGuardFn fn) {
     std::memcpy(g_dispatch_guard_hash, hash, sizeof(g_dispatch_guard_hash));
@@ -4522,19 +4536,65 @@ void set_plant_detail(uint32_t quarters) {
     if (g_plant_quarters.exchange(now, std::memory_order_relaxed) != now) scene_detail_changed();
 }
 
+// The places of the table that change may be read by the GPU: nothing new is submitted until everything before is finished
+// and they are written. Command buffers recorded before read what is there when they are submitted (UPDATE_AFTER_BIND).
+bool set_anisotropy_limit(uint32_t most) {
+    constexpr int64_t kLongestWaitNs = 1'000'000'000;
+    most = std::min(most, 16u);
+    const auto write = [](uint32_t slot, const sampler_limit::Samplers::Pair& made) {
+        write_bindless_sampler_slot(slot, made.plain, made.compare);
+    };
+    {
+        std::lock_guard lock(sampler_limit::g_mtx);
+        if (sampler_limit::g_samplers.most() == most) return true;
+        if (!sampler_limit::g_samplers.differs(most)) {
+            sampler_limit::g_samplers.change(most, sampler_limit::make, write);
+            MLR_LOGI(kTag, "Anisotropic filtering: at most %u (0 = as the game asks), none of the %zu samplers there are had to "
+                     "change", most, sampler_limit::g_samplers.size());
+            return true;
+        }
+    }
+    const int64_t t0 = mono_now_ns();
+    SubmitLock order;
+    submit_taken_parts_locked();
+    {
+        const uint64_t last = g_next_submit_seq;
+        std::unique_lock lock(g_cq_mtx);
+        if (!g_done_cv.wait_for(lock, std::chrono::nanoseconds(kLongestWaitNs),
+                                [last] { return seq_there(g_completed_seq, g_completed_wanted, last); })) {
+            MLR_LOGW(kTag, "Anisotropic filtering: the GPU did not finish what it had within a second: left as it was");
+            return false;
+        }
+    }
+    {
+        std::lock_guard queue(g_vk->queue_mutex());  // and what has no number: first parts of command buffers
+        vkQueueWaitIdle(g_vk->graphics_queue());
+    }
+    std::lock_guard lock(sampler_limit::g_mtx);
+    const size_t written = sampler_limit::g_samplers.change(most, sampler_limit::make, write);
+    MLR_LOGI(kTag, "Anisotropic filtering: at most %u (0 = as the game asks): %zu of %zu samplers changed, %.1f ms for the GPU to "
+             "finish what it had", most, written, sampler_limit::g_samplers.size(), static_cast<double>(mono_now_ns() - t0) / 1e6);
+    return true;
+}
+
 void set_velocity_pass_capture(bool on) {
     if (mtlfx::fg_snap::g_vel_capture.exchange(on, std::memory_order_relaxed) == on) return;
     MLR_LOGI(kTag, "Game frame generation: motion vectors from the game's velocity pass (RG16Float next to the depth) when "
              "its interpolator gets none: %s", on ? "on (asked for by the game's profile)" : "off");
 }
 
+// 0 = LSFG, 1 = FSR 3.1 (metal_api.hpp), 2 = NFRU: engine 1 with a neural network on the phone's NPU in the place of its last
+// step (metal_runtime_mtlfx_nfru.inl). It needs the same of the game, the network's file and Qualcomm's (nfru::missing); until it
+// is ready, and when it cannot run, engine 1 makes the frames. What metal_api.hpp says of FSR or engine 1 holds for both. (Not
+// written there: that header counts in the translator's number, tools/translator_id.py, and every shader would be made anew.)
 void set_present_fg_engine(uint32_t engine) {
-    if (engine != mtlfx::fsrfg::kPresentFsr) engine = mtlfx::fsrfg::kPresentLsfg;
+    if (engine > mtlfx::fsrfg::kPresentNeural) engine = mtlfx::fsrfg::kPresentLsfg;
     const uint32_t prev = mtlfx::fsrfg::g_present_engine.exchange(engine, std::memory_order_relaxed);
     if (prev != engine) {
-        if (engine == mtlfx::fsrfg::kPresentFsr && g_vk) g_vk->need_extra_swapchain_images(framegen::kExtraSwapchainImages);
-        MLR_LOGI(kTag, "Frame generation at present: engine %s -> %s", prev ? "FSR 3.1" : "LSFG",
-                 engine ? "FSR 3.1 (built in; needs the game's MetalFX upscaler for its motion vectors)" : "LSFG");
+        if (engine != mtlfx::fsrfg::kPresentLsfg && g_vk) g_vk->need_extra_swapchain_images(framegen::kExtraSwapchainImages);
+        const char* const names[] = {"LSFG", "FSR 3.1", "NFRU"};
+        MLR_LOGI(kTag, "Frame generation at present: engine %s -> %s%s", names[prev], names[engine],
+                 engine == mtlfx::fsrfg::kPresentLsfg ? "" : " (needs the game's MetalFX upscaler for its motion vectors)");
     }
 }
 
@@ -4562,7 +4622,7 @@ void set_fsr3_nine_samples(bool on) {
 
 uint32_t present_fg_engine() { return mtlfx::fsrfg::g_present_engine.load(std::memory_order_relaxed); }
 
-bool present_fg_fsr_chosen() { return present_fg_engine() == mtlfx::fsrfg::kPresentFsr; }
+bool present_fg_fsr_chosen() { return present_fg_engine() != mtlfx::fsrfg::kPresentLsfg; }
 
 std::string present_fg_fsr_status_text() { return mtlfx::fsrfg::status_text(); }
 

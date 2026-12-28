@@ -84,4 +84,42 @@ inline std::string batch_text(const InitBatchNote& b) {
     return s.empty() ? "nothing" : s;
 }
 
+// What a command buffer shows a frame with. It has none of the game's shaders, so its trace says "(no shaders)", and it can
+// stand for two reasons: its own passes, or the screen that has not given the image back it waits for. Resident Evil Village
+// on an Xclipse 540 stood for 10.5 s in one, soon after FSR 1 was turned on, and the log could not say which (2026-12-26).
+// Where the driver has markers the GPU writes how far it came: two words for each such command buffer.
+struct ShowNote {
+    enum By : uint8_t { kNone, kCopy, kFsr1, kSgsr1 };
+    By by = kNone;
+    uint8_t passes = 0;  // of the frame shown, and of generated ones shown by the same command buffer
+    uint16_t sw = 0, sh = 0, dw = 0, dh = 0;
+    uint32_t mark = 0;  // its number in the two words, 0 = the driver has no markers
+};
+
+// A mark's number is told by its low 24 bits (finished_word), which are never 0: memory nobody wrote to is.
+inline uint32_t next_mark(uint32_t last) {
+    do {
+        ++last;
+    } while ((last & 0xffffff) == 0);
+    return last;
+}
+inline uint32_t finished_word(uint32_t mark, uint32_t passes) { return mark << 8 | (passes & 0xff); }
+
+// `begun` and `finished`: the two words as they are now. `alone`: the command buffer holds nothing in front of the passes.
+inline std::string show_text(const ShowNote& n, uint32_t begun, uint32_t finished, bool alone) {
+    if (n.by == ShowNote::kNone) return "shows a frame";
+    std::string s = n.by == ShowNote::kFsr1 ? "shows a frame with AMD FSR 1, "
+                    : n.by == ShowNote::kSgsr1 ? "shows a frame with Qualcomm SGSR 1, "
+                                               : "shows a frame with a plain copy, ";
+    s += std::to_string(n.sw) + "x" + std::to_string(n.sh) + " -> " + std::to_string(n.dw) + "x" + std::to_string(n.dh);
+    if (n.mark == 0) return s;
+    const uint32_t done = (finished >> 8) == (n.mark & 0xffffff) ? finished & 0xff : 0;
+    if (done >= n.passes) return s + ": the GPU has finished its passes";
+    if (begun == n.mark || done != 0) {
+        return s + ": the GPU is in pass " + std::to_string(done + 1) + " of " + std::to_string(n.passes);
+    }
+    return s + (alone ? ": the GPU has not begun it: it waits for the screen to give the image back, or another program has the GPU"
+                      : ": the GPU has not come to it yet, it is in the work in front");
+}
+
 }  // namespace machlator::gfx::metal::submit_note

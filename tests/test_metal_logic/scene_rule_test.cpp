@@ -80,6 +80,18 @@ int main() {
          {{Load::kClear, 3, 'e'}, {Load::kKeep, 1, 's'}, {Load::kKeep, 5, 'u'}}, true});
     run({"the scene drawn and cleared again", {{Load::kAny, 1, 's'}, {Load::kClear, 0, 's'}, {Load::kKeep, 5, 'u'}}, false});
     check(scene_rule::scene_in(0, 0) == 0, "no upscaler pass yet: no copy");
+
+    using scene_rule::Between;
+    using scene_rule::between_draws;
+    check(between_draws(0, 0, false, false) == Between::kNotYet && between_draws(0, 0, false, true) == Between::kNotYet,
+          "one pass for both: nothing before the scene is drawn");
+    check(between_draws(1, 3, true, true) == Between::kHere && between_draws(1, 6, true, true) == Between::kHere,
+          "one pass for both: a copy between the scene and the first pipeline that blends");
+    check(between_draws(1, 3, true, false) == Between::kNever, "one pass for both: what follows does not blend, no copy");
+    check(between_draws(1, 3, false, true) == Between::kNever, "one pass for both: the first draw does not fill the screen, no copy");
+    check(between_draws(1, 3000, true, true) == Between::kNever && between_draws(40, 9000, true, true) == Between::kNever,
+          "a 3D scene drawn straight into the drawable: no copy before its first glass");
+    check(between_draws(2, 6, true, true) == Between::kNever, "something more was drawn over the scene already: no copy");
     std::printf(g_failed ? "%d FAILED\n" : "all passed\n", g_failed);
     return g_failed ? 1 : 0;
 }

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Launcher texts in English: the fallback for every language. One file per language in
-     values-ru, values-uk, values-pt-rBR, values-es (same names). Kotlin: str(R.string.name). -->
+     values-ru, values-uk, values-pt-rBR, values-es, values-zh-rCN (same names). Kotlin: str(R.string.name). -->
 <resources>
     <string name="a_disk_image_is_here">A disk image is here</string>
     <string name="a_dot_will_remind">The dot on “%1$s” will remind you</string>
@@ -13,6 +13,7 @@
     <string name="a_game_installed_from_a_disk">A game installed from a disk image (.dmg) gets a folder of its own here: &lt;folder&gt;/&lt;Name&gt;/&lt;Name&gt;.app. The standard folder is %1$s. Another folder can also be chosen for one installation, in its dialog. Games already in the library stay where they are.</string>
     <string name="a_game_is_already_running_return">A game is already running. Return to it from its notification and close it first.</string>
     <string name="a_game_is_still_open">A game is still open</string>
+    <string name="arm_s_network_to_download">Arm\'s neural network for frame generation (NFRU v1): %1$s to download.\n\nIt is Arm\'s own work, not part of this app. It comes from Arm\'s page on Hugging Face (huggingface.co), under the %2$s. By downloading it you accept that licence; its text is on the page.</string>
     <string name="closing_it_here_loses">If its picture is gone, it is stuck. Closing it here ends it at once: progress that is not saved is lost.</string>
     <string name="close_the_game">Close the game</string>
     <string name="a_game_is_running_close_it">A game is running. Close it first.</string>
@@ -26,7 +27,7 @@
     <string name="a_tap_presses_and_holds_it">A tap presses and holds it, the next tap lets go (run, aim, crouch).</string>
     <string name="a_tap_puts_the_game_s">A tap puts the game\'s next layout on screen (on foot / driving, gamepad / keys).</string>
     <string name="a_tap_switches_what_a_finger">A tap switches what a finger does in a keyboard-and-mouse layout while the game shows its cursor: the cursor is under the finger (touch), or the finger steers a pointer, as on a laptop\'s trackpad (mouse).</string>
-    <string name="a_test_for_games_that_end">A test for games that end because the graphics chip hangs: the log then names the object it stopped at. Leave \"GPU breadcrumbs\" off. Fewer frames per second.</string>
+    <string name="a_test_for_games_that_end">A test for games that end because the graphics chip hangs: the log then names the object it stopped at. Leave \"GPU breadcrumbs\" off with Turnip; with Qualcomm\'s driver switch them on too. Fewer frames per second.</string>
     <string name="a_test_for_games_whose_frame">A test for games whose frame rate is held back by geometry (Unity): the GPU then reads meshes past the CPU\'s caches. Compare the frame rate of one place with this ON and OFF and send both logs. A game that reads its buffers back on the CPU may get slower.</string>
     <string name="a_user_ini_from_an_old">A user.ini from an old version was found: it is applied at every start and may conflict with the presets.</string>
     <string name="a_windows_game_in_a_wrapper">A Windows game in a %1$s wrapper (eON, Cider or Wine): Machlator will not run it.</string>
@@ -152,6 +153,13 @@
     <string name="best">Best</string>
     <string name="beta">Beta</string>
     <string name="blending_off_a_draw_whose_alpha">Blending off: a draw whose alpha is 0 still shows.</string>
+    <string name="delete_the_nfru_network">Delete the NFRU network?</string>
+    <string name="download_the_nfru_network">Download the NFRU network?</string>
+    <string name="downloading_the_nfru_network">Downloading the NFRU network</string>
+    <string name="nfru_files_are_in_components">Install the NFRU files in Components</string>
+    <string name="nfru_in_short">NFRU (a test): like FSR 3.1, but Arm\'s small neural network on the phone\'s NPU puts the frame together. Needs the MetalFX upscaler in the game, and the network and the NPU files in Components.</string>
+    <string name="nfru_needs_its_files">NFRU needs its network and the NPU files, installed in the launcher (Components) before the game starts</string>
+    <string name="not_installed_nfru">Not installed: NFRU frame generation is unavailable</string>
     <string name="switch_movie_network">Games packed by nxnative: movies go through the neural network that touches up every picture, as on the console. Slow on a phone (30 ms a picture and more); without it the decoded movie is shown as it is.</string>
     <string name="switch_only_drawn">A test: shaders and pipelines are compiled only when the game draws with them, none in advance. Less work for the processor and less heat; things may appear a moment later, with short stops at new effects.</string>
     <string name="switch_pad_xinput_order">For Unity games made for Windows and converted to a Mac build: the gamepad\'s buttons and sticks come in the order of an Xbox controller on Windows, and it is connected from the start. The runtime recognizes such games by itself; tick this only if the game reacts to the wrong buttons. In a game made for the Mac the buttons get mixed up or every press counts twice.</string>
@@ -172,6 +180,7 @@
     <string name="switch_row_loads">A speed test. Shaders read bone matrices and instance data a whole row at a time, not number by number. Compare the FPS in the same place with it and without it. The first start with it builds the shaders anew.</string>
     <string name="switch_joined_reads">A speed test for games made from Direct3D (Assassin\'s Creed Shadows). A vertex shader that reads neighbouring numbers of a vertex one by one, each behind its own check, checks them once and reads them together. Compare the FPS in the same place with it and without it; if models look broken or have holes, take the tick out. The first start with it builds the shaders anew.</string>
     <string name="switch_submit_thread">A speed test for Turnip. The graphics driver sends the game\'s work to the graphics chip on a thread of its own from the start, not on the game\'s thread. Compare the FPS and the load of the processor in the same place with it and without it.</string>
+    <string name="switch_loop_guard">Every loop in a pixel shader ends after 1024 turns, whatever the number it counts to says, and the log names the shader where that was needed. For games where the graphics chip stops (the picture freezes, then the game closes) although no wrong address is reported. Assassin\'s Creed Shadows does so by itself with Qualcomm\'s driver. The driver builds the pixel shaders with loops anew. Together with the draw trail a shader the graphics chip stopped in draws nothing at once, so that the game goes on, and in the next minute one part of it after the other is tried until it is known which one it must be kept from. That stays so in the next runs.</string>
     <string name="switch_checked_access">On by default: shaders of games made from Direct3D (Assassin\'s Creed Shadows) read the numbers that are the same for a whole draw once, at their start, although each of them stands behind its own check of a buffer\'s length; and their checked writes cost less. That takes work off the graphics chip. Without the tick the shaders are built as before, anew. If objects, light or effects look wrong, try without it.</string>
     <string name="switch_grid_constant">A speed test. A compute shader no longer asks in every thread whether it lies outside the grid of its dispatch where the dispatch has no grid. Compare the FPS in the same place with it and without it. With it each compute shader is built once more at its first use, so the first minutes stutter, also at later starts; judge the FPS after that.</string>
     <string name="switch_helper_end_swap">A speed test for Turnip on Adreno 8xx. Terrain shaders that also write a picture keep their helper pixels with one operation at their end, not one behind every texture read. Compare the FPS in the same place with it and without it. If the picture breaks up or the game ends with a graphics error, take the tick out. The first start with it builds the shaders anew.</string>
@@ -182,12 +191,20 @@
     <string name="switch_draw_merge">A speed test for the fog of Unreal Engine 5: its many small layers go to the graphics chip as a few large draws, which saves processor time. If fog or light in it looks wrong, turn it off. The game\'s shaders are compiled once more after switching.</string>
     <string name="switch_keep_memory">A speed test for games that load textures all the time: graphics memory that was just released is kept for up to a minute (832 MB at most) and used again, so there are fewer short stops. It is given back when the phone runs low on memory.</string>
     <string name="switch_heap_ranges">On by default, matters only where a game\'s memory is given where it is used (MACHLATOR_SPARSE_HEAPS, or that setting of the game; Turnip): each of the game\'s heaps keeps one address on the GPU, and the phone\'s kernel puts memory under it directly. Without the tick every buffer and texture of a heap is bound one by one through the GPU\'s queue, as up to 0.6.10. For comparing the frame rate, or if the picture breaks.</string>
-    <string name="switch_heap_reserve">A test for games that stop for a moment when a new area loads: up to two large blocks of graphics memory are made ahead. Needs a phone with a lot of memory; with less than 1.5 GB free the blocks are given back.</string>
+    <string name="switch_heap_pieces">On by default in Unreal Engine games and in Sniper Elite 4: their graphics memory is taken only where the game keeps something, not for a whole heap at once. Cronos: The New Dawn makes heaps of 1 GB, uses a small part of each, and the phone ran out of memory. Untick to take whole heaps, as up to 0.6.44, if the picture breaks, and compare.</string>
+    <string name="switch_heap_reserve">A test for games that stop for a moment when a new area loads: up to two large blocks of graphics memory are made ahead. Needs a phone with a lot of memory; with less than 1.5 GB free the blocks are given back. Does nothing while MACHLATOR_HEAP_PIECES is on (Unreal Engine games).</string>
     <string name="switch_clock_starved">A speed test: the graphics chip may run at a higher clock also when it is waiting for the processor. The phone gets warmer and the battery drains faster.</string>
     <string name="switch_on_with_turnip">On by itself for this game with the Turnip driver (measured on one device with an Adreno 830). Untick to compare.</string>
     <string name="switch_on_with_turnip_830">On by itself for this game with the Turnip driver on an Adreno 830, and only there. Untick to compare.</string>
     <string name="switch_helper_tex_off">Off by itself for this game with the Turnip driver, for speed. If the game closes with an error of the graphics chip, tick it.</string>
     <string name="switch_zone_blocks">The game\'s large memory blocks are taken from Android one by one, as before. Turn it on only if a game started to crash after an update: without it a long game can run out of them.</string>
+    <string name="switch_bc_small">On by default on Mali: light maps, normal maps and pictures of the sky (BC4, BC5 and BC6H) are kept in the small formats the graphics chip reads. Off, they are unpacked and take two to eight times the memory, as up to 0.6.40. Try it when such a surface looks wrong. Has no effect on Adreno.</string>
+    <string name="switch_bc_decode">A picture test for phones with Adreno: the game\'s textures are converted as they are on Mali, into the formats a Mali reads. For seeing on this phone whether they look right there. Loading takes longer. On Mali it is always so.</string>
+    <string name="switch_arm_fixes">On by default on Mali with the phone\'s own driver: known mistakes of that driver are worked around, in drawing, in waiting for the graphics chip and in shaders. Try it when a game got worse with 0.6.41. The next start builds the shaders anew. Has no effect on other graphics chips.</string>
+    <string name="switch_uncached_atomics">On by default on phones with Xclipse, and with Mali and other chips whose graphics memory the processor sees without its cache: locks and counters a game keeps there are worked with in a safe way. Off, NBA 2K games and others may close or restart the phone, as up to 0.6.42. Try it only when a game got slower with 0.6.43. Has no effect on Snapdragon.</string>
+    <string name="switch_cpu_copy">A test for games that are slow on phones with Xclipse or Mali, where the processor sees graphics memory without its cache: a game\'s large shared buffers (32 MB and more) lie in ordinary memory, and only what changed in them goes to the graphics chip. Takes up to twice the size of the buffers in memory. A game whose shaders write into such a buffer may go wrong.</string>
+    <string name="switch_cpu_copy_on">On by default in NBA 2K on phones without Snapdragon where the processor sees graphics memory without its cache: the game\'s objects lie in ordinary memory, and only what changed goes to the graphics chip. Off, the game works in graphics memory, as up to 0.6.43.</string>
+    <string name="switch_mali_counters">Only for Mali: the load and the clock of the graphics chip go into the log, read from its own counters. Few phones allow it; the log says when one does not. Has no effect on other graphics chips.</string>
     <string name="switch_mali_const_hoist">A speed test for Mali with the phone\'s own driver. Shaders read their constants where they are used, not all at the start; with PanVK it is always so. Compare the FPS in the same place with it and without it. The first start with it builds the shaders anew.</string>
     <string name="blue">Blue</string>
     <string name="bottom_menu">Bottom menu</string>
@@ -201,6 +218,7 @@
     <string name="build_mode">compiling: %1$s</string>
     <string name="builds_every_pipeline_the_game_makes">Builds every pipeline the game makes at once, as before. Without this, those it never drew with in earlier runs wait until it draws with them. To compare loading time and new things that appear late.</string>
     <string name="built_into_the_phone">Built into the phone</string>
+    <string name="bundle_id">Bundle id</string>
     <string name="button">Button</string>
     <string name="buttons_and_sticks_standing_on_the">Buttons and sticks standing on the area keep working: it takes only the touches that land on nothing else.</string>
     <string name="by_address">By address</string>
@@ -414,6 +432,7 @@
     <string name="done_once_for_a_game_without">Done once, for a game without stutters. It can be skipped: the rest is compiled while you play.</string>
     <string name="done_once_for_what_the_game">Done once for what the game has shown so far: afterwards it runs without these stutters.</string>
     <string name="done_once_so_that_fire_smoke">Done once, so that fire, smoke and sparks do not stop the game when they first appear.</string>
+    <string name="done_so_far">Done: %1$s</string>
     <string name="download">Download</string>
     <string name="download_2">Download</string>
     <string name="download_anyway">Download anyway</string>
@@ -517,6 +536,7 @@
     <string name="folder">"Folder: "</string>
     <string name="folder_for_installed_games">Folder for installed games</string>
     <string name="folder_not_found">Folder not found</string>
+    <string name="follow_system">System</string>
     <string name="for_device_lost_on_adreno_830">For DEVICE_LOST on Adreno 830 (Snapdragon 8 Elite): an indexed draw of more than 6144 indices goes to the GPU in pieces with a wait between them. Auto turns it on for Turnip on Adreno 830 only; On turns it on with any driver, Qualcomm\'s included. Slightly slower.</string>
     <string name="for_games_without_a_separate_picture">For games without a separate picture of the scene: finds the HUD in the frames so it does not slide with the camera.</string>
     <string name="for_gpu_crashes_device_lost_marks">For GPU crashes (DEVICE_LOST): marks every pass, dispatch and draw on the GPU, so the log names the one that crashed and its buffers. Slower. Only this switch turns them on: starting again after a crash does not.</string>
@@ -536,7 +556,7 @@
     <string name="frame_probe">Frame probe</string>
     <string name="frames_between_the_game_s_own">Frames between the game\'s own: smoother motion, one game frame more latency.</string>
     <string name="frames_go_to_the_screen_without">Frames go to the screen without waiting for its refresh (no vsync, no tearing).</string>
-    <string name="frames_inserted_between_the_game_s">Frames inserted between the game\'s frames, by one of two engines. LSFG (Lossless Scaling 3.1): its shaders come from your own Lossless.dll (in the folder of the Lossless Scaling program installed through Steam), which is not part of the app. FSR 3.1 (AMD): built in, needs no file, but works only while the game upscales with MetalFX (that is where its motion vectors come from).</string>
+    <string name="frames_inserted_between_the_game_s">Frames inserted between the game\'s frames, by one of these engines. LSFG (Lossless Scaling 3.1): its shaders come from your own Lossless.dll (in the folder of the Lossless Scaling program installed through Steam), which is not part of the app. FSR 3.1 (AMD): built in, needs no file, but works only while the game upscales with MetalFX (that is where its motion vectors come from).</string>
     <string name="free">"Free: "</string>
     <string name="free_2">" · free: "</string>
     <string name="free_and_open_source_machlator_contains">Free and open source. Machlator contains no game files: you play your own copies of the games.</string>
@@ -598,7 +618,9 @@
     <string name="gb_2">%1$s GB</string>
     <string name="getting_the_list_of_files">Getting the list of files…</string>
     <string name="gfx_group_aa">Anti-aliasing</string>
+    <string name="gfx_group_aniso">Anisotropic filtering</string>
     <string name="gfx_group_fog">Fog and clouds</string>
+    <string name="gfx_group_ground">Ground</string>
     <string name="gfx_group_lighting">Lighting</string>
     <string name="gfx_group_mipbias">Texture sharpness</string>
     <string name="gfx_group_pal_far">Far world pieces</string>
@@ -613,6 +635,9 @@
     <string name="gfx_group_world">World detail</string>
     <string name="gfx_hint_a_little_closer_than_full">a little closer than full</string>
     <string name="gfx_hint_a_quarter_of_the_leaves">a quarter of every bush and tree is drawn: noticeably bare, the least work for the GPU</string>
+    <string name="gfx_hint_aniso_2x">at most two reads along the slope instead of four: the distance a little softer; applies at once</string>
+    <string name="gfx_hint_aniso_game">as the game asks: up to 4x</string>
+    <string name="gfx_hint_aniso_off">the least work for the graphics chip, but ground and roads that run into the distance are clearly blurrier; applies at once</string>
     <string name="gfx_hint_as_the_game_set_it">as the game set it</string>
     <string name="gfx_hint_as_the_game_set_it_after">as the game set it (after a lower level: from the next start)</string>
     <string name="gfx_hint_as_the_game_set_it_up">as the game set it: up to 12 km</string>
@@ -622,6 +647,7 @@
     <string name="gfx_hint_full_distance_every_plant_drawn">full distance, every plant drawn</string>
     <string name="gfx_hint_grass_and_bushes_simplify_at_40">grass and bushes simplify at 40 % of the distance, small ones are not drawn</string>
     <string name="gfx_hint_grass_bushes_and_trees_cast">grass, bushes and trees cast no shadow</string>
+    <string name="gfx_hint_ground_half_as_finely">cut into triangles half as finely: less work for the graphics chip, the bumps up close a little plainer, thin cracks between pieces are possible; from the next start of the game</string>
     <string name="gfx_hint_half_a_mip_level_coarser_a">half a mip level coarser: a little softer</string>
     <string name="gfx_hint_half_of_the_leaves">half of every bush and tree is drawn</string>
     <string name="gfx_hint_mips_that_fit_the_screen_without">mips that fit the screen: without the extra sharpening the game adds with its upscaler (up to 2-3 levels finer); no change without an upscaler</string>
@@ -670,11 +696,13 @@
     <string name="gfx_level_off">OFF</string>
     <string name="gfx_level_plus_0_5">+0.5</string>
     <string name="gfx_level_plus_1">+1</string>
+    <string name="gfx_level_simpler">SIMPLER</string>
     <string name="gfx_level_t_0">0</string>
     <string name="gfx_level_t_100_percent">100 %</string>
     <string name="gfx_level_t_1_km">1 KM</string>
     <string name="gfx_level_t_25_percent">25 %</string>
     <string name="gfx_level_t_2_km">2 KM</string>
+    <string name="gfx_level_t_2x">2X</string>
     <string name="gfx_level_t_30_percent">30 %</string>
     <string name="gfx_level_t_4_km">4 KM</string>
     <string name="gfx_level_t_50_percent">50 %</string>
@@ -701,6 +729,7 @@
     <string name="gpu_problem_no_bindless">This graphics driver lacks functions the games cannot do without: the picture may stay black.</string>
     <string name="gpu_problem_no_device">The graphics driver did not start.</string>
     <string name="gpu_problem_no_int64">This graphics driver has no 64-bit integers in shaders: the picture may stay black.</string>
+    <string name="gpu_problem_no_window">The chosen graphics driver cannot show a picture on this phone: the game runs on the phone\'s own driver.</string>
     <string name="gpu_problem_old_vulkan">This graphics driver is older than Vulkan 1.3: the picture will be wrong.</string>
     <string name="gpu_breadcrumbs">GPU breadcrumbs</string>
     <string name="gpu_diagnostics">GPU diagnostics</string>
@@ -756,6 +785,7 @@
     <string name="hud_batteries_two">Two</string>
     <string name="hud_battery">Battery charge</string>
     <string name="hud_battery_temp">Battery temperature</string>
+    <string name="hud_bypass">bypass</string>
     <string name="hud_clock">Clock</string>
     <string name="hud_column">In a column</string>
     <string name="hud_cpu_load">CPU load</string>
@@ -766,8 +796,10 @@
     <string name="hud_from_the_charger">charger</string>
     <string name="hud_game_ram">Game\'s memory</string>
     <string name="hud_generated">With generated frames</string>
+    <string name="hud_gpu_clock">GPU clock</string>
     <string name="hud_gpu_load">GPU load</string>
     <string name="hud_gpu_temp">GPU temperature</string>
+    <string name="hud_mhz">%1$d\u00A0MHz</string>
     <string name="hud_in_the_video">HUD in the video</string>
     <string name="hud_last_one">At least one stays. To hide the HUD, turn it off in the panel, “HUD” section.</string>
     <string name="hud_layout">Layout</string>
@@ -898,6 +930,8 @@
     <string name="keyboard_button">Keyboard button</string>
     <string name="kind_of_run">Kind of run</string>
     <string name="language">Language</string>
+    <!-- Which language these texts are in (L10n.kt compares it with the one it asked for; also the name of the table in assets/l10n). -->
+    <string name="language_tag">en</string>
     <string name="language_pack">Language pack</string>
     <string name="last">last</string>
     <string name="last_5_s_waits">Last 5 s: waits</string>
@@ -1506,9 +1540,14 @@
     <string name="switch_nopreamble_on">On by default for this game on this phone: Turnip\'s compiler makes no preamble, because with it the ground flickers. Untick to compare with another version of Turnip. No effect on Qualcomm\'s driver.</string>
     <string name="switch_prerotate">On by default: the picture is drawn already turned for the screen. Off, Android turns every frame. For phones that restart or show nothing at the first picture.</string>
     <string name="switch_fast_display">On by default: the game asks for the screen\'s highest refresh rate. Off, the screen keeps the rate it has.</string>
+    <string name="switch_queue_ahead">On by itself for this game: before each frame it waits for a short calculation of what is visible, and that goes in front of the frame before, so the graphics chip rests less. In a first run it gave 36 to 38 fps instead of 30 to 32. Untick to compare, or if objects vanish or blink. Does nothing with frame generation or low latency on.</string>
     <string name="switch_event_order">On by default: when a game uses two command queues, their work runs in the order it asks for with its events (MTLEvent). \"0\" = in the order it is handed in, as up to 0.5.90, to compare the picture.</string>
     <string name="switch_join_submits">On by default: when a game uses two command queues, its command buffers are cut only where the other queue may need a part of them earlier, and such a part is handed to the GPU together with what follows it. Without the tick there is a cut at every wait and each part is handed over on its own, as up to 0.6.5. For comparing the frame rate, or if the picture breaks.</string>
     <string name="switch_even_presents">Smoothness test for games with an FPS limit (also the thermal guard\'s 30): every frame stays on the screen for the same time, instead of being shown the moment it is finished. The picture gets a few milliseconds older. Turn the camera slowly with it and without it and compare. Has no effect with frame generation or without a limit.</string>
+    <string name="fg_repair">Generated frames</string>
+    <string name="fg_repair_on">Fewer artifacts</string>
+    <string name="fg_repair_off">Less GPU load</string>
+    <string name="fg_repair_hint">Fewer artifacts: places the generator gets wrong (a torn lamp post, a see-through trail beside the character) are found and drawn again. Less GPU load: the frames as the generator makes them, for games in which the graphics chip is at its limit.</string>
     <string name="switch_gpu_fault_go_on">On by default, Turnip: after a single fault of the graphics chip the game goes on; a picture may be wrong for a moment. \"0\" = the first one ends the game as before, and the log names the memory address.</string>
     <string name="switch_host_prologue">On by default: compute work waits for what the processor wrote. Without the tick the wait is left out, which may save a little time on Adreno. If the picture breaks, put the tick back.</string>
     <string name="switch_msaa">On by default: a game that asks for multisampling (MSAA) gets it, with smooth edges. It costs memory and graphics time. Without the tick such pictures have one sample a pixel, as up to 0.5.95. If the picture breaks or the game became slower, try without it. You can also turn MSAA off in the game\'s own settings.</string>
@@ -1850,6 +1889,8 @@
     <string name="version_of_day">Version of %1$s</string>
     <string name="version_of_the_npu">Version of the NPU</string>
     <string name="vibration_on_a_press">Vibration on a press</string>
+    <string name="video_encoder">Video encoding</string>
+    <string name="video_encoder_about">CPU: Android\'s own encoder, H.264 only, at most 2048 pixels on the long side. GPU: the phone\'s video encoder. It does not load the processor, but frames can be missing from the video when the game keeps the graphics chip busy.</string>
     <string name="video_format">Video format</string>
     <string name="video_quality">Video quality</string>
     <string name="video_recording_the_old_way">Video recording as before 0.5.72: the phone\'s encoder turns the colours itself. With a busy graphics chip most frames were missing from the video. Only to compare.</string>
@@ -1928,4 +1969,11 @@
     <string name="zero_new_textures">Zero new textures</string>
     <string name="zoom">Zoom +</string>
     <string name="zoom_2">Zoom −</string>
+    <string name="nxnative_is_not_installed">NxNative is not installed: its engine runs this game. Install NxNative again.</string>
+    <string name="nxnative_engine_not_copied">NxNative\'s engine could not be copied into the game. Is there room on the storage?</string>
+    <string name="nxnative_game_not_writable">the game\'s folder cannot be written to.</string>
+    <string name="nxnative_no_settings">The settings are not here yet</string>
+    <string name="nxnative_no_settings_about">Open NxNative once: it writes the list of settings into its games. NxNative 0.1.25 or newer is needed.</string>
+    <string name="nxnative_set_by_env">%1$s. Set by a line of the game\'s env.txt, which counts before a choice made here.</string>
+    <string name="nxnative_settings_brief">as the game has it</string>
 </resources>

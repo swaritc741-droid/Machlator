@@ -22,6 +22,7 @@ fun HudItem.title(): String = when (this) {
     HudItem.CPU_TEMP -> str(R.string.hud_cpu_temp)
     HudItem.THREAD -> str(R.string.hud_thread)
     HudItem.GPU_LOAD -> str(R.string.hud_gpu_load)
+    HudItem.GPU_CLOCK -> str(R.string.hud_gpu_clock)
     HudItem.GPU_TEMP -> str(R.string.hud_gpu_temp)
     HudItem.RAM -> str(R.string.hud_ram)
     HudItem.GAME_RAM -> str(R.string.hud_game_ram)

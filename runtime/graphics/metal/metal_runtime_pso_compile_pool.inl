@@ -10,7 +10,7 @@
 //   1. Pipelines are built by 2-4 threads of our own on the middle cores, up to 6 on the middle and fast ones while a
 //      pass waits or the game loads. What the driver's cache has is taken at once (1-2 ms). What a pass cannot do without
 //      is built first, then what draws are left out for (what most of them lack now first), then what the game made ahead
-//      (BuildRank).
+//      (BuildRank). While all these threads are inside builds that take seconds, one more does the much smaller ones.
 //   2. newRenderPipelineState still returns a finished pipeline as long as frames keep coming, as the game expects of
 //      it: the loading threads of a game create pipelines ahead of their use. It returns early when the frame waits for
 //      it, and while the game loads when a thread is free for the build (PsoCreateWait). Returning early always was tried
@@ -348,6 +348,14 @@ void log_pso_pool_window(double secs) {
                  "built in spare time | now %u", secs, static_cast<unsigned long long>(d.aside),
                  only_drawn() ? "made ahead of their draws" : "not drawn with in earlier runs",
                  static_cast<unsigned long long>(d.aside_wanted), static_cast<unsigned long long>(d.aside_built), s.aside_now.load());
+    }
+    static uint64_t s_beside = 0;
+    const uint64_t beside = s.beside.load(std::memory_order_relaxed);
+    if (const auto l = g_pso_pool.long_builds(); l.n != 0 || beside != s_beside) {
+        MLR_LOGI(kTag, "Render pipelines that take long to compile: %u now, the first of them for %.1f s (its shaders have %llu words) "
+                 "| smaller ones begun beside such: %llu", l.n, static_cast<double>(l.oldest.count()) * 1e-9,
+                 static_cast<unsigned long long>(l.size), static_cast<unsigned long long>(beside - s_beside));
+        s_beside = beside;
     }
     if (d.jobs + d.skipped + d.waits == 0) return;
     MLR_LOGI(kTag, "Render pipelines %.1fs: %llu to build, %llu built by %u background threads, %llu by the thread that needed "

@@ -10,13 +10,19 @@
 // is logged with what its frames did (draws, draws left out, dispatches, pipelines, uploads, GPU faults), and its frames,
 // with two before and one after, are written into the shader dump folder as one picture: above the screen, below the
 // game's own frame. If the lower row flashes too, the upscaler and the present are out of it.
+// A part of the picture that turns white and comes back (metal_runtime_white_patch_rule.hpp, Death Stranding) is logged and
+// drawn the same way, and asks for a frame probe at once, "white", and for another when it is over, "white_back": two dumps of
+// the same view, which tools/probe_diff.py compares pass by pass.
 namespace flash_probe {
 constexpr uint32_t kGrid = 8, kPx = kGrid * kGrid, kSlots = 24;
 constexpr uint32_t kSide = 240;  // the longer side of the small copies
 constexpr int kMaxEvents = 60, kMaxPictures = 24;
+constexpr int kMaxWhite = 60, kMaxWhitePictures = 24, kMaxWhiteProbes = 10;
+constexpr int64_t kWhiteProbeGapNs = 15'000'000'000LL;  // a probed frame takes a good part of a second
 static_assert(kPx == flash_rule::kCells);
 struct Counters {
     uint64_t draws = 0, left_out = 0, dispatches = 0, pipes = 0, uploads = 0, faults = 0;
+    uint64_t from_buffers = 0, from_textures = 0;  // texture levels written by the game's copies
 };
 Counters read_counters() {
     Counters c;
@@ -25,6 +31,10 @@ Counters read_counters() {
     c.dispatches = total_dispatch_count();
     c.pipes = g_pipelines_created.load(std::memory_order_relaxed);
     c.uploads = g_stat_init_ops.load(std::memory_order_relaxed);
+    for (const auto k : {kTcUploadMip0, kTcUploadMipN}) c.from_buffers += g_stat_tex_copy[k].load(std::memory_order_relaxed);
+    for (const auto k : {kTcRegion, kTcSurfaces, kTcWhole, kTcLevels}) {
+        c.from_textures += g_stat_tex_copy[k].load(std::memory_order_relaxed);
+    }
 #if defined(__ANDROID__)
     c.faults = vk::custom_driver_faults_survived();
 #endif
@@ -55,6 +65,11 @@ Counters g_prev{};
 int64_t g_prev_ns = 0;
 flash_rule::Watch g_watch;
 int g_events = 0, g_pictures = 0;
+white_patch::Watch g_white_watch;
+int g_white = 0, g_white_pictures = 0, g_white_probes = 0;
+bool g_white_probed = false;      // the patch being watched got its probe: another when it is over
+bool g_white_back_owed = false;   // ... which could not start yet (the first one is still under way)
+int64_t g_white_probe_ns = 0;
 // Window statistics, logged every 10 s.
 int64_t g_win_ns = 0;
 uint64_t g_win_frames = 0, g_win_black = 0, g_win_white_flashes = 0, g_win_dark_flashes = 0, g_win_skipped = 0,
@@ -188,6 +203,8 @@ void record_locked(MlrMTLCommandBuffer* cb, const char* path) MLR_REQUIRES(g_vk_
     s.d.pipes = now.pipes - g_prev.pipes;
     s.d.uploads = now.uploads - g_prev.uploads;
     s.d.faults = now.faults - g_prev.faults;
+    s.d.from_buffers = now.from_buffers - g_prev.from_buffers;
+    s.d.from_textures = now.from_textures - g_prev.from_textures;
     g_prev = now;
     g_prev_ns = ns;
     g_next = (g_next + 1) % kSlots;
@@ -201,12 +218,13 @@ int slot_of(uint64_t frame) {
     return -1;
 }
 
-// The frames from two before the flash to the one after it, side by side, as a .bmp: above what was shown, below the game's
-// picture before the upscaler (grey where there was none). g_mtx held; the file is written by a thread of its own.
-void write_pictures(const flash_rule::Flash& x, uint64_t after) {
-    if (g_pictures >= kMaxPictures) return;
+// The frames from `from` to `to`, side by side, as a .bmp: above what was shown, below the game's picture before the upscaler
+// (grey where there was none). `kind`: its name, `count`: how many of that kind there are. g_mtx held; the file is written by
+// a thread of its own.
+void write_pictures(uint64_t from, uint64_t to, const char* kind, int& count, int most) {
+    if (count >= most) return;
     std::vector<int> slots;
-    for (uint64_t f = x.first > 2 ? x.first - 2 : 1; f <= after; ++f) {
+    for (uint64_t f = from; f <= to; ++f) {
         if (const int i = slot_of(f); i >= 0) slots.push_back(i);
     }
     if (slots.empty()) return;
@@ -239,16 +257,31 @@ void write_pictures(const flash_rule::Flash& x, uint64_t after) {
             }
         }
     }
-    const int n = ++g_pictures;
-    std::thread([n, first = x.first, file = std::move(file)] {
+    const int n = ++count;
+    std::thread([n, kind, from, file = std::move(file)] {
         std::lock_guard lock(g_dump_mtx);
         if (!ensure_dump_dir_locked()) return;
         char name[64];
-        std::snprintf(name, sizeof(name), "/flash_%02d_frame%llu.bmp", n, static_cast<unsigned long long>(first));
+        std::snprintf(name, sizeof(name), "/%s_%02d_frame%llu.bmp", kind, n, static_cast<unsigned long long>(from));
         const std::string path = g_debug_opts.dump_dir + name;
         const bool ok = write_binary_file(path, file.data(), file.size());
         MLR_LOGI(kTag, "Flash probe: pictures %s %s", ok ? "written:" : "NOT written:", path.c_str());
     }).detach();
+}
+
+// One line for what a frame did.
+void log_frame(uint64_t f, const char* when) {
+    const int i = slot_of(f);
+    if (i < 0) return;
+    const Slot& s = g_slots[i];
+    MLR_LOGI(kTag, "Flash probe:   %s #%llu: brightness %.0f, %.0f ms after the one before | %llu draws, %llu left out, "
+             "%llu dispatches, %llu new pipelines, %llu uploads, texture levels from buffers %llu, from textures %llu%s%s | %s",
+             when, static_cast<unsigned long long>(f), s.mean, static_cast<double>(s.gap_ns) * 1e-6,
+             static_cast<unsigned long long>(s.d.draws), static_cast<unsigned long long>(s.d.left_out),
+             static_cast<unsigned long long>(s.d.dispatches), static_cast<unsigned long long>(s.d.pipes),
+             static_cast<unsigned long long>(s.d.uploads), static_cast<unsigned long long>(s.d.from_buffers),
+             static_cast<unsigned long long>(s.d.from_textures), s.d.faults ? ", GPU FAULT" : "",
+             s.reset ? ", UPSCALER RESET" : "", s.path);
 }
 
 void report(const flash_rule::Flash& x, uint64_t after) {
@@ -261,18 +294,91 @@ void report(const flash_rule::Flash& x, uint64_t after) {
              static_cast<unsigned long long>(x.last), x.calm, x.peak, x.cells, kPx, calm >= 0 ? g_slots[calm].grid : "?",
              peak >= 0 ? g_slots[peak].grid : "?");
     for (uint64_t f = x.first > 2 ? x.first - 2 : 1; f <= after; ++f) {
-        const int i = slot_of(f);
-        if (i < 0) continue;
-        const Slot& s = g_slots[i];
-        MLR_LOGI(kTag, "Flash probe:   %s #%llu: brightness %.0f, %.0f ms after the one before | %llu draws, %llu left out, "
-                 "%llu dispatches, %llu new pipelines, %llu uploads%s%s | %s",
-                 f < x.first ? "before" : f == after ? "after " : "in it ", static_cast<unsigned long long>(f), s.mean,
-                 static_cast<double>(s.gap_ns) * 1e-6, static_cast<unsigned long long>(s.d.draws),
-                 static_cast<unsigned long long>(s.d.left_out), static_cast<unsigned long long>(s.d.dispatches),
-                 static_cast<unsigned long long>(s.d.pipes), static_cast<unsigned long long>(s.d.uploads),
-                 s.d.faults ? ", GPU FAULT" : "", s.reset ? ", UPSCALER RESET" : "", s.path);
+        log_frame(f, f < x.first ? "before" : f == after ? "after " : "in it ");
     }
-    write_pictures(x, after);
+    write_pictures(x.first > 2 ? x.first - 2 : 1, after, "flash", g_pictures, kMaxPictures);
+}
+
+// A small picture as the cells of the white patch rule: the mean of the darkest channel and of the brightness.
+white_patch::Grid cells_of(uint32_t slot, bool input) {
+    white_patch::Grid g;
+    g.frame = g_slots[slot].frame;
+    const uint8_t* px = static_cast<const uint8_t*>(g_buf.mapped) + picture_at(slot, input);
+    const bool bgr = !input && g_bgr;
+    uint32_t low[white_patch::kCells] = {}, luma[white_patch::kCells] = {}, n[white_patch::kCells] = {};
+    for (uint32_t y = 0; y < g_h; ++y) {
+        const uint32_t row = y * white_patch::kSide / g_h * white_patch::kSide;
+        for (uint32_t x = 0; x < g_w; ++x, px += 4) {
+            const uint32_t c = row + x * white_patch::kSide / g_w;
+            const uint32_t r = px[bgr ? 2 : 0], b = px[bgr ? 0 : 2];
+            low[c] += std::min({r, static_cast<uint32_t>(px[1]), b});
+            luma[c] += (54 * r + 183 * px[1] + 19 * b) >> 8;
+            ++n[c];
+        }
+    }
+    for (uint32_t c = 0; c < white_patch::kCells; ++c) {
+        if (n[c] == 0) continue;
+        g.low[c] = static_cast<uint8_t>(low[c] / n[c]);
+        g.luma[c] = static_cast<uint8_t>(luma[c] / n[c]);
+    }
+    return g;
+}
+
+// A picture shown (slot `slot`): did a part of it turn white, or is that over? g_mtx held.
+void watch_white(uint32_t slot) {
+    // A probe the end of a patch asked for while the first one was under way.
+    if (g_white_back_owed && frame_probe::request_on_demand("white_back", "", "the white patch watch")) g_white_back_owed = false;
+    white_patch::Patch p;
+    const white_patch::Step step = g_white_watch.take(cells_of(slot, false), p);
+    if (step == white_patch::Step::kNothing) return;
+    const uint64_t now = g_slots[slot].frame;
+    if (step != white_patch::Step::kTurnedWhite) {
+        if (g_white <= kMaxWhite) {
+            MLR_LOGW(kTag, "White patch #%d: %s at frame #%llu, %llu frames after it turned white", g_white,
+                     step == white_patch::Step::kBack ? "back as it was" : "the view changed or it stayed so",
+                     static_cast<unsigned long long>(now), static_cast<unsigned long long>(now - p.first));
+            for (uint64_t f = now > 2 ? now - 2 : 1; f <= now; ++f) log_frame(f, f < now ? "white " : "after ");
+            if (step == white_patch::Step::kBack) {
+                write_pictures(now > 2 ? now - 2 : 1, now, "white_back", g_white_pictures, kMaxWhitePictures);
+            }
+        }
+        if (g_white_probed && step == white_patch::Step::kBack) {
+            g_white_back_owed = !frame_probe::request_on_demand("white_back", "", "the white patch watch");
+        }
+        g_white_probed = false;
+        tex_dump::on_white(true);
+        draw_inputs::on_white(now, true);
+        return;
+    }
+    // The game's own picture may lie another way round than the screen's: it is searched for a patch of its own.
+    const uint64_t ref = now > white_patch::kBack ? now - white_patch::kBack : 1;
+    const int before = slot_of(ref);
+    const char* own = "not seen";
+    bool world = true;
+    if (before >= 0 && g_slots[before].input && g_slots[slot].input) {
+        white_patch::Patch q;
+        world = white_patch::find(cells_of(static_cast<uint32_t>(before), true), cells_of(slot, true), q);
+        own = world ? "white as well" : "NOT white (the interface, or what comes after the upscaler)";
+    }
+    const bool log = ++g_white <= kMaxWhite;
+    if (log) {
+        MLR_LOGW(kTag, "White patch #%d: a part of the picture turned white at frame #%llu: %u of %u cells, columns %u - %u and "
+                 "rows %u - %u of %u, darkest channel %d -> %d | the game's own picture before the upscaler: %s", g_white,
+                 static_cast<unsigned long long>(now), p.cells, white_patch::kCells, p.x0, p.x1, p.y0, p.y1, white_patch::kSide,
+                 p.before, p.now, own);
+        for (uint64_t f = ref; f <= now; ++f) log_frame(f, f < now ? "before" : "white ");
+        write_pictures(ref, now, "white", g_white_pictures, kMaxWhitePictures);
+    }
+    if (world) {
+        tex_dump::on_white(false);
+        draw_inputs::on_white(now, false);
+    }
+    const int64_t ns = mono_now_ns();
+    if (!world || g_white_probes >= kMaxWhiteProbes || (g_white_probe_ns && ns - g_white_probe_ns < kWhiteProbeGapNs)) return;
+    if (!frame_probe::request_on_demand("white", "", "the white patch watch")) return;
+    ++g_white_probes;
+    g_white_probe_ns = ns;
+    g_white_probed = true;
 }
 
 // Called after every present: evaluates the samples whose command buffer completed, oldest first.
@@ -310,6 +416,7 @@ void process() {
         if (pic.mean < 6.0) ++g_win_black;
         flash_rule::Flash x;
         if (g_watch.take(pic, x)) report(x, pic.frame);
+        watch_white(slot);
     }
     const int64_t ns = mono_now_ns();
     if (g_win_ns == 0) g_win_ns = ns;

@@ -6,7 +6,7 @@ before the Kotlin step. The final links take the same ids through --stable-ids.
 
 The PC tests compile some launcher sources without Android (tests/test_overlay, tests/test_controls): test_kotlin()
 writes an R.kt of its own with str() / plural() that read the texts from these files, in the language set by
-`stringsLanguage` ("en", "ru", "uk", "pt", "es").
+`stringsLanguage` ("en", "ru", "uk", "pt", "es", "zh").
 """
 from __future__ import annotations
 
@@ -15,7 +15,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 RES_DIR = Path(__file__).resolve().parent.parent / "android-app" / "src" / "main" / "res"
-LANG_DIRS = {"en": "values", "ru": "values-ru", "uk": "values-uk", "pt": "values-pt-rBR", "es": "values-es"}
+LANG_DIRS = {"en": "values", "ru": "values-ru", "uk": "values-uk", "pt": "values-pt-rBR", "es": "values-es",
+             "zh": "values-zh-rCN"}
 PACKAGE = "com.K1rAQu.Machlator"
 # Hard keywords of Kotlin and Java: a resource with such a name cannot be named in code (R.string.import).
 KOTLIN_KEYWORDS = {
@@ -101,6 +102,20 @@ def read_texts(res_dir: Path = RES_DIR) -> tuple[dict[str, dict[str, str]], dict
     return strings, plurals
 
 
+def write_tables(out_dir: Path, res_dir: Path = RES_DIR) -> int:
+    """<language>.txt for the APK's assets (l10n/): all texts of a language, English where it has none, in the form TextTable.kt
+    reads. The launcher uses them on a phone whose system gives another language than asked for. Returns the number of files."""
+    strings, plurals = read_texts(res_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    line = lambda name, v: name + "\t" + v.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + "\n"
+    for lang in LANG_DIRS:
+        out = [line(n, strings[lang].get(n, v)) for n, v in strings["en"].items()]
+        for n, forms in plurals["en"].items():
+            out += [line(f"{n}#{form}", v) for form, v in plurals[lang].get(n, forms).items()]
+        (out_dir / f"{strings[lang]['language_tag']}.txt").write_bytes("".join(out).encode("utf-8"))
+    return len(LANG_DIRS)
+
+
 def kt_literal(s: str) -> str:
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("\n", "\\n").replace(
         "\t", "\\t").replace("\r", "\\r") + '"'
@@ -126,7 +141,7 @@ def test_kotlin(out: Path, res_dir: Path = RES_DIR, functions: bool = True) -> N
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return
-    lines += ["", "/** The language str() reads: en, ru, uk, pt, es. */", 'var stringsLanguage = "en"', "",
+    lines += ["", "/** The language str() reads: en, ru, uk, pt, es, zh. */", 'var stringsLanguage = "en"', "",
               "// Each language's texts in name order, joined by U+0000 (U+0001: none in that language). In pieces: a",
               "// constant of the class file holds at most 65535 bytes, and a method (the tables' initializer) 64 KiB.",
               "private fun texts(vararg pieces: String): List<String?> =",
@@ -165,6 +180,7 @@ def test_kotlin(out: Path, res_dir: Path = RES_DIR, functions: bool = True) -> N
         "    return when (stringsLanguage) {",
         '        "ru", "uk" -> when { m10 == 1 && m100 != 11 -> "one"; m10 in 2..4 && m100 !in 12..14 -> "few"; else -> "many" }',
         '        "pt" -> if (n == 0 || n == 1) "one" else "other"',
+        '        "zh" -> "other"',
         '        else -> if (n == 1) "one" else "other"',
         "    }",
         "}",
@@ -188,6 +204,14 @@ def check(res_dir: Path = RES_DIR) -> list[str]:
     for n in list(strings["en"]) + list(plurals["en"]):
         if n in KOTLIN_KEYWORDS:
             problems.append(f"values: {n} is a Kotlin / Java keyword: R.{n} cannot be written")
+    # Each language says which one it is, and Android's list of the app's languages has the same ones.
+    tags = {lang: strings[lang].get("language_tag") for lang in LANG_DIRS}
+    listed = [e.get("{http://schemas.android.com/apk/res/android}name")
+              for e in ET.parse(res_dir / "xml" / "locales_config.xml").getroot()]
+    if None in tags.values() or sorted(map(str, tags.values())) != sorted(map(str, listed)):
+        problems.append(f"language_tag of the languages: {tags}, xml/locales_config.xml has {listed}")
+    problems += [f"{LANG_DIRS[lang]}: plurals {n} has no form for other" for lang in LANG_DIRS
+                 for n, forms in plurals[lang].items() if "other" not in forms]
     for lang in LANG_DIRS:
         if lang == "en":
             continue

@@ -40,6 +40,15 @@ public:
     // never mapped, and its imports bind to the host symbols registered under its install name.
     void add_host_provided_dylib(const std::string& basename);
     bool is_host_provided_dylib(const std::string& path_or_name) const;
+    // Libraries of macOS that the runtime does not provide itself but has as files: an install name that begins with
+    // `prefix` ("/usr/lib/swift/") is looked for in `dir`. One that is there is mapped like a bundled dylib; one that is
+    // not is left to the host shims, as every other system library. Without a call nothing of the system is mapped.
+    void set_system_library_dir(const std::string& prefix, const std::string& dir);
+    // The file behind such an install name; empty when there is none.
+    std::string system_library_file(const std::string& install_name) const;
+    // A path given to dlopen that begins with @executable_path, @loader_path or @rpath, as dyld expands it for a library the
+    // executable opens; as it is when nothing is found for it.
+    std::string opened_library_file(const std::string& path) const;
 
     // Loads an image and recursively resolves its bundled @executable_path / @rpath dylibs.
     // Apple system frameworks/libs are satisfied by SymbolResolver host shims.
@@ -99,6 +108,7 @@ private:
     std::function<void()> before_initializers_;
     std::function<void(LoadedImage&)> image_mapped_;
     std::vector<std::string> host_provided_;  // basenames, see add_host_provided_dylib
+    std::string system_library_prefix_, system_library_dir_;  // see set_system_library_dir
     // Written under mtx_ (entry first, then the count with release), read without a lock.
     ImageRange ranges_[kMaxImageRanges];
     std::atomic<uint32_t> range_count_{0};

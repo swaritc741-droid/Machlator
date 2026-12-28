@@ -55,4 +55,7 @@ std::vector<uint64_t> log_kgsl_faults();
 // each of this process's KGSL contexts the GPU faults the kernel counted and how far it had got (kgsl_state.hpp).
 void log_kgsl_state();
 
+// How many GPU faults the kernel has counted in this app's contexts so far; -1: it does not tell (not an Adreno).
+int kgsl_faults_counted();
+
 }  // namespace machlator::gfx::vk

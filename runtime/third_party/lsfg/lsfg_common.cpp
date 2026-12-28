@@ -445,6 +445,22 @@ void LsfgDescriptorWriter::Build(const Device& device) {
 LsfgPass::LsfgPass(const Device& device_, const LsfgShaders& shaders, uint32_t shader_id,
                    LsfgBindings bindings)
     : device{device_.Handle()} {
+    Build(shaders.Get(shader_id), bindings);
+}
+
+LsfgPass::LsfgPass(const Device& device_, const uint32_t* spirv, size_t bytes, LsfgBindings bindings)
+    : device{device_.Handle()} {
+    VkShaderModuleCreateInfo module_ci{};
+    module_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    module_ci.codeSize = bytes;
+    module_ci.pCode = spirv;
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (vkd.CreateShaderModule(device, &module_ci, nullptr, &module) != VK_SUCCESS) return;
+    Build({module}, bindings);
+    vkd.DestroyShaderModule(device_.Handle(), module, nullptr);
+}
+
+void LsfgPass::Build(const std::vector<VkShaderModule>& modules, LsfgBindings bindings) {
     std::vector<VkDescriptorSetLayoutBinding> layout_bindings;
     uint32_t index = 0;
     for (const auto& [count, type] : bindings) {
@@ -479,7 +495,6 @@ LsfgPass::LsfgPass(const Device& device_, const LsfgShaders& shaders, uint32_t s
         return;
     }
 
-    const std::vector<VkShaderModule>& modules = shaders.Get(shader_id);
     if (modules.empty()) {
         Release();
         return;

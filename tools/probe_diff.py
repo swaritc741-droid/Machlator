@@ -4,10 +4,13 @@
 Take one frame that shows a defect and one clean frame at the same camera spot, then pull both dumps from the phone's
 log folder. The script lines the sample sets of the two frames up (same texture, mip, layer and role, n-th
 occurrence) and picks the points of interest: grid points whose final screen image is much darker in the bad frame
-(or the points given with --points). For those points it walks the frame in queue order and prints every sample set
+(with --white: whose darkest channel is much brighter; or the points given with --points). For those points it walks the frame in queue order and prints every sample set
 where they differ, marking the first one. That is the pass or dispatch where the defect enters.
 
-    py -3 tools/probe_diff.py <bad dump> <good dump> [--points "i,j i,j ..."] [--thr 0.25] [--all]
+    py -3 tools/probe_diff.py <bad dump> <good dump> [--white] [--points "i,j i,j ..."] [--thr 0.25] [--all]
+
+The dumps "white" and "white_back" are taken by the runtime itself (performance diagnostics) when a part of the picture
+turns white and when it is as before: compare them with --white.
 
 Texture ids are only stable inside one run, so both dumps must come from the same launch. Grid point (i, j) is image
 texel x = floor((2i+1)*w/(2*grid)), y = floor((2j+1)*h/(2*grid)) of each set (see the dump header).
@@ -108,6 +111,10 @@ def lum(v: tuple[float, ...]) -> float:
     return v[0]
 
 
+def darkest(v: tuple[float, ...]) -> float:
+    return min(v[:3]) if len(v) >= 3 and not any(math.isnan(c) for c in v[:3]) else float("nan")
+
+
 def differs(x: tuple[float, ...], y: tuple[float, ...], thr: float) -> bool:
     for p, q in zip(x, y):
         if math.isnan(p) != math.isnan(q):
@@ -128,6 +135,7 @@ def main() -> int:
     ap.add_argument("bad")
     ap.add_argument("good")
     ap.add_argument("--points", help='grid points "i,j i,j ..." (default: darker on screen in the bad frame)')
+    ap.add_argument("--white", action="store_true", help="points whose darkest channel is much brighter in the bad frame")
     ap.add_argument("--thr", type=float, default=0.25, help="relative difference that counts (default 0.25)")
     ap.add_argument("--all", action="store_true", help="print every differing set, not only the first 60")
     args = ap.parse_args()
@@ -149,17 +157,20 @@ def main() -> int:
         final = [(s, g) for s, g in pairs if g is not None and s.role.startswith("SCREEN INPUT") and s.vals and g.vals]
         if not final:
             final = [(s, g) for s, g in pairs if g is not None and s.vals and g.vals and s.w >= 480 and s.fmt != 130]
+        # Not an image that is black in the clean frame: an interface of its own, drawn over the world later on.
+        final = [(s, g) for s, g in final if any(lum(v) > 0.02 for v in g.vals)]
         if not final:
             sys.exit("no screen image in both dumps: give --points")
         s, g = final[-1]
         poi = [k for k in range(min(len(s.vals), len(g.vals)))
-               if not math.isnan(lum(g.vals[k])) and lum(g.vals[k]) > 0.02 and lum(s.vals[k]) < 0.5 * lum(g.vals[k])]
-        print(f"points of interest from {s.where[:60]} ({s.tex} {s.w}x{s.h}): {len(poi)} grid points at most half "
-              f"as bright in the bad frame")
+               if (darkest(s.vals[k]) > max(1.5 * darkest(g.vals[k]), darkest(g.vals[k]) + 0.1) if args.white else
+                   lum(g.vals[k]) > 0.02 and lum(s.vals[k]) < 0.5 * lum(g.vals[k]))]
+        print(f"points of interest from {s.where[:60]} ({s.tex} {s.w}x{s.h}): {len(poi)} grid points "
+              + ("whose darkest channel is much brighter" if args.white else "at most half as bright") + " in the bad frame")
         for k in poi[:24]:
             print(f"   ({k % grid},{k // grid}) bad {fmt_v(s.vals[k])} good {fmt_v(g.vals[k])}")
         if not poi:
-            print("nothing darker on screen: give --points")
+            print(f"nothing {'whiter' if args.white else 'darker'} on screen: give --points")
             return 0
 
     # Work the CPU recorded differently: render passes whose draw counts differ between the two frames.

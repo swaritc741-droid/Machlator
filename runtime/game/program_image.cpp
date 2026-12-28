@@ -16,6 +16,8 @@ constexpr uint32_t kFatMagic = 0xCAFEBABE;     // universal, big-endian, 32-bit 
 constexpr uint32_t kFatMagic64 = 0xCAFEBABF;   // the same with 64-bit ones
 constexpr uint32_t kCpuArm64 = 0x0100000C;
 constexpr uint32_t kMhExecuteType = 2;
+constexpr uint32_t kLoadDylib = 0xC;                // LC_LOAD_DYLIB
+constexpr uint32_t kReexportDylib = 0x8000001F;     // LC_REEXPORT_DYLIB
 
 uint32_t le32(const uint8_t* p) {
     return static_cast<uint32_t>(p[0]) | static_cast<uint32_t>(p[1]) << 8 | static_cast<uint32_t>(p[2]) << 16 |
@@ -103,6 +105,52 @@ ProgramKind probe_program(const std::string& path) {
     }
     std::fclose(f);
     return kind;
+}
+
+bool program_needs_library(const std::string& path, const std::string& library) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    const auto read_at = [&](uint64_t at, void* out, size_t n) {
+        return std::fseek(f, static_cast<long>(at), SEEK_SET) == 0 && std::fread(out, 1, n, f) == n;
+    };
+    const auto arm64_at = [&](uint64_t at, uint8_t (&h)[32]) {
+        return read_at(at, h, sizeof(h)) && le32(h) == kMagic64 && le32(h + 4) == kCpuArm64;
+    };
+    uint8_t h[32], fat[8];
+    uint64_t base = 0;
+    bool found = arm64_at(0, h);
+    if (!found && read_at(0, fat, sizeof(fat)) && (be32(fat) == kFatMagic || be32(fat) == kFatMagic64)) {
+        const bool wide = be32(fat) == kFatMagic64;
+        const uint32_t count = be32(fat + 4);
+        for (uint32_t i = 0; count <= 30 && i < count && !found; ++i) {
+            uint8_t r[32];
+            const size_t record = wide ? 32 : 20;
+            if (!read_at(8 + i * record, r, record)) break;
+            base = wide ? (static_cast<uint64_t>(be32(r + 8)) << 32 | be32(r + 12)) : be32(r + 8);
+            found = arm64_at(base, h);
+        }
+    }
+    bool needs = false;
+    if (const uint32_t bytes = found ? le32(h + 20) : 0; bytes > 0 && bytes <= (16u << 20)) {
+        std::vector<uint8_t> commands(bytes);
+        if (read_at(base + sizeof(h), commands.data(), bytes)) {
+            const uint32_t count = le32(h + 16);
+            for (size_t at = 0, i = 0; i < count && at + 8 <= bytes; ++i) {
+                const uint8_t* const cmd = commands.data() + at;
+                const uint32_t kind = le32(cmd), size = le32(cmd + 4);
+                if (size < 8 || size > bytes - at) break;
+                at += size;
+                if ((kind != kLoadDylib && kind != kReexportDylib) || size < 24) continue;
+                const uint32_t name = le32(cmd + 8);
+                if (name >= size) continue;
+                const char* const text = reinterpret_cast<const char*>(cmd + name);
+                const std::string full(text, ::strnlen(text, size - name));
+                if (full.substr(full.rfind('/') + 1) == library) needs = true;
+            }
+        }
+    }
+    std::fclose(f);
+    return needs;
 }
 
 const char* program_kind_text(ProgramKind kind) {

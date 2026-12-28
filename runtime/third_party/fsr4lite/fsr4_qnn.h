@@ -1,6 +1,7 @@
 // Part of Machlator's libmlr_fsr4lite.so. From Winlator-NeuralScale v6 (https://github.com/michaelisomer-cyber/Winlator-NeuralScale,
 // commit 6d102e3386093368311ae5a1592a44b04d535591, app/src/main/cpp/fsr4npu/fsr4_qnn.h), GPL-3.0 (LICENSE in this folder).
-// Changed for Machlator on 2026-12-19: the calls of other networks are left out; a network description comes from memory.
+// Changed for Machlator on 2026-12-19: the calls of other networks are left out; a network description comes from memory. On
+// 2026-12-26: a network may go before the others (its context's priority), hold the NPU's power profile, and run while another runs.
 //
 // Clean-room C declaration of the Qualcomm QNN HTP v81 interface subset and shared-buffer
 // helpers for Winlator Ludashi FSR 4.1.1 NPU upscaling.
@@ -26,9 +27,17 @@ wl_fsr4_qnn *wl_fsr4_qnn_init_wpack_layout(const char *dir, const uint8_t *wpk, 
                                            const char *cache_name, const char *graph_name,
                                            const char *power_mode, size_t total_ahb_bytes,
                                            const uint64_t in_offs[2], const uint64_t out_offs[2]);
+// The same for a network the GPU waits for within the frame: the NPU puts a longer one of this process aside for it.
+wl_fsr4_qnn *wl_fsr4_qnn_init_wpack_urgent(const char *dir, const uint8_t *wpk, size_t wpk_sz,
+                                           const char *cache_name, const char *graph_name,
+                                           const char *power_mode, size_t total_ahb_bytes,
+                                           const uint64_t in_offs[2], const uint64_t out_offs[2]);
 void        wl_fsr4_qnn_free(wl_fsr4_qnn *q);
 const char *wl_fsr4_qnn_last_error(void);
 int         wl_fsr4_qnn_set_power_mode(const char *power_mode);
+// The power profile stays at `power_mode` whatever wl_fsr4_qnn_set_power_mode() asks for, until NULL lets it go: then the last
+// one asked for comes back ("idle" when there was none).
+void        wl_fsr4_qnn_hold_power_mode(const char *power_mode);
 void        wl_fsr4_pin_worker_non_prime(const char *worker_name);
 void       *wl_fsr4_qnn_ahb(const wl_fsr4_qnn *q);     // AHardwareBuffer*, or NULL
 void       *wl_fsr4_qnn_mapped(const wl_fsr4_qnn *q);
@@ -97,6 +106,11 @@ _Static_assert(sizeof(WlWpkOp) == 40, "WlWpkOp size");
 
 
 typedef uint64_t Qnn_ErrorHandle_t;
+// QnnContext_Config_t: an option and a union of pointers and numbers.
+typedef struct {
+    uint32_t option;
+    union { uint32_t priority; void *custom; uint64_t whole; };
+} QnnContext_Config_t;
 typedef void    *Qnn_Handle_t;
 typedef Qnn_Handle_t Qnn_BackendHandle_t;
 typedef Qnn_Handle_t Qnn_ContextHandle_t;
@@ -143,6 +157,8 @@ enum {
     QNN_MEM_TYPE_CUSTOM                   = 2,
     QNN_HTP_MEM_SHARED_BUFFER             = 1,
     QNN_DEVICE_CONFIG_OPTION_CUSTOM       = 0,
+    QNN_CONTEXT_CONFIG_OPTION_PRIORITY    = 1,
+    QNN_PRIORITY_HIGH                     = 200,
     QNN_HTP_DEVICE_CONFIG_OPTION_SIGNEDPD = 2,
     QNN_HTP_DEVICE_INFRA_TYPE_PERF        = 0,
     QNN_QUANT_ENC_SCALE_OFFSET            = 0,

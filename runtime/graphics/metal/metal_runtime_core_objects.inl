@@ -151,6 +151,10 @@ struct MlrMTLTexture : objc::ObjcObject {
     // -[MTLTexture heapOffset]: the offset given to -[MTLHeap newTextureWithDescriptor:offset:] (0 otherwise). The
     // texture may have memory of its own (heapmem::place_fixed_locked), the game still gets the offset it chose.
     uint64_t heap_offset = 0;
+    // The placement heap whose list names this texture as the image at heap_offset (heapmem::g_twins), or nullptr; and: this
+    // is such a texture once more, the image is `parent`'s (heap_twin_of). To the game that one is not its parent.
+    const void* listed_heap = nullptr;
+    bool heap_twin = false;
     // CPU copy of level 0 / layer 0 of a Shared or Managed texture (Metal: the CPU reads it with getBytes:): filled in
     // the command buffer of every blit copy into the texture, tightly packed rows of cpu_shadow_bpp-byte texels. Created
     // at the first such copy (under g_cpu_shadow_mtx: copies are recorded on several threads), released with the
@@ -614,7 +618,9 @@ struct MlrCAMetalLayer : objc::ObjcObject {
     void** delegate = nullptr;   // weak slot of CALayer's delegate (its address outlives the layer), made when set
 };
 
-struct MlrMTLCommandQueue : objc::ObjcObject {};
+struct MlrMTLCommandQueue : objc::ObjcObject {
+    std::atomic<bool> used;  // it has given a command buffer (queue_command_buffer); objects are allocated zeroed
+};
 
 struct VisQueryPool;  // occlusion queries (metal_runtime_rec_encoder_types.inl)
 
@@ -759,6 +765,9 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
         uint64_t soff = 0;            // offset of the copy in the buffer
         uint64_t present_encode = 0;  // g_present_count when the copy was encoded
         uint64_t present_commit = 0;  // ... and when its command buffer was committed
+        uint64_t hash_game = 0;       // at the game's own -commit, where the command buffer may be held (at_game)
+        bool at_game = false;
+        uint32_t piece = 0;           // the hashes are of pieces of so many bytes, not of all of it (staging_check::digest)
     };
     std::vector<StagingCheck> staging_checks;
     // Buffers this command buffer copies into for the CPU to read back (host_read_note_write, under the recording lock;
@@ -769,6 +778,13 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // goes into it, and everybody who is to be told when it is done, calls note_other_work.
     std::atomic<uint32_t> tex_copies{0};
     std::atomic<bool> other_work{false};
+    // For queue_ahead (metal_runtime_submit_queue_ahead.inl): it has a compute encoder; a render pass; anything but dispatches
+    // without textures (a render pass, a blit, ray tracing or MetalFX encoder, a texture given to a kernel, a wait for an event).
+    // apart: it is compute work of a second MTLCommandQueue and has no place in the order of the others (set by its commit).
+    // goes_on: it went to the driver in one vkQueueSubmit with the next one (cb_commit_joined).
+    std::atomic<bool> has_compute{false}, has_render{false}, beyond_compute{false};
+    bool apart = false, goes_on = false;
+    submit_note::ShowNote shown;  // what it shows a frame with (present_up::record), for the report of a stopped GPU
     std::atomic<bool> wait_left_out{false};  // a -waitUntilCompleted returned early: the game is told it is completed
     bool finished_counted = false;  // it is one of g_cb_finished_alive (cb_recording_done, cmd_buffer_dtor)
     // Compression draws that are spared if the texture goes without the level (bake_skip.hpp). A block of its own: none =
@@ -778,6 +794,9 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
         if (!cb) return;
         cb->other_work.store(true, std::memory_order_relaxed);
         cb->chunk_work.store(true, std::memory_order_relaxed);
+    }
+    friend void note_beyond_compute(MlrMTLCommandBuffer* cb) {
+        if (cb) cb->beyond_compute.store(true, std::memory_order_relaxed);
     }
     OpenCmdBufs::Entry open{};    // open_cmdbufs.hpp: released objects wait for it until it is committed
     uint64_t enqueue_serial = 0;  // its place in the queue's order: set by -enqueue, else by -commit (enqueue_order)

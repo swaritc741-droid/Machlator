@@ -57,6 +57,19 @@ __attribute__((visibility("default"))) void fsr4l_reset(void *ctx);
 // Once the GPU has finished everything recorded with it. Waits for the NPU.
 __attribute__((visibility("default"))) void fsr4l_destroy(void *ctx);
 
+// Another small network on the phone's NPU (runtime/graphics/nfru): its description in the form of fsr4_qnn.h (.wpack), its two
+// pairs of tensors at in_offs / out_offs of one shared buffer of `bytes`. It goes before the networks above when both want the
+// NPU. Compiled for the phone the first time (into npu_dir/cache/), so on a thread of its own. NULL: npunet_error().
+__attribute__((visibility("default"))) void *npunet_open(const char *npu_dir, const void *wpack, uint64_t wpack_bytes, const char *name,
+                                                         uint64_t bytes, const uint64_t in_offs[2], const uint64_t out_offs[2]);
+__attribute__((visibility("default"))) const char *npunet_error(void);
+__attribute__((visibility("default"))) void *npunet_buffer(const void *net);  // AHardwareBuffer*, null when it has none
+__attribute__((visibility("default"))) void *npunet_mapped(const void *net);
+// One run, on the calling thread; the processor touches neither tensor. 0 = it failed.
+__attribute__((visibility("default"))) int npunet_run(void *net, int slot, double *ms);
+__attribute__((visibility("default"))) void npunet_awake(int on);  // the NPU at its fastest and awake; off when there is nothing to run
+__attribute__((visibility("default"))) void npunet_close(void *net);
+
 #ifdef __cplusplus
 }
 #endif

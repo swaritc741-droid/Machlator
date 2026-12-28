@@ -61,11 +61,13 @@ typedef struct {
     uint32_t power_id;
     int has_power_id;
     size_t dline;
-    double last_exec_ms;
 } qnn_rt;
 
 static pthread_mutex_t g_rt_mu = PTHREAD_MUTEX_INITIALIZER;
 static qnn_rt g_rt;
+// When a graph ran last (microseconds). Beside g_rt: graphs of different networks run at the same time, without g_rt_mu.
+static int64_t g_last_exec_us;
+static char g_held_mode[16], g_wanted_mode[16];  // wl_fsr4_qnn_hold_power_mode (g_rt_mu)
 static char g_qnn_last_err[64] = "none";
 
 static void set_qnn_err(const char *fmt, ...) {
@@ -94,6 +96,7 @@ typedef struct {
 typedef struct {
     int ready;
     int nslots;
+    int urgent;
     Qnn_ContextHandle_t ctx;
     Qnn_GraphHandle_t graph;
     Qnn_Tensor_t in_t[2], out_t[2];
@@ -107,6 +110,7 @@ typedef struct {
 struct wl_fsr4_qnn {
     char dir[512];
     int has_rt;
+    pthread_mutex_t exec_mu;  // one run of this network at a time, and none while it goes
     size_t dline;
     qnn_ahb buf;
     qnn_graph presets[2];
@@ -617,19 +621,37 @@ static int apply_power_profile(qnn_rt *rt, const char *mode) {
 int wl_fsr4_qnn_set_power_mode(const char *power_mode) {
     if (!power_mode || !*power_mode) return -1;
     pthread_mutex_lock(&g_rt_mu);
+    if (g_held_mode[0]) {
+        snprintf(g_wanted_mode, sizeof g_wanted_mode, "%s", power_mode);
+        pthread_mutex_unlock(&g_rt_mu);
+        return 0;
+    }
     // Prevent a dormant worker thread (e.g. Full NPU after switching to Lite NPU, or vice versa)
     // from wiping shared HTP voltage corners to "idle" while another NPU graph is actively running!
-    if (strcmp(power_mode, "idle") == 0 && g_rt.last_exec_ms > 0.0 &&
-        (mono_ms() - g_rt.last_exec_ms) < 450.0) {
+    const double last_ms = (double)__atomic_load_n(&g_last_exec_us, __ATOMIC_RELAXED) * 1e-3;
+    if (strcmp(power_mode, "idle") == 0 && last_ms > 0.0 && (mono_ms() - last_ms) < 450.0) {
         pthread_mutex_unlock(&g_rt_mu);
         return 0;
     }
     int rc = -1;
     if (g_rt.refs > 0 && g_rt.has_power_id && g_rt.perf) {
         rc = apply_power_profile(&g_rt, power_mode);
+        if (rc == 0) snprintf(g_wanted_mode, sizeof g_wanted_mode, "%s", power_mode);
     }
     pthread_mutex_unlock(&g_rt_mu);
     return rc;
+}
+
+void wl_fsr4_qnn_hold_power_mode(const char *power_mode) {
+    pthread_mutex_lock(&g_rt_mu);
+    const int on = power_mode && *power_mode;
+    if (on ? strcmp(g_held_mode, power_mode) != 0 : g_held_mode[0] != 0) {
+        snprintf(g_held_mode, sizeof g_held_mode, "%s", on ? power_mode : "");
+        if (g_rt.refs > 0 && g_rt.has_power_id && g_rt.perf) {
+            (void)apply_power_profile(&g_rt, on ? power_mode : (g_wanted_mode[0] ? g_wanted_mode : "idle"));
+        }
+    }
+    pthread_mutex_unlock(&g_rt_mu);
 }
 
 void wl_fsr4_pin_worker_non_prime(const char *worker_name) {
@@ -708,6 +730,7 @@ static void rt_teardown_locked(void) {
     if (rt->lib_stub) dlclose(rt->lib_stub);
     if (rt->lib_cdsp) dlclose(rt->lib_cdsp);
     memset(rt, 0, sizeof *rt);
+    g_held_mode[0] = g_wanted_mode[0] = 0;
 }
 
 static int rt_acquire_locked(const char *fsr4_dir, const char *power_mode) {
@@ -1002,7 +1025,22 @@ static int graph_load_locked(qnn_graph *g, const char *dir, const char *file, co
     }
     g_rt.S->systemContextFree(sys_ctx);
 
-    Qnn_ErrorHandle_t ce = g_rt.Q->contextCreateFromBinary(g_rt.backend, g_rt.device, NULL, bin, (uint64_t)bin_sz, &g->ctx, NULL);
+    Qnn_ErrorHandle_t ce = 1;
+    if (g->urgent) {
+        QnnContext_Config_t prio;
+        memset(&prio, 0, sizeof prio);
+        prio.option = QNN_CONTEXT_CONFIG_OPTION_PRIORITY;
+        prio.priority = QNN_PRIORITY_HIGH;
+        const QnnContext_Config_t *cfgs[] = {&prio, NULL};
+        ce = g_rt.Q->contextCreateFromBinary(g_rt.backend, g_rt.device, (const void **)cfgs, bin, (uint64_t)bin_sz, &g->ctx, NULL);
+        if (ce != QNN_SUCCESS_CODE || !g->ctx) {
+            F4_LOGW("%s: the NPU gives no priority (rc=0x%llx): it waits its turn", file, (unsigned long long)ce);
+            g->ctx = NULL;
+            ce = 1;
+        }
+    }
+    if (ce != QNN_SUCCESS_CODE)
+        ce = g_rt.Q->contextCreateFromBinary(g_rt.backend, g_rt.device, NULL, bin, (uint64_t)bin_sz, &g->ctx, NULL);
     free(bin);
     if (ce != QNN_SUCCESS_CODE || !g->ctx) {
         set_qnn_err("qnn_loadctx_0x%llx", (unsigned long long)ce);
@@ -1471,10 +1509,10 @@ static int compile_wpack_to_cache_locked(const char *fsr4_dir, const uint8_t *wp
     return compile_wpack_attempt_locked(fsr4_dir, wpk, wpk_sz, cache_rel, graph_name, 0);
 }
 
-wl_fsr4_qnn *wl_fsr4_qnn_init_wpack_layout(const char *fsr4_dir, const uint8_t *wpk, size_t wpk_sz,
-                                           const char *cache_name, const char *graph_name,
-                                           const char *power_mode, size_t total_ahb_bytes,
-                                           const uint64_t in_offs[2], const uint64_t out_offs[2]) {
+static wl_fsr4_qnn *init_wpack(const char *fsr4_dir, const uint8_t *wpk, size_t wpk_sz,
+                               const char *cache_name, const char *graph_name,
+                               const char *power_mode, size_t total_ahb_bytes,
+                               const uint64_t in_offs[2], const uint64_t out_offs[2], int urgent) {
     set_qnn_err("none");
     if (!fsr4_dir || !*fsr4_dir || !wpk || !cache_name || !in_offs || !out_offs || total_ahb_bytes == 0u) {
         set_qnn_err("qnn_nodir");
@@ -1497,6 +1535,8 @@ wl_fsr4_qnn *wl_fsr4_qnn_init_wpack_layout(const char *fsr4_dir, const uint8_t *
     if (!q) return NULL;
     q->buf.dmabuf_fd = -1;
     q->dline = query_dcache_line();
+    pthread_mutex_init(&q->exec_mu, NULL);
+    q->presets[0].urgent = urgent;
     snprintf(q->dir, sizeof q->dir, "%s", fsr4_dir);
 
     if (!qnn_ahb_alloc(&q->buf, total_ahb_bytes, q->dline)) {
@@ -1531,6 +1571,19 @@ wl_fsr4_qnn *wl_fsr4_qnn_init_wpack_layout(const char *fsr4_dir, const uint8_t *
     return q;
 }
 
+wl_fsr4_qnn *wl_fsr4_qnn_init_wpack_layout(const char *fsr4_dir, const uint8_t *wpk, size_t wpk_sz,
+                                           const char *cache_name, const char *graph_name,
+                                           const char *power_mode, size_t total_ahb_bytes,
+                                           const uint64_t in_offs[2], const uint64_t out_offs[2]) {
+    return init_wpack(fsr4_dir, wpk, wpk_sz, cache_name, graph_name, power_mode, total_ahb_bytes, in_offs, out_offs, 0);
+}
+wl_fsr4_qnn *wl_fsr4_qnn_init_wpack_urgent(const char *fsr4_dir, const uint8_t *wpk, size_t wpk_sz,
+                                           const char *cache_name, const char *graph_name,
+                                           const char *power_mode, size_t total_ahb_bytes,
+                                           const uint64_t in_offs[2], const uint64_t out_offs[2]) {
+    return init_wpack(fsr4_dir, wpk, wpk_sz, cache_name, graph_name, power_mode, total_ahb_bytes, in_offs, out_offs, 1);
+}
+
 int wl_fsr4_qnn_exec_offsets_zc(wl_fsr4_qnn *q, int slot,
                                 uint64_t in_off, uint32_t in_bytes,
                                 uint64_t out_off, uint32_t out_bytes,
@@ -1543,19 +1596,21 @@ int wl_fsr4_qnn_exec_offsets_zc(wl_fsr4_qnn *q, int slot,
         civac_range(q->buf.mapped + in_off, in_bytes, q->dline);
     }
 
-    pthread_mutex_lock(&g_rt_mu);
+    // Not g_rt_mu: a run lasts milliseconds, and another network may have to go in between. The runtime stays while this one
+    // holds it (has_rt), and QNN's calls for different graphs may come from different threads.
+    pthread_mutex_lock(&q->exec_mu);
     qnn_graph *p = &q->presets[0];
     if (!p->ready) {
-        pthread_mutex_unlock(&g_rt_mu);
+        pthread_mutex_unlock(&q->exec_mu);
         return 0;
     }
     double t0 = mono_ms();
-    g_rt.last_exec_ms = t0;
+    __atomic_store_n(&g_last_exec_us, (int64_t)(t0 * 1e3), __ATOMIC_RELAXED);
     Qnn_ErrorHandle_t qe = g_rt.Q->graphExecute(p->graph, &p->in_t[slot], 1, &p->out_t[slot], 1, NULL, NULL);
     double t1 = mono_ms();
-    g_rt.last_exec_ms = t1;
+    __atomic_store_n(&g_last_exec_us, (int64_t)(t1 * 1e3), __ATOMIC_RELAXED);
     double dt = t1 - t0;
-    pthread_mutex_unlock(&g_rt_mu);
+    pthread_mutex_unlock(&q->exec_mu);
 
     if (!zero_copy) {
         civac_range(q->buf.mapped + out_off, out_bytes, q->dline);
@@ -1570,6 +1625,7 @@ int wl_fsr4_qnn_exec_offsets_zc(wl_fsr4_qnn *q, int slot,
 
 void wl_fsr4_qnn_free(wl_fsr4_qnn *q) {
     if (!q) return;
+    pthread_mutex_lock(&q->exec_mu);
     pthread_mutex_lock(&g_rt_mu);
     for (int i = 0; i < 2; i++) {
         if (q->presets[i].ready || q->presets[i].ctx) graph_unload_locked(&q->presets[i]);
@@ -1579,6 +1635,8 @@ void wl_fsr4_qnn_free(wl_fsr4_qnn *q) {
         q->has_rt = 0;
     }
     pthread_mutex_unlock(&g_rt_mu);
+    pthread_mutex_unlock(&q->exec_mu);
+    pthread_mutex_destroy(&q->exec_mu);
     qnn_ahb_free(&q->buf);
     free(q);
 }

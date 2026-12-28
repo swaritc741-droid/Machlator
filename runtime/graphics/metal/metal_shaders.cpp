@@ -1293,6 +1293,13 @@ FunctionKeys function_keys(const MetallibFunction& fn) {
         add(reinterpret_cast<const uint8_t*>(&id), sizeof(id));
     }
     // MLR_MESH_END
+    // MLR_STAGE_IN_BEGIN
+    // A kernel that fetches its vertices itself. Compiled ones have "air.stage_in" among their strings, sources [[stage_in]].
+    if (fn.stage == ShaderStage::Compute &&
+        std::string_view(reinterpret_cast<const char*>(fn.bitcode.data()), fn.bitcode.size()).find("stage_in") != std::string_view::npos) {
+        add(reinterpret_cast<const uint8_t*>(&kStageInForm), sizeof(kStageInForm));
+    }
+    // MLR_STAGE_IN_END
     add(reinterpret_cast<const uint8_t*>(fn.name.data()), fn.name.size());
     add(fn.bitcode.data(), fn.bitcode.size());
     return {a ? a : 1, b};

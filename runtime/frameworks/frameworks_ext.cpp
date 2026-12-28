@@ -159,10 +159,19 @@ void* cf_data_create(void*, const uint8_t* bytes, long len) {
     if (bytes && len > 0) d->bytes.assign(bytes, bytes + len);
     return d;
 }
+// A message to a container of the program's own class (cf_is_foreign).
+bool cf_is_foreign(const void* obj, CfKind kind) { return objc::foreign_seen() && cf_is_foreign_kind(obj, kind); }
+template <typename R = void*, typename... A>
+R tell(const void* obj, const char* sel, A... args) {
+    return reinterpret_cast<R (*)(const void*, objc::SEL, A...)>(&objc::mlr_objc_msgSend)(obj, objc::register_selector(sel), args...);
+}
 const uint8_t* cf_data_get_ptr(CFMutableData* d) {
+    if (cf_is_foreign(d, CfKind::kData)) return tell<const uint8_t*>(d, "bytes");
+    objc::vouch_unkept(d);  // as -[NSData bytes]
     return (d && !d->bytes.empty()) ? d->bytes.data() : nullptr;
 }
 long cf_data_get_len(CFMutableData* d) {
+    if (cf_is_foreign(d, CfKind::kData)) return tell<long>(d, "length");
     return d ? static_cast<long>(d->bytes.size()) : 0;
 }
 // true the first time (what, value) comes by: "logged once" for values that are no objects (encodings, number types,
@@ -219,6 +228,7 @@ const void* cf_dict_get_value(void* d, const void* key) {
         cf_log_once_per_class("CFDictionaryGetValue on a non-dictionary (returns NULL)", d, __builtin_return_address(0));
         return nullptr;
     }
+    if (cf_is_foreign(d, CfKind::kDictionary)) return key ? tell(d, "objectForKey:", key) : nullptr;
     const auto* dict = static_cast<const CFDictShim*>(d);
     if (!key && dict->keys == CfKeys::kObjects) return nullptr;
     auto it = dict->kv.find(cf_key_in(dict, key));
@@ -413,6 +423,7 @@ void* cf_array_create_mutable(void*, long, void* callbacks) {
 }
 void cf_array_append(CFMutableArr* a, const void* val) {
     if (!a) return;
+    if (cf_is_foreign(a, CfKind::kArray)) return tell<void>(a, "addObject:", val);
     if (a->owns_values && val) objc::retain_object(static_cast<objc::ObjcObject*>(const_cast<void*>(val)));
     a->items.push_back(const_cast<void*>(val));
 }
@@ -424,6 +435,15 @@ using CFComparatorFn = int64_t (*)(const void*, const void*, void*);
 void cf_array_sort_values(CFMutableArr* a, CFRangeVal range, CFComparatorFn cmp, void* context) {
     if (!a || !cmp || cf_kind_of(a) != CfKind::kArray) return;
     if (range.location < 0 || range.length <= 1) return;
+    if (cf_is_foreign(a, CfKind::kArray)) {  // a copy is sorted, and its order carried over
+        auto* const sorted = static_cast<CFMutableArr*>(cf_copy_of_foreign(a));
+        if (!sorted) return;
+        cf_array_sort_values(sorted, range, cmp, context);
+        const size_t end = std::min(sorted->items.size(), static_cast<size_t>(range.location) + static_cast<size_t>(range.length));
+        for (size_t i = static_cast<size_t>(range.location); i < end; ++i) tell<void>(a, "replaceObjectAtIndex:withObject:", uint64_t(i), sorted->items[i]);
+        objc::release_object(sorted);
+        return;
+    }
     const size_t n = a->items.size();
     const size_t start = static_cast<size_t>(range.location);
     if (start >= n) return;
@@ -701,9 +721,12 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     // Mutable data (Assassin's Creed Shadows reads a file into one, 2026-12-18): the same object as CFData, it grows.
     reg_cf("_CFDataCreateMutable", +[](void* alloc, long) -> void* { return cf_data_create(alloc, nullptr, 0); });
     reg_cf("_CFDataAppendBytes", +[](CFMutableData* d, const uint8_t* bytes, long len) {
-        if (d && bytes && len > 0) d->bytes.insert(d->bytes.end(), bytes, bytes + len);
+        if (!d || !bytes || len <= 0) return;
+        if (cf_is_foreign(d, CfKind::kData)) tell<void>(d, "appendBytes:length:", bytes, len);
+        else d->bytes.insert(d->bytes.end(), bytes, bytes + len);
     });
     reg_cf("_CFDataGetMutableBytePtr", +[](CFMutableData* d) -> uint8_t* {
+        if (cf_is_foreign(d, CfKind::kData)) return tell<uint8_t*>(d, "mutableBytes");
         return d && !d->bytes.empty() ? d->bytes.data() : nullptr;
     });
     reg_cf("_CFDataGetBytePtr", &cf_data_get_ptr);
@@ -717,6 +740,7 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     // Frostpunk 2 (UE5) imports it; the count of a dictionary this runtime made, 0 for anything else.
     reg_cf("_CFDictionaryGetCount", +[](void* d) -> long {
         if (!d || cf_kind_of(d) != CfKind::kDictionary) return 0;
+        if (cf_is_foreign(d, CfKind::kDictionary)) return tell<long>(d, "count");
         return static_cast<long>(static_cast<const CFDictShim*>(d)->kv.size());
     });
     // CFDictionaryGetKeysAndValues(dict, keys, values): either array may be NULL; both are in one order. The
@@ -728,7 +752,8 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
         static std::mutex s_mtx;
         static std::unordered_map<std::string, void*> s_keys;
         size_t i = 0;
-        const DictStore& store = static_cast<const CFDictShim*>(d)->kv;
+        void* const copy = cf_copy_of_foreign(d);  // its values are the program's dictionary's
+        const DictStore& store = static_cast<const CFDictShim*>(copy ? copy : d)->kv;
         for (const auto& [k, v] : store) {
             if (void* plain = nullptr; keys && cf_plain_key_value(k, &plain)) {
                 keys[i] = plain;
@@ -746,6 +771,7 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
             if (values) values[i] = v;
             ++i;
         }
+        if (copy) objc::release_object(static_cast<objc::ObjcObject*>(copy));
     });
     reg_cf("_CFNumberGetTypeID", &cf_number_type_id);
     reg_cf("_CFBooleanGetTypeID", +[]() -> uint64_t { return kTypeIdBoolean; });
@@ -782,6 +808,7 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf("_CFArrayCreateMutable", &cf_array_create_mutable);
     reg_cf("_CFArrayAppendValue", &cf_array_append);
     reg_cf("_CFArrayExchangeValuesAtIndices", +[](CFMutableArr* a, int64_t i, int64_t j) {
+        if (cf_is_foreign(a, CfKind::kArray)) return tell<void>(a, "exchangeObjectAtIndex:withObjectAtIndex:", i, j);
         if (!a || i < 0 || j < 0 || static_cast<size_t>(i) >= a->items.size() || static_cast<size_t>(j) >= a->items.size()) return;
         std::swap(a->items[static_cast<size_t>(i)], a->items[static_cast<size_t>(j)]);
     });
@@ -790,6 +817,30 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf("_CFBundleGetVersionNumber", &cf_bundle_version_number);
     reg_cf("_CFStringGetMaximumSizeForEncoding", &cf_string_max_size_for_enc);
     reg_cf("_CFStringGetBytes", &cf_string_get_bytes);
+    // CFStringCreateExternalRepresentation(allocator, string, encoding, lossByte): the text as a CFData, with the mark of the
+    // byte order where the encoding leaves it open; NULL for a character it cannot hold when lossByte is 0.
+    reg_cf("_CFStringCreateExternalRepresentation", +[](void*, void* s, uint32_t enc, uint8_t loss) -> void* {
+        if (!s) return nullptr;
+        const long units = static_cast<long>(cf_string_utf16(s).size());
+        long bytes = 0;
+        if (cf_string_get_bytes(s, 0, units, enc, loss, true, nullptr, 0, &bytes) < units) return nullptr;
+        std::vector<uint8_t> text(static_cast<size_t>(bytes));
+        if (bytes) cf_string_get_bytes(s, 0, units, enc, loss, true, text.data(), bytes, &bytes);
+        return cf_data_create(nullptr, text.data(), bytes);
+    });
+    // CFErrorCopyDescription: what -localizedDescription says, as the caller's own.
+    reg_cf("_CFErrorCopyDescription", +[](const void* error) -> void* {
+        void* const text = error ? tell(error, "localizedDescription") : nullptr;
+        if (text) objc::retain_object(static_cast<objc::ObjcObject*>(text));
+        return text;
+    });
+    reg_cf("_CFErrorGetCode", +[](const void* error) -> long { return error ? tell<long>(error, "code") : 0; });
+    reg_cf("_CFErrorGetDomain", +[](const void* error) -> void* { return error ? tell(error, "domain") : nullptr; });
+    reg_cf("_CFErrorCopyFailureReason", +[](const void* error) -> void* {
+        void* const text = error ? tell(error, "localizedFailureReason") : nullptr;
+        if (text) objc::retain_object(static_cast<objc::ObjcObject*>(text));
+        return text;
+    });
     reg_cf("_CFStringCreateWithCharacters", &cf_string_create_with_characters);
     // The characters are copied; the caller's buffer is never freed here. GLFW asks for the names of the keys this way.
     reg_cf("_CFStringCreateWithCharactersNoCopy", +[](void* alloc, const char16_t* chars, long n, void*) -> void* {
@@ -819,12 +870,25 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     };
     for (const char* s : {
              "_NSBundleDidLoadNotification", "_NSBundleResourceRequestLowDiskSpaceNotification",
-             "_NSDebugDescriptionErrorKey", "_NSFilePathErrorKey", "_NSHelpAnchorErrorKey",
-             "_NSLocalizedDescriptionKey", "_NSLocalizedFailureErrorKey", "_NSLocalizedFailureReasonErrorKey",
-             "_NSLocalizedRecoveryOptionsErrorKey", "_NSLocalizedRecoverySuggestionErrorKey",
-             "_NSProcessInfoPowerStateDidChangeNotification", "_NSProcessInfoThermalStateDidChangeNotification",
-             "_NSRecoveryAttempterErrorKey", "_NSStringEncodingErrorKey", "_NSURLErrorKey", "_NSUnderlyingErrorKey"}) {
+             "_NSProcessInfoPowerStateDidChangeNotification", "_NSProcessInfoThermalStateDidChangeNotification"}) {
         reg_fd(s, new void*(make_cf_const(s + 1)));
+    }
+    // The keys of an error's userInfo do not read like their names. Until 0.6.34 they did here, and a game that looked for an
+    // error's text by the key did not find the one our own errors carry.
+    for (const auto& [name, text] : std::initializer_list<std::pair<const char*, const char*>>{
+             {"_NSDebugDescriptionErrorKey", "NSDebugDescription"},
+             {"_NSFilePathErrorKey", "NSFilePath"},
+             {"_NSHelpAnchorErrorKey", "NSHelpAnchor"},
+             {"_NSLocalizedDescriptionKey", "NSLocalizedDescription"},
+             {"_NSLocalizedFailureErrorKey", "NSLocalizedFailure"},
+             {"_NSLocalizedFailureReasonErrorKey", "NSLocalizedFailureReason"},
+             {"_NSLocalizedRecoveryOptionsErrorKey", "NSLocalizedRecoveryOptions"},
+             {"_NSLocalizedRecoverySuggestionErrorKey", "NSLocalizedRecoverySuggestion"},
+             {"_NSRecoveryAttempterErrorKey", "NSRecoveryAttempter"},
+             {"_NSStringEncodingErrorKey", "NSStringEncoding"},
+             {"_NSURLErrorKey", "NSURL"},
+             {"_NSUnderlyingErrorKey", "NSUnderlyingError"}}) {
+        reg_fd(name, new void*(make_cf_const(text)));
     }
     reg_fd("_NSZeroRect", g_ns_rect_zero);
     reg_fd("_NSZeroSize", g_ns_rect_zero);
@@ -855,7 +919,8 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
              // Until 0.1.65 these were registered by the UE4 module as new strings unrelated to the notifications the
              // runtime posts: UE5 never saw its window enter fullscreen or resize (Palworld rendered its scene 8x8).
              "_NSApplicationDidBecomeActiveNotification", "_NSApplicationWillBecomeActiveNotification",
-             "_NSApplicationWillResignActiveNotification",
+             "_NSApplicationWillResignActiveNotification", "_NSApplicationWillFinishLaunchingNotification",
+             "_NSApplicationDidFinishLaunchingNotification",
              "_NSViewBoundsDidChangeNotification", "_NSViewFrameDidChangeNotification",
              "_NSWindowDidEndLiveResizeNotification", "_NSWindowDidEnterFullScreenNotification",
              "_NSWindowDidExitFullScreenNotification", "_NSWindowDidMoveNotification", "_NSWindowWillMoveNotification",

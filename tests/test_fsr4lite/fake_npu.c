@@ -20,6 +20,7 @@ int g_fake_npu_refuse_signed, g_fake_npu_fail, g_fake_npu_runs;
 
 const char *wl_fsr4_qnn_last_error(void) { return g_err; }
 int wl_fsr4_qnn_set_power_mode(const char *m) { (void)m; return 1; }
+void wl_fsr4_qnn_hold_power_mode(const char *m) { (void)m; }
 void wl_fsr4_pin_worker_non_prime(const char *n) { (void)n; }
 void *wl_fsr4_qnn_ahb(const wl_fsr4_qnn *q) { (void)q; return NULL; }
 void *wl_fsr4_qnn_mapped(const wl_fsr4_qnn *q) { return q->mem; }
@@ -42,6 +43,10 @@ wl_fsr4_qnn *wl_fsr4_qnn_init_wpack_layout(const char *dir, const uint8_t *wpk, 
     memcpy(q->out_offs, out_offs, sizeof q->out_offs);
     mlr_fsr4l_log(4, "fake NPU", "%s: %ux%u", cache_name, h.in_w, h.in_h);
     return q;
+}
+wl_fsr4_qnn *wl_fsr4_qnn_init_wpack_urgent(const char *dir, const uint8_t *wpk, size_t wpk_sz, const char *cache_name, const char *graph_name,
+                                           const char *power_mode, size_t total, const uint64_t in_offs[2], const uint64_t out_offs[2]) {
+    return wl_fsr4_qnn_init_wpack_layout(dir, wpk, wpk_sz, cache_name, graph_name, power_mode, total, in_offs, out_offs);
 }
 void wl_fsr4_qnn_free(wl_fsr4_qnn *q) {
     if (!q) return;

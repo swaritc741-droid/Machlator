@@ -107,7 +107,10 @@ bool start_program(const std::string& exe_path, game::StartProgram& out) {
     objc::set_fresh_objects_freed(!(made && made[0] == '0'));
     if (made && made[0] == '0') MLR_LOGW(kTag, "MACHLATOR_FACTORY_OBJECTS=0: data and texts made for the program are not freed, memory grows");
     // Its shaders are a console's, which count on not-a-number and the infinities, and it has them compiled as Relaxed.
-    ::setenv("MACHLATOR_HONEST_NAN", "1", /*overwrite=*/0);
+    // Not through the variable: the runner has read it by now (up to 0.6.20 this set it, and nothing came of it).
+    const char* const nan = std::getenv("MACHLATOR_HONEST_NAN");
+    out.honest_nan = !(nan && nan[0] == '0');
+    if (!out.honest_nan) MLR_LOGW(kTag, "MACHLATOR_HONEST_NAN=0: the driver may leave not-a-number and the infinities out of account");
     out.path = plan.program;
     out.argv = plan.argv;
     out.gpu_in_game_memory = true;

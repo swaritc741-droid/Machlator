@@ -357,18 +357,7 @@ object MachO {
      */
     fun arm64FileType(file: File): Int? = try {
         RandomAccessFile(file, "r").use { f ->
-            val head = ByteArray(4096)
-            val n = f.read(head)
-            val info = probe(head, n)
-            if (!info.hasArm64) return null
-            val sliceAt: Long = if (!info.universal) 0L else {
-                val wide = be32(head, 0) == 0xCAFEBABF.toInt()
-                val record = if (wide) 32 else 20
-                val i = info.cpuTypes.indexOf(CPU_ARM64)
-                val o = 8 + i * record + 8  // cputype, cpusubtype, then the slice's offset
-                if (wide) (be32(head, o).toLong() shl 32) or (be32(head, o + 4).toLong() and 0xFFFFFFFFL)
-                else be32(head, o).toLong() and 0xFFFFFFFFL
-            }
+            val sliceAt = arm64Slice(f) ?: return null
             val h = ByteArray(16)
             f.seek(sliceAt)
             if (f.read(h) < 16 || Integer.reverseBytes(be32(h, 0)) != 0xFEEDFACF.toInt()) return null
@@ -376,6 +365,88 @@ object MachO {
         }
     } catch (_: Exception) {
         null
+    }
+
+    /** Where [f]'s arm64 code begins: 0 in a thin file; null when it has none. */
+    private fun arm64Slice(f: RandomAccessFile): Long? {
+        val head = ByteArray(4096)
+        val n = f.read(head)
+        val info = probe(head, n)
+        if (!info.hasArm64) return null
+        if (!info.universal) return 0L
+        val wide = be32(head, 0) == 0xCAFEBABF.toInt()
+        val record = if (wide) 32 else 20
+        val i = info.cpuTypes.indexOf(CPU_ARM64)
+        val o = 8 + i * record + 8  // cputype, cpusubtype, then the slice's offset
+        return if (wide) (be32(head, o).toLong() shl 32) or (be32(head, o + 4).toLong() and 0xFFFFFFFFL)
+        else be32(head, o).toLong() and 0xFFFFFFFFL
+    }
+
+    private const val LC_SYMTAB = 2
+    private const val LC_CHAINED_FIXUPS = 0x80000034.toInt()
+    private val LC_DYLIBS = intArrayOf(0xC, 0x80000018.toInt(), 0x8000001F.toInt())  // needed, weak, re-exported
+
+    /** Load commands and tables of names larger than this are not read. */
+    private const val MAX_COMMANDS = 1 shl 20
+    private const val MAX_NAMES = 1L shl 27
+
+    /**
+     * Whether [file]'s arm64 code is linked with a library whose path holds [library] and names a symbol that begins
+     * with [symbol]. The load commands are read; the names (the chained fixups' or the symbol table's) only when the
+     * library is among them.
+     */
+    fun imports(file: File, library: String, symbol: String): Boolean = try {
+        RandomAccessFile(file, "r").use { f ->
+            val at = arm64Slice(f) ?: return false
+            f.seek(at)
+            val h = ByteArray(32).also { f.readFully(it) }
+            fun le(b: ByteArray, o: Int) = Integer.reverseBytes(be32(b, o))
+            val size = le(h, 20)
+            if (le(h, 0) != 0xFEEDFACF.toInt() || size !in 8..MAX_COMMANDS) return false
+            val c = ByteArray(size).also { f.readFully(it) }
+            var linked = false
+            val names = ArrayList<Pair<Long, Long>>()  // offset in the slice, bytes
+            var o = 0
+            while (o + 8 <= size) {
+                val cmd = le(c, o)
+                val len = le(c, o + 4)
+                if (len < 8 || len > size - o) return false
+                fun u32(k: Int) = le(c, o + k).toLong() and 0xFFFFFFFFL
+                when {
+                    cmd in LC_DYLIBS && len > 12 && le(c, o + 8) in 12 until len -> {
+                        val s = le(c, o + 8)
+                        linked = linked || String(c, o + s, len - s, Charsets.ISO_8859_1).substringBefore('\u0000').contains(library)
+                    }
+                    cmd == LC_CHAINED_FIXUPS && len >= 16 -> names += u32(8) to u32(12)
+                    cmd == LC_SYMTAB && len >= 24 -> names += u32(16) to u32(20)
+                }
+                o += len
+            }
+            linked && names.any { (from, bytes) -> holds(f, at + from, minOf(bytes, MAX_NAMES), "\u0000_$symbol".toByteArray(Charsets.ISO_8859_1)) }
+        }
+    } catch (_: Exception) {
+        false
+    }
+
+    /** Whether [what] stands in the [bytes] bytes of [f] from [at]. */
+    private fun holds(f: RandomAccessFile, at: Long, bytes: Long, what: ByteArray): Boolean {
+        val b = ByteArray(1 shl 18)
+        f.seek(at)
+        var left = bytes
+        var have = 0
+        while (left > 0) {
+            val n = f.read(b, have, minOf(left, (b.size - have).toLong()).toInt())
+            if (n <= 0) return false
+            left -= n
+            have += n
+            for (i in 0..have - what.size) {
+                if (b[i + 1] == what[1] && b[i + 2] == what[2] && what.indices.all { b[i + it] == what[it] }) return true
+            }
+            val keep = minOf(have, what.size - 1)  // a name cut by the end of this piece
+            System.arraycopy(b, have - keep, b, 0, keep)
+            have = keep
+        }
+        return false
     }
 
     private fun be32(b: ByteArray, o: Int): Int =
@@ -477,6 +548,8 @@ object MacBundles {
         val mainExe = (knownMain?.takeIf { it.isFile } ?: inspect(app)?.executable)?.absoluteFile
         // A launcher that only starts the game's executable (exec) is not offered: the executable is, directly.
         val guideLauncher = (gameGuideLauncher(app) ?: stubLauncher(app))?.absoluteFile
+        // A game NxNative made: its program and the engine beside it are one thing to start.
+        if (mainExe?.name == "nxnative-game") return listOf(LaunchTarget(mainExe, mainExe.name, main = true, helper = false))
         val out = LinkedHashMap<String, LaunchTarget>()
         fun add(f: File, name: String) {
             if (!f.isFile || out.containsKey(f.absolutePath) || f.absoluteFile == guideLauncher) return
@@ -555,6 +628,17 @@ object MacBundles {
         }
         return null
     }
+
+    /** SwiftUI.App.main(), as a program whose main() is SwiftUI's imports it. */
+    private const val SWIFTUI_MAIN = "\$s7SwiftUI3AppPAAE4main"
+
+    /**
+     * A Mac program with a SwiftUI window instead of a game (Jacob Mod Manager, issue 158): its main() is a call into
+     * SwiftUI, which only Apple has, so it ended with a crash a moment after the start. Not said of an app with another
+     * program to start (a game packed by nxnative: its shell is SwiftUI, the game's program stands beside it).
+     */
+    private fun isSwiftUiProgram(app: File, exe: File): Boolean =
+        MachO.imports(exe, "/SwiftUI.framework/", SWIFTUI_MAIN) && launchTargets(app, exe).none { !it.main }
 
     /** The bundles inside [app], one or two folders below Contents (Contents/Game/valheim.app); their own are not searched. */
     private fun nestedApps(app: File): List<File> {
@@ -648,6 +732,9 @@ object MacBundles {
                 "исполняемый файл${if (script != null) " $shownExe (его запускает ${script.name})" else ""} собран только под ${arch.describe()}: нужна сборка для Apple Silicon (arm64)",
                 "виконуваний файл${if (script != null) " $shownExe (його запускає ${script.name})" else ""} зібрано лише під ${arch.describe()}: потрібна збірка для Apple Silicon (arm64)")
             wrapper != null && !wrapper.translatesForArm -> Triple(WrapperCheck.problemText(wrapper), null, null)
+            isSwiftUiProgram(app, exe) -> Triple("this is a Mac program with a window made by SwiftUI, not a game: SwiftUI is a part of macOS that Machlator does not have, so there is nothing to show. If it starts or installs a game, add that game's own .app",
+                "это программа для Mac с окном на SwiftUI, а не игра: SwiftUI — часть macOS, которой в Machlator нет, поэтому показать её окно нельзя. Если она запускает или устанавливает игру, добавьте .app самой игры",
+                "це програма для Mac з вікном на SwiftUI, а не гра: SwiftUI — частина macOS, якої в Machlator немає, тому показати її вікно неможливо. Якщо вона запускає або встановлює гру, додайте .app самої гри")
             else -> Triple(null, null, null)
         }
         return MacBundle(

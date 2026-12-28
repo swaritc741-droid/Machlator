@@ -3,9 +3,12 @@
 #include <malloc.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -51,6 +54,36 @@ bool zone_blocks_open() {
 void* large(size_t size, bool* clean = nullptr) {
     return LargeBlocks::fits(size) && zone_blocks_open() ? g_zone_blocks.take(size, clean) : nullptr;
 }
+
+// Zeros in a new block. In a large one only the pages that are there are written: fresh from the system it is blank, and memset would
+// have all of it take memory (measured with Android's allocator: 256 MB for a block of 256 MB nobody had used yet). The other pages
+// are dropped, which costs nothing for one that was never touched, and one of them may lie in swap with old contents.
+constexpr size_t kByPages = size_t{128} << 10;
+void clear_new(void* p, size_t size) {
+    if (size < kByPages) {
+        std::memset(p, 0, size);
+        return;
+    }
+    static const size_t s_page = static_cast<size_t>(::getpagesize());
+    char* const end = static_cast<char*>(p) + size;
+    char* at = reinterpret_cast<char*>((reinterpret_cast<uintptr_t>(p) + s_page - 1) & ~(s_page - 1));
+    char* const last = reinterpret_cast<char*>(reinterpret_cast<uintptr_t>(end) & ~(s_page - 1));
+    std::memset(p, 0, static_cast<size_t>(at - static_cast<char*>(p)));
+    std::memset(last, 0, static_cast<size_t>(end - last));
+    unsigned char there[1024];
+    while (at < last) {
+        const size_t pages = std::min(static_cast<size_t>(last - at) / s_page, sizeof(there));
+        const bool known = ::mincore(at, pages * s_page, there) == 0;
+        for (size_t i = 0, n; i < pages; i = n) {
+            for (n = i + 1; known && n < pages && ((there[n] ^ there[i]) & 1) == 0;) ++n;
+            char* const from = at + i * s_page;
+            if (!known || (there[i] & 1) || ::madvise(from, (n - i) * s_page, MADV_DONTNEED) != 0) {
+                std::memset(from, 0, (n - i) * s_page);
+            }
+        }
+        at += pages * s_page;
+    }
+}
 void* moved(void* p, size_t had, size_t size, void* to) {
     if (!to) return nullptr;  // the block stays as it was
     std::memcpy(to, p, std::min(had, size));
@@ -59,6 +92,20 @@ void* moved(void* p, size_t had, size_t size, void* to) {
 }
 
 }  // namespace
+
+int memalign_cleared(void** out, size_t align, size_t size) {
+    if (align == sizeof(void*) || align == alignof(std::max_align_t)) {  // any block of malloc's lies so, and calloc knows the blank ones
+        void* const p = std::calloc(1, size);
+        if (!p) return ENOMEM;
+        *out = p;
+        return 0;
+    }
+    void* p = nullptr;
+    if (const int r = posix_memalign(&p, align, size)) return r;
+    if (p) clear_new(p, size);
+    *out = p;
+    return 0;
+}
 
 void zone_blocks_off() { g_zone_blocks_off.store(true, std::memory_order_relaxed); }
 void* zone_block_malloc(size_t size) {
@@ -81,7 +128,7 @@ void* zone_block_memalign(size_t align, size_t size) {
         if (void* const p = large(size)) return p;
     }
     void* p = nullptr;
-    return posix_memalign(&p, std::max(align, sizeof(void*)), size) == 0 ? p : nullptr;
+    return memalign_cleared(&p, std::max(align, sizeof(void*)), size) == 0 ? p : nullptr;
 }
 void* zone_block_realloc(void* p, size_t size) {
     if (!p) return zone_block_malloc(size);

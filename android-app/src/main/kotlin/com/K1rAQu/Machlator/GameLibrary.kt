@@ -181,8 +181,9 @@ object GameLibrary {
      * 6: a small launcher that starts a program of a nested bundle: that program is the executable (Valheim, 2026-12-10).
      * 7: icons of the old packed types, and an .icns Info.plist does not name.
      * 8: an eON port with its own translator for arm64 may be started ([WrapperCheck.translatesForArm]).
+     * 9: a program whose window is made by SwiftUI is not a game (Jacob Mod Manager, issue 158).
      */
-    const val CHECKS = 8
+    const val CHECKS = 9
 
     @Volatile
     var current: GameEntry? = null
@@ -279,9 +280,10 @@ object GameLibrary {
      * Games the player confirmed playable on the phone (2026-12-07: Cyberpunk 2077, Lies of P, Control; 2026-12-10:
      * Civilization VI; 2026-12-14: the others; 2026-12-15: Path of Exile, Fallout: New Vegas; 2026-12-16: Resident
      * Evil Village; 2026-12-17: Death Stranding; 2026-12-20: No Man's Sky, Valheim, RoboCop: Rogue City, Dead Island 2;
-     * 2026-12-23: Path of Exile 2; 2026-12-24: Baldur's Gate 3, Frostpunk 2, NBA 2K26 Arcade), by bundle id, whatever
-     * store the copy is from ([LibraryIds.withoutStore]); Cyberpunk 2077 in its GOG copy. Cronos: The New Dawn was not played
-     * by them: a contributor plays and measured it (pull request 143, 2026-12-22, AYN Odin 3 with Turnip).
+     * 2026-12-23: Path of Exile 2; 2026-12-24: Baldur's Gate 3, Frostpunk 2, NBA 2K26 Arcade; 2026-12-26: HITMAN World of
+     * Assassination, Gear.Club Stradale; 2026-12-28: Sniper Elite 4), by bundle id, whatever store the copy is from
+     * ([LibraryIds.withoutStore]); Cyberpunk 2077 in its GOG copy. Cronos: The New Dawn was not played by them: a contributor
+     * plays and measured it (pull request 143, 2026-12-22, AYN Odin 3 with Turnip).
      * The README's table names the same games. Others are shown as experimental.
      */
     val CONFIRMED: Set<String> = setOf(
@@ -309,6 +311,9 @@ object GameLibrary {
         "com.larian.bg3",               // Baldur's Gate 3
         "com.11bitstudios.frostpunk2",  // Frostpunk 2
         "com.2ksports.nba2k26arcadeedition", // NBA 2K26 Arcade Edition
+        "dk.ioi.ios.hitman",            // HITMAN World of Assassination
+        "com.edengames.stradale",       // Gear.Club Stradale
+        "com.rebellioninteractive.sniperelite4",
     )
 
     private val CONFIRMED_ANYWHERE: Set<String> = CONFIRMED.mapTo(HashSet()) { LibraryIds.withoutStore(it) }
@@ -346,6 +351,11 @@ object GameLibrary {
      */
     fun add(ctx: Context, bundle: MacBundle, installedBy: String = "", installDir: String = "", storeTitle: String = "",
             storeAppId: String = "", beside: Collection<File> = emptyList()): GameEntry {
+        // A game NxNative made is its own installation, whoever adds it: NxNative as it starts the game ([forProgram]) too.
+        val nx = NxNativeFiles.folderOf(bundle.appDir)
+        if (nx != null) NxNativeGames.noteAdded(ctx, bundle.appDir)
+        if (nx != null && installedBy != NxNativeGames.STORE)
+            return add(ctx, bundle, NxNativeGames.STORE, nx.path, beside = beside)
         val path = bundle.appDir.absolutePath
         // The key is chosen and the list changed under one lock: two bundles added at once must not get the same key.
         val entry = synchronized(this) {
@@ -453,8 +463,10 @@ object GameLibrary {
         // .icns files run to a few MiB (Lies of P: 2.8); anything far larger is not an icon.
         val data = if (icns != null && icns.length() in 1..(32L shl 20)) runCatching { icns.readBytes() }.getOrNull() else null
         val pic = data?.let { runCatching { Icns.bestPng(it, 512) }.getOrNull() }
-        if (pic != null) out.writeBytes(pic.png) else out.delete()
-        if (pic == null) StoreLog.i("MLR_STORE", "library: no icon for ${bundle.name}: " + when {
+        // A game NxNative made has a JPEG picture; what draws the icons goes by the contents, not by the name.
+        val jpeg = if (pic == null) NxNativeFiles.icon(bundle.appDir)?.let { f -> runCatching { f.readBytes() }.getOrNull() }?.takeIf { NxNativeFiles.isJpeg(it) } else null
+        if (pic != null) out.writeBytes(pic.png) else if (jpeg != null) out.writeBytes(jpeg) else out.delete()
+        if (pic == null && jpeg == null) StoreLog.i("MLR_STORE", "library: no icon for ${bundle.name}: " + when {
             icns == null -> "no .icns file in the bundle"
             data == null -> "${icns.name} could not be read (${icns.length()} bytes)"
             else -> "${icns.name} has no picture that can be read: ${runCatching { Icns.describe(data) }.getOrDefault("?")}"
@@ -469,7 +481,9 @@ object GameLibrary {
      * its saves ([savesDir]; kept otherwise). The game's own files are not touched here ([GameRemoval] deletes those).
      */
     fun remove(ctx: Context, id: String, deleteData: Boolean, deleteSaves: Boolean = false) {
-        val wasNet = load(ctx).any { it.id == id && it.isNet }
+        val entry = find(ctx, id)
+        val wasNet = entry?.isNet == true
+        entry?.let { NxNativeGames.noteRemoved(ctx, it) }
         edit(ctx) { games -> games.filter { it.id != id } }
         iconFile(ctx, id).delete()
         // A game from a PC: its mirror, block cache and overlay go with the entry (the PC's files are never touched).
@@ -521,6 +535,8 @@ object GameLibrary {
     fun refresh(ctx: Context): List<GameEntry> {
         if (Environment.isExternalStorageManager()) runCatching { addHiddenSiblings(ctx) }
             .onFailure { StoreLog.i("MLR_STORE", "library: the look for bundles left out of the list stopped: $it") }
+        if (Environment.isExternalStorageManager()) runCatching { NxNativeGames.sync(ctx) }
+            .onFailure { StoreLog.i("MLR_STORE", "library: the look for NxNative's games stopped: $it") }
         applyStoreTitles(ctx)
         val games = load(ctx)
         if (!Environment.isExternalStorageManager()) return games

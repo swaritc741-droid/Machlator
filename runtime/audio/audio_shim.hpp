@@ -44,6 +44,10 @@ void set_output_gain_percent(int percent);
 // literal, shown in the audio lines of the log.
 void note_output_mode(const char* text);
 
+// The app is ending and the game is about to free its audio engine: stop all game-visible audio callbacks and wait for
+// those in flight (called on the main thread before NSApplicationMain returns to the game). Idempotent.
+void audio_shutdown_for_exit();
+
 // CoreAudio AudioChannelLayout decoded into per-channel labels (kAudioChannelLabel_* values, in buffer order).
 // `known` is false when the tag / labels could not be decoded (logged once per tag by the decoder).
 struct ChannelLayoutDesc {

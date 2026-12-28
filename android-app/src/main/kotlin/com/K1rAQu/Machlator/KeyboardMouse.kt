@@ -51,6 +51,7 @@ class KeyboardMouse(
     companion object {
         private const val POLL_MS = 150L
         private const val NUDGE_MS = 500L
+        private const val STYLUS_LANDS_MS = 120L
         private const val ASK_AGAIN_MS = 1000L
 
         private fun has(d: InputDevice, source: Int) = d.sources and source == source
@@ -152,6 +153,10 @@ class KeyboardMouse(
     private var refusals = 0
     private var captureLines = 0
     private val place = IntArray(2)
+    /** The mouse buttons a stylus holds with its side buttons; whether its tip is on the screen with one of them pressed. */
+    private var stylusHolds = 0
+    private var stylusTouch = false
+    private val stylusLetGo = Runnable { stylusPress(0) }
 
     // ---------------------------------------------------------------- what goes to the game
 
@@ -212,6 +217,7 @@ class KeyboardMouse(
             pad.releaseAll()
             touchpad.cancel()
             mouse.releaseAll()
+            stylusHolds = 0
         }
         playing = now
         if (playing && (keyboards.isNotEmpty() || mice.isNotEmpty())) {
@@ -447,19 +453,65 @@ class KeyboardMouse(
 
     /**
      * A stylus held above the screen: the game's cursor is under its tip before it touches, so what lies there lights up as
-     * under a mouse (issue 157). Its touch is a finger's, as before. No arrow of ours: the tip shows the place. While the
-     * game has locked its cursor nothing happens: the camera would jump to where the stylus came near.
+     * under a mouse (issue 157). Its touch is a finger's, as before; its side button is the right button of a mouse. No arrow
+     * of ours: the tip shows the place. While the game has locked its cursor nothing happens: the camera would jump to where
+     * the stylus came near.
      */
     fun onStylus(ev: MotionEvent): Boolean {
-        val tool = ev.getToolType(0)
-        if (tool != MotionEvent.TOOL_TYPE_STYLUS && tool != MotionEvent.TOOL_TYPE_ERASER) return false
-        if (ev.actionMasked != MotionEvent.ACTION_HOVER_MOVE && ev.actionMasked != MotionEvent.ACTION_HOVER_ENTER) return false
+        if (!isStylus(ev)) return false
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_BUTTON_PRESS,
+            MotionEvent.ACTION_BUTTON_RELEASE -> Unit
+            // The tip that comes down leaves the air first: a button still pressed goes on in the touch (onStylusTouch).
+            MotionEvent.ACTION_HOVER_EXIT -> {
+                if (stylusHolds != 0) focusHolder.postDelayed(stylusLetGo, STYLUS_LANDS_MS)
+                return false
+            }
+            else -> return false
+        }
+        if (!stylusTo(ev)) return false
+        stylusPress(MouseLogic.stylusButtons(ev.buttonState))
+        return true
+    }
+
+    /** The stylus came down with its side button pressed: the right button held at its tip until it is lifted, no finger. */
+    fun onStylusTouch(ev: MotionEvent): Boolean {
+        if (!stylusTouch) {
+            val holds = if (isStylus(ev) && ev.actionMasked == MotionEvent.ACTION_DOWN) MouseLogic.stylusButtons(ev.buttonState) else 0
+            if (holds == 0 || !stylusTo(ev)) return false
+            stylusTouch = true
+            stylusPress(holds)
+            return true
+        }
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_MOVE -> stylusTo(ev)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                stylusTouch = false
+                stylusPress(0)
+            }
+        }
+        return true
+    }
+
+    private fun isStylus(ev: MotionEvent) =
+        ev.getToolType(0).let { it == MotionEvent.TOOL_TYPE_STYLUS || it == MotionEvent.TOOL_TYPE_ERASER }
+
+    /** The game's cursor under the tip. False: not now, the touch or the hover is not the game's mouse. */
+    private fun stylusTo(ev: MotionEvent): Boolean {
         if (!playing || picture.width <= 0 || picture.height <= 0) return false
         follow()
         if (mouse.locked) return false
         picture.getLocationInWindow(place)
         mouse.moveTo((ev.x - place[0]) / picture.width, (ev.y - place[1]) / picture.height)
         return true
+    }
+
+    /** Only what the stylus holds is let go: a mouse beside it keeps its buttons. */
+    private fun stylusPress(buttons: Int) {
+        focusHolder.removeCallbacks(stylusLetGo)
+        if (buttons == stylusHolds) return
+        stylusHolds = buttons
+        mouse.setButtons(buttons)
     }
 
     // ---------------------------------------------------------------- the keyboard

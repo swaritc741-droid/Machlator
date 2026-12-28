@@ -36,3 +36,10 @@
 
 #define __asm__(...)
 #include "../../runtime/frameworks/frameworks_core.cpp"
+
+// For the test: the choice of the application's delegate, which NSApplicationMain makes once in a process.
+namespace machlator::frameworks {
+objc::ObjcClass* app_delegate_class_for_test(const std::vector<std::string>& files, const void* caller) {
+    return app_delegate_class(files, "Test", caller);
+}
+}  // namespace machlator::frameworks

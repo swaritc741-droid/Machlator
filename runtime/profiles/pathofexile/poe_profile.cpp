@@ -25,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -38,6 +39,7 @@
 #include "../../loader/dyld_compat.hpp"
 #include "poe_gamepad_find.hpp"
 #include "poe_gamepad_state.hpp"
+#include "poe_menu_handover.hpp"
 #include "poe_weather_find.hpp"
 
 namespace machlator::profiles::pathofexile {
@@ -74,16 +76,55 @@ DeviceList devices(void* /*driver*/) {
     return DeviceList(one);
 }
 
-bool connected(void* /*driver*/, const uint32_t* id) { return g_on.load(std::memory_order_acquire) && id && *id == kDeviceId; }
+bool present(const uint32_t* id) { return g_on.load(std::memory_order_acquire) && id && *id == kDeviceId; }
+
+MenuPlaces g_menu;
+std::mutex g_handover_mutex;
+MenuHandover g_handover;
+
+int64_t now_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+// Looked at when the game asks for its controller.
+bool escape_menu_open() {
+    const uint8_t* screens = *reinterpret_cast<const uint8_t* const*>(g_menu.screens);
+    if (!screens) return false;
+    const auto field = [screens](size_t at) { return *reinterpret_cast<const uint64_t*>(screens + at); };
+    const uint64_t menu = field(g_menu.escape_menu), first = field(g_menu.active), last = field(g_menu.active + 8);
+    if (!menu || !first || last - first > 256 * 16) return false;  // not the list it is taken for
+    for (uint64_t at = first; at < last; at += 16) {
+        if (*reinterpret_cast<const uint64_t*>(at) == menu) return true;
+    }
+    return false;
+}
+
+// "Gone" while the player uses the mouse or a finger: the game goes back to them then (poe_menu_handover.hpp).
+bool connected(void* /*driver*/, const uint32_t* id) {
+    if (!present(id)) return false;
+    if (!g_menu.found()) return true;
+    const bool pointer = frameworks::pointer_is_newest_input();
+    const std::lock_guard lock(g_handover_mutex);
+    return g_handover.ask(pointer, pointer && escape_menu_open(), now_ms()) == MenuHandover::Step::kStay;
+}
+
+bool click_waits(int64_t waited_ms) {
+    const std::lock_guard lock(g_handover_mutex);
+    return g_handover.click_waits(waited_ms, now_ms());
+}
 
 // std::optional<uint32_t>: the kind of controller for the pictures of its buttons. Not told: the game then shows those of
 // an Xbox controller, which is what the buttons here are called.
 uint64_t device_type(void* /*driver*/, const uint32_t* /*id*/) { return 0; }
 
 PadState state(void* /*driver*/, const uint32_t* id) {
-    if (!connected(nullptr, id)) return {};
+    if (!present(id)) return {};
     const frameworks::VirtualGamepadState s = frameworks::current_virtual_gamepad_state();
-    const PadState out = pad_state(s.buttons, s.lx, s.ly, s.rx, s.ry, s.lt, s.rt);
+    PadState out = pad_state(s.buttons, s.lx, s.ly, s.rx, s.ry, s.lt, s.rt);
+    if (const std::lock_guard lock(g_handover_mutex); g_handover.presses_start(now_ms())) {
+        out = pad_state(1u << frameworks::kVgpMenu, 0, 0, 0, 0, 0, 0);
+    }
     if (out.any_button()) {
         static std::atomic<bool> s_said{false};
         if (!s_said.exchange(true, std::memory_order_relaxed)) MLR_LOGI(kTag, "The game reads the controller: first press given to it");
@@ -168,6 +209,8 @@ bool connect_driver(const loader::LoadedImage& img, const Build& build, bool run
                  "the controller works as a mouse and keys", places.missing.c_str());
         return false;
     }
+    g_menu = find_menu(p);
+    if (!g_menu.found()) MLR_LOGW(kTag, "The game's menu was not found: the controller stays the chosen input while it is connected");
     g_allocate = reinterpret_cast<AllocateFn>(places.allocate);
     g_allocate_tag = places.allocate_tag;
     std::array<game::VerifiedInsnPatch, std::tuple_size_v<decltype(places.code)>> words;
@@ -181,6 +224,7 @@ bool connect_driver(const loader::LoadedImage& img, const Build& build, bool run
         return false;
     }
     if (!replace_methods(img, places.driver_table)) return false;
+    if (g_menu.found()) frameworks::set_click_waits(&click_waits);
     MLR_LOGI(kTag, "The game's device manager asks the runtime for controllers now (driver's table +0x%llx, allocator +0x%llx)",
              static_cast<unsigned long long>(places.driver_table - img.base),
              static_cast<unsigned long long>(places.allocate - img.base));

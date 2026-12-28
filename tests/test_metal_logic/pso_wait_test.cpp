@@ -94,7 +94,129 @@ int compile_ranked(Ranked& b) {
     --g_ranked_now;
     return b.value;
 }
+
+// A build that says how much there is to compile.
+struct Sized {
+    int value = 0;
+    uint64_t words = 0;
+    std::atomic<bool>* begun = nullptr;
+    std::atomic<bool>* go = nullptr;
+    uint64_t size() const { return words; }
+};
+using SizedPool = CompilePool<Sized, int>;
+int compile_sized(Sized& b) {
+    if (b.begun) *b.begun = true;
+    while (b.go && !*b.go) std::this_thread::sleep_for(std::chrono::microseconds(200));
+    return b.value;
+}
+struct SizedRun {
+    std::vector<std::thread> threads;
+    SizedPool pool{SizedPool::Hooks{&compile_sized, [](Sized&, void*) {}, [](int) {}, [](SizedPool&) {}}};
+    SizedRun(int n, uint32_t usual) {
+        pool.set_limits(usual, static_cast<uint32_t>(n));
+        for (int i = 0; i < n; ++i) threads.emplace_back([this, i] { pool.work(static_cast<uint32_t>(i)); });
+    }
+    ~SizedRun() {
+        pool.stop(std::chrono::milliseconds(10000));
+        for (auto& t : threads) t.join();
+    }
+};
+void a_moment() { std::this_thread::sleep_for(std::chrono::milliseconds(40)); }
 }  // namespace
+
+// The small builds do not wait behind the ones that take seconds.
+void test_long_builds() {
+    using std::chrono::milliseconds;
+    {
+        SizedRun r(5, 2);
+        r.pool.set_long_build(std::chrono::hours(1));
+        std::atomic<bool> begun[8]{}, go[8]{};
+        SizedPool::Slot s[8]{};
+        const uint64_t words[8] = {60000, 50000, 40000, 0, 3000, 2000, 3000, 900};
+        const auto submit = [&](int i) { r.pool.submit(s[i], Sized{i + 1, words[i], &begun[i], &go[i]}, nullptr, true); };
+        submit(0);
+        submit(1);
+        until(begun[0]);
+        until(begun[1]);
+        for (int i = 2; i < 7; ++i) submit(i);
+        r.pool.missing(s[2], BuildRank::kWanted);
+        r.pool.missing(s[5], BuildRank::kWanted);
+        a_moment();
+        check(r.pool.stats.running == 2 && r.pool.long_builds().n == 0, "two threads of five build: the others wait behind them");
+        r.pool.set_long_build(milliseconds(1));
+        until(begun[5]);
+        a_moment();
+        check(r.pool.stats.beside == 1 && !begun[2] && !begun[3] && !begun[4] && !begun[6],
+              "both take long: one more thread does a small one that a draw lacks, not the large one, and no second");
+        check(r.pool.long_builds().n == 3 && r.pool.long_builds().size == 60000 && r.pool.long_builds().oldest >= milliseconds(1),
+              "the log can say what takes so long");
+        submit(7);
+        until(begun[7]);
+        a_moment();
+        check(!begun[4] && !begun[6], "that one takes long as well: beside it only what is much smaller again");
+        go[7] = go[5] = true;
+        until(begun[4]);
+        go[4] = true;
+        until(begun[6]);
+        go[6] = true;
+        while (s[4].pending() || s[6].pending()) std::this_thread::yield();
+        a_moment();
+        check(r.pool.stats.beside == 4 && r.pool.stats.by_pool == 4 + 2 && !begun[2] && !begun[3],
+              "then the other small ones; the large one and the one of unknown size wait");
+        r.pool.missing(s[3], BuildRank::kNeeded);
+        until(begun[3]);
+        check(r.pool.stats.beside == 4, "what a pass needs is built whatever its size, and is not counted as a small one");
+        for (auto& g : go) g = true;
+        bool all = true;
+        for (int i = 0; i < 8; ++i) all = r.pool.wait(s[i]) == i + 1 && all;
+        check(all, "all are there in the end");
+    }
+    {
+        // The game loads, so all three threads may build: the third takes the small ones first, then the large one.
+        SizedRun r(3, 2);
+        r.pool.set_long_build(milliseconds(1));
+        r.pool.hurry(true);
+        std::atomic<bool> begun[4]{}, go[4]{};
+        SizedPool::Slot s[4]{};
+        const uint64_t words[4] = {60000, 60000, 50000, 100};
+        std::atomic<bool> held_begun{false}, held_go{false};
+        SizedPool::Slot held{};
+        r.pool.submit(held, Sized{9, 0, &held_begun, &held_go}, nullptr, true);
+        until(held_begun);
+        for (int i = 0; i < 2; ++i) r.pool.submit(s[i], Sized{i + 1, words[i], &begun[i], &go[i]}, nullptr, true);
+        until(begun[0]);
+        until(begun[1]);
+        for (int i = 2; i < 4; ++i) r.pool.submit(s[i], Sized{i + 1, words[i], &begun[i], &go[i]}, nullptr, true);
+        a_moment();
+        check(!begun[2] && !begun[3], "three threads, three builds");
+        held_go = true;
+        until(begun[3]);
+        a_moment();
+        check(!begun[2], "the small one goes ahead of the large one that was there before it");
+        go[3] = true;
+        until(begun[2]);
+        check(r.pool.stats.running == 3, "then the large one: no thread stands idle while the game loads");
+        for (auto& g : go) g = true;
+        for (int i = 0; i < 4; ++i) check(r.pool.wait(s[i]) == i + 1, "built");
+    }
+    {
+        // Every build counts as long: each is still done once, and the end comes.
+        SizedRun r(4, 2);
+        r.pool.set_long_build(std::chrono::nanoseconds(0));
+        std::vector<SizedPool::Slot> s(4000);
+        unsigned x = 99;
+        for (size_t i = 0; i < s.size(); ++i) {
+            x = x * 1103515245u + 12345u;
+            r.pool.submit(s[i], Sized{static_cast<int>(i) + 1, (x >> 12) % 5000}, nullptr, true);
+            if (x >> 30 == 1) r.pool.missing(s[i], BuildRank::kWanted);
+            if (x >> 28 == 0) r.pool.missing(s[i], BuildRank::kNeeded);
+        }
+        while (r.pool.busy()) std::this_thread::yield();
+        bool all = true;
+        for (size_t i = 0; i < s.size(); ++i) all = all && !s[i].pending() && s[i].value == static_cast<int>(i) + 1;
+        check(all && r.pool.stats.by_pool == 4000, "4000 of all sizes: each built once");
+    }
+}
 
 void test_ahead_rule() {
     constexpr int64_t kS = 1'000'000'000;
@@ -119,6 +241,7 @@ void test_ahead_rule() {
 
 int main() {
     test_ahead_rule();
+    test_long_builds();
     {
         Run r(2);
         Zeroed a;

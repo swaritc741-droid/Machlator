@@ -42,7 +42,7 @@ void register_ordered_set() {
     static const auto pooled = [](void* s) -> void* { return objc::autorelease_made(static_cast<objc::ObjcObject*>(s)); };
     static const auto of = [](void* c) { return fw_responds(c, "array") ? objects_of(fw_msg(c, "array")) : objects_of(c); };
 
-    CM(s_plain, "alloc", +[](ObjcClass* c, SEL) -> void* { return objc::make_object<O>(c); });
+    objc::set_object_type<O>(s_plain);
     CM(s_plain, "orderedSet", +[](ObjcClass* c, SEL) -> void* { return pooled(with(c, {})); });
     CM(s_plain, "orderedSetWithObject:", +[](ObjcClass* c, SEL, void* o) -> void* { return pooled(with(c, {o})); });
     CM(s_plain, "orderedSetWithObjects:count:", +[](ObjcClass* c, SEL, void* const* o, uint64_t n) -> void* {

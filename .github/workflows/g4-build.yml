@@ -58,6 +58,6 @@ jobs:
           tag=$(cat RELEASE_TAG 2>/dev/null || true)
           [ -n "$tag" ] || exit 0
           if gh release view "$tag" >/dev/null 2>&1; then echo "release $tag exists"; exit 0; fi
-          cp work/Machlator-ludashi.apk "Machlator-Mali-${tag#v}.apk"
-          gh release create "$tag" "Machlator-Mali-${tag#v}.apk" --target "$GITHUB_SHA" \
-            --title "Machlator Mali ${tag#v}" --notes-file RELEASE_NOTES.md --prerelease
+          cp work/Machlator-ludashi.apk "Machlator-${tag#v}-ludashi.apk"
+          gh release create "$tag" "Machlator-${tag#v}-ludashi.apk" --target "$GITHUB_SHA" \
+            --title "Machlator Mali ${tag#v}" --notes-file RELEASE_NOTES.md --latest

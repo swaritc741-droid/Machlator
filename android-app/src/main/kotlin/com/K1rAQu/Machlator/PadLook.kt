@@ -140,7 +140,7 @@ class PadStrip(ctx: Context) : View(ctx) {
     fun show(list: List<Pair<PadLook.Button, String>>) {
         if (list == hints) return
         hints = list
-        contentDescription = list.joinToString(", ") { it.second }
+        contentDescription = list.joinToString(listComma()) { it.second }
         invalidate()
     }
 
@@ -170,7 +170,7 @@ class PadStrip(ctx: Context) : View(ctx) {
 class PadPage(private val activity: Activity, private val ui: UiKit, private val onChanged: () -> Unit) {
     private fun dp(v: Int): Int = (v * activity.resources.displayMetrics.density).toInt()
 
-    fun summary(): String = PhysicalGamepad.connected().distinct().joinToString(", ").ifEmpty { str(R.string.pad_none) }
+    fun summary(): String = PhysicalGamepad.connected().distinct().joinToString(listComma()).ifEmpty { str(R.string.pad_none) }
 
     fun fill(col: LinearLayout) {
         val style = PadLook.style(activity)

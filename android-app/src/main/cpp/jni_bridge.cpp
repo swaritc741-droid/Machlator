@@ -23,8 +23,10 @@
 #include "frameworks/steam_cloud.hpp"
 #include "game/game_profile.hpp"
 #include "game/game_runner.hpp"
+#include "game/swift_program.hpp"
 #include "graphics/framegen/lsfg_host.hpp"
 #include "graphics/fsr4lite/fsr4lite_host.hpp"
+#include "graphics/nfru/nfru_host.hpp"
 #include "graphics/metal/compile_governor.hpp"
 #include "graphics/metal/metal_runtime_device_readings.hpp"
 #include "graphics/metal/metal_api.hpp"
@@ -34,6 +36,7 @@
 #include "graphics/vulkan/gpu_turbo.hpp"
 #include "graphics/vulkan/perf_hint.hpp"
 #include "graphics/vulkan/vk_context.hpp"
+#include "media/game_recorder.hpp"
 #include "vfs/net_crypto.hpp"
 #include "vfs/net_vfs.hpp"
 
@@ -393,6 +396,27 @@ void cloud_upload_to_launcher(const char* line) {
     });
 }
 
+// The Steam host restarted so that Valve's client reads the Remote Storage files the sync wrote
+// (frameworks::set_cloud_host_refresh_sink) -> MachlatorJni.cloudRefreshHost(): true when the host is ready again.
+jmethodID g_cloud_host_refresh = nullptr;
+
+bool cloud_host_refresh_from_launcher() {
+    if (!g_vm || !g_jni_class || !g_cloud_host_refresh) return false;
+    bool ok = false;
+    run_on_jni_stack([&] {
+        VmThread vm;
+        JNIEnv* env = vm.env();
+        if (!env) return;
+        ok = env->CallStaticBooleanMethod(g_jni_class, g_cloud_host_refresh) == JNI_TRUE;
+        if (env->ExceptionCheck()) {
+            const std::string exc = take_jni_exception(env);
+            MLR_LOGW("MLR_CLOUD", "cloudRefreshHost: exception: %s", exc.c_str());
+            ok = false;
+        }
+    });
+    return ok;
+}
+
 void host_http_impl(const machlator::frameworks::HostHttpRequest& req, machlator::frameworks::HostHttpResponse& resp) {
     VmThread vm;
     JNIEnv* env = vm.env();
@@ -718,6 +742,19 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetCloudUploadSink(JNIEnv* env, jcl
     machlator::frameworks::set_cloud_upload_sink(g_cloud_upload ? &cloud_upload_to_launcher : nullptr);
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetCloudHostRefreshSink(JNIEnv* env, jclass clazz, jboolean present) {
+    if (present != JNI_TRUE) {
+        machlator::frameworks::set_cloud_host_refresh_sink(nullptr);
+        return;
+    }
+    if (!g_vm) env->GetJavaVM(&g_vm);
+    if (!g_jni_class) g_jni_class = static_cast<jclass>(env->NewGlobalRef(clazz));
+    if (!g_cloud_host_refresh) g_cloud_host_refresh = env->GetStaticMethodID(g_jni_class, "cloudRefreshHost", "()Z");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    machlator::frameworks::set_cloud_host_refresh_sink(g_cloud_host_refresh ? &cloud_host_refresh_from_launcher : nullptr);
+}
+
 // The player quit from the panel: the saves go to Steam Cloud before the process is ended. `done`: the game said it is
 // over; one that did not may still be writing, so nothing is begun then (the next start uploads), only an upload its own
 // exit() began is waited for. Blocks; off the UI thread.
@@ -870,6 +907,12 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeGetPerfStats(
         static_cast<jlong>(ps.gpu_queue_busy_ns),  // [6] cumulative GPU busy time seen from the CPU, ns (always)
     };
     env->SetLongArrayRegion(out_stats, 0, n < 7 ? n : 7, vals);
+}
+
+// The HUD's GPU clock where the phone lets no app read it: MHz, 0 = not known (measured_gpu_clock_mhz).
+extern "C" JNIEXPORT jint JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeMeasuredGpuClock(JNIEnv* /*env*/, jclass /*clazz*/) {
+    return static_cast<jint>(machlator::gfx::metal::measured_gpu_clock_mhz());
 }
 
 // Full-HUD "Pipelines" row: numbers into out (layout in MachlatorJni.nativeGetPipelineStats), the name of the last
@@ -1087,6 +1130,18 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetNpuFiles(JNIEnv* env, jclass /*c
     machlator::gfx::fsr4lite::set_npu_files(jstring_to_std(env, dir), jstring_to_std(env, arch));
 }
 
+// The file of the network of the frame generator NFRU (Components in the launcher), "" = none. Before the game starts.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetNfruFile(JNIEnv* env, jclass /*clazz*/, jstring path) {
+    machlator::gfx::nfru::set_file(jstring_to_std(env, path));
+}
+
+// The folder with Swift's libraries for macOS (game/swift_program.hpp). Before the game starts.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetSwiftLibraries(JNIEnv* env, jclass /*clazz*/, jstring dir) {
+    machlator::game::set_swift_library_dir(jstring_to_std(env, dir));
+}
+
 // FSR 4 Lite: out[0] = 0 not chosen, 1 runs on the GPU, 2 on the NPU, 3 being built (FSR 3.1 meanwhile), 4 cannot run
 // (FSR 3.1 instead); out[1] / out[2] = its GPU / NPU time in microseconds, 0 = not measured yet. Returns why it cannot
 // run, or what the NPU does.
@@ -1141,16 +1196,19 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetReportedMemoryMb(JNIEnv* /*env*/
     darwin_set_reported_memory(mb > 0 ? static_cast<uint64_t>(mb) << 20 : 0);
 }
 
-// The screen recorder (gfx::metal::start_recording). short_side: rows of the video, 0 = as on the screen.
+// The screen recorder (gfx::metal::start_recording). short_side: rows of the video, 0 = as on the screen. on_processor:
+// Android's own encoder, else the phone's.
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeStartRecording(JNIEnv* env, jclass /*clazz*/, jstring path, jint short_side,
-                                                            jint quality, jboolean hevc, jboolean microphone) {
+                                                            jint quality, jboolean on_processor, jboolean hevc,
+                                                            jboolean microphone) {
     machlator::gfx::metal::RecordOptions o;
     o.path = jstring_to_std(env, path);
     o.short_side = static_cast<uint32_t>(std::max<jint>(0, short_side));
     o.quality = static_cast<uint32_t>(std::clamp<jint>(quality, 0, 2));
     o.hevc = hevc == JNI_TRUE;
     o.microphone = microphone == JNI_TRUE;
+    machlator::media::recorder::g_on_processor.store(on_processor == JNI_TRUE, std::memory_order_relaxed);
     return machlator::gfx::metal::start_recording(o) ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -1434,6 +1492,13 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetFrameGen(JNIEnv* /*env*/, jclass
                                        performance == JNI_TRUE);
 }
 
+// Whether passes of our own repair the frames LSFG and FSR 3.1 make (gfx::framegen::set_repair). Before the game starts or
+// while it runs.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetFrameGenRepair(JNIEnv* /*env*/, jclass /*clazz*/, jboolean on) {
+    machlator::gfx::framegen::set_repair(on == JNI_TRUE);
+}
+
 // The display's refresh rate changed while the game runs (the activity polls Display.refreshRate): frame pacing
 // (game frame generation, its battery saver, LSFG) follows it. The rate the game itself is told does not change.
 extern "C" JNIEXPORT void JNICALL
@@ -1450,11 +1515,11 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetDisplayHdr(JNIEnv* /*env*/, jcla
 }
 
 // Which engine makes the frames of frame generation at present (gfx::metal::set_present_fg_engine): 0 = LSFG, 1 = the
-// built-in AMD FSR 3.1 frame generation. Before the game starts (the runner then sizes the swapchain for it) or while
-// it runs.
+// built-in AMD FSR 3.1 frame generation, 2 = NFRU. Before the game starts (the runner then sizes the swapchain for it) or
+// while it runs.
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetFrameGenEngine(JNIEnv* /*env*/, jclass /*clazz*/, jint engine) {
-    machlator::gfx::metal::set_present_fg_engine(engine == 1 ? 1u : 0u);
+    machlator::gfx::metal::set_present_fg_engine(engine == 1 || engine == 2 ? static_cast<uint32_t>(engine) : 0u);
 }
 
 extern "C" JNIEXPORT void JNICALL

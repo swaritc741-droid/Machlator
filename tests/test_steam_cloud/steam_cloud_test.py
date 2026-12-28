@@ -307,11 +307,90 @@ def old_state():
           [hashlib.sha1(b"phone 2").hexdigest() + " %winappdatalocallow%team/game/a.sav"], str(text))
 
 
+class Remote(Phone):
+    """A game without Auto-Cloud rules: its cloud holds what it wrote through ISteamRemoteStorage. `valve`: the Steam client's
+    own copy of that."""
+
+    def __init__(self, name, valve=True):
+        super().__init__(name)
+        (self.data / "steam_cloud_rules.vdf").write_text('"ufs" { "quota" "1000000" "maxnumfiles" "100" }')
+        self.steam = self.dir / "steam"
+        self.up, self.valve = self.cloud / "auto", self.steam / "Steam/userdata/1/1/remote"
+        if valve:
+            self.valve.mkdir(parents=True)
+
+    def run(self, *a, **k):
+        return super().run(*a, MACHLATOR_STEAM_HOME=str(self.steam), **k)
+
+
+def remote_storage():
+    p = Remote("rs")
+    p.put(p.up, "s/a.sav", "pc 1")
+    p.run(game={"s/a.sav": "new game", "Player.log": "log"})
+    check("Remote Storage, a new phone: nothing goes up over the cloud's", p.tree(p.up) == {"s/a.sav": "pc 1"} and p.calls() == "", p.out)
+    check("... and Valve's copy is left alone", p.tree(p.valve) == {} and "HOST ANEW" not in p.out, p.out)
+    p.run(choice=0)
+    check("... the next start asks, the cloud's comes down", "ASKED 1\t1" in p.start and p.tree(p.saves).get("s/a.sav") == "pc 1", p.out)
+    check("... into Valve's copy too, and the host is started anew once",
+          p.tree(p.valve) == {"s/a.sav": "pc 1"} and p.out.count("HOST ANEW") == 1, p.out)
+    p.run()
+    check("... after that nothing is asked or started anew", "ASKED" not in p.out and "HOST ANEW" not in p.out and p.calls() == "", p.out)
+
+    p.clock += 60
+    valve = f"mkdir -p '{p.valve}/s' && printf new > '{p.valve}/s/b.sav' && "
+    files = " && ".join(f"mkdir -p \"$(dirname '{p.saves}/{n}')\" && printf %s '{t}' > '{p.saves}/{n}' && touch -d @{p.clock} '{p.saves}/{n}'" for n, t in
+                        {"s/a.sav": "phone 2", "s/b.sav": "new", "s/a.sav.backup": "x", "Player.log": "log 2", "shots/1.png": "png",
+                         "crash/r.dmp": "dmp"}.items())
+    p.run(game=valve + files)
+    check("only the game's own files go up: the cloud's, and the new ones in Valve's copy",
+          p.tree(p.up) == {"s/a.sav": "phone 2", "s/b.sav": "new"}, str(p.tree(p.up)) + p.out)
+    check("... the cloud's older copy is on the phone first", "pc 1" in p.backups().values(), str(p.backups()))
+
+    p.put(p.up, "s/a.sav", "pc 3")
+    p.put(p.valve, "s/a.sav", "never synced")
+    p.run()
+    check("a newer one from a PC comes down to both", p.tree(p.saves)["s/a.sav"] == "pc 3" and p.tree(p.valve)["s/a.sav"] == "pc 3", p.out)
+    kept = {k: v for k, v in p.backups().items() if k.split("/")[0].endswith("-steam")}
+    check("... what Valve's copy had and no sync had seen is put aside", list(kept.values()) == ["never synced"], str(p.backups()))
+
+    p.put(p.up, "s/a.sav", "pc 4")
+    p.run(game={"s/a.sav": "older, played on"}, HOST_LOST="1")
+    check("the host does not come back: nothing goes up after the game", p.tree(p.up)["s/a.sav"] == "pc 4" and p.calls() == "", p.out)
+
+    p = Remote("rs_other", valve=False)
+    p.put(p.up, "settings.json", "pc")
+    p.put(p.saves, "settings.json", "phone")
+    p.put(p.steam / "Steam/userdata/1/2/remote", "settings.json", "another game's")
+    p.run(choice=0)
+    check("another game's Remote Storage is not touched",
+          p.tree(p.steam) == {"Steam/userdata/1/2/remote/settings.json": "another game's"} and "HOST ANEW" not in p.out, p.out)
+    check("... the home is synced without Valve's copy", p.tree(p.saves) == {"settings.json": "pc"}, p.out)
+
+    p = Remote("rs_fail")
+    p.put(p.up, "a.sav", "one")
+    p.put(p.saves, "a.sav", "one")
+    p.run()
+    p.run(before="enum_fail", game={"a.sav": "two"})
+    check("the start's listing failed: the end uploads by itself, here too", p.tree(p.up) == {"a.sav": "two"}, p.out)
+
+    p = Remote("rs_two")
+    p.put(p.up, "a.sav", "pc")
+    p.put(p.saves, "a.sav", "phone")
+    p.put(p.saves / "old", "a.sav", "phone, older")
+    p.run(choice=0)
+    check("two folders alike: neither is written to", p.tree(p.saves) == {"a.sav": "phone", "old/a.sav": "phone, older"} and
+          "none is taken" in p.out, p.out)
+    p.put(p.saves / str(ID), "a.sav", "the account's")
+    p.run(choice=0)
+    check("... the one named after the account is taken", p.tree(p.saves) ==
+          {"a.sav": "phone", "old/a.sav": "phone, older", f"{ID}/a.sav": "pc"}, p.out)
+
+
 try:
     if not build():
         print("FAIL build")
         sys.exit(1)
-    for part in (ordinary, between_devices, names, careful, broken, switches, old_state):
+    for part in (ordinary, between_devices, names, careful, broken, switches, old_state, remote_storage):
         part()
 finally:
     shutil.rmtree(W, ignore_errors=True)

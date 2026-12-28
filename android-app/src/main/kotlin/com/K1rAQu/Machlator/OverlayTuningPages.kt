@@ -213,28 +213,23 @@ internal object PicturePage {
         val live = h.live
         val f = h.facts
         val choices = OverlayModel.frameGenChoices(f)
-        val labels = choices.map {
-            when (it) {
-                FrameGenChoice.OFF -> str(R.string.off_2)
-                FrameGenChoice.LSFG -> "LSFG"
-                FrameGenChoice.FSR -> "FSR 3.1"
-            }
-        }
+        val labels = choices.map { it.label.ifEmpty { str(R.string.off_2) } }
         if (f.warmupRun) {
             h.row(str(R.string.frame_generation), str(R.string.unavailable_in_this_run_the_shader), tag = h.tagOf(item))
             return
         }
-        fun choice() = OverlayModel.frameGenChoice(live.frameGen, live.fgEngine == LiveSettings.FG_ENGINE_FSR, f)
+        fun choice() = OverlayModel.frameGenChoice(live.frameGen, live.fgEngine, f)
         val lsfgRows = ArrayList<OverlayRow>()
         val fsrRows = ArrayList<OverlayRow>()
+        val repairRows = ArrayList<OverlayRow>()
         fun paint() {
             val c = choice()
             lsfgRows.forEach { it.shown = c == FrameGenChoice.LSFG }
-            fsrRows.forEach { it.shown = c == FrameGenChoice.FSR }
+            fsrRows.forEach { it.shown = c.fromVectors }
+            repairRows.forEach { it.shown = c.repairable }
         }
         fun apply() {
-            val engine = if (choice() == FrameGenChoice.FSR) LiveSettings.FG_ENGINE_FSR else LiveSettings.FG_ENGINE_LSFG
-            MachlatorJni.nativeSetFrameGenEngine(engine)
+            MachlatorJni.nativeSetFrameGenEngine(choice().engine)
             MachlatorJni.nativeSetFrameGen(live.frameGen, live.fgFlow, live.fgPerformance)
             MachlatorJni.nativeSetFsrUiFix(live.fsrUiHudless, live.fsrHudMask)
             h.save()
@@ -242,8 +237,8 @@ internal object PicturePage {
         }
         val main = h.selectRow(str(R.string.frame_generation), "", labels, choices.indexOf(choice()).coerceAtLeast(0),
             enabled = { i -> OverlayModel.frameGenEnabled(choices[i], f) },
-            onDisabled = {
-                h.toast(str(R.string.lsfg_needs_a_lossless_dll_chosen), long = true)
+            onDisabled = { i ->
+                h.toast(str(if (choices[i] == FrameGenChoice.NFRU) R.string.nfru_needs_its_files else R.string.lsfg_needs_a_lossless_dll_chosen), long = true)
             }) { i ->
             when (choices[i]) {
                 FrameGenChoice.OFF -> live.frameGen = 0
@@ -251,8 +246,8 @@ internal object PicturePage {
                     live.fgEngine = LiveSettings.FG_ENGINE_LSFG
                     live.frameGen = live.lsfgMultiplier
                 }
-                FrameGenChoice.FSR -> {
-                    live.fgEngine = LiveSettings.FG_ENGINE_FSR
+                FrameGenChoice.FSR, FrameGenChoice.NFRU -> {
+                    live.fgEngine = choices[i].engine
                     live.frameGen = 2  // one generated frame per game frame
                 }
             }
@@ -274,6 +269,12 @@ internal object PicturePage {
             LiveSettings.FG_FLOW_VALUES.map { "$it %" }, LiveSettings.FG_FLOW_VALUES.indexOf(live.fgFlow).coerceAtLeast(0)) { i ->
             live.fgFlow = LiveSettings.FG_FLOW_VALUES[i]
             apply()
+        }.row
+        repairRows += h.selectRow(str(R.string.fg_repair), str(R.string.fg_repair_hint),
+            listOf(str(R.string.fg_repair_on), str(R.string.fg_repair_off)), if (live.fgRepair) 0 else 1) { i ->
+            live.fgRepair = i == 0
+            MachlatorJni.nativeSetFrameGenRepair(live.fgRepair)
+            h.save()
         }.row
         fsrRows += h.switchRow(str(R.string.auto_hudless),
             str(R.string.captures_the_scene_before_the_first), live.fsrUiHudless) { on ->
@@ -297,7 +298,7 @@ internal object PicturePage {
             val c = choice()
             val st = when {
                 c == FrameGenChoice.OFF -> str(R.string.frames_between_the_game_s_own)
-                c == FrameGenChoice.FSR -> FsrFgHint.text(MachlatorJni.nativeGetFsrFgHint())?.let { "! $it" }
+                c.fromVectors -> FsrFgHint.text(MachlatorJni.nativeGetFsrFgHint())?.let { "! $it" }
                     ?: MachlatorJni.nativeGetFrameGenStatus()
                 else -> MachlatorJni.nativeGetFrameGenStatus()
             }

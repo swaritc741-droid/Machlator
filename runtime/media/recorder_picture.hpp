@@ -3,11 +3,24 @@
 // A recorded picture on its way from the GPU's buffer (NV12, metal_runtime_recorder.inl) into the video encoder's own
 // (game_recorder.cpp). No Android here (tests/test_audio/recorder_time_test.cpp).
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 
 namespace machlator::media {
+
+// How much of a picture's width and height Android's own H.264 encoder takes (its table, media_codecs_sw.xml): 2048 pixels
+// a side, 8192 blocks of 16x16. 1: all of it.
+inline double processor_share(uint32_t width, uint32_t height) {
+    const auto fits = [&](double k) {
+        const auto w = static_cast<uint32_t>(width * k + 0.5), h = static_cast<uint32_t>(height * k + 0.5);
+        return std::max(w, h) <= 2048 && ((w + 15) / 16) * ((h + 15) / 16) <= 8192;
+    };
+    double k = 1.0;
+    while (k > 0.05 && !fits(k)) k -= 0.005;
+    return k;
+}
 
 // How an encoder wants a 4:2:0 picture in memory.
 struct PictureLayout {

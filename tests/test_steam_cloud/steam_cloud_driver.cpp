@@ -3,7 +3,8 @@
 //   driver <data dir> <home> <Steam's mode before> <Steam's mode after> <what the game does> [the player's choice]
 // The choice: 0 the cloud's copies, 1 the phone's, -1 none (as without a screen to ask on).
 // Environment of its own: STOP_AT=<n>: the player does not wait once file n of the upload after the game begins;
-// SECOND_CALLER=1: the upload after the game is asked for by two threads at once.
+// SECOND_CALLER=1: the upload after the game is asked for by two threads at once; HOST_LOST=1: the Steam host does not
+// come back when it is started anew.
 #include <dlfcn.h>
 #include <signal.h>
 
@@ -70,6 +71,10 @@ int main(int argc, char** argv) {
         if (std::sscanf(line, "%d\t%d", &at_end, &file) == 2 && at_end == 1 && g_stop_at && file == g_stop_at) {
             steam_cloud_stop_upload();
         }
+    });
+    set_cloud_host_refresh_sink([] {
+        std::printf("HOST ANEW\n");
+        return std::getenv("HOST_LOST") == nullptr;
     });
     setenv("FAKE_MODE", argv[3], 1);
     steam_cloud_before_start(argv[1]);

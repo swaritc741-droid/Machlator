@@ -341,13 +341,13 @@ void register_gc_live_input(objc::ObjcClass* cls_ctrl, objc::ObjcClass* cls_elem
         }
     });
     gc_method(v, "setElementValueDidChangeHandler:", [](GCInputStateObj* i, SEL, void* blk) {
-        if (i) gc_set_handler(&i->changed_handler, blk, "elementValueDidChangeHandler", "input", true);
+        if (i) gc_set_handler(&i->changed_handler, blk, "elementValueDidChangeHandler", "input", kOnWholePad);
     });
     gc_method(v, "elementValueDidChangeHandler", [](GCInputStateObj* i, SEL) -> void* {
         return i ? __atomic_load_n(&i->changed_handler, __ATOMIC_ACQUIRE) : nullptr;
     });
     gc_method(v, "setInputStateAvailableHandler:", [](GCInputStateObj* i, SEL, void* blk) {
-        if (i) gc_set_handler(&i->state_handler, blk, "inputStateAvailableHandler", "input", true);
+        if (i) gc_set_handler(&i->state_handler, blk, "inputStateAvailableHandler", "input", kOnWholePad);
     });
     gc_method(v, "inputStateAvailableHandler", [](GCInputStateObj* i, SEL) -> void* {
         return i ? __atomic_load_n(&i->state_handler, __ATOMIC_ACQUIRE) : nullptr;
@@ -368,7 +368,7 @@ void register_gc_live_input(objc::ObjcClass* cls_ctrl, objc::ObjcClass* cls_elem
         gc_method(cls_elem, sel, [](GCElementObj*, SEL) -> double { return 0.0; });
     }
     gc_method(cls_elem, "setValueDidChangeHandler:", [](GCElementObj* e, SEL, void* blk) {
-        if (e) gc_set_handler(&e->live_value, blk, "valueDidChangeHandler", e->name, true);
+        if (e) gc_set_handler(&e->live_value, blk, "valueDidChangeHandler", e->name, kOnWholePad);
     });
     gc_method(cls_elem, "valueDidChangeHandler", [](GCElementObj* e, SEL) -> void* {
         return e ? __atomic_load_n(&e->live_value, __ATOMIC_ACQUIRE) : nullptr;
@@ -379,13 +379,13 @@ void register_gc_live_input(objc::ObjcClass* cls_ctrl, objc::ObjcClass* cls_elem
     gc_method(cls_btn, "forceInput", [](GCElementObj*, SEL) -> void* { return nullptr; });
     gc_method(cls_btn, "physicalExtents", [](GCElementObj*, SEL) -> void* { return nullptr; });
     gc_method(cls_btn, "setPressedDidChangeHandler:", [](GCElementObj* e, SEL, void* blk) {
-        if (e) gc_set_handler(&e->live_pressed, blk, "pressedDidChangeHandler", e->name, true);
+        if (e) gc_set_handler(&e->live_pressed, blk, "pressedDidChangeHandler", e->name, kOnWholePad);
     });
     gc_method(cls_btn, "pressedDidChangeHandler", [](GCElementObj* e, SEL) -> void* {
         return e ? __atomic_load_n(&e->live_pressed, __ATOMIC_ACQUIRE) : nullptr;
     });
     gc_method(cls_btn, "setTouchedDidChangeHandler:", [](GCElementObj* e, SEL, void* blk) {
-        if (e) gc_set_handler(&e->live_touched, blk, "touchedDidChangeHandler", e->name, true);
+        if (e) gc_set_handler(&e->live_touched, blk, "touchedDidChangeHandler", e->name, kOnWholePad);
     });
     gc_method(cls_btn, "touchedDidChangeHandler", [](GCElementObj* e, SEL) -> void* {
         return e ? __atomic_load_n(&e->live_touched, __ATOMIC_ACQUIRE) : nullptr;

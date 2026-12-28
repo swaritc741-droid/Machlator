@@ -37,8 +37,10 @@
 #include "../media/game_recorder.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "audio_abi.hpp"
+#include "audio_channels.hpp"
 #include "audio_converter.hpp"
 #include "audio_mixer.hpp"
+#include "av_graph.hpp"
 #include "pi_mutex.hpp"
 
 namespace machlator::frameworks {
@@ -155,6 +157,10 @@ struct RenderMark {
 // samples toward 1.0 instead of clipping them.
 std::atomic<float> g_output_gain{2.0f};
 
+// Set when the app is ending (NSApp -run returns): no audio callback may enter the game's code after that, because
+// the game is about to free the objects those callbacks read while the AAudio threads are still running.
+std::atomic<bool> g_audio_exit{false};
+
 void apply_output_gain(float* buf, size_t n) {
     const float g = g_output_gain.load(std::memory_order_relaxed);
     if (g == 1.0f) return;
@@ -165,6 +171,18 @@ void apply_output_gain(float* buf, size_t n) {
         const float a = std::fabs(y);
         buf[i] = a <= kKnee ? y : std::copysign(kKnee + kRange * std::tanh((a - kKnee) / kRange), y);
     }
+}
+
+// Every AUGraph / AudioUnit instance ever made: audio_shutdown_for_exit walks them. Instances are never deleted
+// (dispose_au_graph keeps them), so the pointers stay valid for the whole process.
+std::mutex g_au_instances_mtx;
+std::vector<AUGraphInstance*> g_au_instances;
+
+AUGraphInstance* new_au_instance() {
+    auto* g = new AUGraphInstance();
+    std::lock_guard lock(g_au_instances_mtx);
+    g_au_instances.push_back(g);
+    return g;
 }
 
 #if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
@@ -246,11 +264,16 @@ aaudio_data_callback_result_t aaudio_callback(
     void* audio_data,
     int32_t num_frames) {
     auto* g = static_cast<AUGraphInstance*>(user_data);
-    const RenderMark mark(g);
-    if (g) g->buffer.callback(stream);
     const uint32_t out_ch = g ? g->channels : 2;
     auto* out = static_cast<float*>(audio_data);
     const size_t out_bytes = static_cast<size_t>(num_frames) * out_ch * sizeof(float);
+    if (g_audio_exit.load(std::memory_order_acquire)) {
+        if (g) g->running.store(false, std::memory_order_relaxed);
+        std::memset(audio_data, 0, out_bytes);
+        return AAUDIO_CALLBACK_RESULT_STOP;
+    }
+    const RenderMark mark(g);
+    if (g) g->buffer.callback(stream);
     MixerUnit* const mixer = g ? g->source.load() : nullptr;
     if (!g || (!g->callback && !mixer) || !g->running.load()) {
         std::memset(audio_data, 0, out_bytes);
@@ -387,7 +410,8 @@ aaudio_result_t au_open_stream_locked(AUGraphInstance* g) {
 
 void au_stream_restart_worker(AUGraphInstance* g, AAudioStream* dead) {
     std::unique_lock lock(g_au_streams_mtx);
-    if (g->disposed.load() || g->stream != dead) return;  // disposed meanwhile, or replaced already
+    if (g_audio_exit.load(std::memory_order_acquire) || g->disposed.load() || g->stream != dead)
+        return;  // exiting, disposed meanwhile, or replaced already
     AAudioStream_requestStop(dead);
     AAudioStream_close(dead);  // waits for a running data callback
     g->stream = nullptr;
@@ -398,14 +422,16 @@ void au_stream_restart_worker(AUGraphInstance* g, AAudioStream* dead) {
         lock.unlock();
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         lock.lock();
-        if (g->disposed.load() || g->stream) return;
+        if (g_audio_exit.load(std::memory_order_acquire) || g->disposed.load() || g->stream) return;
         rc = au_open_stream_locked(g);
     }
+    if (g_audio_exit.load(std::memory_order_acquire)) return;
     MLR_LOGI(kTag, "AU output: AAudio stream reopened after an error: %s",
              rc == AAUDIO_OK ? "ok" : AAudio_convertResultToText(rc));
 }
 
 void au_aaudio_error_callback(AAudioStream* stream, void* user, aaudio_result_t error) {
+    if (g_audio_exit.load(std::memory_order_acquire)) return;
     MLR_LOGW(kTag, "AU output: AAudio stream error %d (%s): reopening the stream", static_cast<int>(error),
              AAudio_convertResultToText(error));
     std::thread(au_stream_restart_worker, static_cast<AUGraphInstance*>(user), stream).detach();
@@ -413,7 +439,7 @@ void au_aaudio_error_callback(AAudioStream* stream, void* user, aaudio_result_t 
 #endif
 
 int32_t new_au_graph(AUGraphInstance** out_graph) {
-    if (out_graph) *out_graph = new AUGraphInstance();
+    if (out_graph) *out_graph = new_au_instance();
     return 0;
 }
 // FMOD disposes its output unit twice when its init fails (on the failure, then in System::release). Instances are
@@ -490,7 +516,7 @@ int32_t au_graph_add_node(AUGraphInstance* g, const AudioComponentDescription* d
         GraphNode n{id, *desc, g};
         if (auto mixer = make_mixer(*desc)) {
             mixer->set_bus_report(&log_mixer_bus);
-            n.unit = new AUGraphInstance();
+            n.unit = new_au_instance();
             n.unit->mixer = std::move(mixer);
         }
         MLR_LOGI(kTag, "AUGraph node %d: '%s' '%s'%s", id, fourcc_str(desc->type).c_str(), fourcc_str(desc->subtype).c_str(),
@@ -860,6 +886,15 @@ AVAudioState& av_audio_state() {
     return s;
 }
 
+bool stream_open(const AVAudioState& st) {
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
+    return st.stream != nullptr;
+#else
+    (void)st;
+    return false;
+#endif
+}
+
 // --- Output mode and the cost of the audio path (runtime audit O2, audio_shim.hpp) ---------------------------------
 std::atomic<bool> g_legacy_spatial{false};
 
@@ -971,6 +1006,11 @@ float aq_sample(const AudioQueueObj& q, const uint8_t* frame, uint32_t ch) {
 #if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
 aaudio_data_callback_result_t aq_aaudio_callback(AAudioStream*, void* user, void* audio_data, int32_t num_frames) {
     auto* q = static_cast<AudioQueueObj*>(user);
+    if (g_audio_exit.load(std::memory_order_acquire)) {
+        const uint32_t ch = q ? q->channels : 2;
+        std::memset(audio_data, 0, static_cast<size_t>(num_frames) * ch * sizeof(float));
+        return AAUDIO_CALLBACK_RESULT_STOP;
+    }
     float* out = static_cast<float*>(audio_data);
     const uint32_t ch = q->channels;
     uint32_t written = 0;
@@ -1038,7 +1078,8 @@ aaudio_result_t aq_open_stream_locked(AudioQueueObj* q) {
 
 void aq_stream_restart_worker(AudioQueueObj* q, AAudioStream* dead) {
     std::unique_lock lock(g_aq_streams_mtx);
-    if (g_aq_live.count(q) == 0 || q->stream != dead) return;  // disposed meanwhile, or replaced already
+    if (g_audio_exit.load(std::memory_order_acquire) || g_aq_live.count(q) == 0 || q->stream != dead)
+        return;  // exiting, disposed meanwhile, or replaced already
     AAudioStream_requestStop(dead);
     AAudioStream_close(dead);  // waits for a running data callback
     q->stream = nullptr;
@@ -1061,6 +1102,7 @@ void aq_stream_restart_worker(AudioQueueObj* q, AAudioStream* dead) {
 }
 
 void aq_aaudio_error_callback(AAudioStream* stream, void* user, aaudio_result_t error) {
+    if (g_audio_exit.load(std::memory_order_acquire)) return;
     MLR_LOGW(kTag, "AudioQueue: AAudio stream error %d (%s): reopening the stream", static_cast<int>(error),
              AAudio_convertResultToText(error));
     std::thread(aq_stream_restart_worker, static_cast<AudioQueueObj*>(user), stream).detach();
@@ -1348,25 +1390,6 @@ int32_t aq_dispose(void* aq, bool /*immediate*/) {
 constexpr int32_t kAvFramesPerCallback = 512;
 
 // --- AudioChannelLayout -> labels -> stereo downmix ---------------------------------------------------------------
-// kAudioChannelLabel_* (CoreAudioBaseTypes.h)
-enum : uint32_t {
-    kLblUnknown = 0xFFFFFFFFu,
-    kLblLeft = 1, kLblRight = 2, kLblCenter = 3, kLblLFE = 4, kLblLeftSurround = 5, kLblRightSurround = 6,
-    kLblLeftCenter = 7, kLblRightCenter = 8, kLblCenterSurround = 9, kLblLeftSurroundDirect = 10,
-    kLblRightSurroundDirect = 11, kLblTopCenterSurround = 12, kLblVerticalHeightLeft = 13,
-    kLblVerticalHeightCenter = 14, kLblVerticalHeightRight = 15, kLblTopBackLeft = 16, kLblTopBackCenter = 17,
-    kLblTopBackRight = 18, kLblRearSurroundLeft = 33, kLblRearSurroundRight = 34, kLblLeftWide = 35,
-    kLblRightWide = 36, kLblLFE2 = 37, kLblLeftTotal = 38, kLblRightTotal = 39, kLblMono = 42,
-    kLblLeftTopMiddle = 49, kLblRightTopMiddle = 51, kLblLeftTopRear = 52, kLblCenterTopRear = 53,
-    kLblRightTopRear = 54, kLblAmbisonicW = 200, kLblAmbisonicX = 201, kLblAmbisonicY = 202,
-    kLblAmbisonicZ = 203, kLblHeadphonesLeft = 301, kLblHeadphonesRight = 302,
-    kLblHoaAcn0 = 2u << 16,  // kAudioChannelLabel_HOA_ACN_0 (| ACN index)
-};
-constexpr uint32_t kTagUseChannelDescriptions = 0;
-constexpr uint32_t kTagUseChannelBitmap = 1u << 16;
-constexpr uint32_t kTagHoaAcnSn3d = 190u << 16;
-constexpr uint32_t kTagHoaAcnN3d = 191u << 16;
-
 struct TagLabels {
     uint32_t tag_hi;  // tag >> 16
     std::vector<uint32_t> labels;
@@ -1434,47 +1457,6 @@ void warn_unknown_layout_once(const char* what, uint32_t value) {
         seen.push_back(key);
     }
     MLR_LOGW(kTag, "AudioChannelLayout: %s 0x%08x not decoded; its channels are mixed to the centre", what, value);
-}
-
-// Stereo downmix of one labelled channel: front channels at unity on their side, centre / surround / rear / height
-// channels at -3 dB, LFE dropped (the AVAudioEngine mixer's downmix of a multichannel bed to a stereo device).
-void label_gains(uint32_t label, uint32_t tag, float& gl, float& gr) {
-    constexpr float k = 0.70710678f;
-    switch (label) {
-        case kLblLeft: case kLblLeftCenter: case kLblLeftWide: case kLblLeftTotal: case kLblHeadphonesLeft:
-            gl = 1.0f; gr = 0.0f; return;
-        case kLblRight: case kLblRightCenter: case kLblRightWide: case kLblRightTotal: case kLblHeadphonesRight:
-            gl = 0.0f; gr = 1.0f; return;
-        case kLblLeftSurround: case kLblLeftSurroundDirect: case kLblRearSurroundLeft: case kLblVerticalHeightLeft:
-        case kLblTopBackLeft: case kLblLeftTopMiddle: case kLblLeftTopRear:
-            gl = k; gr = 0.0f; return;
-        case kLblRightSurround: case kLblRightSurroundDirect: case kLblRearSurroundRight: case kLblVerticalHeightRight:
-        case kLblTopBackRight: case kLblRightTopMiddle: case kLblRightTopRear:
-            gl = 0.0f; gr = k; return;
-        case kLblCenter: case kLblCenterSurround: case kLblTopCenterSurround: case kLblVerticalHeightCenter:
-        case kLblTopBackCenter: case kLblCenterTopRear: case kLblMono:
-            gl = k; gr = k; return;
-        case kLblLFE: case kLblLFE2:
-            gl = 0.0f; gr = 0.0f; return;
-        // First-order B-format (FuMa: W carries -3 dB, so it gets +3 dB here to match the ACN/SN3D decode below).
-        case kLblAmbisonicW: gl = 1.0f; gr = 1.0f; return;
-        case kLblAmbisonicY: gl = 0.5f; gr = -0.5f; return;
-        case kLblAmbisonicX: case kLblAmbisonicZ: gl = 0.0f; gr = 0.0f; return;
-        default: break;
-    }
-    // Higher-order ambisonics, ACN channel order (Wwise ambisonic bed: AmbiX = ACN + SN3D). Stereo decode from the
-    // first-order components: L/R = 0.707*W +- 0.5*Y (Y, ACN 1, points left). A source straight ahead lands at
-    // -3 dB per side like a centre channel, a source at 90 degrees mostly on its side. Orders >= 2 only sharpen the
-    // image on a speaker array; a two-channel decode does not use them. N3D scales order 1 by sqrt(3).
-    if ((label & 0xFFFF0000u) == kLblHoaAcn0) {
-        const uint32_t acn = label & 0xFFFFu;
-        const float y_scale = (tag & 0xFFFF0000u) == kTagHoaAcnN3d ? 0.57735027f : 1.0f;
-        if (acn == 0) { gl = k; gr = k; return; }
-        if (acn == 1) { gl = 0.5f * y_scale; gr = -0.5f * y_scale; return; }
-        gl = 0.0f; gr = 0.0f;
-        return;
-    }
-    gl = k; gr = k;
 }
 
 // Equal-power pan of a mono AVAudio3DMixing point source. AVAudioEnvironmentNode coordinates: listener at the
@@ -1545,6 +1527,12 @@ aaudio_data_callback_result_t av_aaudio_callback(
     void*,
     void* audio_data,
     int32_t num_frames) {
+    if (g_audio_exit.load(std::memory_order_acquire)) {
+        if (num_frames > 0) {
+            std::memset(audio_data, 0, static_cast<size_t>(num_frames) * kAvOutChannels * sizeof(float));
+        }
+        return AAUDIO_CALLBACK_RESULT_STOP;
+    }
     auto& st = av_audio_state();
     float* out = static_cast<float*>(audio_data);
     if (num_frames <= 0) return AAUDIO_CALLBACK_RESULT_CONTINUE;
@@ -1604,6 +1592,7 @@ aaudio_data_callback_result_t av_aaudio_callback(
                 }
             }
         }
+        if (node_graph().active()) node_graph().render(dst, chunk, st.sample_rate);
         offset += chunk;
         remaining -= chunk;
     }
@@ -1633,6 +1622,7 @@ std::atomic<uint32_t> g_av_errors{0};  // counts the error callbacks: one that c
 
 // True: the sound plays, or no engine wants it.
 bool av_stream_restart_once() {
+    if (g_audio_exit.load(std::memory_order_acquire)) return true;
     auto& st = av_audio_state();
     AAudioStream* old = nullptr;
     {
@@ -1657,6 +1647,10 @@ bool av_stream_restart_once() {
 }
 void av_stream_restart_worker() {
     for (;;) {
+        if (g_audio_exit.load(std::memory_order_acquire)) {
+            g_av_restart_pending.store(false);
+            return;
+        }
         uint32_t seen = g_av_errors.load();
         for (int i = 0; i < 10; ++i) {
             const bool ok = av_stream_restart_once();
@@ -1672,6 +1666,7 @@ void av_stream_restart_worker() {
 }
 
 void av_aaudio_error_callback(AAudioStream* /*stream*/, void* /*user*/, aaudio_result_t error) {
+    if (g_audio_exit.load(std::memory_order_acquire)) return;
     MLR_LOGW(kTag, "AVAudioEngine AAudio stream error %d (%s): reopening the stream", static_cast<int>(error),
              AAudio_convertResultToText(error));
     g_av_errors.fetch_add(1);
@@ -1680,7 +1675,7 @@ void av_aaudio_error_callback(AAudioStream* /*stream*/, void* /*user*/, aaudio_r
 }
 
 void open_av_stream_locked(AVAudioState& st) {
-    if (st.stream) return;
+    if (g_audio_exit.load(std::memory_order_acquire) || st.stream) return;
     st.scratch.assign(static_cast<size_t>(kAvMaxChannels) * kMaxChunk, 0.0f);
     AAudioStreamBuilder* builder = nullptr;
     if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK || !builder) {
@@ -2095,8 +2090,16 @@ void av_engine_start(void* engine) {
                  "voices (%zu connected); audio output mode %s, %s",
                  engine, attached, connected, busses.c_str(), mono, mono_connected, output_mode_text(),
                  g_mode_note.load(std::memory_order_relaxed));
+        if (const NodeGraph::Count c = node_graph().count(engine); c.players + c.mixers + c.effects) {
+            const double rate = node_graph().rate_of(engine);
+            MLR_LOGI(kTag, "AVAudioEngine %p: %zu player nodes, %zu mixers, %zu effects at %.0f Hz", engine, c.players,
+                     c.mixers, c.effects, rate);
+            // The stream runs at the rate of the source nodes; without any, at the players'.
+            if (attached == 0 && !stream_open(st) && rate >= 8000.0 && rate <= 192000.0) st.sample_rate = static_cast<uint32_t>(rate);
+        }
     }
     en.running = true;
+    node_graph().set_running(engine, true);
 #if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     open_av_stream_locked(st);
 #endif
@@ -2106,10 +2109,12 @@ void av_engine_stop(void* engine) {
     auto& st = av_audio_state();
     std::lock_guard lock(st.mtx);
     engine_entry(st, engine).running = false;
+    node_graph().set_running(engine, false);
     MLR_LOGI(kTag, "AVAudioEngine %p stop", engine);
 }
 
 void av_engine_forget(void* engine) {
+    node_graph().forget_engine(engine);
     auto& st = av_audio_state();
     std::lock_guard lock(st.mtx);
     for (auto& s : st.sources) {
@@ -2267,6 +2272,96 @@ int32_t audio_unit_get_property(AUGraphInstance* u, uint32_t prop, uint32_t scop
     return 0;
 }
 
+// AudioUnitGetPropertyInfo: how large the answer above is, and whether the property can be set.
+int32_t audio_unit_get_property_info(AUGraphInstance* u, uint32_t prop, uint32_t scope, uint32_t elem, uint32_t* out_size,
+                                     uint8_t* out_writable) {
+    uint32_t size = 0;
+    int32_t r = 0;
+    if (prop == 23 /* kAudioUnitProperty_SetRenderCallback: only set */) {
+        size = 16;
+    } else {
+        uint8_t answer[64];
+        size = sizeof(answer);
+        r = audio_unit_get_property(u, prop, scope, elem, answer, &size);
+        if (r != 0) size = 0;
+    }
+    if (out_size) *out_size = size;
+    if (out_writable) {
+        *out_writable = r == 0 && (prop == 23 || prop == kAUPropStreamFormat || prop == kAUPropSampleRate || prop == kAUPropMaxFramesPerSlice ||
+                                   prop == kAUOutPropCurrentDevice || prop == kAUOutPropEnableIO);
+    }
+    return r;
+}
+
+// Called on the main thread when -[NSApplication run] returns to a quitting game. On a Mac NSApplicationMain never
+// returns: the process exits and CoreAudio callbacks stop before C++ destructors could free what they read. Here the
+// shim does return, so the game's main runs its teardown while the AAudio callback threads are still calling into the
+// game's audio engine. Silence every callback, close the streams (AAudioStream_close waits for a callback in flight)
+// and stop the AudioQueue / AVAudioEngine pull paths before that teardown begins.
+void audio_shutdown_for_exit() {
+    if (g_audio_exit.exchange(true, std::memory_order_acq_rel)) return;
+    MLR_LOGI(kTag, "Audio shutdown for exit: stopping output callbacks before the game frees its audio engine");
+    if (void (*stop)() = node_graph().on_exit.load()) stop();
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
+    {
+        std::vector<AUGraphInstance*> graphs;
+        {
+            std::lock_guard lock(g_au_instances_mtx);
+            graphs = g_au_instances;
+        }
+        std::lock_guard lock(g_au_streams_mtx);
+        for (AUGraphInstance* g : graphs) {
+            if (!g) continue;
+            g->running.store(false, std::memory_order_relaxed);
+            if (AAudioStream* s = g->stream) {
+                g->stream = nullptr;  // a restart worker that has not run yet finds the graph closed
+                AAudioStream_requestStop(s);
+                AAudioStream_close(s);
+            }
+        }
+    }
+    {
+        std::vector<AudioQueueObj*> queues;
+        {
+            std::lock_guard lock(g_aq_streams_mtx);
+            queues.assign(g_aq_live.begin(), g_aq_live.end());
+            g_aq_live.clear();
+            for (AudioQueueObj* q : queues) {
+                if (!q) continue;
+                if (AAudioStream* s = q->stream) {
+                    q->stream = nullptr;
+                    AAudioStream_requestStop(s);
+                    AAudioStream_close(s);
+                }
+            }
+        }
+        for (AudioQueueObj* q : queues) {
+            {
+                std::lock_guard lock(q->mtx);
+                q->started = false;
+                q->quit = true;
+            }
+            q->cv.notify_one();
+            if (std::this_thread::get_id() != q->worker_id && q->worker.joinable()) q->worker.join();
+        }
+    }
+    {
+        auto& st = av_audio_state();
+        AAudioStream* s = nullptr;
+        {
+            std::lock_guard lock(st.mtx);
+            for (AVEngineEntry& e : st.engines) e.running = false;
+            s = st.stream;
+            st.stream = nullptr;
+        }
+        if (s) {  // outside st.mtx: the callback takes it
+            AAudioStream_requestStop(s);
+            AAudioStream_close(s);
+        }
+    }
+#endif
+}
+
 void register_audio_shims(loader::SymbolResolver& resolver) {
     auto reg_at = [&](const char* name, auto ptr) {
         resolver.register_host_library_symbol("AudioToolbox", name, reinterpret_cast<void*>(ptr));
@@ -2289,6 +2384,7 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
     });
     reg_at("_AudioUnitSetProperty", &audio_unit_set_property);
     reg_at("_AudioUnitGetProperty", &audio_unit_get_property);
+    reg_at("_AudioUnitGetPropertyInfo", &audio_unit_get_property_info);
     reg_at("_AudioUnitInitialize", +[](void*) -> int32_t { return 0; });
     reg_at("_AudioUnitSetParameter", &audio_unit_set_parameter);
     reg_at("_AudioUnitGetParameter", &audio_unit_get_parameter);
@@ -2324,7 +2420,7 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
         return prev ? nullptr : reinterpret_cast<void*>(1);  // one component; NULL ends the caller's loop over them
     });
     reg_at("_AudioComponentInstanceNew", +[](void*, void** out_unit) -> int32_t {
-        if (out_unit) *out_unit = new AUGraphInstance();
+        if (out_unit) *out_unit = new_au_instance();
         return 0;
     });
     reg_at("_AudioComponentInstanceDispose", &dispose_au_graph);

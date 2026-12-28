@@ -727,6 +727,46 @@ extern "C" bool darwin_dispatch_main_queue_held() {
     return !g_main_q_tasks.empty();
 }
 
+// dispatch_main: the main thread serves the main queue from here on and never returns (a program without a run loop:
+// Swift's `async` main without CoreFoundation).
+extern "C" [[noreturn]] void darwin_dispatch_main() {
+    static std::mutex s_mtx;
+    static std::condition_variable s_cv;
+    static bool s_work = true;
+    MLR_LOGI("MLR_GCD", "dispatch_main(): the main thread serves the main queue from now on");
+    g_main_q_waker.store(+[] {
+        std::lock_guard lock(s_mtx);
+        s_work = true;
+        s_cv.notify_one();
+    }, std::memory_order_release);
+    for (;;) {
+        {
+            std::unique_lock lock(s_mtx);
+            s_cv.wait(lock, [] { return s_work; });
+            s_work = false;
+        }
+        darwin_dispatch_drain_main_queue();
+    }
+}
+
+// dispatch_assert_queue. libdispatch ends the program when the caller is not on the queue; here a queue's target is not
+// followed (darwin_dispatch_set_target_queue), so a miss may be ours: it is named in the log and the program goes on.
+extern "C" void darwin_dispatch_assert_queue(void* queue) {
+    bool there = false;
+    if (queue == darwin_dispatch_main_q) {
+        there = machlator::darwin::on_game_main_thread();
+    } else if (auto* q = static_cast<DispatchQueue*>(queue)) {
+        there = t_worker_of_queue == q || sync_holds(q);
+    }
+    if (there) return;
+    static std::atomic<uint32_t> s_logs{0};
+    if (s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        MLR_LOGW("MLR_GCD", "dispatch_assert_queue(%p '%s') caller=%p: the caller runs on '%s' - macOS would end the program "
+                 "here (first 8 logged)", queue, dispatch_object_label(queue), __builtin_return_address(0),
+                 darwin_dispatch_queue_get_label(nullptr));
+    }
+}
+
 // dispatch_barrier_async: on a queue made with dispatch_queue_create(CONCURRENT) the block runs alone, after everything
 // queued before it and before everything queued after. Elsewhere it is dispatch_async (libdispatch: the global queues
 // ignore the barrier, a serial queue needs none).
@@ -1480,7 +1520,7 @@ constexpr long kKernOperationTimedOut = 49;  // what libdispatch's dispatch_sema
 
 // A dispatch_time_t is an absolute deadline (libdispatch _dispatch_time_to_clock_and_value): bit 63 clear = uptime
 // clock in mach_absolute_time units (ns here, timebase 1/1); bits 63..62 = 11 = wall clock, -value ns since the
-// epoch (DISPATCH_WALLTIME_NOW = ~1 is "now"); bits 63..62 = 10 = continuous clock (counts sleep), low 62 bits.
+// epoch (DISPATCH_WALLTIME_NOW = ~1 is "now"); bits 63..62 = 10 = continuous clock (mach_continuous_time), low 62 bits.
 // Until phase 1 the value was taken as a relative timeout, so dispatch_time(NOW, 5 ms) waited ~days.
 // Returns the time left until the deadline (<= 0: passed). Not for DISPATCH_TIME_NOW / FOREVER.
 int64_t dispatch_timeout_remaining_ns(uint64_t timeout, const void* caller) {
@@ -1496,11 +1536,11 @@ int64_t dispatch_timeout_remaining_ns(uint64_t timeout, const void* caller) {
         const int64_t deadline_ns = timeout == ~1ULL ? now_ns : -static_cast<int64_t>(timeout);
         remaining_ns = deadline_ns - now_ns;
     } else {
+        // The program reads mach_continuous_time and CLOCK_MONOTONIC(_RAW), which count the time asleep on a Mac. Here they
+        // are the same clock as mach_absolute_time, as on a Mac that has never slept, so the deadlines made of them are its
+        // too. Until 0.6.27 they were read on CLOCK_BOOTTIME: on a phone that had slept every one of them was hours past.
         clock_name = "continuous";
-        timespec now{};
-        clock_gettime(CLOCK_BOOTTIME, &now);
-        const uint64_t now_ns = static_cast<uint64_t>(now.tv_sec) * 1000000000ULL + static_cast<uint64_t>(now.tv_nsec);
-        remaining_ns = static_cast<int64_t>((timeout & ~(1ULL << 63)) - now_ns);
+        remaining_ns = static_cast<int64_t>((timeout & ~(1ULL << 63)) - darwin_mach_absolute_time());
     }
     static std::atomic<uint32_t> s_logs{0};
     if (s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {

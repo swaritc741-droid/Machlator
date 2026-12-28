@@ -14,8 +14,17 @@ import kotlin.math.abs
  */
 enum class OverlaySection { GAME, HUD, PICTURE, PERFORMANCE, CONTROLS, GAME_GRAPHICS, DEBUG }
 
-/** The frame generation select's choices (user, 2026-12-10). */
-enum class FrameGenChoice { OFF, LSFG, FSR }
+/** The frame generation select's choices (user, 2026-12-10; NFRU since 2026-12-26). */
+enum class FrameGenChoice(val label: String) {
+    OFF(""), LSFG("LSFG"), FSR("FSR 3.1"), NFRU("NFRU");
+
+    /** nativeSetFrameGenEngine's number (LiveSettings.fgEngine). */
+    val engine: Int get() = when (this) { FSR -> 1; NFRU -> 2; else -> 0 }
+    /** Made by the runtime from the game's motion vectors: the same options, one frame per game frame. */
+    val fromVectors: Boolean get() = this == FSR || this == NFRU
+    /** The runtime has passes that repair its frames (LiveSettings.fgRepair). */
+    val repairable: Boolean get() = this == LSFG || this == FSR
+}
 
 /** The shape of the screen the game gets (LiveSettings.aspectMode): the stored values and what the choices do with them. */
 object ScreenShape {
@@ -58,6 +67,9 @@ class OverlayFacts(
     val profileId: String = "",
     /** Frame generation (LSFG) can be switched in this run: the launcher passed a Lossless.dll. */
     val frameGenLaunched: Boolean = false,
+    /** The phone has an NPU that NFRU may run on / and the files for it are installed (Components). */
+    val npu: Boolean = false,
+    val nfruReady: Boolean = false,
     /** The shader warm-up run: no game picture. */
     val warmupRun: Boolean = false,
     /** Follows the aspect ratio chosen while the game runs (GameActivity.applyAspect). */
@@ -179,20 +191,30 @@ object OverlayModel {
 
     /**
      * The choices of the frame generation select, in order (user, 2026-12-10): off, LSFG, and FSR 3.1 only for a game
-     * that has run its MetalFX upscaler (FSR 3.1 needs its motion vectors).
+     * that has run its MetalFX upscaler (FSR 3.1 needs its motion vectors); NFRU for such a game on a phone with an NPU.
      */
     fun frameGenChoices(f: OverlayFacts): List<FrameGenChoice> =
-        if (f.mfxUpscaler) listOf(FrameGenChoice.OFF, FrameGenChoice.LSFG, FrameGenChoice.FSR)
-        else listOf(FrameGenChoice.OFF, FrameGenChoice.LSFG)
+        FrameGenChoice.values().filter { (!it.fromVectors || f.mfxUpscaler) && (it != FrameGenChoice.NFRU || f.npu) }
 
-    /** LSFG can be chosen only in a run that got a Lossless.dll from the launcher; otherwise it is shown greyed out. */
-    fun frameGenEnabled(c: FrameGenChoice, f: OverlayFacts): Boolean = c != FrameGenChoice.LSFG || f.frameGenLaunched
+    /**
+     * LSFG can be chosen only in a run that got a Lossless.dll from the launcher, NFRU with its files; otherwise they are
+     * shown greyed out.
+     */
+    fun frameGenEnabled(c: FrameGenChoice, f: OverlayFacts): Boolean = when (c) {
+        FrameGenChoice.LSFG -> f.frameGenLaunched
+        FrameGenChoice.NFRU -> f.nfruReady
+        else -> true
+    }
 
-    /** What the select shows for the stored values: off, or the engine (an FSR 3.1 this game cannot run reads as LSFG). */
-    fun frameGenChoice(frameGen: Int, fsrEngine: Boolean, f: OverlayFacts): FrameGenChoice = when {
+    /**
+     * What the select shows for the stored values: off, or the engine (an FSR 3.1 this game cannot run reads as LSFG, an NFRU
+     * this phone cannot run as FSR 3.1, which the runtime then takes).
+     */
+    fun frameGenChoice(frameGen: Int, engine: Int, f: OverlayFacts): FrameGenChoice = when {
         frameGen == 0 -> FrameGenChoice.OFF
-        fsrEngine && f.mfxUpscaler -> FrameGenChoice.FSR
-        else -> FrameGenChoice.LSFG
+        !f.mfxUpscaler || engine == FrameGenChoice.LSFG.engine -> FrameGenChoice.LSFG
+        engine == FrameGenChoice.NFRU.engine && f.npu -> FrameGenChoice.NFRU
+        else -> FrameGenChoice.FSR
     }
 
     /**

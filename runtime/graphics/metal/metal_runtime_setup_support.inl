@@ -185,7 +185,7 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
         }
         objc::register_method(cls, "outputTextureUsage", reinterpret_cast<objc::IMP>(+[](S*, objc::SEL) -> uint64_t { return 7; }));
         objc::register_method(cls, "encodeToCommandBuffer:",
-            reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL, MlrMTLCommandBuffer* cb) { note_other_work(cb); if (s) mtlfx::encode(s, cb); }));
+            reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL, MlrMTLCommandBuffer* cb) { note_other_work(cb); note_beyond_compute(cb); if (s) mtlfx::encode(s, cb); }));
     }
 
     // MTLFXFrameInterpolatorDescriptor / frame interpolator (docs/metalfx_frame_interpolation.md, stage 1).
@@ -299,7 +299,7 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
     }
     objc::register_method(g_cls_fx_interp, "outputTextureUsage", reinterpret_cast<objc::IMP>(+[](FI*, objc::SEL) -> uint64_t { return 7; }));
     objc::register_method(g_cls_fx_interp, "encodeToCommandBuffer:",
-        reinterpret_cast<objc::IMP>(+[](FI* f, objc::SEL, MlrMTLCommandBuffer* cb) { note_other_work(cb); if (f) mtlfx::interpolate_encode(f, cb); }));
+        reinterpret_cast<objc::IMP>(+[](FI* f, objc::SEL, MlrMTLCommandBuffer* cb) { note_other_work(cb); note_beyond_compute(cb); if (f) mtlfx::interpolate_encode(f, cb); }));
 #undef MLR_FX_U64
 #undef MLR_FX_BOOL
 #undef MLR_FX_F32
@@ -552,7 +552,9 @@ void open_pipeline_cache() {
     std::error_code ec;
     const auto size = std::filesystem::file_size(path, ec);
     if (!ec && std::filesystem::remove(path, ec)) {
-        std::filesystem::remove(std::filesystem::path(path).replace_extension(".warmed.v2.txt"), ec);
+        for (const char* ext : {".warmed.v2.txt", ".warmed.loops.txt"}) {
+            std::filesystem::remove(std::filesystem::path(path).replace_extension(ext), ec);
+        }
         MLR_LOGI(kTag, "Pipeline cache file of earlier versions removed: %s (%llu MiB)", path.c_str(),
                  static_cast<unsigned long long>(size >> 20));
     }
@@ -629,10 +631,9 @@ void key_pipeline_cache_by_driver() {
     std::error_code ec;
     for (const auto& ent : fs::directory_iterator(dir, ec)) {
         // A driver that keeps its pipelines itself has no .bin, only its list (psolib_list_path) and the particle kernels.
-        constexpr std::string_view kList = ".ondisk.txt";
         std::string n = ent.path().filename().string();
-        if (n.size() > kList.size() && n.compare(n.size() - kList.size(), kList.size(), kList) == 0) {
-            n.replace(n.size() - kList.size(), kList.size(), ".bin");
+        for (const std::string_view list : {std::string_view(".ondisk.txt"), std::string_view(".ondisk.loops.txt")}) {
+            if (n.size() > list.size() && n.ends_with(list)) n.replace(n.size() - list.size(), list.size(), ".bin");
         }
         const fs::path bin = ent.path().parent_path() / n;
         if (bin.extension() != ".bin" || n.rfind("vk_pipeline_cache", 0) != 0 || bin == fs::path(p)) continue;
@@ -652,7 +653,8 @@ void key_pipeline_cache_by_driver() {
         fs::remove(others[i].second, rec);
         // Its PSO warm-up lists (the variant is part of the stem; .warmed.txt = 0.1.60 and earlier), the particle
         // kernels built ahead and the pipelines it did not come back from.
-        for (const char* ext : {".warmed.v2.txt", ".ondisk.txt", ".warmed.txt", ".particles.pack", ".particles.ondisk.pack", ".begun.txt"}) {
+        for (const char* ext : {".warmed.v2.txt", ".warmed.loops.txt", ".ondisk.txt", ".ondisk.loops.txt", ".warmed.txt",
+                                ".particles.pack", ".particles.ondisk.pack", ".begun.txt"}) {
             fs::path with_it = others[i].second;
             fs::remove(with_it.replace_extension(ext), rec);
         }

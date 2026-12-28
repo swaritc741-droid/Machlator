@@ -25,6 +25,9 @@ bool tsd_slot_usable();
 // pthread_key_create / delete / getspecific / setspecific of the game. Error results are Darwin errno values.
 int tsd_key_create(unsigned long* key, void (*destructor)(void*));
 int tsd_key_delete(unsigned long key);
+// pthread_key_init_np: a destructor for one of the slots below 256 that macOS gives to a library of its own by number
+// (Swift's have 100 to 109).
+int tsd_key_init(int key, void (*destructor)(void*));
 void* tsd_get(unsigned long key);
 int tsd_set(unsigned long key, const void* value);
 

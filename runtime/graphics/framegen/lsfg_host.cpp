@@ -32,6 +32,7 @@ struct LsfgApi {
     void (*generate)(VkCommandBuffer, uint32_t, uint32_t, VkImage, VkImageView, uint32_t, uint32_t) = nullptr;
     void (*reset)() = nullptr;
     void (*destroy)() = nullptr;
+    void (*set_settle)(int on) = nullptr;
 };
 LsfgApi g_lsfg;
 std::atomic<bool> g_lsfg_armed{false};  // a DLL was given and libmlr_lsfg.so is loaded
@@ -46,6 +47,7 @@ std::atomic<bool> g_display_hz_live{false};  // set_display_hz came first: confi
 std::atomic<uint32_t> g_multiplier{0};
 std::atomic<uint32_t> g_flow_percent{50};
 std::atomic<bool> g_performance{true};
+std::atomic<bool> g_repair{true};
 
 // Present-path state (presenting thread only).
 int g_logged_status = 99;
@@ -117,7 +119,8 @@ void configure_lsfg(const std::string& dll_path) {
                     bind(lib, kLsfgLib, api.prepare, "lsfgb_prepare") && bind(lib, kLsfgLib, api.plan, "lsfgb_plan") &&
                     bind(lib, kLsfgLib, api.process, "lsfgb_process") &&
                     bind(lib, kLsfgLib, api.generate, "lsfgb_generate") &&
-                    bind(lib, kLsfgLib, api.reset, "lsfgb_reset") && bind(lib, kLsfgLib, api.destroy, "lsfgb_destroy");
+                    bind(lib, kLsfgLib, api.reset, "lsfgb_reset") && bind(lib, kLsfgLib, api.destroy, "lsfgb_destroy") &&
+                    bind(lib, kLsfgLib, api.set_settle, "lsfgb_set_settle");
     if (!ok) {
         std::lock_guard lock(g_cfg_mtx);
         g_lsfg_error = std::string(kLsfgLib) + " lacks a function of the bridge (see the log)";
@@ -170,6 +173,15 @@ void set_live(uint32_t multiplier, uint32_t flow_percent, bool performance) {
                  armed() ? "" : " (not armed: no effect in this run)");
     }
 }
+
+void set_repair(bool on) {
+    if (g_repair.exchange(on, std::memory_order_relaxed) != on) {
+        MLR_LOGI(kTag, "Frame generation settings: generated frames %s",
+                 on ? "repaired (fewer artifacts)" : "as the generator makes them (less GPU load)");
+    }
+}
+
+bool repair() { return g_repair.load(std::memory_order_relaxed); }
 
 uint32_t multiplier() { return g_multiplier.load(std::memory_order_relaxed); }
 
@@ -248,18 +260,21 @@ uint32_t begin_frame(vk::VkContext* vk, uint32_t w, uint32_t h, VkFormat fmt, ui
     }
     const uint32_t flow = g_flow_percent.load(std::memory_order_relaxed);
     const bool perf = g_performance.load(std::memory_order_relaxed);
+    const bool fix = repair();
     // A new display rate is part of the key: the engine's pacer plans against it (one chain rebuild per switch).
     const float hz_now = g_display_hz.load(std::memory_order_relaxed);
     const uint64_t key = static_cast<uint64_t>(w) | (static_cast<uint64_t>(h) << 16) |
                          (static_cast<uint64_t>(fmt & 0xFF) << 32) | (static_cast<uint64_t>(mult) << 40) |
                          (static_cast<uint64_t>(flow) << 44) | (static_cast<uint64_t>(perf ? 1 : 0) << 52) |
-                         (static_cast<uint64_t>(static_cast<uint32_t>(hz_now + 0.5f) & 0x3FF) << 53);
+                         (static_cast<uint64_t>(static_cast<uint32_t>(hz_now + 0.5f) & 0x3FF) << 53) |
+                         (static_cast<uint64_t>(fix ? 1 : 0) << 63);
     if (key != g_prepared_key) {
         // A new size or setting rebuilds the chain's images after vkDeviceWaitIdle (inside the bridge's prepare): no
         // other thread may use the queue meanwhile.
         int ok = 0;
         {
             std::lock_guard qlock(vk->queue_mutex());
+            g_lsfg.set_settle(fix ? 1 : 0);
             ok = g_lsfg.prepare(w, h, fmt, mult, hz_now, static_cast<float>(flow) / 100.0f, perf ? 1 : 0);
         }
         if (!ok) {
@@ -272,8 +287,8 @@ uint32_t begin_frame(vk::VkContext* vk, uint32_t w, uint32_t h, VkFormat fmt, ui
         }
         g_prepared_key = key;
         g_source_frames = 0;
-        MLR_LOGI(kTag, "Frame generation: LSFG chain for %ux%u (VkFormat %d), x%u, flow %u%%, %s, display %.1f Hz", w, h,
-                 static_cast<int>(fmt), mult, flow, mode_of(perf), static_cast<double>(hz_now));
+        MLR_LOGI(kTag, "Frame generation: LSFG chain for %ux%u (VkFormat %d), x%u, flow %u%%, %s%s, display %.1f Hz", w, h,
+                 static_cast<int>(fmt), mult, flow, mode_of(perf), fix ? ", repaired" : "", static_cast<double>(hz_now));
     }
     if (!g_running) {
         g_running = true;

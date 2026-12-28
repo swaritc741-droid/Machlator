@@ -65,8 +65,8 @@ class GameRecorder(private val activity: Activity, private val live: LiveSetting
         val target = File(dir, RecordNames.file(gameName(), java.time.LocalDateTime.now()))
         file = target
         stopping = false
-        asked = MachlatorJni.nativeStartRecording(target.absolutePath, live.recordSize, live.recordQuality, live.recordHevc,
-            live.recordMic && hasMicrophone())
+        asked = MachlatorJni.nativeStartRecording(target.absolutePath, live.recordSize, live.recordQuality,
+            !live.recordOnGpu, live.recordHevc, live.recordMic && hasMicrophone())
         if (!asked) say(str(R.string.the_recording_did_not_start_the))
     }
 

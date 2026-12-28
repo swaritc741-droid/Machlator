@@ -139,6 +139,22 @@ int main() {
         g.commit(o, a, G);
         CHECK(g.ran == "12" && e.submitted == 7);
     }
+    // A pass whose mesh draws are compute work (mesh_fallback): 'c' fills the arena all command buffers share, 'p' draws from it. A
+    // wait behind the pass that cuts nothing holds the chunk of the pass back; noted at the chunk before it (first_chunk), it holds
+    // both, and what another queue does there in the meantime cannot come between them.
+    for (const uint32_t noted : {2u, 1u}) {
+        EventOrder o;
+        EventValue e;
+        Gpu g;
+        Encoder a(o, "a"), b(o, "b");
+        a.chunks = {"x", "c", "p"};
+        a.uses.push_back({&e, 1, noted, true});
+        b.chunks = {"y", "C", "P"};
+        b.uses.push_back({&e, 1, 2, false});
+        g.commit(o, a, G);
+        g.commit(o, b, C);
+        CHECK(g.ran == (noted == 2 ? "xcyCPp" : "xyCPcp") && o.empty());
+    }
     {  // The frame of Assassin's Creed Shadows: the compute buffer is committed last and depends on the depth pass, the
        // graphics buffers depend on its bones and its ambient occlusion.
         EventOrder o;

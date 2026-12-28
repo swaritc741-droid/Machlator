@@ -90,19 +90,49 @@ constexpr MtlFormatEntry kMtlFormats[] = {
     {181, VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK, "ETC2_RGB8_sRGB"},
     {182, VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK, "ETC2_RGB8A1"},
     {183, VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK, "ETC2_RGB8A1_sRGB"},
-    // ASTC: the square blocks (vk_format_block_info has one block size); the others are reported as unmapped.
+    // ASTC in all its block sizes. The sizes that are not square were missing up to 0.6.24 (vk::format_blocks::kAstcSizes).
     {186, VK_FORMAT_ASTC_4x4_SRGB_BLOCK, "ASTC_4x4_sRGB"},
+    {187, VK_FORMAT_ASTC_5x4_SRGB_BLOCK, "ASTC_5x4_sRGB"},
     {188, VK_FORMAT_ASTC_5x5_SRGB_BLOCK, "ASTC_5x5_sRGB"},
+    {189, VK_FORMAT_ASTC_6x5_SRGB_BLOCK, "ASTC_6x5_sRGB"},
     {190, VK_FORMAT_ASTC_6x6_SRGB_BLOCK, "ASTC_6x6_sRGB"},
+    {192, VK_FORMAT_ASTC_8x5_SRGB_BLOCK, "ASTC_8x5_sRGB"},
+    {193, VK_FORMAT_ASTC_8x6_SRGB_BLOCK, "ASTC_8x6_sRGB"},
     {194, VK_FORMAT_ASTC_8x8_SRGB_BLOCK, "ASTC_8x8_sRGB"},
+    {195, VK_FORMAT_ASTC_10x5_SRGB_BLOCK, "ASTC_10x5_sRGB"},
+    {196, VK_FORMAT_ASTC_10x6_SRGB_BLOCK, "ASTC_10x6_sRGB"},
+    {197, VK_FORMAT_ASTC_10x8_SRGB_BLOCK, "ASTC_10x8_sRGB"},
     {198, VK_FORMAT_ASTC_10x10_SRGB_BLOCK, "ASTC_10x10_sRGB"},
+    {199, VK_FORMAT_ASTC_12x10_SRGB_BLOCK, "ASTC_12x10_sRGB"},
     {200, VK_FORMAT_ASTC_12x12_SRGB_BLOCK, "ASTC_12x12_sRGB"},
     {204, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, "ASTC_4x4_LDR"},
+    {205, VK_FORMAT_ASTC_5x4_UNORM_BLOCK, "ASTC_5x4_LDR"},
     {206, VK_FORMAT_ASTC_5x5_UNORM_BLOCK, "ASTC_5x5_LDR"},
+    {207, VK_FORMAT_ASTC_6x5_UNORM_BLOCK, "ASTC_6x5_LDR"},
     {208, VK_FORMAT_ASTC_6x6_UNORM_BLOCK, "ASTC_6x6_LDR"},
+    {210, VK_FORMAT_ASTC_8x5_UNORM_BLOCK, "ASTC_8x5_LDR"},
+    {211, VK_FORMAT_ASTC_8x6_UNORM_BLOCK, "ASTC_8x6_LDR"},
     {212, VK_FORMAT_ASTC_8x8_UNORM_BLOCK, "ASTC_8x8_LDR"},
+    {213, VK_FORMAT_ASTC_10x5_UNORM_BLOCK, "ASTC_10x5_LDR"},
+    {214, VK_FORMAT_ASTC_10x6_UNORM_BLOCK, "ASTC_10x6_LDR"},
+    {215, VK_FORMAT_ASTC_10x8_UNORM_BLOCK, "ASTC_10x8_LDR"},
     {216, VK_FORMAT_ASTC_10x10_UNORM_BLOCK, "ASTC_10x10_LDR"},
+    {217, VK_FORMAT_ASTC_12x10_UNORM_BLOCK, "ASTC_12x10_LDR"},
     {218, VK_FORMAT_ASTC_12x12_UNORM_BLOCK, "ASTC_12x12_LDR"},
+    {222, VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK, "ASTC_4x4_HDR"},
+    {223, VK_FORMAT_ASTC_5x4_SFLOAT_BLOCK, "ASTC_5x4_HDR"},
+    {224, VK_FORMAT_ASTC_5x5_SFLOAT_BLOCK, "ASTC_5x5_HDR"},
+    {225, VK_FORMAT_ASTC_6x5_SFLOAT_BLOCK, "ASTC_6x5_HDR"},
+    {226, VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK, "ASTC_6x6_HDR"},
+    {228, VK_FORMAT_ASTC_8x5_SFLOAT_BLOCK, "ASTC_8x5_HDR"},
+    {229, VK_FORMAT_ASTC_8x6_SFLOAT_BLOCK, "ASTC_8x6_HDR"},
+    {230, VK_FORMAT_ASTC_8x8_SFLOAT_BLOCK, "ASTC_8x8_HDR"},
+    {231, VK_FORMAT_ASTC_10x5_SFLOAT_BLOCK, "ASTC_10x5_HDR"},
+    {232, VK_FORMAT_ASTC_10x6_SFLOAT_BLOCK, "ASTC_10x6_HDR"},
+    {233, VK_FORMAT_ASTC_10x8_SFLOAT_BLOCK, "ASTC_10x8_HDR"},
+    {234, VK_FORMAT_ASTC_10x10_SFLOAT_BLOCK, "ASTC_10x10_HDR"},
+    {235, VK_FORMAT_ASTC_12x10_SFLOAT_BLOCK, "ASTC_12x10_HDR"},
+    {236, VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK, "ASTC_12x12_HDR"},
     {250, VK_FORMAT_D16_UNORM, "Depth16Unorm"},
     {252, VK_FORMAT_D32_SFLOAT, "Depth32Float"},
     {253, VK_FORMAT_S8_UINT, "Stencil8"},
@@ -141,14 +171,20 @@ VkFormat format_the_device_has(const MtlFormatEntry& e) {
             case VK_FORMAT_S8_UINT: other = VK_FORMAT_D32_SFLOAT_S8_UINT; break;
             case VK_FORMAT_R8_SRGB: other = VK_FORMAT_R8_UNORM; break;
             case VK_FORMAT_R8G8_SRGB: other = VK_FORMAT_R8G8_UNORM; break;
-            default: break;
+            default: other = vk::format_blocks::astc_hdr(e.vk) ? vk::format_blocks::astc_hdr_as_ldr(e.vk) : VK_FORMAT_UNDEFINED; break;
         }
         // Stencil8 as D32S8 would change which aspect its views and copies address: only reported.
         if (other != VK_FORMAT_UNDEFINED && e.vk != VK_FORMAT_S8_UINT && (vk_format_features(other) & need)) out = other;
     }
-    if (chosen.exchange(static_cast<int32_t>(out), std::memory_order_relaxed) == 0 && out != e.vk) {
-        MLR_LOGW(kTag, "%s: the device has no VkFormat %d, VkFormat %d is used instead", e.name, static_cast<int>(e.vk),
-                 static_cast<int>(out));
+    if (chosen.exchange(static_cast<int32_t>(out), std::memory_order_relaxed) == 0) {
+        if (out != e.vk) {
+            MLR_LOGW(kTag, "%s: the device has no VkFormat %d, VkFormat %d is used instead", e.name, static_cast<int>(e.vk),
+                     static_cast<int>(out));
+        } else if (vk::format_blocks::shape(e.vk).block() && !(vk_format_features(e.vk) & need)) {
+            // The BC ones are decoded by us where the driver has none (metal_runtime_bcn.inl), these are not.
+            const bool bc = e.mtl >= 130 && e.mtl <= 153;
+            if (!bc) MLR_LOGW(kTag, "%s: this driver cannot read textures of VkFormat %d: they will look wrong", e.name, static_cast<int>(e.vk));
+        }
     }
     return out;
 }

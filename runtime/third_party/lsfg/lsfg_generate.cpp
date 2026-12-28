@@ -110,7 +110,7 @@ void LsfgGenerate::ForgetTargets() {
 }
 
 void LsfgGenerate::Dispatch(VkCommandBuffer cmdbuf, uint64_t frame_count, size_t slot,
-                            uint32_t target, VkImage image, VkExtent2D extent) {
+                            uint32_t target, VkImage image, VkExtent2D extent, bool more) {
     const Target& entry = generations[slot].targets[target];
 
     LsfgBarriers(cmdbuf)
@@ -123,7 +123,10 @@ void LsfgGenerate::Dispatch(VkCommandBuffer cmdbuf, uint64_t frame_count, size_t
 
     pass.Dispatch(cmdbuf, entry.descriptor_sets[frame_count % entry.descriptor_sets.size()],
                   GroupCount(extent.width), GroupCount(extent.height));
+    if (!more) Finish(cmdbuf, image);
+}
 
+void LsfgGenerate::Finish(VkCommandBuffer cmdbuf, VkImage image) {
     const VkImageMemoryBarrier after = MakeTargetBarrier(
         image, VK_ACCESS_SHADER_WRITE_BIT,
         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,

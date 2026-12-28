@@ -6,7 +6,7 @@
 // tried again in its other form (metal_shaders.hpp OtherShaderForm): the fragment function first, then both. What works
 // stays with the function, so its next pipelines are built from it at once. Stub stages are what is left after that.
 
-void dump_shader_by_tag(const std::string& tag, const char* why);  // metal_runtime_shader_library.inl
+void dump_shader_words(const MlrMTLFunction* fn, const std::vector<uint32_t>& words, const char* why);  // metal_runtime_shader_library.inl
 
 namespace refused_shader {
 
@@ -51,7 +51,11 @@ VkPipeline build_other_form(MlrMTLFunction* vs, MlrMTLFunction* fs, VkResult sai
              "tried in another form", static_cast<int>(said), fn_name_or(vs, "none"), trace_fn_tag(vs).c_str(), fn_words(vs),
              fn_name_or(fs, "none"), trace_fn_tag(fs).c_str(), fn_words(fs));
     for (MlrMTLFunction* fn : {vs, fs}) {
-        if (fn && !fn->is_fallback) dump_shader_by_tag(trace_fn_tag(fn), "refused by the driver");
+        // Not by its tag: that may lead to no object, or to another one (up to 0.6.20 nothing was written).
+        std::vector<uint32_t> words;
+        if (fn && !fn->is_fallback && (!fn->spirv.empty() || fn_words_for_compile(fn, words))) {
+            dump_shader_words(fn, words.empty() ? fn->spirv : words, "refused by the driver");
+        }
     }
     MlrMTLFunction* turned[2] = {};
     size_t n = 0;

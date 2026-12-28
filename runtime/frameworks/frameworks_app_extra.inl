@@ -40,7 +40,7 @@ bool class_is_kind(const objc::ObjcClass* cls, const objc::ObjcClass* base) {
 }
 // A class of the object's chain below `base` has `sel` itself: the game's subclass overrides it.
 bool overrides(const void* obj, const objc::ObjcClass* base, const char* sel) {
-    for (const objc::ObjcClass* c = obj ? objc::object_class(obj) : nullptr; c && c != base; c = c->superclass) {
+    for (const objc::ObjcClass* c = obj ? objc::object_class(obj) : nullptr; c && c != base; c = class_above(c)) {
         if (c->methods.find(std::string_view(sel)) != c->methods.end()) return true;
     }
     return false;
@@ -316,7 +316,8 @@ bool json_write(const void* v, uint64_t options, int depth, std::string& out, st
             return true;
         }
         case CfKind::kArray: {
-            const auto& items = static_cast<const CFArrayObj*>(v)->items;
+            const Readable<CFArrayObj> a(v);
+            const auto& items = a->items;
             out += '[';
             for (size_t i = 0; i < items.size(); ++i) {
                 if (i) out += ',';
@@ -329,7 +330,8 @@ bool json_write(const void* v, uint64_t options, int depth, std::string& out, st
         }
         case CfKind::kDictionary: {
             // Always in the order of the keys: the option asks for it, and any order is right without it.
-            const auto& kv = static_cast<const CFDictObj*>(v)->kv;
+            const Readable<CFDictObj> d(v);
+            const auto& kv = d->kv;
             const std::map<std::string, void*> sorted(kv.begin(), kv.end());
             out += '{';
             bool first = true;
@@ -576,6 +578,15 @@ private:
     const BinaryPlist plist_;
     std::vector<uint64_t> objects_;
 };
+// What NSApplicationMain asks of a main nib (frameworks_core.cpp).
+void read_nib_names(const std::string& file, std::vector<std::string>& strings, std::string& app_delegate) {
+    strings = nib_strings(file);
+    const NibObjects nib(read_file_bytes(file));
+    for (const auto& c : nib.connections) {
+        const objc::ObjcClass* from = c.label == "delegate" ? objc::lookup_class(c.source.c_str()) : nullptr;
+        if (from && class_is_kind(from, g_cls_nsapp)) app_delegate = c.destination;
+    }
+}
 // What a nib holds, once per nib: the log is all there is to see of a game's interface that is not made here.
 void log_nib(const std::string& nib, const NibObjects& n) {
     static std::unordered_set<std::string> s_seen;  // main thread only
@@ -1034,7 +1045,8 @@ struct IoSurface : objc::ObjcObject {
 objc::ObjcClass* g_cls_iosurface = nullptr;
 
 size_t dict_size(const void* dict, const char* key, size_t otherwise) {
-    const auto& kv = static_cast<const CFDictObj*>(dict)->kv;
+    const Readable<CFDictObj> d(dict);
+    const auto& kv = d->kv;
     const auto it = kv.find(key);
     CfNumberValue n;
     if (it == kv.end() || !cf_number_value(it->second, &n)) return otherwise;
@@ -1059,9 +1071,11 @@ void* io_surface_create(const void* props) {
     if (w.width > 65536 || w.height > 65536 || w.bytes_per_element > 64 || w.bytes_per_row > (1u << 24)) return nullptr;
     std::vector<SurfacePlane> planes;
     size_t total = 0;
-    const auto& kv = static_cast<const CFDictObj*>(props)->kv;
+    const Readable<CFDictObj> d(props);
+    const auto& kv = d->kv;
     if (const auto it = kv.find("IOSurfacePlaneInfo"); it != kv.end() && cf_kind_of(it->second) == CfKind::kArray) {
-        for (const void* info : static_cast<const CFArrayObj*>(it->second)->items) {
+        const Readable<CFArrayObj> infos(it->second);
+        for (const void* info : infos->items) {
             if (cf_kind_of(info) != CfKind::kDictionary) return nullptr;
             SurfacePlane p;
             p.width = dict_size(info, "IOSurfacePlaneWidth", 0);
@@ -1361,8 +1375,7 @@ void register_app_extras(loader::SymbolResolver& resolver) {
     g_app_resolver = &resolver;
     ObjcClass* nsobj = objc::lookup_class("NSObject");
     auto cls_or_new = [&](const char* name, ObjcClass* super, size_t size = sizeof(ObjcObject)) {
-        ObjcClass* c = objc::lookup_class(name);
-        if (!c) c = objc::register_class(name, super, size);
+        ObjcClass* c = objc::register_class(name, super, size);
         resolver.register_host_symbol(std::string("_OBJC_CLASS_$_") + name, c);
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;
@@ -1379,7 +1392,8 @@ void register_app_extras(loader::SymbolResolver& resolver) {
 
     // --- NSJSONSerialization -------------------------------------------------------------------------------------
     ObjcClass* json = cls_or_new("NSJSONSerialization", nsobj);
-    CM(json, "JSONObjectWithData:options:error:", +[](ObjcClass*, SEL, CFDataObj* data, uint64_t options, void** error) -> void* {
+    CM(json, "JSONObjectWithData:options:error:", MLR_READING_CONTAINERS(+[](ObjcClass*, SEL, CFDataObj* data, uint64_t options, void** error) -> void* {
+        objc::vouch_unkept(data);
         if (error) *error = nullptr;
         const std::string text = data ? std::string(data->bytes.begin(), data->bytes.end()) : std::string();
         std::string why;
@@ -1388,7 +1402,7 @@ void register_app_extras(loader::SymbolResolver& resolver) {
         MLR_LOGW(kTag, "NSJSONSerialization: %zu bytes are not JSON: %s", text.size(), why.c_str());
         set_cocoa_error(error, 3840, "The data couldn\xE2\x80\x99t be read because it isn\xE2\x80\x99t in the correct format. " + why);
         return nullptr;
-    });
+    }));
     CM(json, "dataWithJSONObject:options:error:", +[](ObjcClass*, SEL, void* obj, uint64_t options, void** error) -> void* {
         if (error) *error = nullptr;
         std::string out, why;
@@ -1440,7 +1454,7 @@ void register_app_extras(loader::SymbolResolver& resolver) {
         }
     };
     ObjcClass* bcf = cls_or_new("NSByteCountFormatter", nsobj, sizeof(ByteFormatter));
-    CM(bcf, "alloc", +[](ObjcClass* c, SEL) -> void* { return objc::make_object<ByteFormatter>(c); });
+    objc::set_object_type<ByteFormatter>(bcf);
     CM(bcf, "stringFromByteCount:countStyle:", +[](ObjcClass*, SEL, int64_t bytes, int64_t style) -> void* {
         ByteFormatter f;
         f.style = style;
@@ -1548,29 +1562,29 @@ void register_app_extras(loader::SymbolResolver& resolver) {
         for (const auto& item : pasteboard().items) a->items.push_back(make_nsstring(item.first));
         return objc::autorelease_object(a);
     });
-    M(pb, "availableTypeFromArray:", +[](ObjcObject*, SEL, CFArrayObj* types) -> void* {
+    M(pb, "availableTypeFromArray:", MLR_READING_CONTAINERS(+[](ObjcObject*, SEL, CFArrayObj* types) -> void* {
         for (void* t : types ? types->items : std::vector<void*>()) {
             if (paste_get(paste_type(t))) return t;
         }
         return nullptr;
-    });
-    M(pb, "writeObjects:", +[](ObjcObject*, SEL, CFArrayObj* objects) -> bool {
+    }));
+    M(pb, "writeObjects:", MLR_READING_CONTAINERS(+[](ObjcObject*, SEL, CFArrayObj* objects) -> bool {
         for (void* o : objects ? objects->items : std::vector<void*>()) {
             if (cf_is_string(o)) return paste_put(kPasteText, o);
         }
         return false;
-    });
+    }));
     const auto has_string_class = +[](const CFArrayObj* classes) {
         return classes && paste_get(kPasteText) &&
                std::find(classes->items.begin(), classes->items.end(), static_cast<void*>(g_cls_nsstring)) != classes->items.end();
     };
     static bool (*const s_has_text)(const CFArrayObj*) = has_string_class;
-    M(pb, "canReadObjectForClasses:options:", +[](ObjcObject*, SEL, CFArrayObj* classes, void*) -> bool { return s_has_text(classes); });
-    M(pb, "readObjectsForClasses:options:", +[](ObjcObject*, SEL, CFArrayObj* classes, void*) -> void* {
+    M(pb, "canReadObjectForClasses:options:", MLR_READING_CONTAINERS(+[](ObjcObject*, SEL, CFArrayObj* classes, void*) -> bool { return s_has_text(classes); }));
+    M(pb, "readObjectsForClasses:options:", MLR_READING_CONTAINERS(+[](ObjcObject*, SEL, CFArrayObj* classes, void*) -> void* {
         auto* a = static_cast<CFArrayObj*>(make_owning_array(new_array()));
         if (s_has_text(classes)) a->items.push_back(make_nsstring(cf_string_utf8(paste_get(kPasteText))));
         return objc::autorelease_object(a);
-    });
+    }));
 
     // --- NSSavePanel / NSOpenPanel -------------------------------------------------------------------------------
     // Saving under a name the player types: the answer is "cancelled", there is no window for it.

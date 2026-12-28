@@ -57,6 +57,7 @@
 #include "../core/controller_use.hpp"
 #include "../core/logger.hpp"
 #include "../core/memory_fault_hook.hpp"
+#include "../core/uncached_memory.hpp"
 #include "../darwin/cold_memory.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/guest_pthread.hpp"
@@ -64,6 +65,7 @@
 #include "../darwin/darwin_crt.hpp"
 #include "../darwin/freed_memory.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
+#include "../darwin/darwin_swift_support.hpp"
 #include "../loader/lazy_code.hpp"
 #include "carbon_keylayout.hpp"
 #include "code_signature.hpp"
@@ -719,11 +721,7 @@ int compat_pthread_getschedparam(pthread_t, int* policy, int* param) {
 }
 
 // --- backtrace: frame-pointer walk (every Darwin arm64 frame keeps x29) ------------------------------------------------
-int compat_backtrace(void** buf, int size) {
-    if (!buf || size <= 0) return 0;
-    int n = 0;
-    auto* fp = static_cast<uintptr_t*>(__builtin_frame_address(0));
-    buf[n++] = __builtin_return_address(0);
+int walk_frames(uintptr_t* fp, void** buf, int n, int size) {
     for (int guard = 0; n < size && fp && guard < 256; ++guard) {
         const uintptr_t* next = reinterpret_cast<uintptr_t*>(fp[0]);
         const uintptr_t lr = fp[1];
@@ -737,6 +735,18 @@ int compat_backtrace(void** buf, int size) {
         (void)lr;
     }
     return n;
+}
+int compat_backtrace(void** buf, int size) {
+    if (!buf || size <= 0) return 0;
+    buf[0] = __builtin_return_address(0);
+    return walk_frames(static_cast<uintptr_t*>(__builtin_frame_address(0)), buf, 1, size);
+}
+// backtrace_from_fp(frame, buf, size): the return addresses from that frame's own up.
+int compat_backtrace_from_fp(void* frame, void** buf, int size) {
+    auto* fp = static_cast<uintptr_t*>(frame);
+    if (!buf || size <= 0 || !fp || (reinterpret_cast<uintptr_t>(fp) & 0xf) != 0 || fp[1] == 0) return 0;
+    buf[0] = reinterpret_cast<void*>(fp[1]);
+    return walk_frames(fp, buf, 1, size);
 }
 
 void compat_uuid_generate(uint8_t* out) {
@@ -794,9 +804,10 @@ void* compat_osatomic_dequeue(void** head, size_t offset) {
 }
 void compat_osspinlock_lock(int32_t* lock) {
     auto* a = reinterpret_cast<std::atomic<int32_t>*>(lock);
+    const bool uncached = core::uncached::holds(lock);
     for (int spins = 0;; ++spins) {
         int32_t expected = 0;
-        if (a->compare_exchange_weak(expected, 1, std::memory_order_acquire)) return;
+        if (uncached ? core::uncached::cas(lock, 0, 1) : a->compare_exchange_weak(expected, 1, std::memory_order_acquire)) return;
         if (spins > 64) sched_yield();
     }
 }
@@ -809,18 +820,23 @@ void compat_osspinlock_unlock(int32_t* lock) {
 // 20261206_111717: both unresolved, the unresolved stub's return value kept a retry loop spinning until the player
 // closed the game). The whole family is given here, each as the atomic operation it names; the "Barrier" variants are
 // the same operation (every one of these is sequentially consistent). The value is the last argument, as on macOS.
+// In uncached GPU memory they are done under a lock (core/uncached_memory.hpp).
 void compat_os_memory_barrier() { std::atomic_thread_fence(std::memory_order_seq_cst); }
 bool compat_osatomic_cas32(int32_t old_value, int32_t new_value, int32_t* value) {
+    if (core::uncached::holds(value)) return core::uncached::cas(value, old_value, new_value);
     return reinterpret_cast<std::atomic<int32_t>*>(value)->compare_exchange_strong(old_value, new_value);
 }
 bool compat_osatomic_cas64(int64_t old_value, int64_t new_value, int64_t* value) {
+    if (core::uncached::holds(value)) return core::uncached::cas(value, old_value, new_value);
     return reinterpret_cast<std::atomic<int64_t>*>(value)->compare_exchange_strong(old_value, new_value);
 }
 // The results are the NEW values (OSAtomicAdd32 and friends), except the "Orig" bit operations.
 int32_t compat_osatomic_add32(int32_t amount, int32_t* value) {
+    if (core::uncached::holds(value)) return core::uncached::rmw(value, [=](int32_t v) { return v + amount; }) + amount;
     return reinterpret_cast<std::atomic<int32_t>*>(value)->fetch_add(amount) + amount;
 }
 int64_t compat_osatomic_add64(int64_t amount, int64_t* value) {
+    if (core::uncached::holds(value)) return core::uncached::rmw(value, [=](int64_t v) { return v + amount; }) + amount;
     return reinterpret_cast<std::atomic<int64_t>*>(value)->fetch_add(amount) + amount;
 }
 int32_t compat_osatomic_inc32(int32_t* value) { return compat_osatomic_add32(1, value); }
@@ -828,21 +844,27 @@ int32_t compat_osatomic_dec32(int32_t* value) { return compat_osatomic_add32(-1,
 int64_t compat_osatomic_inc64(int64_t* value) { return compat_osatomic_add64(1, value); }
 int64_t compat_osatomic_dec64(int64_t* value) { return compat_osatomic_add64(-1, value); }
 int32_t compat_osatomic_or32(uint32_t mask, uint32_t* value) {
+    if (core::uncached::holds(value)) return static_cast<int32_t>(core::uncached::rmw(value, [=](uint32_t v) { return v | mask; }) | mask);
     return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_or(mask) | mask);
 }
 int32_t compat_osatomic_and32(uint32_t mask, uint32_t* value) {
+    if (core::uncached::holds(value)) return static_cast<int32_t>(core::uncached::rmw(value, [=](uint32_t v) { return v & mask; }) & mask);
     return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_and(mask) & mask);
 }
 int32_t compat_osatomic_xor32(uint32_t mask, uint32_t* value) {
+    if (core::uncached::holds(value)) return static_cast<int32_t>(core::uncached::rmw(value, [=](uint32_t v) { return v ^ mask; }) ^ mask);
     return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_xor(mask) ^ mask);
 }
 int32_t compat_osatomic_or32_orig(uint32_t mask, uint32_t* value) {
+    if (core::uncached::holds(value)) return static_cast<int32_t>(core::uncached::rmw(value, [=](uint32_t v) { return v | mask; }));
     return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_or(mask));
 }
 int32_t compat_osatomic_and32_orig(uint32_t mask, uint32_t* value) {
+    if (core::uncached::holds(value)) return static_cast<int32_t>(core::uncached::rmw(value, [=](uint32_t v) { return v & mask; }));
     return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_and(mask));
 }
 int32_t compat_osatomic_xor32_orig(uint32_t mask, uint32_t* value) {
+    if (core::uncached::holds(value)) return static_cast<int32_t>(core::uncached::rmw(value, [=](uint32_t v) { return v ^ mask; }));
     return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_xor(mask));
 }
 
@@ -866,7 +888,8 @@ uint64_t compat_dispatch_time(uint64_t when, int64_t delta) {
             ns += delta;
             return ns <= 1 ? ~1ULL : static_cast<uint64_t>(-ns);
         }
-        return when + static_cast<uint64_t>(delta);  // continuous clock
+        // The continuous clock; the bit alone is "now" on it (DISPATCH_MONOTONICTIME_NOW).
+        return (when == 1ULL << 63 ? when | darwin_mach_absolute_time() : when) + static_cast<uint64_t>(delta);
     }
     const uint64_t base = when == 0 ? darwin_mach_absolute_time() : when;
     if (delta < 0) return base > static_cast<uint64_t>(-delta) ? base + delta : 1;
@@ -1389,7 +1412,7 @@ void* zone_calloc(DarwinMallocZone* z, size_t a, size_t b) {
 void* zone_valloc(DarwinMallocZone* z, size_t n) {
     if (own_zone(z)) return darwin::zone_block_memalign(static_cast<size_t>(getpagesize()), n);
     void* p = nullptr;
-    return posix_memalign(&p, static_cast<size_t>(getpagesize()), n) == 0 ? p : nullptr;
+    return darwin::memalign_cleared(&p, static_cast<size_t>(getpagesize()), n) == 0 ? p : nullptr;
 }
 void zone_free(DarwinMallocZone*, void* p) { darwin::free_keeping_readable(p); }
 void* zone_realloc(DarwinMallocZone* z, void* p, size_t n) {
@@ -1399,7 +1422,7 @@ void zone_destroy(DarwinMallocZone*) {}
 void* zone_memalign(DarwinMallocZone* z, size_t align, size_t n) {
     if (own_zone(z)) return darwin::zone_block_memalign(align, n);
     void* p = nullptr;
-    return posix_memalign(&p, std::max<size_t>(align, sizeof(void*)), n) == 0 ? p : nullptr;
+    return darwin::memalign_cleared(&p, std::max<size_t>(align, sizeof(void*)), n) == 0 ? p : nullptr;
 }
 void zone_free_definite(DarwinMallocZone*, void* p, size_t) { darwin::free_keeping_readable(p); }
 size_t zone_pressure_relief(DarwinMallocZone*, size_t) { return 0; }
@@ -1591,10 +1614,12 @@ struct RunLoopObj : objc::ObjcObject {
     bool woken = false;
     bool is_main = false;
     std::atomic<bool> stop{false};  // CFRunLoopStop: the innermost run of this loop returns kCFRunLoopRunStopped
+    std::atomic<bool> waiting{false};  // CFRunLoopIsWaiting: a run of it has nothing to do
 };
 struct RlSource : objc::ObjcObject {
     uintptr_t ctx[10] = {};  // CFRunLoopSourceContext version 0
     std::atomic<bool> signaled{false};
+    std::atomic<bool> valid{true};
     std::mutex mtx;
     std::vector<RunLoopObj*> loops;
     ~RlSource() {
@@ -1828,6 +1853,7 @@ void compat_cf_runloop_add_source(void* rl_raw, void* src_raw, void* mode_obj) {
     RunLoopObj* rl = as_run_loop(rl_raw);
     if (!rl || !src_raw) return;
     auto* s = static_cast<RlSource*>(src_raw);
+    if (!s->valid.load(std::memory_order_acquire)) return;
     const std::string mode = mode_obj ? cf_string_utf8(mode_obj) : kDefaultMode;
     {
         std::lock_guard lock(rl->mtx);
@@ -1861,6 +1887,41 @@ void compat_cf_runloop_remove_source(void* rl_raw, void* src_raw, void* mode_obj
     }
     if (!removed) return;
     if (s->ctx[8]) reinterpret_cast<void (*)(void*, void*, void*)>(s->ctx[8])(s->info(), rl, mode_obj);
+    objc::release_object(s);
+}
+// CFRunLoopSourceInvalidate: out of every loop and mode it is in, and it never fires again.
+void compat_cf_runloop_source_invalidate(void* src_raw) {
+    if (!src_raw) return;
+    auto* s = static_cast<RlSource*>(src_raw);
+    if (!s->valid.exchange(false, std::memory_order_acq_rel)) return;
+    std::vector<RunLoopObj*> loops;
+    {
+        std::lock_guard lock(s->mtx);
+        loops.swap(s->loops);
+    }
+    objc::retain_object(s);
+    for (RunLoopObj* rl : loops) {
+        std::vector<std::string> modes;
+        {
+            std::lock_guard lock(rl->mtx);
+            for (auto it = rl->sources.begin(); it != rl->sources.end();) {
+                if (it->first == s) {
+                    modes.push_back(it->second);
+                    it = rl->sources.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (const std::string& mode : modes) {
+            if (s->ctx[8]) {
+                void* const text = cf_make_string(mode);
+                reinterpret_cast<void (*)(void*, void*, void*)>(s->ctx[8])(s->info(), rl, text);
+                objc::release_object(static_cast<objc::ObjcObject*>(text));
+            }
+            objc::release_object(s);
+        }
+    }
     objc::release_object(s);
 }
 void wake_loop(RunLoopObj* rl) {
@@ -1913,6 +1974,9 @@ int32_t run_in_mode(const std::string& mode, double seconds, bool return_after_s
         rl->mode_stack.push_back(mode);
     }
     int32_t result = kRunTimedOut;
+    // A block for the main queue ends the wait below. A program that runs this loop itself instead of -[NSApplication run]
+    // (Swift's main actor does) waited for the 50 ms of a turn with each one until 0.6.27.
+    if (rl->is_main) main_run_loop_wakes_for_blocks();
     for (bool waited = false;; waited = true) {
         int handled = 0;
         if (rl->is_main) {
@@ -1944,11 +2008,15 @@ int32_t run_in_mode(const std::string& mode, double seconds, bool return_after_s
         if (now >= deadline) break;
         const auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
         if (rl->is_main) {
+            rl->waiting.store(true, std::memory_order_release);
             main_run_loop_wait(std::max<int64_t>(1, std::min<int64_t>(left_ms, 50)));
+            rl->waiting.store(false, std::memory_order_release);
         } else {
             std::unique_lock lock(rl->mtx);
+            rl->waiting.store(true, std::memory_order_release);
             rl->cv.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(100)),
                               [&] { return rl->woken || rl->stop.load() || any_signaled_locked(rl, mode); });
+            rl->waiting.store(false, std::memory_order_release);
             rl->woken = false;
             lock.unlock();
             perform_activity(rl, kActivityAfterWaiting, mode);
@@ -4079,6 +4147,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg_str("AppKit", "_NSModalPanelRunLoopMode", "NSModalPanelRunLoopMode");
     reg_str("AppKit", "_NSPasteboardTypeString", "public.utf8-plain-text");
     reg_str("AppKit", "_NSPasteboardTypeFileURL", "public.file-url");
+    reg_str("AppKit", "_NSStringPboardType", "NSStringPboardType");
     // The AppKit notification names (NSWindowDid...Notification) are the core's (frameworks_ext.cpp): the game compares
     // them by pointer with the names of the notifications the core posts.
     for (const char* s : {"_NSBackgroundColorAttributeName",
@@ -4105,7 +4174,11 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     for (const char* s : {"_AVPlayerItemDidPlayToEndTimeNotification", "_AVPlayerItemFailedToPlayToEndTimeNotification",
                           "_AVPlayerItemFailedToPlayToEndTimeErrorKey", "_AVPlayerItemPlaybackStalledNotification",
                           "_AVURLAssetPreferPreciseDurationAndTimingKey", "_AVAudioTimePitchAlgorithmSpectral",
-                          "_AVAudioTimePitchAlgorithmTimeDomain", "_AVAudioTimePitchAlgorithmVarispeed"}) {
+                          "_AVAudioTimePitchAlgorithmTimeDomain", "_AVAudioTimePitchAlgorithmVarispeed",
+                          "_AVCaptureSessionPresetLow", "_AVCaptureSessionPresetMedium", "_AVCaptureSessionPresetHigh",
+                          "_AVCaptureSessionPresetPhoto", "_AVCaptureSessionPreset320x240", "_AVCaptureSessionPreset352x288",
+                          "_AVCaptureSessionPreset640x480", "_AVCaptureSessionPreset960x540",
+                          "_AVCaptureSessionPreset1280x720", "_AVCaptureSessionPreset1920x1080"}) {
         reg_str_named("AVFoundation", s);
     }
     reg_str("CoreVideo", "_kCVPixelBufferOpenGLCompatibilityKey", "OpenGLCompatibility");
@@ -4175,6 +4248,10 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg_str("Carbon", "_kTISCategoryKeyboardInputSource", "TISCategoryKeyboardInputSource");
     reg_str("Carbon", "_kTISPropertyInputSourceIsSelectCapable", "TISPropertyInputSourceIsSelectCapable");
     reg_str("Carbon", "_kTISTypeKeyboardInputMethodModeEnabled", "TISTypeKeyboardInputMethodModeEnabled");
+    reg_str("Carbon", "_kTISTypeKeyboardLayout", "TISTypeKeyboardLayout");
+    reg_str("Carbon", "_kTISNotifySelectedKeyboardInputSourceChanged",
+            "com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged");
+    reg_str("Foundation", "_NSUserActivityTypeBrowsingWeb", "NSUserActivityTypeBrowsingWeb");
     reg_str("Security", "_kSecAttrKeyType", "type");
     reg_str("Security", "_kSecAttrKeySizeInBits", "bsiz");
     reg_str("Security", "_kSecAttrKeyTypeRSA", "42");
@@ -4391,6 +4468,29 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         void* url = (url_cls && text) ? msg(url_cls, "URLWithString:", text) : nullptr;
         if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // "Create": the caller releases
         return url;
+    });
+    // CFURLCreateWithString(allocator, text, baseURL).
+    reg("CoreFoundation", "_CFURLCreateWithString", +[](void*, void* text, void* base) -> void* {
+        objc::ObjcClass* const url_cls = objc::lookup_class("NSURL");
+        if (!url_cls || !text) return nullptr;
+        void* const url = base ? msg(url_cls, "URLWithString:relativeToURL:", text, base) : msg(url_cls, "URLWithString:", text);
+        if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // "Create": the caller releases
+        return url;
+    });
+    reg("CoreFoundation", "_CFDateCreate", +[](void*, double at) -> void* {
+        void* const date = msg(objc::lookup_class("NSDate"), "dateWithTimeIntervalSinceReferenceDate:", at);
+        if (date) objc::retain_object(static_cast<objc::ObjcObject*>(date));
+        return date;
+    });
+    reg("CoreFoundation", "_CFDateGetAbsoluteTime", +[](void* date) -> double {
+        return date ? msg<double>(date, "timeIntervalSinceReferenceDate") : 0.0;
+    });
+    // CFPropertyListCreateWithData(allocator, data, options, format*, error*): Foundation's own reader.
+    reg("CoreFoundation", "_CFPropertyListCreateWithData", +[](void*, void* data, uint64_t options, void* format, void* error) -> void* {
+        objc::ObjcClass* const reader = objc::lookup_class("NSPropertyListSerialization");
+        void* const list = reader && data ? msg(reader, "propertyListWithData:options:format:error:", data, options, format, error) : nullptr;
+        if (list) objc::retain_object(static_cast<objc::ObjcObject*>(list));
+        return list;
     });
     // CFNotificationCenter: there are no other processes and no system notifications here, so the centers are one
     // token each and observers are accepted and never called. Unity's player observes the distributed center at
@@ -4753,6 +4853,30 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg("CoreText", "_CTFontCreatePathForGlyph", +[](void*, uint16_t, const void*) -> void* {
         UE4_ONCE("CTFontCreatePathForGlyph", "CoreText glyph paths are not available here: NULL");
         return nullptr;
+    });
+    // Which fonts there are: none of macOS's are here, so a search finds none, and a game falls back on what it brings. A
+    // descriptor is the dictionary it was made from.
+    reg_str("CoreText", "_kCTFontFamilyNameAttribute", "NSFontFamilyAttribute");
+    reg_str("CoreText", "_kCTFontNameAttribute", "NSFontNameAttribute");
+    reg_str("CoreText", "_kCTFontStyleNameAttribute", "NSFontFaceAttribute");
+    reg_str("CoreText", "_kCTFontSizeAttribute", "NSFontSizeAttribute");
+    reg_str("CoreText", "_kCTFontTraitsAttribute", "NSCTFontTraitsAttribute");
+    reg_str("CoreText", "_kCTFontURLAttribute", "NSCTFontFileURLAttribute");
+    reg("CoreText", "_CTFontDescriptorCreateWithAttributes", +[](void* attributes) -> void* {
+        return attributes ? msg(attributes, "copy") : msg(objc::lookup_class("NSDictionary"), "new");
+    });
+    reg("CoreText", "_CTFontDescriptorCopyAttribute", +[](void* descriptor, void* name) -> void* {
+        void* const value = descriptor && name ? msg(descriptor, "objectForKey:", name) : nullptr;
+        if (value) objc::retain_object(static_cast<objc::ObjcObject*>(value));
+        return value;
+    });
+    reg("CoreText", "_CTFontCollectionCreateWithFontDescriptors", +[](void* descriptors, void*) -> void* {
+        return descriptors ? msg(descriptors, "copy") : msg(objc::lookup_class("NSArray"), "new");
+    });
+    reg("CoreText", "_CTFontCollectionCreateFromAvailableFonts", +[](void*) -> void* { return msg(objc::lookup_class("NSArray"), "new"); });
+    reg("CoreText", "_CTFontCollectionCreateMatchingFontDescriptors", +[](void*) -> void* {
+        UE4_ONCE("CTFontCollectionCreateMatchingFontDescriptors", "macOS's fonts are not available here: an empty list");
+        return msg(objc::lookup_class("NSArray"), "new");
     });
     for (const char* s : {"_kCIContextUseSoftwareRenderer", "_kCIInputAspectRatioKey", "_kCIInputImageKey", "_kCIInputScaleKey"}) {
         reg_str_named("CoreImage", s);
@@ -5117,6 +5241,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "_pthread_from_mach_thread_np", &compat_pthread_from_mach_thread_np);
     reg(sys, "_pthread_getschedparam", &compat_pthread_getschedparam);
     reg(sys, "_backtrace", &compat_backtrace);
+    reg(sys, "_backtrace_from_fp", &compat_backtrace_from_fp);
     reg(sys, "_uuid_generate", &compat_uuid_generate);
     reg(sys, "_uuid_unparse", &compat_uuid_unparse);
     reg(sys, "_uuid_unparse_upper", &compat_uuid_unparse);
@@ -5151,6 +5276,11 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         reg(sys, "_CC_SHA512", &cc::sha512);
         reg(sys, "_CC_SHA512_Init", &cc::sha512_init);
         reg(sys, "_CC_SHA512_Update", &cc::sha512_update);
+        reg(sys, "_CCHmacInit", &cc::hmac_init);
+        reg(sys, "_CCHmacUpdate", &cc::hmac_update);
+        reg(sys, "_CCHmacFinal", &cc::hmac_final);
+        reg(sys, "_CCHmac", &cc::hmac);
+        reg(sys, "_CCKeyDerivationPBKDF", &cc::pbkdf2);
         reg(sys, "_CC_SHA512_Final", &cc::sha512_final);
     }
     reg(sys, "_OSAtomicEnqueue", &compat_osatomic_enqueue);
@@ -5356,6 +5486,67 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cf, "_CFRunLoopAddSource", &compat_cf_runloop_add_source);
     reg(cf, "_CFRunLoopRemoveSource", &compat_cf_runloop_remove_source);
     reg(cf, "_CFRunLoopSourceSignal", &compat_cf_runloop_source_signal);
+    reg(cf, "_CFRunLoopSourceInvalidate", &compat_cf_runloop_source_invalidate);
+    reg(cf, "_CFRunLoopSourceIsValid", +[](void* s) -> uint8_t { return s && static_cast<RlSource*>(s)->valid.load(std::memory_order_acquire); });
+    // .NET waits for "true" before it stops a loop of its own.
+    reg(cf, "_CFRunLoopIsWaiting", +[](void* rl_raw) -> uint8_t {
+        RunLoopObj* const rl = as_run_loop(rl_raw);
+        return rl && rl->waiting.load(std::memory_order_acquire);
+    });
+    // SystemConfiguration's store of the network's state. Changes are not told: the source never fires (a phone that goes from one
+    // network to another breaks the connections, which a game notices by itself).
+    const char* sc = "SystemConfiguration";
+    reg(sc, "_SCDynamicStoreCreate", +[](void*, void*, void*, void*) -> void* {
+        UE4_ONCE("SCDynamicStoreCreate", "changes of the network are not reported");
+        return msg(objc::lookup_class("NSMutableDictionary"), "new");
+    });
+    reg(sc, "_SCDynamicStoreCreateRunLoopSource", +[](void*, void*, long) -> void* {
+        static const uintptr_t kSilent[10] = {};
+        return compat_cf_runloop_source_create(nullptr, 0, kSilent);
+    });
+    reg(sc, "_SCDynamicStoreSetNotificationKeys", +[](void*, void*, void*) -> uint8_t { return 1; });
+    reg(sc, "_SCDynamicStoreSetDispatchQueue", +[](void*, void*) -> uint8_t { return 1; });
+    reg(sc, "_SCDynamicStoreCopyValue", +[](void*, void*) -> void* { return nullptr; });
+    reg(sc, "_SCDynamicStoreCopyKeyList", +[](void*, void*) -> void* { return msg(objc::lookup_class("NSArray"), "new"); });
+    reg(sc, "_SCDynamicStoreKeyCreateNetworkServiceEntity", +[](void*, void* domain, void* service, void* entity) -> void* {
+        std::string key = cf_string_utf8(domain) + "/Network/Service/" + cf_string_utf8(service);
+        if (entity) key += "/" + cf_string_utf8(entity);
+        return cf_make_string(key);
+    });
+    // FSEvents: what changes in folders. A stream is made and says nothing: nobody but the game itself writes into its folders.
+    struct FsStream {
+        std::atomic<int> refs{1};
+        void* info = nullptr;
+        void (*release)(const void*) = nullptr;
+    };
+    const char* fs = "CoreServices";
+    reg(fs, "_FSEventStreamCreate", +[](void*, void*, const uintptr_t* context, void* paths, uint64_t, double, uint32_t) -> void* {
+        UE4_ONCE("FSEventStreamCreate", "changes in folders are not reported");
+        (void)paths;
+        auto* s = new FsStream;
+        if (context) {  // {version, info, retain, release, copyDescription}
+            s->info = reinterpret_cast<void*>(context[1]);
+            if (context[2]) s->info = const_cast<void*>(reinterpret_cast<const void* (*)(const void*)>(context[2])(s->info));
+            s->release = reinterpret_cast<void (*)(const void*)>(context[3]);
+        }
+        return s;
+    });
+    reg(fs, "_FSEventStreamRetain", +[](FsStream* s) { if (s) s->refs.fetch_add(1, std::memory_order_relaxed); });
+    reg(fs, "_FSEventStreamRelease", +[](FsStream* s) {
+        if (!s || s->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+        if (s->release) s->release(s->info);
+        delete s;
+    });
+    reg(fs, "_FSEventStreamScheduleWithRunLoop", +[](void*, void*, void*) {});
+    reg(fs, "_FSEventStreamUnscheduleFromRunLoop", +[](void*, void*, void*) {});
+    reg(fs, "_FSEventStreamSetDispatchQueue", +[](void*, void*) {});
+    reg(fs, "_FSEventStreamStart", +[](void*) -> uint8_t { return 1; });
+    reg(fs, "_FSEventStreamStop", +[](void*) {});
+    reg(fs, "_FSEventStreamInvalidate", +[](void*) {});
+    reg(fs, "_FSEventStreamFlushSync", +[](void*) {});
+    reg(fs, "_FSEventStreamFlushAsync", +[](void*) -> uint64_t { return 0; });
+    reg(fs, "_FSEventStreamGetLatestEventId", +[](void*) -> uint64_t { return 0; });
+    reg(fs, "_FSEventsGetCurrentEventId", +[]() -> uint64_t { return 0; });
     reg(cf, "_CFRunLoopWakeUp", &compat_cf_runloop_wakeup);
     reg(cf, "_CFRunLoopCopyCurrentMode", &compat_cf_runloop_copy_current_mode);
     reg(cf, "_CFRunLoopRunInMode", &compat_cf_runloop_run_in_mode);
@@ -5700,6 +5891,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cg, "_CGRectNull", s_rect_null);
     reg(cg, "_CGRectInfinite", s_rect_infinite);
     reg(cg, "_CGPointZero", s_point_zero);
+    reg(cg, "_CGSizeZero", s_point_zero);  // two zeros as well, and constant
     reg(cg, "_CGRectIsNull", +[](double x, double y, double, double) -> bool { return x == HUGE_VAL || y == HUGE_VAL; });
 
     // --- CoreVideo --------------------------------------------------------------------------------------------------
@@ -6269,6 +6461,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     // The libSystem calls with macOS behaviour (darwin_libsystem_ext.cpp): they replace the fallbacks above of the same
     // name (contexts, Mach thread suspension, getifaddrs, getpwuid, sendmsg / recvmsg, termios, posix_spawn).
     darwin::register_libsystem_ext(resolver);
+    darwin::register_swift_support(resolver, &dyld, app_executable_name());
     register_core_haptics(resolver);
 
     MLR_LOGI(kTag, "Darwin compatibility shims registered: libSystem / Mach / malloc zones, CFRunLoop + NSThread (main thread tid "

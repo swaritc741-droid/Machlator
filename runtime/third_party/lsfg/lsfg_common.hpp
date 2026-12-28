@@ -321,6 +321,8 @@ public:
     LsfgPass() = default;
     LsfgPass(const Device& device, const LsfgShaders& shaders, uint32_t shader_id,
              LsfgBindings bindings);
+    // Machlator: a pass of our own, from SPIR-V in the library (LsfgSettle).
+    LsfgPass(const Device& device, const uint32_t* spirv, size_t bytes, LsfgBindings bindings);
     ~LsfgPass();
 
     LsfgPass(const LsfgPass&) = delete;
@@ -347,6 +349,7 @@ public:
     void BindSet(VkCommandBuffer cmdbuf, VkDescriptorSet set) const;
 
 private:
+    void Build(const std::vector<VkShaderModule>& modules, LsfgBindings bindings);
     void Release();
 
     VkDevice device{VK_NULL_HANDLE};

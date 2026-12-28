@@ -1,0 +1,22 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+// How fast does the graphics chip run right now (metal_runtime_gpu_clock.inl)? 512 operations to a turn, exclusive or and
+// addition in turn, by numbers the compiler does not know: it can leave none out. Eight chains side by side, so that no
+// step has to wait for the one before it and no compiler has to fill in pauses of its own.
+// Compiled offline to SPIR-V and embedded as clock_probe.spv.inc:
+//   glslangValidator -V --target-env vulkan1.2 clock_probe.comp -o a.spv
+//   spirv-opt --target-env=vulkan1.2 -O --strip-debug a.spv -o b.spv     (then its words as numbers)
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Out { uint v; };
+layout(push_constant) uniform Push { uvec2 to; uint turns, a, b; } p;
+#define EACH(op) x0 op; x1 op; x2 op; x3 op; x4 op; x5 op; x6 op; x7 op;
+#define S16 EACH(^= a) EACH(+= b)
+#define S128 S16 S16 S16 S16 S16 S16 S16 S16
+void main() {
+    const uint a = p.a, b = p.b, l = gl_LocalInvocationIndex;
+    uint x0 = l, x1 = l + 1u, x2 = l + 2u, x3 = l + 3u, x4 = l + 4u, x5 = l + 5u, x6 = l + 6u, x7 = l + 7u;
+    for (uint i = 0u; i < p.turns; ++i) { S128 S128 S128 S128 }
+    const uint all = x0 ^ x1 ^ x2 ^ x3 ^ x4 ^ x5 ^ x6 ^ x7;
+    if (all == 0x5EED0C10u) Out(p.to).v = all;  // it has to look as if it mattered
+}

@@ -121,6 +121,8 @@ bool read_image_header(const uint8_t* b, size_t n, ImageHeader* h) {
     return false;
 }
 
+std::string url_path(const void* url);  // frameworks_controls.inl
+
 // NSFileHandle's descriptor is read with plain read(2): a network game's file (runtime/vfs) is fetched whole first,
 // and one opened for writing is the overlay's copy.
 int open_for_file_handle(const std::string& path, int flags) {
@@ -347,19 +349,52 @@ FileHandleObj* new_file_handle(int fd, bool close_on_dealloc) {
     return file_handle_init(objc::alloc_object(g_cls_file_handle, sizeof(FileHandleObj)), fd, close_on_dealloc);
 }
 // Reads until `limit` bytes or end of file; `once` = return after the first read that got anything (availableData).
-CFDataObj* file_handle_read(FileHandleObj* fh, size_t limit, bool once) {
-    std::vector<uint8_t> out;
-    if (fh && fh->fd >= 0) {
-        uint8_t buf[65536];
-        while (out.size() < limit) {
-            const ssize_t got = ::read(fh->fd, buf, std::min(sizeof(buf), limit - out.size()));
-            if (got < 0 && errno == EINTR) continue;
-            if (got <= 0) break;
-            out.insert(out.end(), buf, buf + got);
-            if (once) break;
-        }
+// `err`: the errno of a read that failed, 0 without one.
+CFDataObj* file_handle_read(FileHandleObj* fh, size_t limit, bool once, int* err = nullptr) {
+    CFDataObj* d = new_data(nullptr, 0);
+    std::vector<uint8_t>& out = d->bytes;
+    const int fd = fh ? fh->fd : -1;
+    if (err) *err = fd < 0 ? EBADF : 0;
+    if (fd < 0) return d;
+    // How much of a file is left is known beforehand: it is read to its place, in one go. A pipe or a socket is not.
+    struct stat st{};
+    size_t step = 65536;
+    if (!once && ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        const off_t at = ::lseek(fd, 0, SEEK_CUR);
+        if (at >= 0) step = at < st.st_size ? static_cast<size_t>(st.st_size - at) : 1;
     }
-    return new_data(out.data(), out.size());
+    size_t got = 0;
+    while (got < limit) {
+        const size_t want = std::min(step, limit - got);
+        if (out.size() < got + want) out.resize(got + want);
+        const ssize_t n = ::read(fd, out.data() + got, want);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && err) *err = errno;
+        if (n <= 0) break;
+        got += static_cast<size_t>(n);
+        if (once) break;
+        if (got == out.size()) step = 65536;  // the end is close, or the file has grown meanwhile
+    }
+    out.resize(got);
+    return d;
+}
+int file_handle_write(FileHandleObj* fh, const std::vector<uint8_t>& bytes) {  // 0 or an errno
+    if (!fh || fh->fd < 0) return EBADF;
+    size_t off = 0;
+    while (off < bytes.size()) {
+        const ssize_t w = ::write(fh->fd, bytes.data() + off, bytes.size() - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return w < 0 ? errno : ENOSPC;
+        off += static_cast<size_t>(w);
+    }
+    return 0;
+}
+// The answer of the methods with an error: YES and no error, or NO with it.
+bool file_handle_done(int err, void** error, bool writing, const char* what) {
+    if (error) *error = nullptr;
+    if (!err) return true;
+    set_file_error_out(error, err, writing, std::string("The file couldn\u2019t be ") + what + ".");
+    return false;
 }
 
 // --- NSURL resource values ---------------------------------------------------------------------------------------------
@@ -530,8 +565,7 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
     using objc::SEL;
     ObjcClass* nsobj = objc::lookup_class("NSObject");
     auto cls_or_new = [&](const char* name, size_t size) {
-        ObjcClass* c = objc::lookup_class(name);
-        if (!c) c = objc::register_class(name, nsobj, size);
+        ObjcClass* c = objc::register_class(name, nsobj, size);
         resolver.register_host_symbol(std::string("_OBJC_CLASS_$_") + name, c);
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;
@@ -558,6 +592,7 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
     });
     M(alert, "setShowsHelp:", +[](void*, SEL, bool) {});
     M(alert, "setIcon:", +[](void*, SEL, void*) {});
+    M(alert, "setDelegate:", +[](void*, SEL, void*) {});  // asked only when the help button is pressed
     M(alert, "setAccessoryView:", +[](void* self, SEL, ObjcObject* view) {
         AlertInfo& a = alert_info(self);
         if (view) objc::retain_object(view);
@@ -601,15 +636,17 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
           bool planar, void* cs, int64_t bpr, int64_t bpp) -> void* {
           return bitmap_rep_init_planes(self, s, planes, w, h, bps, spp, alpha, planar, cs, 0, bpr, bpp);
       });
-    M(rep, "initWithData:", +[](BitmapRepObj* self, SEL, CFDataObj* d) -> void* {
+    M(rep, "initWithData:", MLR_READING_CONTAINERS(+[](BitmapRepObj* self, SEL, CFDataObj* d) -> void* {
+        objc::vouch_unkept(d);
         if (!d) { if (self) objc::release_object(self); return nullptr; }
         return bitmap_rep_init_encoded(self, d->bytes.data(), d->bytes.size(), "-[NSBitmapImageRep initWithData:]");
-    });
-    CM(rep, "imageRepWithData:", +[](ObjcClass*, SEL, CFDataObj* d) -> void* {
+    }));
+    CM(rep, "imageRepWithData:", MLR_READING_CONTAINERS(+[](ObjcClass*, SEL, CFDataObj* d) -> void* {
+        objc::vouch_unkept(d);
         if (!d) return nullptr;
         BitmapRepObj* r = new_bitmap_rep_from(d->bytes.data(), d->bytes.size(), "+[NSBitmapImageRep imageRepWithData:]");
         return r ? objc::autorelease_object(r) : nullptr;
-    });
+    }));
     M(rep, "bitmapData", +[](BitmapRepObj* r, SEL) -> void* { return bitmap_rep_pixels(r); });
     M(rep, "pixelsWide", +[](BitmapRepObj* r, SEL) -> int64_t { return r ? int64_t(r->width) : 0; });
     M(rep, "pixelsHigh", +[](BitmapRepObj* r, SEL) -> int64_t { return r ? int64_t(r->height) : 0; });
@@ -657,10 +694,11 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
         M(img, "initWithContentsOfURL:", +[](void* self, SEL, CFStringObj* url) -> void* {
             return image_init_with_file(self, url ? url->utf8 : std::string());
         });
-        M(img, "initWithData:", +[](void* self, SEL, CFDataObj* d) -> void* {
+        M(img, "initWithData:", MLR_READING_CONTAINERS(+[](void* self, SEL, CFDataObj* d) -> void* {
+            objc::vouch_unkept(d);
             if (!d) { if (self) objc::release_object(static_cast<ObjcObject*>(self)); return nullptr; }
             return image_init_with_bytes(self, d->bytes.data(), d->bytes.size(), "NSData");
-        });
+        }));
         M(img, "size", +[](void* self, SEL) -> NSSize {
             std::lock_guard lock(g_images_mtx);
             auto it = g_images.find(self);
@@ -752,6 +790,9 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
     // --- NSFileHandle / NSPipe ---
     ObjcClass* fhc = cls_or_new("NSFileHandle", sizeof(FileHandleObj));
     g_cls_file_handle = fhc;
+    // One that +fileHandleFor... made closes its file when its pool does, unless the game took a reference. Host code holds
+    // handles by reference only (NSPipe, NSTask). Until 0.6.46 each stayed, with the file open unless the game closed it.
+    objc::set_pool_managed(fhc, true);
     M(fhc, "initWithFileDescriptor:", +[](void* self, SEL, int fd) -> void* { return file_handle_init(self, fd, false); });
     M(fhc, "initWithFileDescriptor:closeOnDealloc:", +[](void* self, SEL, int fd, bool c) -> void* { return file_handle_init(self, fd, c); });
     for (const char* sel : {"fileHandleWithStandardInput", "fileHandleWithStandardOutput", "fileHandleWithStandardError"}) {
@@ -776,19 +817,13 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
         return fd < 0 ? nullptr : objc::autorelease_object(new_file_handle(fd, true));
     });
     M(fhc, "fileDescriptor", +[](FileHandleObj* fh, SEL) -> int { return fh ? fh->fd : -1; });
-    M(fhc, "availableData", +[](FileHandleObj* fh, SEL) -> void* { return objc::autorelease_object(file_handle_read(fh, SIZE_MAX, true)); });
-    M(fhc, "readDataToEndOfFile", +[](FileHandleObj* fh, SEL) -> void* { return objc::autorelease_object(file_handle_read(fh, SIZE_MAX, false)); });
-    M(fhc, "readDataOfLength:", +[](FileHandleObj* fh, SEL, uint64_t n) -> void* { return objc::autorelease_object(file_handle_read(fh, n, false)); });
-    M(fhc, "writeData:", +[](FileHandleObj* fh, SEL, CFDataObj* d) {
-        if (!fh || fh->fd < 0 || !d) return;
-        size_t off = 0;
-        while (off < d->bytes.size()) {
-            const ssize_t w = ::write(fh->fd, d->bytes.data() + off, d->bytes.size() - off);
-            if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) break;
-            off += size_t(w);
-        }
-    });
+    M(fhc, "availableData", +[](FileHandleObj* fh, SEL) -> void* { return objc::autorelease_fresh(file_handle_read(fh, SIZE_MAX, true)); });
+    M(fhc, "readDataToEndOfFile", +[](FileHandleObj* fh, SEL) -> void* { return objc::autorelease_fresh(file_handle_read(fh, SIZE_MAX, false)); });
+    M(fhc, "readDataOfLength:", +[](FileHandleObj* fh, SEL, uint64_t n) -> void* { return objc::autorelease_fresh(file_handle_read(fh, n, false)); });
+    M(fhc, "writeData:", MLR_READING_CONTAINERS(+[](FileHandleObj* fh, SEL, CFDataObj* d) {
+        objc::vouch_unkept(d);
+        if (d) file_handle_write(fh, d->bytes);
+    }));
     M(fhc, "closeFile", +[](FileHandleObj* fh, SEL) {
         if (fh && fh->fd >= 0) ::close(fh->fd);
         if (fh) fh->fd = -1;
@@ -803,6 +838,61 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
         const off_t o = (fh && fh->fd >= 0) ? ::lseek(fh->fd, 0, SEEK_CUR) : -1;
         return o < 0 ? 0 : uint64_t(o);
     });
+    // The same with an error, macOS 10.15's (Sniper Elite 4 reads all its files with them).
+    static void* (*const s_read)(FileHandleObj*, uint64_t, void**) = +[](FileHandleObj* fh, uint64_t n, void** error) -> void* {
+        int err = 0;
+        CFDataObj* const d = file_handle_read(fh, n, false, &err);
+        if (file_handle_done(err, error, false, "read")) return objc::autorelease_fresh(d);
+        objc::release_object(d);
+        return nullptr;
+    };
+    M(fhc, "readDataUpToLength:error:", +[](FileHandleObj* fh, SEL, uint64_t n, void** error) -> void* { return s_read(fh, n, error); });
+    M(fhc, "readDataToEndOfFileAndReturnError:", +[](FileHandleObj* fh, SEL, void** error) -> void* { return s_read(fh, SIZE_MAX, error); });
+    M(fhc, "writeData:error:", MLR_READING_CONTAINERS(+[](FileHandleObj* fh, SEL, CFDataObj* d, void** error) -> bool {
+        objc::vouch_unkept(d);
+        return file_handle_done(d ? file_handle_write(fh, d->bytes) : 0, error, true, "saved");
+    }));
+    static const auto s_seek = [](FileHandleObj* fh, int64_t at, int whence, uint64_t* now) -> int {
+        const off_t o = fh && fh->fd >= 0 ? ::lseek(fh->fd, static_cast<off_t>(at), whence) : -1;
+        if (o < 0) return fh && fh->fd >= 0 ? errno : EBADF;
+        if (now) *now = static_cast<uint64_t>(o);
+        return 0;
+    };
+    M(fhc, "seekToOffset:error:", +[](FileHandleObj* fh, SEL, uint64_t at, void** error) -> bool {
+        return file_handle_done(s_seek(fh, static_cast<int64_t>(at), SEEK_SET, nullptr), error, false, "read");
+    });
+    M(fhc, "seekToEndReturningOffset:error:", +[](FileHandleObj* fh, SEL, uint64_t* at, void** error) -> bool {
+        return file_handle_done(s_seek(fh, 0, SEEK_END, at), error, false, "read");
+    });
+    M(fhc, "getOffset:error:", +[](FileHandleObj* fh, SEL, uint64_t* at, void** error) -> bool {
+        return file_handle_done(s_seek(fh, 0, SEEK_CUR, at), error, false, "read");
+    });
+    // Truncating leaves the position at the new end.
+    static const auto s_truncate = [](FileHandleObj* fh, uint64_t at) -> int {
+        if (!fh || fh->fd < 0) return EBADF;
+        if (::ftruncate(fh->fd, static_cast<off_t>(at)) != 0) return errno;
+        return s_seek(fh, static_cast<int64_t>(at), SEEK_SET, nullptr);
+    };
+    M(fhc, "truncateFileAtOffset:", +[](FileHandleObj* fh, SEL, uint64_t at) { s_truncate(fh, at); });
+    M(fhc, "truncateAtOffset:error:", +[](FileHandleObj* fh, SEL, uint64_t at, void** error) -> bool {
+        return file_handle_done(s_truncate(fh, at), error, true, "saved");
+    });
+    M(fhc, "synchronizeAndReturnError:", +[](FileHandleObj* fh, SEL, void** error) -> bool {
+        return file_handle_done(!fh || fh->fd < 0 ? EBADF : ::fsync(fh->fd) != 0 ? errno : 0, error, true, "saved");
+    });
+    M(fhc, "closeAndReturnError:", +[](FileHandleObj* fh, SEL, void** error) -> bool {
+        const int fd = fh ? std::exchange(fh->fd, -1) : -1;
+        return file_handle_done(fd >= 0 && ::close(fd) != 0 ? errno : 0, error, true, "saved");
+    });
+    static const auto s_open_url = [](void* url, int flags, void** error) -> void* {
+        const int fd = open_for_file_handle(url_path(url), flags);
+        const int err = fd < 0 ? errno : 0;
+        if (!file_handle_done(err, error, flags != O_RDONLY, "opened")) return nullptr;
+        return objc::autorelease_object(new_file_handle(fd, true));
+    };
+    CM(fhc, "fileHandleForReadingFromURL:error:", +[](ObjcClass*, SEL, void* url, void** error) -> void* { return s_open_url(url, O_RDONLY, error); });
+    CM(fhc, "fileHandleForWritingToURL:error:", +[](ObjcClass*, SEL, void* url, void** error) -> void* { return s_open_url(url, O_WRONLY, error); });
+    CM(fhc, "fileHandleForUpdatingURL:error:", +[](ObjcClass*, SEL, void* url, void** error) -> void* { return s_open_url(url, O_RDWR, error); });
     M(fhc, "setReadabilityHandler:", +[](FileHandleObj* fh, SEL, void* block) {
         if (block) MLR_LOGW(kTag, "-[NSFileHandle setReadabilityHandler:] on fd %d: not supported, the handler is never called", fh ? fh->fd : -1);
     });

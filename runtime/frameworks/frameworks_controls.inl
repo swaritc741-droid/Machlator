@@ -73,6 +73,14 @@ std::atomic<bool> g_ui_dirty{false};
 std::string g_ui_last_form;                                     // main thread: what the sink was given last
 std::mutex g_attr_mtx;                                          // the text of NSAttributedString objects
 std::unordered_set<const void*> g_ui_watched;                   // objects whose entries go with them (ui_watch)
+
+struct UiTrack {
+    const void* view;
+    TrackingAreaObj* area;  // retained
+    bool inside;            // its owner believes that the mouse is in it
+};
+std::vector<UiTrack> g_ui_tracks;                                             // under g_ui_mtx
+std::unordered_map<const void*, std::pair<double, double>> g_ui_track_asked;  // view -> its size at its last -updateTrackingAreas
 objc::ObjcClass* g_cls_ui_watch = nullptr;
 char g_ui_watch_key = 0;
 std::mutex g_open_cfg_mtx;
@@ -197,6 +205,11 @@ void ui_forget(const void* o) {
             g_ui_shown.erase(at);
             was_shown = true;
         }
+        g_ui_track_asked.erase(o);
+        std::erase_if(g_ui_tracks, [&](const UiTrack& t) {
+            if (t.view == o) drop.push_back(t.area);
+            return t.view == o;
+        });
     }
     {
         std::lock_guard lock(g_open_cfg_mtx);
@@ -516,7 +529,7 @@ std::string html_to_text(const std::string& html) {
 std::string document_text(const void* data) {
     std::string bytes;
     if (cf_kind_of(data) == CfKind::kData) {
-        const auto* d = static_cast<const CFDataObj*>(data);
+        const Readable<CFDataObj> d(data);
         bytes.assign(d->bytes.begin(), d->bytes.end());
     } else if (cf_is_string(data)) {
         bytes = cf_string_utf8(data);
@@ -1942,15 +1955,95 @@ void mlr_backtrace_symbols_fd(void* const* buffer, int size, int fd) {
     }
 }
 
+// NSTrackingAreaOptions.
+constexpr uint64_t kTrackEnterExit = 0x01, kTrackCursorUpdate = 0x04, kTrackAssumeInside = 0x100, kTrackVisibleRect = 0x200,
+                   kTrackWhileDragged = 0x400;
+
+// AppKit asks a view for its tracking areas once it is in a window and whenever its size changes, and tells their owners when
+// the mouse comes in. Unity's player hides the cursor only while it believes the mouse to be over its window, and knows that
+// from -mouseEntered: up to 0.6.43 nobody told it, and our arrow stood beside the cursor a game draws itself (issue 157).
+void ui_track_mouse(const std::vector<void*>& views, const NSEventObj* e) {
+    for (void* v : views) {
+        if (!overrides(v, g_cls_nsview, "updateTrackingAreas")) continue;
+        NSRect f{0.0, 0.0, view_w(), view_h()};
+        ui_own_frame(v, &f);
+        {
+            std::lock_guard lock(g_ui_mtx);
+            const auto [it, first] = g_ui_track_asked.try_emplace(v, f.w, f.h);
+            if (!first && it->second == std::pair(f.w, f.h)) continue;
+            it->second = {f.w, f.h};
+        }
+        ui_watch(v);
+        fw_msg<void>(v, "updateTrackingAreas");
+    }
+    struct Tell {
+        TrackingAreaObj* area;
+        bool in;
+    };
+    std::vector<Tell> tell;
+    const bool dragged = e->type == kEvLeftMouseDragged || e->type == kEvRightMouseDragged || e->type == kEvOtherMouseDragged;
+    {
+        std::lock_guard lock(g_ui_mtx);
+        for (UiTrack& t : g_ui_tracks) {
+            const uint64_t opt = t.area->options;
+            if (dragged && !(opt & kTrackWhileDragged)) continue;
+            bool in = std::find(views.begin(), views.end(), t.view) != views.end();
+            if (in && !(opt & kTrackVisibleRect)) {
+                double x = e->x, y = e->y;
+                const void* v = t.view;
+                for (int depth = 0; v && depth < 64; ++depth) {
+                    const auto it = g_ui.find(v);
+                    if (it == g_ui.end() || !it->second.own_frame) break;  // covers the window from here on
+                    x -= it->second.frame.x;
+                    y -= it->second.frame.y;
+                    v = it->second.parent;
+                }
+                const NSRect& r = t.area->rect;
+                in = x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+            }
+            if (in == t.inside) continue;
+            t.inside = in;
+            objc::retain_object(t.area);
+            tell.push_back({t.area, in});
+        }
+    }
+    std::stable_partition(tell.begin(), tell.end(), [](const Tell& t) { return !t.in; });  // out of the old one first
+    for (const Tell& t : tell) {
+        const auto say = [&](uint64_t type, const char* sel) {
+            if (!object_responds(t.area->owner, sel)) return;
+            auto* ev = static_cast<NSEventObj*>(objc::alloc_object(g_cls_nsevent, sizeof(NSEventObj)));
+            if (!ev) return;
+            ev->type = type;
+            ev->x = e->x;
+            ev->y = e->y;
+            ev->flags = e->flags;
+            ev->timestamp = e->timestamp;
+            ev->tracking = t.area;
+            if (input_path_first(std::string(sel) + " -> " + objc_class_name(t.area->owner))) {
+                MLR_LOGI(kInputTag, "Input path: %s -> %s (its tracking area)", sel, objc_class_name(t.area->owner));
+            }
+            fw_msg<void>(t.area->owner, sel, static_cast<void*>(ev));
+            ev->tracking = nullptr;
+            objc::release_object(ev);
+        };
+        if (t.area->options & kTrackEnterExit) say(t.in ? kEvMouseEntered : kEvMouseExited, t.in ? "mouseEntered:" : "mouseExited:");
+        if (t.in && (t.area->options & kTrackCursorUpdate)) say(kEvCursorUpdate, "cursorUpdate:");
+        objc::release_object(t.area);
+    }
+}
+void ui_tracks_reset() {
+    std::lock_guard lock(g_ui_mtx);
+    for (UiTrack& t : g_ui_tracks) t.inside = false;
+}
+
 void register_controls(loader::SymbolResolver& resolver) {
     using objc::IMP;
     using objc::ObjcClass;
     using objc::ObjcObject;
     using objc::SEL;
     ObjcClass* nsobj = objc::lookup_class("NSObject");
-    auto cls_or_new = [&](const char* name, ObjcClass* super, size_t size = 0) {
-        ObjcClass* c = objc::lookup_class(name);
-        if (!c) c = size ? objc::register_class(name, super, size) : objc::register_class(name, super);
+    auto cls_or_new = [&](const char* name, ObjcClass* super, size_t size = sizeof(ObjcObject)) {
+        ObjcClass* c = objc::register_class(name, super, size);
         resolver.register_host_symbol(std::string("_OBJC_CLASS_$_") + name, c);
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;
@@ -2122,6 +2215,37 @@ void register_controls(loader::SymbolResolver& resolver) {
                             "updateTrackingAreas", "removeConstraints"}) {
         AM(view, sel, +[](ObjcObject*, SEL) {});
     }
+    M(view, "addTrackingArea:", +[](ObjcObject* self, SEL, TrackingAreaObj* a) {
+        if (!self || !a) return;
+        {
+            std::lock_guard lock(g_ui_mtx);
+            for (const UiTrack& t : g_ui_tracks) {
+                if (t.view == self && t.area == a) return;
+            }
+            objc::retain_object(a);
+            g_ui_tracks.push_back({self, a, (a->options & kTrackAssumeInside) != 0});
+        }
+        ui_watch(self);
+    });
+    M(view, "removeTrackingArea:", +[](ObjcObject* self, SEL, TrackingAreaObj* a) {
+        bool had = false;
+        {
+            std::lock_guard lock(g_ui_mtx);
+            had = std::erase_if(g_ui_tracks, [&](const UiTrack& t) { return t.view == self && t.area == a; }) != 0;
+        }
+        if (had) objc::release_object(a);
+    });
+    M(view, "trackingAreas", +[](ObjcObject* self, SEL) -> void* {
+        auto* a = new_owning_array();
+        {
+            std::lock_guard lock(g_ui_mtx);
+            for (const UiTrack& t : g_ui_tracks) {
+                if (t.view == self) a->items.push_back(retain_any(t.area));
+            }
+        }
+        return objc::autorelease_object(a);
+    });
+    M(objc::lookup_class("NSEvent"), "trackingArea", +[](NSEventObj* ev, SEL) -> void* { return ev ? ev->tracking : nullptr; });
     for (const char* sel : {"viewWillMoveToWindow:", "viewWillMoveToSuperview:", "setToolTip:", "addConstraint:", "addConstraints:",
                             "removeConstraint:", "removeConstraints:", "setAppearance:", "setShadow:", "setAccessibilityLabel:",
                             "setAccessibilityIdentifier:", "setIdentifier:", "setFocusRingType:", "setCanDrawConcurrently:",
@@ -2358,6 +2482,10 @@ void register_controls(loader::SymbolResolver& resolver) {
         AM(win, sel, +[](ObjcObject*, SEL, void*) {});
     }
     AM(win, "addChildWindow:ordered:", +[](ObjcObject*, SEL, void*, int64_t) {});
+    AM(win, "childWindows", +[](ObjcObject*, SEL) -> void* {
+        static void* const s_none = make_owning_array(cf_array_create(nullptr, nullptr, 0, nullptr));
+        return s_none;
+    });
     for (const char* sel : {"setAcceptsTouchEvents:", "setAllowedTouchTypes:", "setWantsRestingTouches:", "discardCursorRects"}) {
         AM(view, sel, +[](ObjcObject*, SEL, void*) {});
     }
@@ -3102,7 +3230,7 @@ void register_controls(loader::SymbolResolver& resolver) {
 
     // --- NSFont -------------------------------------------------------------------------------------------------------
     ObjcClass* font = g_cls_nsfont;
-    for (const char* sel : {"alloc", "allocWithZone:"}) CM(font, sel, +[](ObjcClass* c, SEL) -> void* { return objc::make_object<FontObj>(c); });
+    objc::set_object_type<FontObj>(font);
     for (const char* sel : {"systemFontOfSize:", "labelFontOfSize:", "messageFontOfSize:", "userFontOfSize:", "menuFontOfSize:",
                             "toolTipsFontOfSize:", "titleBarFontOfSize:", "paletteFontOfSize:", "menuBarFontOfSize:", "controlContentFontOfSize:"}) {
         CM(font, sel, +[](ObjcClass* c, SEL, double size) -> void* { return new_font(c, size, false, false, ""); });
@@ -3152,7 +3280,7 @@ void register_controls(loader::SymbolResolver& resolver) {
 
     // --- NSColor ------------------------------------------------------------------------------------------------------
     ObjcClass* color = g_cls_nscolor;
-    for (const char* sel : {"alloc", "allocWithZone:"}) CM(color, sel, +[](ObjcClass* c, SEL) -> void* { return objc::make_object<ColorObj>(c); });
+    objc::set_object_type<ColorObj>(color);
     for (const char* sel : {"colorWithCalibratedRed:green:blue:alpha:", "colorWithDeviceRed:green:blue:alpha:", "colorWithSRGBRed:green:blue:alpha:",
                             "colorWithRed:green:blue:alpha:", "colorWithDisplayP3Red:green:blue:alpha:"}) {
         CM(color, sel, +[](ObjcClass* c, SEL, double r, double g, double b, double a) -> void* { return new_color(c, r, g, b, a); });
@@ -3261,9 +3389,7 @@ void register_controls(loader::SymbolResolver& resolver) {
     // --- NSAttributedString, NSMutableAttributedString, NSTextStorage: their text; attributes are not kept ------------
     ObjcClass* attr = g_cls_attr;
     ObjcClass* mattr = g_cls_mattr;
-    for (ObjcClass* c : {attr, mattr, g_cls_textstorage}) {
-        for (const char* sel : {"alloc", "allocWithZone:"}) CM(c, sel, +[](ObjcClass* k, SEL) -> void* { return objc::make_object<AttrObj>(k); });
-    }
+    for (ObjcClass* c : {attr, mattr, g_cls_textstorage}) objc::set_object_type<AttrObj>(c);
     static void (*const s_attr_set)(void*, std::string) = +[](void* self, std::string text) {
         if (!self) return;
         const void* owner = nullptr;
@@ -3550,6 +3676,7 @@ void register_controls(loader::SymbolResolver& resolver) {
     for (const auto& [sym, text] : std::initializer_list<std::pair<const char*, const char*>>{
              {"_AVFileTypeQuickTimeMovie", "com.apple.quicktime-movie"}, {"_AVFileTypeMPEG4", "public.mpeg-4"},
              {"_AVVideoCodecKey", "AVVideoCodecKey"}, {"_AVVideoCodecTypeH264", "avc1"}, {"_AVVideoCodecTypeHEVC", "hvc1"},
+             {"_AVVideoCodecH264", "avc1"}, {"_AVVideoCodecHEVC", "hvc1"},
              {"_AVVideoWidthKey", "AVVideoWidthKey"}, {"_AVVideoHeightKey", "AVVideoHeightKey"},
              {"_AVVideoCompressionPropertiesKey", "AVVideoCompressionPropertiesKey"},
              {"_AVVideoAverageBitRateKey", "AverageBitRate"}, {"_AVVideoExpectedSourceFrameRateKey", "ExpectedFrameRate"},
@@ -3581,6 +3708,33 @@ void register_controls(loader::SymbolResolver& resolver) {
         M(player, "initWithContentsOfURL:error:", +[](ObjcObject* self, SEL, void* url, void** error) -> void* { return s_no_player(self, error, url_path(url)); });
         M(player, "initWithData:error:", +[](ObjcObject* self, SEL, void*, void** error) -> void* { return s_no_player(self, error, "data"); });
         M(player, "initWithContentsOfURL:fileTypeHint:error:", +[](ObjcObject* self, SEL, void* url, void*, void** error) -> void* { return s_no_player(self, error, url_path(url)); });
+    }
+    {
+        // No camera and no microphone: a program that lists them finds none, one that asks for the permission is refused
+        // (a Unity script waits for that answer before it goes on).
+        ObjcClass* device = cls_or_new("AVCaptureDevice", nsobj);
+        for (const char* s : {"devices", "devicesWithMediaType:"}) {
+            CM(device, s, +[](ObjcClass*, SEL, void*) -> void* { return objc::autorelease_object(new_array()); });
+        }
+        for (const char* s : {"defaultDeviceWithMediaType:", "deviceWithUniqueID:"}) {
+            CM(device, s, +[](ObjcClass*, SEL, void*) -> void* { return nullptr; });
+        }
+        CM(device, "authorizationStatusForMediaType:", +[](ObjcClass*, SEL, void*) -> int64_t { return 2; });  // denied
+        CM(device, "requestAccessForMediaType:completionHandler:", +[](ObjcClass*, SEL, void* type, void* blk) {
+            MLR_LOGI(kTag, "+[AVCaptureDevice requestAccessForMediaType:'%s']: refused, nothing is recorded here", cf_string_utf8(type).c_str());
+            if (!blk) return;
+            on_main_queue([copy = darwin_Block_copy(blk)] {
+                invoke_block(copy, int64_t{0});  // NO
+                darwin_Block_release(copy);
+            });
+        });
+        ObjcClass* input = cls_or_new("AVCaptureDeviceInput", nsobj);
+        CM(input, "deviceInputWithDevice:error:", +[](ObjcClass*, SEL, void*, void** error) -> void* {
+            set_cocoa_error(error, -11852 /* AVErrorApplicationIsNotAuthorizedToUseDevice */, "Cannot use the device.");
+            return nullptr;
+        });
+        cls_or_new("AVCaptureSession", nsobj);
+        cls_or_new("AVCaptureVideoDataOutput", nsobj);
     }
     resolver.register_host_library_symbol("CoreGraphics", "_CGBitmapContextCreateImage", reinterpret_cast<void*>(+[](void*) -> void* { return nullptr; }));
     resolver.register_host_library_symbol("CoreGraphics", "_CGImageRelease", reinterpret_cast<void*>(+[](void*) {}));

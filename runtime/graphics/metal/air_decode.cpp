@@ -163,18 +163,12 @@ float f16_bits_to_f32(uint16_t h) {
 
 double bits_to_double(uint64_t bits, const ScalarKind& k) {
     if (k.bits == 16) return f16_bits_to_f32(static_cast<uint16_t>(bits));
-    float f = 0.0f;
-    const uint32_t b = static_cast<uint32_t>(bits);
-    std::memcpy(&f, &b, 4);
-    return f;
+    return widen_float(static_cast<uint32_t>(bits));
 }
 
 uint64_t double_to_bits(double d, const ScalarKind& k) {
     if (k.bits == 16) return f32_to_f16_bits(static_cast<float>(d));
-    const float f = static_cast<float>(d);
-    uint32_t b = 0;
-    std::memcpy(&b, &f, 4);
-    return b;
+    return narrow_double(d);
 }
 
 // The specialised values (or 0) of the function constants listed in !air.function_constants become the initializers
@@ -1108,9 +1102,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                         std::memcpy(&d, &ops[0], 8);
                         cv.f_val = d;
                     } else {
-                        float f = 0.0f;
-                        std::memcpy(&f, &bits, 4);
-                        cv.f_val = f;
+                        cv.f_val = widen_float(bits);
                     }
                 } else if (rc == 7) {
                     for (uint64_t e : ops) cv.elems.push_back(static_cast<uint32_t>(e));

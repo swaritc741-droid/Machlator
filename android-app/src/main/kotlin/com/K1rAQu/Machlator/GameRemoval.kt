@@ -298,7 +298,7 @@ class RemoveDialog(private val activity: Activity, private val ui: UiKit, privat
         val hasSaves = ids.any { File(GameRemoval.ownDataDir(ctx, it), "data/home").list()?.isNotEmpty() == true }
 
         // State of the choices.
-        var deleteFiles = left != null || (e!!.installedBy.isNotEmpty() && target.dir != null && !target.onlyApp)
+        var deleteFiles = left != null || (e!!.installedBy.isNotEmpty() && !NxNativeGames.isOne(e) && target.dir != null && !target.onlyApp)
         var deleteData = left != null && hasOwnData
         var deleteSaves = false
         var size: GameRemoval.Size? = null

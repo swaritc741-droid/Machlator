@@ -402,6 +402,13 @@ object SteamHost {
         }.onFailure { Log.w("MLR_STEAM", "steam host: hold for the game: $it") }.getOrDefault(false)
     }
 
+    /** The host is about to be started anew: its end is not the loss [holdForGame] tells of. */
+    @Synchronized
+    fun letGo(ctx: Context) {
+        gameHold?.let { old -> runCatching { ctx.applicationContext.unbindService(old) } }
+        gameHold = null
+    }
+
     fun stop(ctx: Context) {
         if (!alive(ctx)) return
         runCatching { ctx.startService(Intent(ctx, SteamHostService::class.java).setAction(ACTION_STOP)) }

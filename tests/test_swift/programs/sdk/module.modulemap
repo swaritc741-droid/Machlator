@@ -1,0 +1,13 @@
+// As much of macOS's module "Darwin" as the toolchain's own libraries ask for when a program imports them.
+module Darwin [system] {
+  explicit module os {
+    explicit module lock {
+      header "os_lock.h"
+      export *
+    }
+  }
+}
+module MiniCocoa [system] {
+  header "cocoa.h"
+  export *
+}

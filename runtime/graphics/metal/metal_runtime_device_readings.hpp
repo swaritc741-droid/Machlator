@@ -3,6 +3,7 @@
 // files and no Vulkan here (tests/test_metal_logic/device_readings_test.cpp).
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -98,4 +99,60 @@ private:
     std::vector<uint64_t> before_;
 };
 
+// The clock measured by ourselves, for phones that let no app read it: shaders/clock_probe.comp runs with few turns and with
+// many (metal_runtime_gpu_clock.inl), and what the second run took more is so many operations.
+constexpr uint32_t kProbeOps = 512, kProbeFew = 4, kProbeMany = 44;
+// Cycles an operation costs with its part of the loop, on Adreno 8xx. From an Adreno 825 (Oppo PLE110, 2026-12-27) whose
+// levels are known: 610, 651, 722, 825, 991, 1040 and 1087 operations a microsecond on Turnip at 644, 688, 763, 873, 1050, 1100
+// and 1150 MHz, 1120 on Qualcomm's driver at 1150.
+constexpr double kProbeCyclesTurnip = 1.0573, kProbeCyclesQualcomm = 1.0268;
+
+// MHz; 0 for what is no clock of a graphics chip (another program's work came in between).
+inline double probe_mhz(double few_ns, double many_ns, double cycles) {
+    const double us = (many_ns - few_ns) / 1000.0;
+    const double mhz = us > 0.0 ? kProbeOps * (kProbeMany - kProbeFew) * cycles / us : 0.0;
+    return mhz >= 50.0 && mhz <= 3000.0 ? mhz : 0.0;
+}
+
+// What was measured since the HUD and since the log last looked. Not for two threads at once.
+class MeasuredClock {
+public:
+    void note(double mhz) {
+        if (!(mhz > 0.0)) return;
+        for (std::vector<double>* v : {&hud_, &log_}) {
+            if (v->size() < 256) v->push_back(mhz);
+        }
+    }
+    // MHz in tens, the middle one: a run that something interrupted does not count. 0 = nothing measured.
+    uint32_t recent() {
+        const double m = at(hud_, 0.5);
+        hud_.clear();
+        return static_cast<uint32_t>(m / 10.0 + 0.5) * 10;
+    }
+    // "measured 810 MHz, mostly 640 - 1150"; empty when nothing was.
+    std::string line() {
+        if (log_.empty()) return {};
+        double sum = 0.0;
+        for (const double m : log_) sum += m;
+        char b[96];
+        std::snprintf(b, sizeof(b), "measured %.0f MHz, mostly %.0f - %.0f", sum / static_cast<double>(log_.size()), at(log_, 0.1),
+                      at(log_, 0.9));
+        log_.clear();
+        return b;
+    }
+
+private:
+    static double at(std::vector<double> v, double part) {
+        if (v.empty()) return 0.0;
+        std::sort(v.begin(), v.end());
+        return v[static_cast<size_t>(part * static_cast<double>(v.size() - 1) + 0.5)];
+    }
+    std::vector<double> hud_, log_;
+};
+
 }  // namespace machlator::gfx::metal::readings
+
+namespace machlator::gfx::metal {
+// The HUD's question, once a second: MHz since the last one, 0 = not known. Asking is what keeps the measurement going.
+uint32_t measured_gpu_clock_mhz();
+}  // namespace machlator::gfx::metal

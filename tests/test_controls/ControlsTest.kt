@@ -725,6 +725,32 @@ private fun testShooterKbm() {
     e.pointerUp(2, 600f, 500f, t + 30)
     e.pointerUp(1, 500f, 450f, t + 40)
     check(rec.idle, "menus: nothing held after the scroll")
+    // A quick tap: the game sees the cursor there first, then the button down for a moment.
+    t += 1000
+    rec.log.clear()
+    e.pointerDown(1, 700f, 450f, t)
+    e.pointerUp(1, 700f, 450f, t + 20)
+    check(rec.log.isEmpty() && e.busy, "menus: a quick tap waits its time too")
+    t = e.run(t + 20, 70)
+    eq(rec.log, listOf("+M0"), "menus: then its button goes down, and stays for a moment")
+    t = e.run(t, 60)
+    eq(rec.log, listOf("+M0", "-M0"), "menus: one click")
+    check(!e.busy, "menus: and nothing is left to do")
+    // Two quick taps after one another are two clicks, the first at its own place.
+    rec.log.clear()
+    e.pointerDown(1, 700f, 450f, t)
+    e.pointerUp(1, 700f, 450f, t + 20)
+    e.pointerDown(1, 900f, 450f, t + 50)
+    eq(rec.log, listOf("+M0", "-M0"), "menus: a second finger ends the first click before the cursor goes on")
+    e.pointerUp(1, 900f, 450f, t + 70)
+    t = e.run(t + 70, 200)
+    eq(rec.log, listOf("+M0", "-M0", "+M0", "-M0"), "menus: two clicks")
+    // One that the system takes away is none.
+    rec.log.clear()
+    e.pointerDown(1, 700f, 450f, t)
+    e.syncPointers(intArrayOf(), t + 20)
+    t = e.run(t + 20, 200)
+    check(rec.log.isEmpty() && rec.idle, "menus: a touch that was taken away is no click")
 }
 
 private fun testShooterPad() {
@@ -1847,6 +1873,17 @@ private fun testTicks() {
     check(!e.busy && rec.pad[1] > 0.9f, "a held stick asks for no ticks")
 }
 
+/** A stylus's side buttons as a mouse's (MotionEvent's bits: 1 the tip, 2 secondary, 32 and 64 the stylus's two). */
+fun testStylus() {
+    check(MouseLogic.stylusButtons(0) == 0, "a stylus in the air presses nothing")
+    check(MouseLogic.stylusButtons(1) == 0, "the tip is no side button")
+    check(MouseLogic.stylusButtons(32) == 2, "the first side button is the right one")
+    check(MouseLogic.stylusButtons(2) == 2, "the first side button of a tablet that calls it secondary")
+    check(MouseLogic.stylusButtons(32 or 2) == 2, "both names of one button are one button")
+    check(MouseLogic.stylusButtons(64) == 4, "the second side button is the middle one")
+    check(MouseLogic.stylusButtons(32 or 64) == 6, "two side buttons are two buttons")
+}
+
 fun main() {
     testLook()
     testApart()
@@ -1879,6 +1916,7 @@ fun main() {
     testKeyboard()
     testMouse()
     testPointerSources()
+    testStylus()
     testTouchpad()
     testNintendoSigns()
     println("controls test: $passed checks passed, $failed failed")

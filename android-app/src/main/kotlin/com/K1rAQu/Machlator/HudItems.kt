@@ -7,7 +7,7 @@ package com.K1rAQu.Machlator
 enum class HudItem(val key: String, /** There may be nothing to say of it: then it is left out instead of a dash. */ val optional: Boolean = false) {
     FPS("fps"), GENERATED("generated", true), FRAME_TIME("ms"),
     CPU_LOAD("cpu"), CPU_TEMP("cpu_temp"), THREAD("thread"),
-    GPU_LOAD("gpu"), GPU_TEMP("gpu_temp"),
+    GPU_LOAD("gpu"), GPU_CLOCK("gpu_clock", true), GPU_TEMP("gpu_temp"),
     RAM("ram"), GAME_RAM("game_ram"),
     BATTERY("battery"), BATTERY_TEMP("battery_temp"), POWER("power"),
     CLOCK("clock"),
@@ -16,7 +16,7 @@ enum class HudItem(val key: String, /** There may be nothing to say of it: then 
     companion object {
         val USUAL: Set<HudItem> = setOf(FPS, GENERATED, FRAME_TIME)
         /** The detailed HUD of builds up to 0.5.56. */
-        val DETAILED: Set<HudItem> = values().toSet() - BATTERY - POWER - CLOCK
+        val DETAILED: Set<HudItem> = values().toSet() - BATTERY - POWER - CLOCK - GPU_CLOCK
 
         /** Memory as it is written: [part] of [whole] in per cent (owner, 2026-12-22: not in gigabytes). Null when it is not known. */
         fun share(part: Long, whole: Long): String? = if (part <= 0L || whole <= 0L) null else "${((part * 100.0 / whole) + 0.5).toLong().coerceIn(1L, 100L)}%"
@@ -30,8 +30,12 @@ enum class HudItem(val key: String, /** There may be nothing to say of it: then 
         fun read(text: String?): Set<HudItem>? = text?.split(',')?.mapNotNull { k -> values().firstOrNull { it.key == k.trim() } }
             ?.toSet()?.takeIf { it.isNotEmpty() }
 
-        /** What a game can have on its HUD: the PC's row for a game played from one, FSR 4 Lite's while it is chosen. */
-        fun offered(fromPc: Boolean, fsr4Lite: Boolean): List<HudItem> = values().filter { (it != NET || fromPc) && (it != FSR4 || fsr4Lite) }
+        /**
+         * What a game can have on its HUD: the PC's row for a game played from one, FSR 4 Lite's while it is chosen, the
+         * graphics chip's clock on a phone where it can be known ([GpuClock.offered]).
+         */
+        fun offered(fromPc: Boolean, fsr4Lite: Boolean, gpuClock: Boolean): List<HudItem> =
+            values().filter { (it != NET || fromPc) && (it != FSR4 || fsr4Lite) && (it != GPU_CLOCK || gpuClock) }
 
         /** What of [items] a game with [offered] shows: the frame rate when all the player chose is what this game has nothing of. */
         fun here(items: Set<HudItem>, offered: List<HudItem>): Set<HudItem> = items.filter { it in offered }.toSet().ifEmpty { setOf(FPS) }
@@ -54,7 +58,7 @@ class HudRun(val label: HudLabel, vararg val items: HudItem)
 enum class HudGroup(vararg val runs: HudRun) {
     FRAMES(HudRun(HudLabel.NONE, HudItem.FPS, HudItem.GENERATED), HudRun(HudLabel.NONE, HudItem.FRAME_TIME)),
     CPU(HudRun(HudLabel.CPU, HudItem.CPU_LOAD, HudItem.CPU_TEMP), HudRun(HudLabel.THREAD, HudItem.THREAD)),
-    GPU(HudRun(HudLabel.GPU, HudItem.GPU_LOAD, HudItem.GPU_TEMP)),
+    GPU(HudRun(HudLabel.GPU, HudItem.GPU_LOAD, HudItem.GPU_CLOCK, HudItem.GPU_TEMP)),
     MEMORY(HudRun(HudLabel.RAM, HudItem.RAM), HudRun(HudLabel.GAME, HudItem.GAME_RAM)),
     BATTERY(HudRun(HudLabel.BATTERY, HudItem.BATTERY, HudItem.BATTERY_TEMP, HudItem.POWER)),
     CLOCK(HudRun(HudLabel.NONE, HudItem.CLOCK)),

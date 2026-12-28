@@ -46,7 +46,7 @@ void note_wait(int64_t ns);
 // `gpu_busy_total_ns`: the runtime's running total of GPU busy time; `paced_period_ns`: the game frame period the
 // runtime's own pacing aims at when a frame-rate limit is active (1e9 / fps limit, or the battery saver's period),
 // 0 = none (the target is then the measured present period).
-void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period_ns = 0);
+void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period_ns = 0, int32_t game_tid = 0);  // game_tid: 0 = this thread
 
 // AThermal_getThermalHeadroom(10 s forecast), NaN when unavailable. At most once a second (the API's own limit).
 float thermal_headroom();

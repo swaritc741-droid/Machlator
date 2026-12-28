@@ -311,12 +311,41 @@ void fit_simd_groups(std::vector<uint32_t>& words) {
     }
 }
 
-VkResult make_translated_module(const std::vector<uint32_t>& spirv, VkShaderModule* out) {
+// What Arm's own compiler gets wrong, said in another way (metal_runtime_arm_rules.hpp). false = nothing to do.
+bool arm_rules_on() {
+    const vk::ArmDriverFixes& arm = g_vk->gpu().policy.arm;
+    return arm.scalar_bit_ops || arm.fold_zero_limits;
+}
+void fit_arm_compiler(std::vector<uint32_t>& words) {
+    const vk::ArmDriverFixes& arm = g_vk->gpu().policy.arm;
+    const uint32_t ops = arm.scalar_bit_ops ? arm_rules::scalar_bit_ops(words) : 0;
+    const uint32_t limits = arm.fold_zero_limits ? arm_rules::fold_zero_limits(words) : 0;
+    if (!ops && !limits) return;
+    static std::atomic<uint64_t> s_n{0};
+    const uint64_t nth = s_n.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((nth & (nth - 1)) == 0) {
+        MLR_LOGI(kTag, "Arm's compiler: shader #%llu said in another way (%u bit operations on vectors lane by lane, %u limits of zero "
+                 "worked out here)", static_cast<unsigned long long>(nth), ops, limits);
+    }
+}
+
+// `fn`: for the log only.
+VkResult make_translated_module(const std::vector<uint32_t>& spirv, VkShaderModule* out, const MlrMTLFunction* fn = nullptr) {
     std::vector<uint32_t> own;
     const std::vector<uint32_t>* words = &spirv;
     if (narrow_lanes()) {
         own = spirv;
         fit_simd_groups(own);
+        words = &own;
+    }
+    if (loops::on()) {
+        if (own.empty()) own = spirv;
+        loops::guard(own, fn);
+        words = &own;
+    }
+    if (arm_rules_on()) {
+        if (own.empty()) own = spirv;
+        fit_arm_compiler(own);
         words = &own;
     }
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -356,6 +385,9 @@ void open_function_index() {
         return (std::filesystem::path(g_debug_opts.pipeline_cache_path).parent_path() /
                 (std::string("functions.") + algorithm + shader_variant_suffix() +
                  (narrow_lanes() ? ".sg" + std::to_string(narrow_lanes()) : std::string()) +  // names of other modules
+                 (loops::on() ? std::string(".") + loops::kForm : std::string()) +            // so are these
+                 (arm_rules_on() ? "." + arm_rules::form(g_vk->gpu().policy.arm.scalar_bit_ops,  // and these
+                                                         g_vk->gpu().policy.arm.fold_zero_limits) : std::string()) +
                  ".k" + std::to_string(kinds) + ".idx")).string();
     };
     for (int kinds = 1; kinds < kKernelKindVersion; ++kinds) ::unlink(index_path(kinds).c_str());  // of earlier versions
@@ -376,6 +408,7 @@ void open_function_index() {
 // The function object from the index alone; null = it has to be made the long way. Its AIR must be in the PSO library, where
 // what needs it later looks (a linked stage-in function, an argument encoder, a damaged cache entry).
 MlrMTLFunction* known_function(const MetallibFunction& f, uint64_t key) {
+    if (loops::made_anew(f)) return nullptr;
     FunctionRecord r;
     if (!g_fn_index.find(key, air_hash_of(f), f.bitcode.size(), r) || r.id_size == 0 ||
         r.id_size > VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT || gpu_fault_denied(f) || relaxed_precision_applies(f) ||
@@ -402,6 +435,7 @@ MlrMTLFunction* known_function(const MetallibFunction& f, uint64_t key) {
     fn->kind = static_cast<KernelKind>(r.kind);
     fn->pack_key = r.pack_key;
     set_fn_trace_tag(fn);
+    loops::known(fn, r.words_key);
     realize_constexpr_samplers();  // those of the shaders of earlier runs, once
     note_known_function(f.stage);
     g_stat_fn_known.fetch_add(1, std::memory_order_relaxed);
@@ -411,7 +445,8 @@ MlrMTLFunction* known_function(const MetallibFunction& f, uint64_t key) {
 // Puts a function made the long way into the index, when all that known_function leaves out is in the files.
 void remember_function(const MlrMTLFunction* fn, const ShaderTranslateInfo& info) {
     if (!fn->module_on_disk || fn->module_id_size == 0 || !fn->spv_cache_exact || !fn->meta.bitcode.empty() ||
-        fn->lib_key == 0 || info.words_key == 0 || fn->is_fallback || fn->is_passthrough || fn->links_stage_in) {
+        fn->lib_key == 0 || info.words_key == 0 || fn->is_fallback || fn->is_passthrough || fn->links_stage_in ||
+        loops::made_anew(fn->meta)) {
         return;
     }
     static_assert(sizeof(FunctionRecord::id) >= VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT);
@@ -495,7 +530,7 @@ MlrMTLFunction* make_function_object(const MetallibFunction& f) {
         read_shader_facts(fn_obj->spirv, f.stage, /*of_the_game=*/!fn_obj->is_fallback && !fn_obj->is_passthrough);
     particles::recognise(fn_obj, f);
     if (g_vk && g_vk->device() != VK_NULL_HANDLE) {
-        if (make_translated_module(fn_obj->spirv, &fn_obj->module) != VK_SUCCESS) {
+        if (make_translated_module(fn_obj->spirv, &fn_obj->module, fn_obj) != VK_SUCCESS) {
             MLR_LOGE(kTag, "vkCreateShaderModule failed for '%s'", f.name.c_str());
         }
     }

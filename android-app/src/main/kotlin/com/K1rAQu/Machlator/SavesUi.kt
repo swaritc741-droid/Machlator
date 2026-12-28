@@ -69,7 +69,7 @@ class SavesUi(
             val bytes = items.sumOf { it.size }
             activity.runOnUiThread {
                 info.text = if (items.isEmpty()) str(R.string.no_saves_yet)
-                else filesText(items.size) + ", " + sizeText(bytes)
+                else filesText(items.size) + countComma() + sizeText(bytes)
             }
         }, "mlr-saves-count").start()
     }

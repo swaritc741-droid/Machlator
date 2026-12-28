@@ -403,6 +403,7 @@ bool draw_batch(MlrMTLRenderCommandEncoder* enc, Icb* icb, uint64_t range) {
     RecGuard rg(enc->rec);
     if (ready) bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
     if (!cmd_set_primitive_type(enc->rec, prim, no_raster)) return true;
+    if (__builtin_expect(trail::g_on, 0)) trail::next_arguments(enc, list.buf, args.args - list.base, 20);  // the first draw's
     apply_raster_state_locked(enc, by_class);
     bind_index_buffer_locked(enc, indices.buf, args.indices - indices.base,
                              args.index_type == 0 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);

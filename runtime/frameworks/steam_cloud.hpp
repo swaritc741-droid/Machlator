@@ -16,6 +16,10 @@ namespace machlator::frameworks {
 // is the player's choice, and so is a file that was uploaded from here and is an older one in the cloud now. After the
 // game: its changed and new saves go up. A copy is kept in <data_dir>/steam-cloud-backup before it is replaced on
 // either side; without the cloud's copy, or with an incomplete listing from Steam, nothing goes up. Nothing is deleted.
+// A game without such rules that has files in its cloud keeps them there itself (ISteamRemoteStorage; Slay the Spire 2,
+// written by timyang2005, pull request 196): they are synced with the folder of the home that has files of their names, and
+// Valve's own copy of them (MACHLATOR_STEAM_HOME, the Steam client's home) is kept the same. Only names the cloud or that
+// copy has go up. On a new phone this begins with the second start: the first one makes the folder.
 // Does nothing outside Steam mode, and nothing on other systems (the Linux build syncs in its host).
 void steam_cloud_before_start(const std::string& data_dir);
 // The game is over: its changed saves go up, once. Whoever calls it second waits for the first one's upload.
@@ -41,5 +45,10 @@ void set_cloud_choice_sink(CloudChoiceSink sink);
 // before the game only>\t<files>". On the thread that uploads.
 using CloudUploadSink = void (*)(const char* line);
 void set_cloud_upload_sink(CloudUploadSink sink);
+
+// The launcher restarts the Steam host (Valve's Android client) so it reads the Remote Storage files a sync just wrote;
+// true when it is ready again. Only for games whose saves go through ISteamRemoteStorage; called before the game starts.
+using CloudHostRefreshSink = bool (*)();
+void set_cloud_host_refresh_sink(CloudHostRefreshSink sink);
 
 }  // namespace machlator::frameworks

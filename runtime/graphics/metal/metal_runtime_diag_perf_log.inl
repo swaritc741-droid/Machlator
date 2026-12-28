@@ -696,6 +696,7 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
              secs, tc[kTcRegion], tc[kTcSurfaces], tc[kTcWhole], tc[kTcShifted], tc[kTcLevels], tc[kTcLevelPairs],
              tc[kTcViews], tc[kTcSizeMismatch], tc[kTcBlit], tc[kTcSkipped], tc[kTcUploadViews], tc[kTcUploadMip0],
              tc[kTcUploadMipN]);
+    staging_check::log_period(secs);
     {
         static uint64_t s_n = 0, s_bytes = 0, s_ns = 0, s_covered = 0;
         const uint64_t n = g_stat_upload_n.load(std::memory_order_relaxed);
@@ -1286,6 +1287,8 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         if (census) s_census_bytes = images;
     }
     stage0::log_window(secs, df, census);
+    loops::report();
+    queue_ahead::log_window(secs, df);
     texmem::log_stats(secs);
     alloc_log::log_window(secs, df);
     log_vk_call_window(secs, df);
@@ -1443,6 +1446,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                  static_cast<unsigned long long>(g_stat_buf_heap_stale.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_buf_came_zeroed.load(std::memory_order_relaxed)),
                  static_cast<double>(g_stat_buf_came_zeroed_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0));
+        mirrors::log_window(secs);
         // Run totals of the game's memory queries (docs/runtime-audit.md, M2 / M5 / M8).
         auto pst = [](uint32_t k, char* out, size_t n) {
             auto q = [k](uint32_t s) {

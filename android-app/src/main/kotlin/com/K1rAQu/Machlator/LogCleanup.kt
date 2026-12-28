@@ -122,13 +122,14 @@ object LogCleanup {
                     android.app.AlertDialog.Builder(activity)
                         .setTitle(str(R.string.no_logs_to_delete))
                         .setMessage(str(R.string.machlator_s_logs_and_shader_dumps) + busyNote)
-                        .setPositiveButton("OK", null)
+                        .setPositiveButton(str(android.R.string.ok), null)
                         .show()
                     return@runOnUiThread
                 }
                 val where = if (game != null) str(R.string.of_2, game.name) else str(R.string.of_all_games)
                 android.app.AlertDialog.Builder(activity)
-                    .setTitle(str(R.string.delete_2) + filesText(scan.files) + ", " + sizeText(scan.bytes) + "?")
+                    .setTitle(str(R.string.delete_2) + filesText(scan.files) + countComma() + sizeText(scan.bytes) +
+                        if (L10n.language == L10n.ZH_CN) "？" else "?")
                     .setMessage(str(R.string.machlator_s_logs_and_shader_dumps_2, where) + busyNote)
                     .setPositiveButton(str(R.string.yes)) { _, _ ->
                         Thread {

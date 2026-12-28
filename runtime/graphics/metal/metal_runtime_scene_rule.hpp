@@ -30,4 +30,18 @@ constexpr uint64_t after_copy(uint64_t newest) { return newest; }
 // the newest upscaler pass is something else drawn early, not the scene.
 constexpr uint64_t scene_in(uint64_t held, uint64_t newest) { return held == newest ? held : 0; }
 
+// An engine may also draw the interface in the very pass that draws the scene (Unreal while its interface sits in a texture
+// of its own: Lies of P redraws that one every other frame and puts it on the screen right behind the scene in the frames
+// between; log of 2026-12-26: a pass of its own in 150 frames of 300). The scene is whole between the first draw, which
+// fills the screen, and the first one that blends. Asked before a pipeline is set in a pass that began without the
+// drawable's old contents and has no depth: `draws` / `vertices` recorded so far, `fills`: the first draw covered the whole
+// target and did not blend, `blends`: the pipeline to be set does.
+enum class Between { kNotYet, kHere, kNever };
+constexpr Between between_draws(uint32_t draws, uint64_t vertices, bool fills, bool blends) {
+    if (draws == 0) return Between::kNotYet;
+    // One triangle or one rectangle; anything else may be a scene still being drawn, or an interface already begun.
+    if (draws != 1 || vertices < 3 || vertices > 6 || !fills) return Between::kNever;
+    return blends ? Between::kHere : Between::kNever;
+}
+
 }  // namespace machlator::gfx::metal::scene_rule

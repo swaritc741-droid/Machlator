@@ -55,6 +55,7 @@ struct DeferredRelease {
     uint32_t rbuf_slot = 0;  // read-only view slot of a released buffer (rbuf_slot_of), 0 = none
     std::vector<vk::VkContext::HeapPiece> chunks;  // sparse heap memory (heapmem::give_back_chunks)
     std::vector<VkPipeline> pipelines;  // of a released render / compute PSO (its variants included)
+    std::shared_ptr<BufferMirror> mirror;  // of `buf`: the reports still read the game's side of it
 };
 std::mutex g_release_mtx;  // guards everything below
 std::unordered_map<VkImage, ImageOwner> g_image_owners;
@@ -253,6 +254,7 @@ void mtl_buffer_dtor(objc::ObjcObject* obj) {
         }
     }
     DeferredRelease d;
+    d.mirror = mirrors::detach(b->vk_buf);
     d.ticket = make_retire_ticket();
     d.buf = b->vk_buf;
     const uint32_t rv = b->rview.load(std::memory_order_acquire);
@@ -263,6 +265,7 @@ void mtl_buffer_dtor(objc::ObjcObject* obj) {
 
 void mtl_texture_dtor(objc::ObjcObject* obj) {
     auto* t = static_cast<MlrMTLTexture*>(obj);
+    if (t->listed_heap) heapmem::listed_texture_gone(t);
     heap_use::gone(t);
     stage0::resource_gone(t);
     if (t->storage) frame_probe::watch_remove(t);
@@ -476,6 +479,7 @@ void forget(VkImage img);
 // (g_init_mtx). Several threads may run it at once.
 void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
     if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return;
+    heapmem::give_back_pieces(false);
     {
         // Sparse heaps: memory whose textures are gone, unbound now, freed once the GPU is past that.
         DeferredRelease d;
@@ -659,72 +663,18 @@ void log_image_compression(VkImage img, VkFormat fmt, VkImageUsageFlags usage, V
     }
 }
 
-void vk_format_block_info(VkFormat fmt, uint32_t& out_block_bytes, uint32_t& out_block_dim) {
-    out_block_dim = 1;
-    // Covers every VkFormat the MTLPixelFormat table maps to (16-bit and integer formats used to fall into the
-    // 4-byte default, giving wrong row pitches for their blits). Depth/stencil sizes are per copied aspect.
-    switch (fmt) {
-        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT:
-        case VK_FORMAT_R8_SRGB: case VK_FORMAT_S8_UINT: case kVkFormatA8:
-            out_block_bytes = 1; return;
-        case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
-        case VK_FORMAT_R8G8_SRGB:
-        case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SNORM: case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT:
-        case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_D16_UNORM:
-        case VK_FORMAT_R5G6B5_UNORM_PACK16: case VK_FORMAT_R5G5B5A1_UNORM_PACK16: case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
-        case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
-            out_block_bytes = 2; return;
-        case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_R8G8B8A8_UINT:
-        case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_R8G8B8A8_SRGB:
-        case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB:
-        case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2B10G10R10_UINT_PACK32:
-        case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
-        case VK_FORMAT_B10G11R11_UFLOAT_PACK32: case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
-        case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R16G16_SNORM: case VK_FORMAT_R16G16_UINT:
-        case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16_SFLOAT:
-        case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT: case VK_FORMAT_R32_SFLOAT:
-        case VK_FORMAT_D32_SFLOAT: case VK_FORMAT_D24_UNORM_S8_UINT: case VK_FORMAT_D32_SFLOAT_S8_UINT:
-            out_block_bytes = 4; return;
-        case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_SNORM: case VK_FORMAT_R16G16B16A16_UINT:
-        case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R16G16B16A16_SFLOAT:
-        case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32_SFLOAT:
-            out_block_bytes = 8; return;
-        case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_R32G32B32A32_SFLOAT:
-            out_block_bytes = 16; return;
-        case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
-        case VK_FORMAT_BC4_UNORM_BLOCK: case VK_FORMAT_BC4_SNORM_BLOCK:
-        case VK_FORMAT_EAC_R11_UNORM_BLOCK: case VK_FORMAT_EAC_R11_SNORM_BLOCK:
-        case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK: case VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK:
-        case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK: case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK:
-            out_block_dim = 4; out_block_bytes = 8; return;
-        case VK_FORMAT_BC2_UNORM_BLOCK: case VK_FORMAT_BC2_SRGB_BLOCK:
-        case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK:
-        case VK_FORMAT_BC5_UNORM_BLOCK: case VK_FORMAT_BC5_SNORM_BLOCK:
-        case VK_FORMAT_BC6H_UFLOAT_BLOCK: case VK_FORMAT_BC6H_SFLOAT_BLOCK:
-        case VK_FORMAT_BC7_UNORM_BLOCK: case VK_FORMAT_BC7_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:  // BC stored as ASTC (bcn::Kind::astc)
-        case VK_FORMAT_EAC_R11G11_UNORM_BLOCK: case VK_FORMAT_EAC_R11G11_SNORM_BLOCK:
-        case VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK: case VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK:
-            out_block_dim = 4; out_block_bytes = 16; return;
-        case VK_FORMAT_ASTC_5x5_UNORM_BLOCK: case VK_FORMAT_ASTC_5x5_SRGB_BLOCK:
-            out_block_dim = 5; out_block_bytes = 16; return;
-        case VK_FORMAT_ASTC_6x6_UNORM_BLOCK: case VK_FORMAT_ASTC_6x6_SRGB_BLOCK:
-            out_block_dim = 6; out_block_bytes = 16; return;
-        case VK_FORMAT_ASTC_8x8_UNORM_BLOCK: case VK_FORMAT_ASTC_8x8_SRGB_BLOCK:
-            out_block_dim = 8; out_block_bytes = 16; return;
-        case VK_FORMAT_ASTC_10x10_UNORM_BLOCK: case VK_FORMAT_ASTC_10x10_SRGB_BLOCK:
-            out_block_dim = 10; out_block_bytes = 16; return;
-        case VK_FORMAT_ASTC_12x12_UNORM_BLOCK: case VK_FORMAT_ASTC_12x12_SRGB_BLOCK:
-            out_block_dim = 12; out_block_bytes = 16; return;
-        default: {
-            static std::atomic<uint32_t> s_warn{0};
-            if (s_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
-                MLR_LOGW(kTag, "vk_format_block_info: VkFormat %d not in the table, assuming 4 bytes/texel",
-                         static_cast<int>(fmt));
-            }
-            out_block_bytes = 4; return;
+// Bytes, width and height of a block (1 x 1 for a format without blocks): vk::format_blocks::shape, and a line in the log
+// for a format it does not know, which counts as 4 bytes a texel.
+vk::format_blocks::Shape vk_format_block_info(VkFormat fmt) {
+    vk::format_blocks::Shape s = vk::format_blocks::shape(fmt);
+    if (s.bytes == 0) {
+        static std::atomic<uint32_t> s_warn{0};
+        if (s_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGW(kTag, "vk_format_block_info: VkFormat %d not in the table, assuming 4 bytes/texel", static_cast<int>(fmt));
         }
+        s.bytes = 4;
     }
+    return s;
 }
 
 // --- ObjC Method IMPs ---
@@ -982,6 +932,7 @@ std::string game_callers() {
 bool retry_after_freeing(const char* what, uint64_t bytes, const std::function<bool()>& again) {
     for (int i = 0; i < 4; ++i) {
         reap_released_resources();
+        heapmem::give_back_pieces(true);
         g_vk->trim_memory();  // done by the allocator's thread
         std::this_thread::sleep_for(std::chrono::milliseconds(i == 0 ? 5 : 30));
         if (again()) {
@@ -1114,8 +1065,13 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
                             static_cast<size_t>(len - zero_from));
             }
         }
+        // The game's CPU works in the default cache mode's buffers; those of heaps and of its own memory stay where they are.
+        if (storage <= 1 && wc == 0 && !share && !heapmem::t_heap) mirrors::attach(buf->vk_buf, zero_from);
         std::string label = "MTLBuffer(len=" + std::to_string(len) + ")";
-        if (len >= kBigBufferCallerBytes) {
+        // One in a heap takes no memory of its own, and a game may make it anew every frame (Unity: 25 000 lines in 14 minutes of
+        // Sniper Elite 4): only the first ones are told.
+        static std::atomic<uint32_t> s_in_heaps{0};
+        if (len >= kBigBufferCallerBytes && (!heapmem::t_heap || s_in_heaps.fetch_add(1, std::memory_order_relaxed) < 16)) {
             // Who in the game asks for this much (docs/memory-8gb.md): the game's return addresses on this stack.
             label += " from " + game_callers();
             MLR_LOGI(kTag, "Large buffer: %.1f MiB, storage mode %u%s, %s", static_cast<double>(len) / (1 << 20),
@@ -1547,8 +1503,34 @@ constexpr uint32_t kMaxChecks = 8000;      // uploads into other textures
 constexpr uint32_t kMaxCubeChecks = 2000;  // uploads into cube textures (cube_trace::on): a budget of their own
 constexpr uint64_t kMaxBytes = 4ULL << 20;  // larger uploads are not hashed
 constexpr uint32_t kMaxLogs = 300;
+// Death Stranding on 0.6.38 (log 235856) had used up the 8000 two seconds after its start, and the minutes in which the
+// player saw textures turn white went unchecked. With performance diagnostics the checks go on after them, so many a second
+// and so many bytes; a large source then gives pieces of itself (digest).
+constexpr uint32_t kPlayChecks = 400;
+constexpr uint64_t kPlayBytes = 48ULL << 20;
+constexpr uint64_t kPieces = 64, kPiece = 512;
+constexpr uint64_t kSlowPiece = 16;  // of write-combined memory: the CPU reads it past its caches, on the completion thread too
 std::atomic<uint32_t> g_checks{0}, g_cube_checks{0}, g_logs{0};
-std::atomic<uint64_t> g_changed_gpu{0}, g_checked_gpu{0};
+std::atomic<uint64_t> g_changed_gpu{0}, g_checked_gpu{0}, g_changed_held{0}, g_left_out{0};
+std::atomic<int64_t> g_play_second{0};
+std::atomic<uint32_t> g_play_n{0};
+std::atomic<uint64_t> g_play_bytes{0};
+// Two threads that find a new second at once may let a few more through: a budget, not a count.
+inline bool play_budget(uint64_t len) {
+    if (!g_perf_diag) return false;
+    const int64_t second = mono_now_ns() / 1'000'000'000LL;
+    if (int64_t was = g_play_second.load(std::memory_order_relaxed);
+        was != second && g_play_second.compare_exchange_strong(was, second, std::memory_order_relaxed)) {
+        g_play_n.store(0, std::memory_order_relaxed);
+        g_play_bytes.store(0, std::memory_order_relaxed);
+    }
+    if (g_play_n.fetch_add(1, std::memory_order_relaxed) < kPlayChecks &&
+        g_play_bytes.fetch_add(std::min(len, kPieces * kPiece), std::memory_order_relaxed) < kPlayBytes) {
+        return true;
+    }
+    g_left_out.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
 // Compared and printed only. Four lanes that do not wait for each other's multiplication; every step is reversible, so a
 // change of one word always changes the result.
 inline uint64_t hash(const uint8_t* p, uint64_t n) {
@@ -1573,15 +1555,29 @@ inline uint64_t hash(const uint8_t* p, uint64_t n) {
     for (; i < n; ++i) h = (h ^ p[i]) * 1099511628211ULL;
     return h;
 }
+// The source of a check: all of it, or 64 pieces spread over it from its first byte to its last (another texture written
+// over it differs in nearly all of them).
+inline uint64_t digest(const MlrMTLCommandBuffer::StagingCheck& c) {
+    if (c.piece == 0) return hash(c.bytes, c.len);
+    uint64_t h = 0;
+    for (uint64_t k = 0; k < kPieces; ++k) {
+        h = h * 1099511628211ULL ^ hash(c.bytes + (c.len - c.piece) * k / (kPieces - 1), c.piece);
+    }
+    return h;
+}
 // Called while recording a buffer -> texture copy (recording lock held).
 inline void note(MlrMTLCommandBuffer* cb, const MlrMTLBuffer* src, uint64_t soff, uint64_t len, const MlrMTLTexture* dst,
                  uint32_t level, uint32_t layer, uint32_t w, uint32_t h) {
-    if (!cb || !src || !src->vk_buf.mapped || len == 0 || len > kMaxBytes || soff + len > src->vk_buf.size) return;
+    if (!cb || !src || !src->vk_buf.mapped || len == 0 || soff + len > src->vk_buf.size) return;
     const bool cube = cube_trace::on(dst);
-    if ((cube ? g_cube_checks : g_checks).fetch_add(1, std::memory_order_relaxed) >= (cube ? kMaxCubeChecks : kMaxChecks)) {
-        return;
-    }
+    std::atomic<uint32_t>& used = cube ? g_cube_checks : g_checks;
+    const uint32_t most = cube ? kMaxCubeChecks : kMaxChecks;
+    const bool first = len <= kMaxBytes && used.load(std::memory_order_relaxed) < most &&
+                       used.fetch_add(1, std::memory_order_relaxed) < most;
+    if (!first && !play_budget(len)) return;
     MlrMTLCommandBuffer::StagingCheck c;
+    const uint64_t piece = (src->options & 0xF) != 0 ? kSlowPiece : kPiece;  // MTLCPUCacheModeWriteCombined
+    if (!first && len > kPieces * piece) c.piece = static_cast<uint32_t>(piece);
     c.bytes = static_cast<const uint8_t*>(src->vk_buf.mapped) + soff;
     c.len = len;
     c.buf = src;
@@ -1645,14 +1641,47 @@ void forget(VkImage img) {
     std::lock_guard lock(g_snap_mtx);
     if (g_snap_images.erase(img) != 0) g_snap_n.fetch_sub(1, std::memory_order_relaxed);
 }
+// The game's own -commit of a command buffer that may be held before it is submitted (queue_ahead::admit), on its thread:
+// from here on the bytes are the GPU's. Without this a source rewritten while the command buffer stood would pass for the
+// right one, on_commit coming after it. With performance diagnostics only.
+inline void on_game_commit(MlrMTLCommandBuffer* cb) {
+    if (!g_perf_diag || cb->staging_checks.empty()) return;
+    const uint64_t present = g_present_count.load(std::memory_order_relaxed);
+    for (auto& c : cb->staging_checks) {
+        c.present_commit = present;
+        c.hash_game = digest(c);
+        c.at_game = true;
+    }
+}
 // At commit (cb_number_locked): bytes written between encoding and commit are legal in Metal (the GPU reads them when
 // it runs), so the bytes at commit are the reference for the GPU-side check.
 inline void on_commit(MlrMTLCommandBuffer* cb) {
     const uint64_t present = g_present_count.load(std::memory_order_relaxed);
     for (auto& c : cb->staging_checks) {
-        c.present_commit = present;
-        c.hash_commit = hash(c.bytes, c.len);
+        c.hash_commit = digest(c);
+        if (c.at_game && c.hash_game != c.hash_commit) {
+            g_changed_held.fetch_add(1, std::memory_order_relaxed);
+            report("while the committed command buffer was held", c, cb->submit_seq, c.hash_game, c.hash_commit);
+            want_snapshot(c);
+        }
+        if (!c.at_game) c.present_commit = present;
     }
+}
+// Every 10 s with performance diagnostics (the perf log).
+inline void log_period(double secs) {
+    static uint64_t s_n = 0, s_held = 0, s_gpu = 0, s_out = 0;
+    const uint64_t n = g_checked_gpu.load(std::memory_order_relaxed), held = g_changed_held.load(std::memory_order_relaxed);
+    const uint64_t gpu = g_changed_gpu.load(std::memory_order_relaxed), out = g_left_out.load(std::memory_order_relaxed);
+    if (n != s_n || out != s_out) {
+        MLR_LOGI(kTag, "StagingCheck %.1fs: %llu upload sources checked, %llu left out (budget) | rewritten while the committed "
+                 "command buffer was held %llu, while the GPU copy was pending %llu",
+                 secs, static_cast<unsigned long long>(n - s_n), static_cast<unsigned long long>(out - s_out),
+                 static_cast<unsigned long long>(held - s_held), static_cast<unsigned long long>(gpu - s_gpu));
+    }
+    s_n = n;
+    s_held = held;
+    s_gpu = gpu;
+    s_out = out;
 }
 // Completion thread, after the fence, before status / handlers: a change means the CPU wrote the buffer while the
 // GPU copy was pending. The VkBuffer (and its mapping) outlives this point (RetireTicket), whatever the object did.
@@ -1660,7 +1689,7 @@ inline void on_complete(MlrMTLCommandBuffer* cb) {
     if (cb->staging_checks.empty()) return;
     for (const auto& c : cb->staging_checks) {
         g_checked_gpu.fetch_add(1, std::memory_order_relaxed);
-        const uint64_t now = hash(c.bytes, c.len);
+        const uint64_t now = digest(c);
         if (now != c.hash_commit) {
             g_changed_gpu.fetch_add(1, std::memory_order_relaxed);
             report("while the GPU copy was pending", c, cb->submit_seq, c.hash_commit, now);
@@ -1759,9 +1788,7 @@ uint32_t texture_mip_skip(const MlrMTLTextureDescriptor* d) {
     uint32_t skip = 0;
     while ((longest >> skip) > side) ++skip;
     if (skip == 0 || skip >= d->mipmap_level_count || ((d->width | d->height) & ((1ULL << skip) - 1))) return 0;
-    uint32_t blk_bytes = 4, blk_dim = 1;
-    vk_format_block_info(mtl_pixel_format_to_vk(d->pixel_format), blk_bytes, blk_dim);
-    return blk_dim > 1 || canvas ? skip : 0;
+    return canvas || vk_format_block_info(mtl_pixel_format_to_vk(d->pixel_format)).block() ? skip : 0;
 }
 // The game's level `level` of `t` as the image's, relative to the view; false: the image goes without it.
 bool tex_level_there(const MlrMTLTexture* t, uint64_t& level) {
@@ -1791,7 +1818,7 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL s, MlrMTLTextureDescriptor* d
 // where the alpha format would take something away (format_rules::alpha_format_fits).
 VkFormat texture_image_format(const MlrMTLTextureDescriptor* d) {
     const VkFormat f = mtl_image_format_to_vk(d->pixel_format);
-    if (f != kVkFormatA8) return f;
+    if (f != kVkFormatA8) return d->texture_type == 7 ? bcn::volume_format(d->pixel_format, f) : f;
     const bool written = (d->usage & 0x26) != 0;  // ShaderWrite, RenderTarget, ShaderAtomic
     if (format_rules::alpha_format_fits(d->usage, t_tbuf_backing != nullptr, format_supports_storage(f))) return f;
     static std::atomic<uint32_t> s_logs{0};
@@ -1942,11 +1969,10 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
         uint32_t layers = static_cast<uint32_t>(tex->array_length);
         tex->mip_skip = texture_mip_skip(desc);
         if (tex->mip_skip) {
-            uint32_t bb = 4, bd = 1;
-            vk_format_block_info(vk_fmt, bb, bd);
+            const auto blk = vk_format_block_info(vk_fmt);
             uint64_t bytes = 0;
             for (uint32_t m = 0; m < tex->mip_skip; ++m) {
-                bytes += ((tex->width >> m) + bd - 1) / bd * (((tex->height >> m) + bd - 1) / bd) * bb * layers;
+                bytes += blk.bytes_of(tex->width >> m, tex->height >> m) * layers;
             }
             tex->mip_skip_bytes = bytes;
             g_stat_tex_cap.fetch_add(1, std::memory_order_relaxed);
@@ -2240,9 +2266,7 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
                 bool clear = false;
                 if (!aliased && (g_clear_new_textures || (g_clear_new_cubes && is_cube)) && !is_depth &&
                     bar_aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
-                    uint32_t blk_bytes = 4, blk_dim = 1;
-                    vk_format_block_info(vk_fmt, blk_bytes, blk_dim);
-                    clear = blk_dim == 1;  // no vkCmdClearColorImage for block-compressed formats
+                    clear = !vk_format_block_info(vk_fmt).block();  // no vkCmdClearColorImage for block-compressed formats
                 }
                 // An image over a buffer's bytes leaves PREINITIALIZED: its texels are kept.
                 init_image_create_locked(tex->vk_img.image, bar_aspect, tex->vk_img.mip_levels,
@@ -2379,13 +2403,12 @@ uint64_t tex_allocated_size(MlrMTLTexture* t, objc::SEL) {
         return t->tbuf_bpp ? std::min<uint64_t>(t->tbuf_bytes, t->width * t->tbuf_bpp) : 0;
     }
     if (t->vk_img.alloc_bytes) return t->vk_img.alloc_bytes + t->mip_skip_bytes;
-    uint32_t blk_bytes = 4, blk_dim = 1;
-    vk_format_block_info(t->vk_img.format, blk_bytes, blk_dim);
+    const auto blk = vk_format_block_info(t->vk_img.format);
     uint64_t bytes = 0;
     for (uint32_t m = 0; m < std::max(1u, t->vk_img.mip_levels); ++m) {
         const uint64_t w = std::max(1u, t->vk_img.width >> m), h = std::max(1u, t->vk_img.height >> m);
         const uint64_t d = std::max(1u, t->vk_img.depth >> m);
-        bytes += ((w + blk_dim - 1) / blk_dim) * ((h + blk_dim - 1) / blk_dim) * blk_bytes * d;
+        bytes += blk.bytes_of(w, h) * d;
     }
     return bytes * std::max(1u, t->vk_img.array_layers) + t->mip_skip_bytes;
 }
@@ -2410,15 +2433,15 @@ std::mutex g_cpu_shadow_mtx;  // a leaf: creation of cpu_shadow
 std::atomic<uint64_t> g_stat_cpu_shadow_copies{0}, g_stat_get_bytes_ok{0}, g_stat_get_bytes_miss{0}, g_stat_get_bytes_gpu{0};
 MlrMTLBuffer* tex_cpu_shadow(MlrMTLTexture* t) {
     if (!t || t->is_swapchain_image || t->vk_img.image == VK_NULL_HANDLE || t->view_base_mip || t->view_base_layer ||
-        t->view_levels || t->view_layers || t->img_3d) {
+        t->view_levels || t->view_layers || t->img_3d || t->heap_twin) {
         return nullptr;
     }
     if (((t->resource_options >> 4) & 0xF) > 1) return nullptr;  // Private / Memoryless: no CPU access in Metal either
     const VkFormat f = t->vk_img.format;
     if (vk_format_is_depth(f)) return nullptr;
-    uint32_t bb = 4, bd = 1;
-    vk_format_block_info(f, bb, bd);
-    if (bd != 1 || bb == 0) return nullptr;
+    const auto blk = vk_format_block_info(f);
+    if (blk.block()) return nullptr;
+    const uint32_t bb = blk.bytes;
     std::lock_guard lock(g_cpu_shadow_mtx);
     if (t->cpu_shadow) return t->cpu_shadow;
     const uint64_t bytes = static_cast<uint64_t>(t->vk_img.width) * t->vk_img.height * bb;
@@ -2482,10 +2505,9 @@ bool tex_read_back(MlrMTLTexture* t, void* out, uint64_t bpr, const MTLRegion& r
                    uint64_t bpi = 0) {
     if (!t || !out || t->vk_img.image == VK_NULL_HANDLE || t->is_swapchain_image || t->sample_count > 1) return false;
     if (level < t->mip_skip) return false;  // the image goes without this level (texture_mip_skip)
-    uint32_t bb = 4, bd = 1;
-    vk_format_block_info(t->vk_img.format, bb, bd);
-    if (bb == 0 || bd == 0 || r.size.width == 0 || r.size.height == 0) return false;
-    const uint64_t row = (r.size.width + bd - 1) / bd * bb, rows = (r.size.height + bd - 1) / bd;
+    const auto blk = vk_format_block_info(t->vk_img.format);
+    if (r.size.width == 0 || r.size.height == 0) return false;
+    const uint64_t row = blk.row_bytes(r.size.width), rows = blk.down(r.size.height);
     const uint64_t depth = std::max<uint64_t>(1, r.size.depth), bytes = row * rows * depth;
     if (bytes > (256ull << 20)) return false;
     static std::mutex s_mtx;  // one queue for all of them
@@ -2608,6 +2630,8 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         v->texture_type = type ? type : t->texture_type;
         v->pending_acquire_sem = VK_NULL_HANDLE;  // owned by the parent swapchain texture
         v->own_mask = 0;  // copied from the parent: ownership is recomputed below
+        v->listed_heap = nullptr;
+        v->heap_twin = false;
         v->cpu_shadow = nullptr;  // the parent's
         v->cpu_shadow_bpp = 0;
         // Up to 0.5.63 a view had no parent. A program that keeps what it knows of a texture (written, in use, its
@@ -2632,6 +2656,7 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         VkFormat vk_fmt = mtl_image_format_to_vk(v->mtl_pixel_format);
         // An A8Unorm view of an R8 image (texture_image_format) reads through the swizzle.
         if (vk_fmt == kVkFormatA8 && t->vk_img.format != kVkFormatA8) vk_fmt = mtl_pixel_format_to_vk(v->mtl_pixel_format);
+        vk_fmt = bcn::view_format(v->mtl_pixel_format, vk_fmt, t->vk_img.format);
         bool is_depth = vk_format_is_depth(vk_fmt);
         auto in_class = [&](VkFormat a, VkFormat b) {
             const std::vector<VkFormat> cls = vk::reinterpret_view_formats(a);
@@ -2800,6 +2825,30 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
                  v->view_layers);
     }
     return v;
+}
+// -[MTLHeap newTextureWithDescriptor:offset:] where a texture with the same layout is alive (heapmem::g_twins; `d` differs
+// from its descriptor in the usage or the sRGB twin of the format at the most): a texture object of its own with that one's image, which it
+// holds. Everything the GPU knows it by is that one's, unless its format is the other of the pair: then it is a view.
+MlrMTLTexture* heap_twin_of(MlrMTLTexture* live, const MlrMTLTextureDescriptor* d) {
+    MlrMTLTexture* t = nullptr;
+    if (d->pixel_format != live->mtl_pixel_format) {
+        t = static_cast<MlrMTLTexture*>(tex_new_view(live, nullptr, d->pixel_format, d->texture_type, {}, {}));
+    } else {
+        t = static_cast<MlrMTLTexture*>(objc::alloc_object(g_cls_texture, sizeof(MlrMTLTexture)));
+        *t = *live;
+        t->own_mask = 0;
+        t->cpu_shadow = nullptr;  // that one's
+        t->cpu_shadow_bpp = 0;
+        t->listed_heap = nullptr;
+        objc::retain_object(live);
+        t->parent = live;
+        t->parent_level = t->parent_slice = 0;
+        objc::set_object_dtor(t, &mtl_texture_dtor);
+    }
+    t->heap_twin = true;
+    t->usage = d->usage;
+    t->resource_options = d->resource_options;
+    return t;
 }
 void* tex_new_view_fmt(MlrMTLTexture* t, objc::SEL, uint64_t fmt) {
     return tex_new_view(t, nullptr, fmt, t ? t->texture_type : 2, {}, {});

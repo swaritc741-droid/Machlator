@@ -20,13 +20,14 @@ struct Layout {
     uint32_t size = 0, align = 8;
     std::vector<air::AirParamMeta::ArgBufMember> members;
     // What -newArgumentEncoderWithBufferIndex:reflection: answers: the buffer's MTLArgument, as pipeline reflection
-    // makes it (+1; nullptr for a layout made from MTLArgumentDescriptors).
-    objc::ObjcObject* refl = nullptr;
+    // makes it (+1; nullptr for a layout made from MTLArgumentDescriptors). Made when a game first asks for it: made for
+    // every layout it was 370,000 objects in Resident Evil Village, which never asks (log of 0.6.19, issue 144).
+    mutable std::atomic<objc::ObjcObject*> refl{nullptr};
     Layout() = default;
     Layout(const Layout&) = delete;
     Layout& operator=(const Layout&) = delete;
     ~Layout() {
-        if (refl) objc::release_object(refl);
+        if (auto* r = refl.load(std::memory_order_acquire)) objc::release_object(r);
     }
 };
 
@@ -58,8 +59,48 @@ uint64_t fnv1a(const uint8_t* p, size_t n, uint64_t h = 1469598103934665603ULL) 
     return h;
 }
 
-// The layout of `fn`'s argument buffer at `index`, decoded once per function bitcode and index.
-std::shared_ptr<const Layout> layout_of(MlrMTLFunction* fn, uint32_t index) {
+// The argument buffer at `index` as the AIR `src` describes it.
+bool read_argument_buffer(const MetallibFunction& src, uint32_t index, air::AirParamMeta& pm, std::string& err) {
+    // A function of a library made from source (possibly specialised) has no bitcode to decode: its compiler answers.
+    MetallibFunction plain;
+    const bool from_source = msl::is_msl_function(split_specialized_function(src, nullptr, &plain) ? plain : src);
+    return from_source ? source_argument_buffer(src, index, pm, err) : air::air_argument_buffer_layout(src, index, pm, err);
+}
+
+// The MTLArgument of `l`, made from `pm` unless it is there already.
+void give_reflection(const Layout& l, const air::AirParamMeta& pm) {
+    if (l.refl.load(std::memory_order_acquire)) return;
+    reflect::ArgObj* refl = reflect::new_argument(pm);
+    if (!refl) return;
+    refl->buffer_size = l.size;
+    refl->buffer_alignment = l.align;
+    if (refl->buffer_pointer) {
+        refl->buffer_pointer->data_size = l.size;
+        refl->buffer_pointer->alignment = l.align;
+    }
+    objc::ObjcObject* none = nullptr;
+    if (!l.refl.compare_exchange_strong(none, refl, std::memory_order_acq_rel)) objc::release_object(refl);
+}
+
+// What -newArgumentEncoderWithBufferIndex:reflection: answers for the layout of `fn`'s argument buffer.
+objc::ObjcObject* reflection_of(MlrMTLFunction* fn, const Layout& l) {
+    if (auto* r = l.refl.load(std::memory_order_acquire)) return r;
+    MetallibFunction tmp;
+    const MetallibFunction* src = reflect::air_of(fn, tmp);
+    air::AirParamMeta pm;
+    std::string err;
+    if (src && read_argument_buffer(*src, l.buffer_index, pm, err)) {
+        give_reflection(l, pm);
+    } else {
+        MLR_LOGW(kTag, "MTLArgumentEncoder for '%s' buffer %u: no reflection (%s)", fn->meta.name.c_str(), l.buffer_index,
+                 src ? err.c_str() : "its AIR is no longer held and not in the PSO library");
+    }
+    return l.refl.load(std::memory_order_acquire);
+}
+
+// The layout of `fn`'s argument buffer at `index`, decoded once per function bitcode and index. `reflected`: a new one gets
+// its reflection from the same reading.
+std::shared_ptr<const Layout> layout_of(MlrMTLFunction* fn, uint32_t index, bool reflected) {
     if (!fn || fn->is_passthrough) return nullptr;
     const uint64_t lib_key =
         fn->meta.bitcode.empty() && fn->lib_key ? fnv1a(reinterpret_cast<const uint8_t*>(&index), sizeof(index), fn->lib_key) : 0;
@@ -85,11 +126,7 @@ std::shared_ptr<const Layout> layout_of(MlrMTLFunction* fn, uint32_t index) {
     }
     air::AirParamMeta pm;
     std::string err;
-    // A function of a library made from source (possibly specialised) has no bitcode to decode: its compiler answers.
-    MetallibFunction plain;
-    const bool from_source = msl::is_msl_function(split_specialized_function(*src, nullptr, &plain) ? plain : *src);
-    if (!(from_source ? source_argument_buffer(*src, index, pm, err)
-                      : air::air_argument_buffer_layout(*src, index, pm, err))) {
+    if (!read_argument_buffer(*src, index, pm, err)) {
         MLR_LOGW(kTag, "MTLArgumentEncoder for '%s' buffer %u: %s (nil returned)", fn->meta.name.c_str(), index,
                  err.c_str());
         return nullptr;
@@ -99,19 +136,10 @@ std::shared_ptr<const Layout> layout_of(MlrMTLFunction* fn, uint32_t index) {
     l->buffer_index = index;
     l->size = pm.arg_size;
     l->align = pm.arg_align ? pm.arg_align : 8;
-    // No Man's Sky's createFunction looks up each member's -argumentIndex by its -name in this reflection.
-    reflect::ArgObj* refl = reflect::new_argument(pm);
     l->members = std::move(pm.arg_members);
     for (const auto& m : l->members) l->size = std::max(l->size, m.offset + m.size * m.count);
-    if (refl) {
-        refl->buffer_size = l->size;
-        refl->buffer_alignment = l->align;
-        if (refl->buffer_pointer) {
-            refl->buffer_pointer->data_size = l->size;
-            refl->buffer_pointer->alignment = l->align;
-        }
-        l->refl = refl;
-    }
+    // No Man's Sky's createFunction looks up each member's -argumentIndex by its -name in this reflection.
+    if (reflected) give_reflection(*l, pm);
     static std::atomic<uint32_t> s_logs{0};
     if (s_logs.fetch_add(1, std::memory_order_relaxed) < 6) {
         std::string s;
@@ -196,8 +224,8 @@ uint64_t buf_addr(void* b, uint64_t off) {
     return b ? static_cast<MlrMTLBuffer*>(b)->vk_buf.device_address + off : 0;
 }
 
-void* new_encoder(MlrMTLFunction* fn, uint64_t index) {
-    auto l = layout_of(fn, static_cast<uint32_t>(index));
+void* new_encoder(MlrMTLFunction* fn, uint64_t index, bool reflected) {
+    auto l = layout_of(fn, static_cast<uint32_t>(index), reflected);
     if (!l) return nullptr;
     auto* e = objc::make_object<Encoder>(g_cls);
     e->layout = std::move(l);
@@ -220,11 +248,11 @@ void register_classes(objc::ObjcClass* nsobj) {
     g_cls = objc::register_class("MlrMTLArgumentEncoder", nsobj, sizeof(Encoder));
     using objc::IMP;
     objc::register_method(g_cls_function, "newArgumentEncoderWithBufferIndex:",
-        reinterpret_cast<IMP>(+[](MlrMTLFunction* fn, objc::SEL, uint64_t index) -> void* { return new_encoder(fn, index); }));
+        reinterpret_cast<IMP>(+[](MlrMTLFunction* fn, objc::SEL, uint64_t index) -> void* { return new_encoder(fn, index, false); }));
     objc::register_method(g_cls_function, "newArgumentEncoderWithBufferIndex:reflection:",
         reinterpret_cast<IMP>(+[](MlrMTLFunction* fn, objc::SEL, uint64_t index, void** refl) -> void* {
-            auto* e = static_cast<Encoder*>(new_encoder(fn, index));
-            if (refl) *refl = e && e->layout ? e->layout->refl : nullptr;
+            auto* e = static_cast<Encoder*>(new_encoder(fn, index, refl != nullptr));
+            if (refl) *refl = e && e->layout ? reflection_of(fn, *e->layout) : nullptr;
             return e;
         }));
     objc::register_method(g_cls, "encodedLength", reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL) -> uint64_t {

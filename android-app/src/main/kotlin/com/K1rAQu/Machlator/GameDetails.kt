@@ -30,7 +30,7 @@ class GameDetails(private val activity: Activity) {
         fun text(cache: String): String = listOf(
             str(R.string.status) to (verdictLong(e) + if (e.problem.isNotEmpty()) "\n${e.shownProblem()}" else ""),
             str(R.string.profile) to e.profileId.ifEmpty { str(R.string.none) },
-            "Bundle id" to e.bundleId,
+            str(R.string.bundle_id) to e.bundleId,
             str(R.string.version) to e.version.ifEmpty { "?" },
             str(R.string.engine) to e.engine.ifEmpty { str(R.string.not_recognised) },
             str(R.string.store_2) to e.store.ifEmpty { str(R.string.not_recognised) },
@@ -43,7 +43,7 @@ class GameDetails(private val activity: Activity) {
                 "\n" + e.netRoot + (if (e.netBase.isEmpty()) "" else "/" + e.netBase))) else emptyList())
             .plus(if (partNames.isEmpty()) emptyList() else listOf(
                 str(R.string.other_programs_of_this_game) to
-                    (partNames.joinToString(", ") + "\n" + if (partsShown) str(R.string.each_has_a_tile_of_its)
+                    (partNames.joinToString(listComma()) + "\n" + if (partsShown) str(R.string.each_has_a_tile_of_its)
                     else str(R.string.the_game_starts_them_from_its))))
             .plus(str(R.string.machlator_s_data_for_this_game) to cache)
             .joinToString("\n\n") { (k, v) -> "$k\n$v" }
@@ -58,7 +58,7 @@ class GameDetails(private val activity: Activity) {
         val dialog = AlertDialog.Builder(activity)
             .setTitle(e.name)
             .setView(ScrollView(activity).apply { addView(body) })
-            .setPositiveButton("OK", null)
+            .setPositiveButton(str(android.R.string.ok), null)
             .apply {
                 if (partNames.isNotEmpty()) {
                     setNeutralButton(if (partsShown) str(R.string.hide_their_tiles)

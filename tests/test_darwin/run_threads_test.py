@@ -19,6 +19,7 @@ SOURCES = [
     RT / "darwin/darwin_sync.cpp",
     RT / "darwin/darwin_mach_host.cpp",
     RT / "core/logger.cpp",
+    RT / "core/uncached_memory.cpp",
 ]
 EXE = ROOT / "work" / "threads_test" / "threads_test"
 

@@ -28,6 +28,7 @@ auto& g_tables = *new std::unordered_set<void**>;  // every living thread's tabl
 std::atomic<bool> g_in_use[kTsdSlots];
 std::atomic<void (*)(void*)> g_destructor[kTsdSlots];
 std::atomic<unsigned> g_key_end{kFirstKey};  // one past the highest key handed out so far
+std::atomic<unsigned> g_key_begin{kFirstKey};  // the lowest one with a destructor: lower with tsd_key_init
 
 pthread_key_t g_exit_key;
 pthread_once_t g_exit_once = PTHREAD_ONCE_INIT;
@@ -50,10 +51,11 @@ void thread_exit(void* p) {
     for (int pass = 0; pass < kDestructorPasses; ++pass) {
         bool ran = false;
         const unsigned end = g_key_end.load(std::memory_order_acquire);
-        for (unsigned k = kFirstKey; k < end; ++k) {
+        for (unsigned k = g_key_begin.load(std::memory_order_acquire); k < end; ++k) {
             void* v = t[k];
             if (!v) continue;
             void (*d)(void*) = g_destructor[k].load(std::memory_order_acquire);
+            if (k < kFirstKey && !d) continue;  // a slot of the system's that nobody named
             t[k] = nullptr;
             if (d && g_in_use[k].load(std::memory_order_acquire)) {
                 d(v);
@@ -115,6 +117,17 @@ int tsd_key_create(unsigned long* key, void (*destructor)(void*)) {
     }
     MLR_LOGE(kTag, "pthread_key_create: all %u keys of macOS's range are in use (EAGAIN)", kEndKey - kFirstKey);
     return kDarwinEAGAIN;
+}
+
+int tsd_key_init(int key, void (*destructor)(void*)) {
+    if (key < 1 || key >= static_cast<int>(kFirstKey)) return kDarwinEINVAL;
+    std::lock_guard lock(g_keys_mtx);
+    g_destructor[key].store(destructor, std::memory_order_release);
+    g_in_use[key].store(true, std::memory_order_release);
+    if (static_cast<unsigned>(key) < g_key_begin.load(std::memory_order_relaxed)) {
+        g_key_begin.store(static_cast<unsigned>(key), std::memory_order_release);
+    }
+    return 0;
 }
 
 // As in macOS's libpthread, no destructor runs, and the key's value is cleared in every thread: the next

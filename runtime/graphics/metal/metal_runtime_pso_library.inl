@@ -64,7 +64,12 @@ BegunPipelines* g_psolib_begun = nullptr;        // set with g_psolib_loaded; ne
 // Of a driver that keeps its pipelines itself (open_pipeline_cache): what it has there, in a list of its own.
 std::string psolib_list_path() {
     const std::string& cache_path = g_debug_opts.pipeline_cache_path;
-    const char* const ext = g_vk && g_vk->driver_keeps_pipelines() ? ".ondisk.txt" : ".warmed.v2.txt";
+    // With a limit on the loops of pixel shaders those pipelines are other ones: a list of its own, so that they are built
+    // before the start and not in the middle of the game.
+    const bool limit = g_vk && loops::on();
+    const bool on_disk = g_vk && g_vk->driver_keeps_pipelines();
+    std::string ext = on_disk ? ".ondisk" : ".warmed";
+    ext += limit ? std::string(".") + loops::kForm + ".txt" : on_disk ? ".txt" : ".v2.txt";
     return cache_path.empty() ? std::string() : std::filesystem::path(cache_path).replace_extension(ext).string();
 }
 
@@ -359,7 +364,7 @@ VkShaderModule fn_module_for_compile(MlrMTLFunction* fn, std::vector<VkShaderMod
     if (fn->other_form.load(std::memory_order_acquire)) {
         std::vector<uint32_t> words;
         VkShaderModule m = VK_NULL_HANDLE;
-        if (refused_shader::other_words(fn, words) && make_translated_module(words, &m) == VK_SUCCESS) {
+        if (refused_shader::other_words(fn, words) && make_translated_module(words, &m, fn) == VK_SUCCESS) {
             temp.push_back(m);
             return m;
         }
@@ -370,7 +375,7 @@ VkShaderModule fn_module_for_compile(MlrMTLFunction* fn, std::vector<VkShaderMod
     const bool ok = fn_words_for_compile(fn, words);
     VkShaderModule m = VK_NULL_HANDLE;
     if (ok && !words.empty()) {
-        if (make_translated_module(words, &m) != VK_SUCCESS) m = VK_NULL_HANDLE;
+        if (make_translated_module(words, &m, fn) != VK_SUCCESS) m = VK_NULL_HANDLE;
     }
     if (m == VK_NULL_HANDLE) {
         if (g_stat_fn_module_failed.fetch_add(1, std::memory_order_relaxed) < 32) {
@@ -416,7 +421,8 @@ VkShaderModule fn_module_linked(MlrMTLFunction* fn, const VaryingLink& link, std
     const uint64_t n = g_stat_fn_moved.fetch_add(1, std::memory_order_relaxed) + 1;
     if ((n & (n - 1)) == 0) {
         MLR_LOGI(kTag, "Varyings: %u outputs of vertex function %s (%s) moved to where the fragment function reads them, "
-                 "%u it lacks added as (0, 0, 0, 1): %s (#%llu)", moved, fn_name_or(fn, "?"), trace_fn_tag(fn).c_str(), added, link.key().c_str(), static_cast<unsigned long long>(n));
+                 "%u it lacks added as (0, 0, 0, 1): %s (#%llu)", moved, fn_name_or(fn, "?"), trace_fn_tag(fn).c_str(),
+                 added, link.key().c_str(), static_cast<unsigned long long>(n));
     }
     return m;
 }
@@ -1438,6 +1444,7 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
     sig.samples = ms_samples(desc->sample_count);
     BlendStates blend{};
     static std::atomic<uint32_t> s_odd_pso_logs{0};
+    uint32_t colours_left_alone = 0;
     for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
         auto* ca = desc->color_attachments ? desc->color_attachments->atts[i] : nullptr;
         VkPipelineColorBlendAttachmentState& cba = blend[i];
@@ -1448,6 +1455,10 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
         if (sig.color[i] == VK_FORMAT_UNDEFINED) {
             MLR_LOGW(kTag, "Render PSO color[%u]: pixel format %llu has no Vulkan format, slot dropped (fs=%s)", i,
                      static_cast<unsigned long long>(ca->pixel_format), fn_name_or(desc->fragment_fn, "none"));
+            continue;
+        }
+        if (!desc->fragment_fn) {  // no colour comes out of it, whatever the slot's mask says (no_colours_without_fragment)
+            ++colours_left_alone;
             continue;
         }
         cba.colorWriteMask = mtl_write_mask_to_vk(ca->write_mask);
@@ -1465,6 +1476,14 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
             cba.srcAlphaBlendFactor = mtl_blend_factor_to_vk(ca->src_alpha);
             cba.dstAlphaBlendFactor = mtl_blend_factor_to_vk(ca->dst_alpha);
             cba.alphaBlendOp = mtl_blend_op_to_vk(ca->alpha_blend_op);
+        }
+    }
+    if (colours_left_alone && desc->rasterization_enabled) {
+        static std::atomic<uint64_t> s_n{0};
+        const uint64_t n = s_n.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((n & (n - 1)) == 0) {
+            MLR_LOGI(kTag, "Render PSO #%llu without a fragment function for a pass with colours (%u): it leaves them as they are (vs=%s)",
+                     static_cast<unsigned long long>(n), colours_left_alone, fn_name_or(desc->vertex_fn, "none"));
         }
     }
     // Depth and stencil share one Vulkan attachment: a combined format, or whichever of the two is set.
@@ -2260,6 +2279,14 @@ bool parse_warm_vin(const char* rest, WarmState& s) {
     return true;
 }
 
+// A pipeline without a fragment function gives the colours no value. Metal leaves them as they are; in Vulkan they become
+// undefined, and with the stage that is put in the function's place (make_stub_spirv_bytes) the first one became 0. Sniper
+// Elite 4 marks the pixels it has lit in the stencil that way, at the end of the pass that lights them: up to 0.6.48 the
+// light of the ground, the people and the sky was gone. With nothing to write Turnip switches the stage off altogether.
+void no_colours_without_fragment(BlendStates& blend) {
+    for (VkPipelineColorBlendAttachmentState& c : blend) c = {};
+}
+
 bool parse_warm_state(const std::string& line, WarmState& s) {
     unsigned long long a = 0, b = 0;
     if (line[0] == 'U') {
@@ -2308,6 +2335,7 @@ bool parse_warm_state(const std::string& line, WarmState& s) {
             p += 3;
         }
         if (!parse_warm_vin(p, s)) return false;
+        if (!b) no_colours_without_fragment(s.blend);  // recorded up to 0.6.48: as the game will ask for it now
         s.fn0 = a;
         s.fn1 = b;
         s.raster = raster != 0;
@@ -2411,12 +2439,12 @@ std::unique_ptr<MlrMTLFunction> load_warm_function(uint64_t key) {
     fn->is_passthrough = info.passthrough;
     fn->stage_in_linked = !fn->linked_keys.empty();
     if (!info.post_processed) fn->spv_hash = info.spirv_hash;
-    set_fn_trace_tag(fn.get());
     fn->lib_key = key;
+    set_fn_trace_tag(fn.get());
     particles::recognise(fn.get(), fn->meta);
     static_cast<ShaderFacts&>(*fn) =
         read_shader_facts(fn->spirv, fn->meta.stage, /*of_the_game=*/!fn->is_fallback && !fn->is_passthrough);
-    if (make_translated_module(fn->spirv, &fn->module) != VK_SUCCESS) return nullptr;
+    if (make_translated_module(fn->spirv, &fn->module, fn.get()) != VK_SUCCESS) return nullptr;
     std::vector<uint8_t>().swap(fn->meta.bitcode);  // only the module is needed from here on
     return fn;
 }

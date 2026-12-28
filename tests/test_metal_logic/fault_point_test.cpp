@@ -53,6 +53,21 @@ int main() {
         check(p.look(next, all, 3, 100) == 3 && p.reached == 8000, "believed at once when the clock began anew");
     }
 
+    {
+        // Two queues whose command buffers take turns: the second one's begins long before the first one's ended.
+        const uint8_t all[3] = {1, 1, 1};
+        const uint64_t graphics[3] = {50000, 55000, 60000}, async[3] = {51000, 54000, 59000};
+        FaultPoints p;
+        check(p.look(graphics, all, 3, 100, 10000) == 3 && p.look(async, all, 3, 100, 10000) == 3, "the second queue's");
+        check(p.reached == 60000 && p.behind == 0, "the latest time stays");
+        const uint64_t async_cut[3] = {61000, 62000, 51000}, old[3] = {20000, 21000, 22000};
+        check(p.look(async_cut, all, 3, 100, 10000) == 2, "inside a command buffer a little is still too much");
+        check(p.look(old, all, 3, 100, 10000) == 0, "the times of the last use lie further back than that");
+        FaultPoints q;
+        const uint64_t early[3] = {10, 20, 30};
+        check(q.look(early, all, 3, 100, 10000) == 3 && q.look(early, all, 3, 100, 10000) == 3, "a clock younger than that");
+    }
+
     check(may_name(500, 500, 7) && may_name(500 + kFaultNear, 500, 7), "cut short, and near the fault");
     check(!may_name(501 + kFaultNear, 500, 7), "cut short, but far from it");
     check(!may_name(499, 500, 7), "it was done before the fault was seen");

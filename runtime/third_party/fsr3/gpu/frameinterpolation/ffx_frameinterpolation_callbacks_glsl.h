@@ -463,8 +463,9 @@ layout (constant_id = 1) const bool kMlrDistortionGiven = false;
 #endif
 
 // Machlator: where the interface is, in a frame that can only be had with its interface in it
-// (passes/mlr_frameinterpolation_hud_mask_pass.glsl; FFX_FRAMEINTERPOLATION_DISPATCH_MLR_HUD_MASK): 0 = scene, above one
-// half = interface. One mask serves both frames: what it marks stood still between them.
+// (passes/mlr_frameinterpolation_hud_mask_pass.glsl; FFX_FRAMEINTERPOLATION_DISPATCH_MLR_HUD_MASK): above one half =
+// interface, below = scene, or not seen often enough yet. One mask serves both frames: what it marks stood still between
+// them.
 #ifdef FFX_FRAMEINTERPOLATION_BIND_SRV_MLR_HUD_MASK
     layout (set = 0, binding = FFX_FRAMEINTERPOLATION_BIND_SRV_MLR_HUD_MASK)  uniform texture2D  r_mlr_hud_mask;
 
@@ -475,7 +476,7 @@ layout (constant_id = 1) const bool kMlrDistortionGiven = false;
     // Whether a bilinear sample of either frame at fUv takes anything from the interface.
     FfxBoolean MlrTouchesHud(FfxFloat32x2 fUv)
     {
-        return textureLod(sampler2D(r_mlr_hud_mask, s_LinearClamp), fUv, 0.0).r > 0.02f;
+        return any(greaterThan(textureGather(sampler2D(r_mlr_hud_mask, s_LinearClamp), fUv, 0), FfxFloat32x4(0.5f)));
     }
 #endif
 

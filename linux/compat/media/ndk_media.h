@@ -78,6 +78,8 @@ AMediaFormat* AMediaExtractor_getTrackFormat(AMediaExtractor*, size_t idx);
 media_status_t AMediaExtractor_selectTrack(AMediaExtractor*, size_t idx);
 ssize_t AMediaExtractor_readSampleData(AMediaExtractor*, uint8_t* buffer, size_t capacity);
 int64_t AMediaExtractor_getSampleTime(AMediaExtractor*);
+int AMediaExtractor_getSampleTrackIndex(AMediaExtractor*);
+ssize_t AMediaExtractor_getSampleSize(AMediaExtractor*);
 bool AMediaExtractor_advance(AMediaExtractor*);
 media_status_t AMediaExtractor_seekTo(AMediaExtractor*, int64_t seekPosUs, SeekMode mode);
 

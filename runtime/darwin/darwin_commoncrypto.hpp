@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 // CommonCrypto digests with libSystem's C signatures (darwin_commoncrypto.cpp). Init / Update / Final take the
@@ -32,5 +33,15 @@ int sha512_init(void* c);
 int sha512_update(void* c, const void* d, uint32_t n);
 int sha512_final(uint8_t* md, void* c);
 uint8_t* sha512(const void* d, uint32_t n, uint8_t* md);
+
+// HMAC (RFC 2104). `algorithm`: CCHmacAlgorithm, 0 SHA1, 1 MD5, 2 SHA256, 3 SHA384, 4 SHA512, 5 SHA224; another one does
+// nothing, as there is no way to say so. `c`: the caller's CCHmacContext (384 bytes).
+void hmac_init(void* c, uint32_t algorithm, const void* key, size_t key_length);
+void hmac_update(void* c, const void* data, size_t n);
+void hmac_final(void* c, void* mac);
+void hmac(uint32_t algorithm, const void* key, size_t key_length, const void* data, size_t n, void* mac);
+// CCKeyDerivationPBKDF (RFC 8018, PBKDF2). `prf`: 1 SHA1, 2 SHA224, 3 SHA256, 4 SHA384, 5 SHA512. 0, or kCCParamError.
+int32_t pbkdf2(uint32_t algorithm, const char* password, size_t password_length, const uint8_t* salt, size_t salt_length,
+               uint32_t prf, uint32_t rounds, uint8_t* key, size_t key_length);
 
 }  // namespace machlator::darwin::cc

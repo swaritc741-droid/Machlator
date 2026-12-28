@@ -6,8 +6,15 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <utility>
 
 #include "../../core/logger.hpp"
+#include "../../core/plain_float_mode.hpp"
+#include "../../core/uncached_memory.hpp"
+#include "patient_waits.hpp"
 
 #define MLR_VK_DEFINE_PFN(name) __attribute__((visibility("hidden"))) PFN_##name name = nullptr;
 MLR_VK_FUNCTIONS(MLR_VK_DEFINE_PFN)
@@ -47,15 +54,157 @@ VKAPI_ATTR void VKAPI_CALL counted_destroy_pipeline(VkDevice device, VkPipeline 
     g_destroy_pipeline(device, pipeline, alloc);
 }
 
+// make_waits_patient(): the driver's functions, and what asks them.
+PFN_vkWaitForFences g_wait_fences = nullptr;
+PFN_vkGetFenceStatus g_fence_status = nullptr;
+PFN_vkQueueWaitIdle g_queue_idle = nullptr;
+PFN_vkDeviceWaitIdle g_device_idle = nullptr;
+patient_waits::State g_waits;
+
+int64_t wait_clock() { return std::chrono::steady_clock::now().time_since_epoch() / std::chrono::nanoseconds(1); }
+void wait_nap(int64_t ns) { std::this_thread::sleep_for(std::chrono::nanoseconds(ns)); }
+
+template <class Call>
+VkResult ask_again(uint64_t timeout, const char* what, Call&& call) {
+    const uint64_t before = g_waits.wrong.load(std::memory_order_relaxed);
+    const VkResult r = patient_waits::wait(g_waits, timeout, call, wait_clock, wait_nap);
+    const uint64_t now = g_waits.wrong.load(std::memory_order_relaxed);
+    static std::atomic<uint64_t> s_told{0};
+    if (now != before && now >= s_told.load(std::memory_order_relaxed)) {
+        s_told.store(now * 2, std::memory_order_relaxed);
+        MLR_LOGW(kTag, "%s was interrupted and answered with an error it may not give (%llu such answers so far): asked again, "
+                 "answer %d", what, static_cast<unsigned long long>(now), static_cast<int>(r));
+    }
+    return r;
+}
+VKAPI_ATTR VkResult VKAPI_CALL patient_wait_fences(VkDevice d, uint32_t n, const VkFence* f, VkBool32 all, uint64_t timeout) {
+    return ask_again(timeout, "vkWaitForFences", [&](uint64_t left) { return g_wait_fences(d, n, f, all, left); });
+}
+VKAPI_ATTR VkResult VKAPI_CALL patient_fence_status(VkDevice d, VkFence f) {
+    return patient_waits::poll(g_waits, [&] { return g_fence_status(d, f); }, wait_clock);
+}
+VKAPI_ATTR VkResult VKAPI_CALL patient_queue_idle(VkQueue q) {
+    return ask_again(UINT64_MAX, "vkQueueWaitIdle", [&](uint64_t) { return g_queue_idle(q); });
+}
+VKAPI_ATTR VkResult VKAPI_CALL patient_device_idle(VkDevice d) {
+    return ask_again(UINT64_MAX, "vkDeviceWaitIdle", [&](uint64_t) { return g_device_idle(d); });
+}
+
 void count_pipeline_destroys() {
     if (!vkDestroyPipeline || vkDestroyPipeline == &counted_destroy_pipeline) return;
     g_destroy_pipeline = vkDestroyPipeline;
     vkDestroyPipeline = &counted_destroy_pipeline;
 }
+
+// A driver compiles on the thread that asks, and works out constants there: in the ordinary mode, whatever the game's is.
+PFN_vkCreateGraphicsPipelines g_create_graphics = nullptr;
+PFN_vkCreateComputePipelines g_create_compute = nullptr;
+
+VKAPI_ATTR VkResult VKAPI_CALL plain_create_graphics(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo* ci,
+                                                     const VkAllocationCallbacks* a, VkPipeline* out) {
+    const PlainFloatMode plain;
+    return g_create_graphics(d, c, n, ci, a, out);
+}
+VKAPI_ATTR VkResult VKAPI_CALL plain_create_compute(VkDevice d, VkPipelineCache c, uint32_t n, const VkComputePipelineCreateInfo* ci,
+                                                    const VkAllocationCallbacks* a, VkPipeline* out) {
+    const PlainFloatMode plain;
+    return g_create_compute(d, c, n, ci, a, out);
+}
+
+// note_uncached_maps(): the driver's functions, the types whose memory the CPU sees uncached, and what there is of it.
+PFN_vkAllocateMemory g_allocate = nullptr;
+PFN_vkFreeMemory g_free = nullptr;
+PFN_vkMapMemory g_map = nullptr;
+PFN_vkUnmapMemory g_unmap = nullptr;
+uint32_t g_uncached_types = 0;
+struct Uncached {
+    VkDeviceSize size = 0;
+    void* at = nullptr;  // where the CPU sees it; null: nowhere
+};
+std::mutex g_uncached_mtx;
+auto& g_uncached = *new std::unordered_map<VkDeviceMemory, Uncached>;  // never destroyed: the game's threads outlive main
+
+VKAPI_ATTR VkResult VKAPI_CALL noted_allocate(VkDevice d, const VkMemoryAllocateInfo* ai, const VkAllocationCallbacks* a, VkDeviceMemory* out) {
+    const VkResult r = g_allocate(d, ai, a, out);
+    if (r != VK_SUCCESS || ((g_uncached_types >> ai->memoryTypeIndex) & 1u) == 0) return r;
+    for (auto* n = static_cast<const VkBaseInStructure*>(ai->pNext); n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) return r;  // the program's own pages
+    }
+    const std::lock_guard lock(g_uncached_mtx);
+    g_uncached[*out] = {ai->allocationSize, nullptr};
+    return r;
+}
+// The CPU loses sight of `memory`. Under g_uncached_mtx.
+void forget_map(Uncached& u) {
+    if (u.at) core::uncached::remove(u.at);
+    u.at = nullptr;
+}
+VKAPI_ATTR void VKAPI_CALL noted_free(VkDevice d, VkDeviceMemory memory, const VkAllocationCallbacks* a) {
+    {
+        const std::lock_guard lock(g_uncached_mtx);
+        if (const auto it = g_uncached.find(memory); it != g_uncached.end()) {
+            forget_map(it->second);
+            g_uncached.erase(it);
+        }
+    }
+    g_free(d, memory, a);
+}
+VKAPI_ATTR VkResult VKAPI_CALL noted_map(VkDevice d, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags,
+                                         void** out) {
+    const VkResult r = g_map(d, memory, offset, size, flags, out);
+    if (r != VK_SUCCESS || !*out) return r;
+    const std::lock_guard lock(g_uncached_mtx);
+    if (const auto it = g_uncached.find(memory); it != g_uncached.end()) {
+        forget_map(it->second);
+        it->second.at = *out;
+        core::uncached::add(*out, static_cast<size_t>(size == VK_WHOLE_SIZE ? it->second.size - offset : size));
+    }
+    return r;
+}
+VKAPI_ATTR void VKAPI_CALL noted_unmap(VkDevice d, VkDeviceMemory memory) {
+    note_map(memory, nullptr);
+    g_unmap(d, memory);
+}
+
+void compile_in_plain_mode() {
+    if (!vkCreateGraphicsPipelines || !vkCreateComputePipelines || vkCreateGraphicsPipelines == &plain_create_graphics) return;
+    g_create_graphics = std::exchange(vkCreateGraphicsPipelines, &plain_create_graphics);
+    g_create_compute = std::exchange(vkCreateComputePipelines, &plain_create_compute);
+}
 }  // namespace
 
 PipelineDestroys pipeline_destroys() {
     return {g_pipes_destroyed.load(std::memory_order_relaxed), g_pipe_destroyed_ns.load(std::memory_order_relaxed)};
+}
+
+void make_waits_patient() {
+    if (!vkWaitForFences || !vkGetFenceStatus || !vkQueueWaitIdle || !vkDeviceWaitIdle || vkWaitForFences == &patient_wait_fences) return;
+    g_wait_fences = std::exchange(vkWaitForFences, &patient_wait_fences);
+    g_fence_status = std::exchange(vkGetFenceStatus, &patient_fence_status);
+    g_queue_idle = std::exchange(vkQueueWaitIdle, &patient_queue_idle);
+    g_device_idle = std::exchange(vkDeviceWaitIdle, &patient_device_idle);
+}
+
+void note_uncached_maps(const VkPhysicalDeviceMemoryProperties& types) {
+    if (!vkAllocateMemory || !vkFreeMemory || !vkMapMemory || !vkUnmapMemory || vkMapMemory == &noted_map) return;
+    for (uint32_t i = 0; i < types.memoryTypeCount; ++i) {
+        if (types.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) g_uncached_types |= 1u << i;
+    }
+    g_allocate = std::exchange(vkAllocateMemory, &noted_allocate);
+    g_free = std::exchange(vkFreeMemory, &noted_free);
+    g_map = std::exchange(vkMapMemory, &noted_map);
+    g_unmap = std::exchange(vkUnmapMemory, &noted_unmap);
+}
+
+void note_map(VkDeviceMemory memory, void* at) {
+    if (g_uncached_types == 0) return;
+    const std::lock_guard lock(g_uncached_mtx);
+    const auto it = g_uncached.find(memory);
+    if (it == g_uncached.end()) return;
+    forget_map(it->second);
+    if (!at) return;
+    it->second.at = at;
+    core::uncached::add(at, static_cast<size_t>(it->second.size));
 }
 
 void set_device_dispatch(bool device_table) {
@@ -68,6 +217,7 @@ void load_vulkan_device_functions(VkDevice device) {
                  "points re-resolved; vkCmdDraw in %s", kDeviceFunctionCount,
                  library_of(reinterpret_cast<const void*>(vkCmdDraw)));
         count_pipeline_destroys();
+        compile_in_plain_mode();
         return;
     }
     if (device == VK_NULL_HANDLE || !vkGetDeviceProcAddr) {
@@ -96,6 +246,7 @@ void load_vulkan_device_functions(VkDevice device) {
              "re-resolved (%u at a new address), %u kept on the loader; vkCmdDraw in %s",
              resolved, kDeviceFunctionCount, moved, kept, library_of(reinterpret_cast<const void*>(vkCmdDraw)));
     count_pipeline_destroys();
+    compile_in_plain_mode();
 }
 
 void* open_system_vulkan_loader() {

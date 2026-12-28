@@ -13,9 +13,13 @@
 //    pass nobody expected one in, the pass is ended, a new place is kept, and it goes on with everything loaded
 //    (place_locked). Where it cannot be ended (a parallel encoder, contents that are not stored) that first draw is left out
 //    once; the next such pass has its place.
-//  - A command buffer has its arena until the GPU is done with it. The head of a draw and its tables of threadgroups are put
-//    there by the CPU as the draw is recorded, the rest by the shaders. What does not fit is not drawn and never written
-//    outside; what was asked for says how large the next arena is (MeshArenaSize).
+//  - There is one arena, and every place fills it from the start. What it holds is needed no longer than to the end of the pass
+//    behind the place, there is one queue, and a place's work begins with a barrier behind everything before it. So a place and
+//    the VkCommandBuffer behind it must not be parted: work of another command buffer in between would be another place
+//    (first_chunk). Only the GPU writes to it; where the threadgroup tables of a draw are is settled as the draw is recorded.
+//  - The heads of the draws are in memory of the command buffer (Block), written by the CPU as they are recorded.
+//  - What does not fit is not drawn and never written outside. What was asked for comes back with the command buffer and says how
+//    large the arena has to be (MeshArenaPlan).
 
 bool start_next_chunk_locked(MlrMTLCommandBuffer* cb, bool alone, const char* unit = kEventWaitUnit)
     MLR_REQUIRES_SHARED(g_vk_cmd_mtx);                        // metal_runtime_rec_draw_dispatch.inl
@@ -165,105 +169,118 @@ bool steps_ready() {
     return s_ok;
 }
 
-// --- Arenas --------------------------------------------------------------------------------------------------------------------
-struct Arena {
-    vk::VkAllocatedBuffer buf{};
-    uint32_t used = 0, end = 0;  // in units of 16 bytes; used: by the CPU; end: MeshArenaHead's
-    uint64_t present = 0;        // when it came back
-    int kind = 0;                // MeshArenaSizes: of the draw it was taken for
-    MeshArenaHead& head() const { return *static_cast<MeshArenaHead*>(buf.mapped); }
-};
-
-std::mutex g_mtx;  // the history and the arenas
-MeshPassHistory g_history;
-MeshArenaSizes g_sizes;
-std::vector<Arena*> g_free;
-std::atomic<uint64_t> g_draws{0}, g_places{0}, g_ended_for{0};  // draws, passes with a place in use, passes ended in between
-
-void destroy(Arena* a) {
-    unregister_buffer_range(a->buf.device_address, g_present_count.load(std::memory_order_relaxed));
-    g_vk->destroy_buffer(a->buf);
-    delete a;
+// --- The arena ---------------------------------------------------------------------------------------------------------------------
+bool make_buffer(uint64_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags memory, const char* name, vk::VkAllocatedBuffer& to) {
+    if (g_vk->create_buffer(size, usage | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, memory, to) && to.device_address &&
+        (to.mapped || !(memory & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))) {
+        register_buffer_range(to.device_address, to.size, name, to.mapped);
+        return true;
+    }
+    if (to.buffer != VK_NULL_HANDLE) g_vk->destroy_buffer(to);
+    to = {};
+    return false;
+}
+void destroy(vk::VkAllocatedBuffer& b) {
+    unregister_buffer_range(b.device_address, g_present_count.load(std::memory_order_relaxed));
+    g_vk->destroy_buffer(b);
 }
 
-// One with room for `bytes` at least; null: there is no memory for it.
-Arena* take_arena(uint64_t bytes) {
-    std::vector<Arena*> gone;
-    Arena* a = nullptr;
-    MeshArenaHead head;
+struct Arena {  // goes when the last command buffer that has drawn from it is done
+    vk::VkAllocatedBuffer buf{};
+    MeshArenaHead head;    // how it begins
+    uint64_t present = 0;  // when it was last used (g_mtx)
+    ~Arena() {
+        if (buf.buffer != VK_NULL_HANDLE) destroy(buf);
+    }
+};
+// Memory of one command buffer: the heads of its draws, and what its places say of the arena when they are done.
+struct Block {
+    static constexpr uint32_t kSlots = 512, kBytes = sizeof(MeshDrawHead);  // a slot is one of either
+    vk::VkAllocatedBuffer buf{};
+    uint64_t present = 0;
+};
+static_assert(sizeof(MeshArenaHead) <= Block::kBytes);
+
+std::mutex g_mtx;  // the history, the arena, the free blocks
+MeshPassHistory g_history;
+MeshArenaPlan g_plan;
+std::shared_ptr<Arena>& g_arena = *new std::shared_ptr<Arena>;  // stays when the process ends: the device may be gone by then
+std::vector<Block*> g_blocks;
+std::atomic<uint64_t> g_draws{0}, g_places{0}, g_ended_for{0};  // draws, passes with a place in use, passes ended in between
+
+double mib(uint64_t bytes) { return static_cast<double>(bytes) / (1 << 20); }
+
+// The arena for a place whose tables take `units` so far. `full`: the one it has, without room for them. Null: no memory.
+std::shared_ptr<Arena> arena_for(uint32_t units, const Arena* full) {
+    const uint64_t tables = uint64_t{units} * 16, now = g_present_count.load(std::memory_order_relaxed);
+    const auto good = [&]() -> std::shared_ptr<Arena> {  // under g_mtx
+        if (!g_arena || g_arena.get() == full || !g_plan.good(g_arena->buf.size, tables)) return nullptr;
+        g_arena->present = now;
+        return g_arena;
+    };
+    {
+        std::lock_guard lock(g_mtx);
+        if (auto a = good()) return a;
+    }
+    static std::mutex s_making;  // a large one takes the driver a while, which is not for the other users of g_mtx to wait for
+    std::lock_guard making(s_making);
+    std::shared_ptr<Arena> had;
     uint64_t size;
     {
         std::lock_guard lock(g_mtx);
-        size = g_sizes.for_draw(bytes);
-        head.holds(static_cast<uint32_t>((size - kMeshArenaSpare) / 16));
-        if (uint64_t{head.end} * 16 < bytes) return nullptr;
-        size_t best = g_free.size();  // the smallest that is large enough; one far larger is left for the draws that need it
-        for (size_t i = 0; i < g_free.size(); ++i) {
-            const uint64_t has = g_free[i]->buf.size;
-            if (has >= size && has <= size * 2 && (best == g_free.size() || has < g_free[best]->buf.size)) best = i;
-        }
-        if (best != g_free.size()) {
-            a = g_free[best];
-            g_free.erase(g_free.begin() + static_cast<ptrdiff_t>(best));
-        }
-        std::erase_if(g_free, [&](Arena* g) {
-            if (g_sizes.fits(g->buf.size)) return false;
-            gone.push_back(g);
-            return true;
-        });
+        if (auto a = good()) return a;
+        had = g_arena;
+        size = g_plan.make(tables, now);
     }
-    for (Arena* g : gone) destroy(g);
-    if (!a) {
-        a = new Arena;
-        if (!g_vk->create_buffer(size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-                                           VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, a->buf) ||
-            !a->buf.mapped || !a->buf.device_address) {
-            if (a->buf.buffer != VK_NULL_HANDLE) g_vk->destroy_buffer(a->buf);
-            delete a;
+    if (size != 0 && size != (had ? had->buf.size : 0)) {
+        auto a = std::make_shared<Arena>();
+        const bool made = make_buffer(size, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "mesh-arena", a->buf);
+        static std::atomic<uint32_t> s_log{0};
+        if (s_log.fetch_add(1, std::memory_order_relaxed) < 40) {
+            MLR_LOGI(kTag, "Mesh draws as compute work: %s of %.0f MiB for all command buffers (before: %.0f MiB; a draw has %.1f MiB of "
+                     "tables)", made ? "one arena" : "no memory for an arena", mib(size), had ? mib(had->buf.size) : 0.0, mib(tables));
+        }
+        std::lock_guard lock(g_mtx);
+        if (made) {
+            a->head.holds(static_cast<uint32_t>((size - kMeshArenaSpare) / 16));
+            a->present = now;
+            g_arena = a;  // `had` lives on in the command buffers that use it, and here to the end of this function
+            if (a->head.end >= units) return a;
             return nullptr;
         }
-        register_buffer_range(a->buf.device_address, a->buf.size, "mesh-arena", a->buf.mapped);
+        g_plan.refused(size, now);
     }
-    a->kind = MeshArenaSizes::kind_of(bytes);
-    a->used = sizeof(MeshArenaHead) / 16;
-    head.holds(static_cast<uint32_t>((a->buf.size - kMeshArenaSpare) / 16));  // one that was free may be larger
-    head.used = a->used;
-    a->end = head.end;
-    a->head() = head;
-    return a;
+    // Not the best one, but there.
+    return had && had.get() != full && had->head.end >= units ? had : nullptr;
 }
 
-// The GPU is done with it, or never saw it.
-void give_back(Arena* a) {
-    const MeshArenaHead had = a->head();
-    const uint64_t bytes = uint64_t{had.last} * 16, wanted = (uint64_t{had.used} + had.missed) * 16;
+// A place's work is done.
+void note_back(const MeshArenaHead& had) {
+    const uint64_t bytes = uint64_t{had.last} * 16 + kMeshArenaSpare, wanted = (uint64_t{had.used} + had.missed) * 16;
     static std::atomic<uint64_t> s_back{0}, s_small{0};
     const uint64_t n = s_back.fetch_add(1, std::memory_order_relaxed) + 1;
     uint64_t next;
     {
         std::lock_guard lock(g_mtx);
-        g_sizes[a->kind].came_back(bytes, wanted, had.missed != 0);
-        next = g_sizes[a->kind].next();
-        a->present = g_present_count.load(std::memory_order_relaxed);
-        if (g_sizes.fits(a->buf.size)) g_free.push_back(std::exchange(a, nullptr));
+        g_plan.came_back(bytes, wanted, had.missed != 0, g_present_count.load(std::memory_order_relaxed));
+        next = g_plan.next();
     }
-    if (a) destroy(a);
-    const auto mib = [](uint64_t b) { return static_cast<double>(b) / (1 << 20); };
     if (had.missed) {
         const uint64_t k = s_small.fetch_add(1, std::memory_order_relaxed) + 1;
         if (k <= 8 || (k & (k - 1)) == 0) {
-            MLR_LOGW(kTag, "Mesh draws as compute work: a command buffer asked for %.1f MiB and had %.1f (#%llu): a part of what it "
-                     "drew is missing; the next ones have %.0f MiB%s", mib(wanted), mib(bytes), static_cast<unsigned long long>(k),
-                     mib(next), next == MeshArenaSize::kMost ? ", the most there is" : "");
+            MLR_LOGW(kTag, "Mesh draws as compute work: a pass asked for %.1f MiB, and the arena has %.1f, %.1f of them for indices alone "
+                     "(#%llu): a part of what it drew is missing; the next ones have %.0f MiB%s", mib(wanted), mib(bytes),
+                     mib(uint64_t{had.last - had.end} * 16), static_cast<unsigned long long>(k), mib(next),
+                     next == MeshArenaPlan::kMost ? ", the most there is" : "");
         }
     }
     if (n >= 64 && (n & (n - 1)) == 0) {
-        MLR_LOGI(kTag, "Mesh draws as compute work: %llu draws in front of %llu passes, %llu of them ended in between; %llu command "
-                 "buffers, the last one used %.1f of %.1f MiB", static_cast<unsigned long long>(g_draws.load(std::memory_order_relaxed)),
+        MLR_LOGI(kTag, "Mesh draws as compute work: %llu draws in front of %llu passes, %llu of them ended in between; the last pass used "
+                 "%.1f of %.1f MiB", static_cast<unsigned long long>(g_draws.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_places.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_ended_for.load(std::memory_order_relaxed)), static_cast<unsigned long long>(n),
-                 mib(wanted), mib(bytes));
+                 static_cast<unsigned long long>(g_ended_for.load(std::memory_order_relaxed)), mib(wanted), mib(bytes));
     }
 }
 
@@ -271,19 +288,37 @@ void give_back(Arena* a) {
 struct Job {
     std::shared_ptr<Made> made;
     PushConstantsData pc;       // of the two functions
-    VkBuffer buffer = VK_NULL_HANDLE;
+    VkBuffer heads = VK_NULL_HANDLE;
     VkDeviceSize head_at = 0;   // MeshDrawHead in it
     uint32_t groups[3] = {};    // of the first function
     bool indirect = false;      // ... are in a buffer
     bool waits = false;         // its functions run after those of the jobs before it
 };
+struct Slot {
+    Block* block = nullptr;  // null: no memory
+    uint32_t n = 0;
+    VkDeviceSize at() const { return VkDeviceSize{n} * Block::kBytes; }
+    uint8_t* memory() const { return static_cast<uint8_t*>(block->buf.mapped) + at(); }
+};
+struct Part {  // of a place: an arena, almost always the only one (else the next one is larger)
+    std::shared_ptr<Arena> arena;
+    uint32_t used = 0;  // units: its head and the tables of the draws
+    Slot said;          // where the arena's head goes when the work is done
+};
 struct State {  // MlrMTLCommandBuffer::mesh_work
     std::mutex mtx;  // parallel sub-encoders record at the same time
-    std::vector<Arena*> arenas;  // the last one is in use
-    std::vector<Job> jobs;       // of the place that is kept
+    std::vector<Part> parts;     // of the place that is kept; the last one is in use
+    std::vector<Job> jobs;       // ... its draws
     bool open = false;           // a place is kept, in front of the VkCommandBuffer being recorded
     bool barrier_due = false;    // ... and what is drawn from here on has to see what the pass has written since
     bool wait_due = false;       // ... or only what the object and mesh functions of its draws have
+    uint32_t drawn_in = UINT32_MAX;  // the chunk that draws what the last place's work, the chunk before it, makes
+
+    // Until the GPU is done.
+    std::vector<std::shared_ptr<Arena>> arenas;
+    std::vector<Slot> said;
+    std::vector<Block*> blocks;  // the last one is in use
+    uint32_t slots = 0;          // ... so many of it are
 };
 struct Keeper : objc::ObjcObject {  // the command buffer holds it until it completed (adopt_cb_transient)
     MlrMTLCommandBuffer* cb = nullptr;
@@ -291,13 +326,27 @@ struct Keeper : objc::ObjcObject {  // the command buffer holds it until it comp
 };
 objc::ObjcClass* g_cls_keeper = nullptr;  // meshdesc::register_classes
 
+// The GPU is done with the command buffer, or never saw it.
 void keeper_dtor(objc::ObjcObject* o) {
     auto* k = static_cast<Keeper*>(o);
     State* s = std::exchange(k->state, nullptr);
     if (!s) return;
     k->cb->mesh_work = nullptr;  // it lets go of its objects, so it is still there
-    for (Arena* a : s->arenas) give_back(a);
-    delete s;
+    for (const Slot& said : s->said) {
+        MeshArenaHead had;
+        std::memcpy(&had, said.memory(), sizeof(had));
+        if (had.last != 0) note_back(had);  // 0: never submitted
+    }
+    {
+        std::lock_guard lock(g_mtx);
+        const uint64_t now = g_present_count.load(std::memory_order_relaxed);
+        for (const auto& a : s->arenas) a->present = now;
+        for (Block* b : s->blocks) {
+            b->present = now;
+            g_blocks.push_back(b);
+        }
+    }
+    delete s;  // and with it the last hold on an arena that has become too small
 }
 State* state_of(MlrMTLCommandBuffer* cb) {  // under its recording lock
     if (cb->mesh_work || cb->committed) return cb->mesh_work;
@@ -307,6 +356,36 @@ State* state_of(MlrMTLCommandBuffer* cb) {  // under its recording lock
     objc::set_object_dtor(k, &keeper_dtor);
     adopt_cb_transient(cb, k, /*returned_to_game=*/false);
     return cb->mesh_work;
+}
+// Memory of the command buffer (State::mtx held).
+Slot take_slot(State* s) {
+    if (s->blocks.empty() || s->slots == Block::kSlots) {
+        Block* b = nullptr;
+        {
+            std::lock_guard lock(g_mtx);
+            if (!g_blocks.empty()) {
+                b = g_blocks.back();
+                g_blocks.pop_back();
+            }
+        }
+        if (!b) {
+            b = new Block;
+            if (!make_buffer(uint64_t{Block::kSlots} * Block::kBytes, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, "mesh-heads", b->buf)) {
+                delete b;
+                return {};
+            }
+        }
+        s->blocks.push_back(b);
+        s->slots = 0;
+    }
+    return {s->blocks.back(), s->slots++};
+}
+
+// The first of the chunks that have to reach the queue together with the one being recorded: a place's work and the pass behind it.
+uint32_t first_chunk(const MlrMTLCommandBuffer* cb) {
+    const State* s = cb->mesh_work;
+    return s && s->drawn_in == cb->chunk_n ? cb->chunk_n - 1 : cb->chunk_n;
 }
 
 // Keeps a place for compute work in front of what is recorded into `cb` from here on. Outside a render pass.
@@ -344,7 +423,7 @@ void record_run(VkCommandBuffer cmd, std::span<const Job> jobs) {
     const auto step = [&](MeshStep s, const Job& j) {
         bind(g_steps[static_cast<uint32_t>(s)]);
         vkCmdPushConstants(cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, kMeshHeadPush, sizeof(uint64_t), &j.pc.fs_args_bda);
-        if (s == MeshStep::kIndices) vkCmdDispatchIndirect(cmd, j.buffer, at_head(j, offsetof(MeshDrawHead, index_args)));
+        if (s == MeshStep::kIndices) vkCmdDispatchIndirect(cmd, j.heads, at_head(j, offsetof(MeshDrawHead, index_args)));
         else vkCmdDispatch(cmd, 1, 1, 1);
     };
     const auto function = [&](int s, const Job& j) {
@@ -354,7 +433,7 @@ void record_run(VkCommandBuffer cmd, std::span<const Job> jobs) {
         if (first && !j.indirect) {
             vkCmdDispatch(cmd, j.groups[0], j.groups[1], j.groups[2]);
         } else {
-            vkCmdDispatchIndirect(cmd, j.buffer,
+            vkCmdDispatchIndirect(cmd, j.heads,
                                   at_head(j, s == 0 ? offsetof(MeshDrawHead, first_args) : offsetof(MeshDrawHead, mesh_args)));
         }
     };
@@ -385,13 +464,32 @@ void record_run(VkCommandBuffer cmd, std::span<const Job> jobs) {
     then(true);
     for (const Job& j : jobs) step(MeshStep::kIndices, j);
 }
-void record(VkCommandBuffer cmd, std::span<const Job> jobs) {
+void record(VkCommandBuffer cmd, std::span<const Job> jobs, std::span<const Part> parts) {
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_shared_pipeline_layout, 0, 1, &g_bindless_set, 0, nullptr);
+    // The arenas begin anew, once the pass that draws from what they hold now is over.
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    for (const Part& p : parts) {
+        MeshArenaHead head = p.arena->head;
+        head.used = p.used;
+        vkCmdUpdateBuffer(cmd, p.arena->buf.buffer, 0, sizeof(head), &head);
+    }
     for (size_t from = 0; from < jobs.size();) {
         size_t to = from + 1;
         while (to < jobs.size() && !jobs[to].waits) ++to;
         record_run(cmd, jobs.subspan(from, to - from));
         from = to;
+    }
+    // What was asked for, to be read when the command buffer has completed (note_back; cb_host_barrier_locked is its last command).
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    for (const Part& p : parts) {
+        if (!p.said.block) continue;
+        const VkBufferCopy copy{0, p.said.at(), sizeof(MeshArenaHead)};
+        vkCmdCopyBuffer(cmd, p.arena->buf.buffer, p.said.block->buf.buffer, 1, &copy);
     }
     // The VkCommandBuffer behind it begins with a barrier for everything (start_next_chunk_locked).
 }
@@ -401,11 +499,19 @@ void close_locked(MlrMTLCommandBuffer* cb) {
     State* s = cb->mesh_work;
     if (!s) return;
     std::vector<Job> jobs;
+    std::vector<Part> parts;
     {
         std::lock_guard lock(s->mtx);
         if (!s->open) return;
         s->open = false;
         jobs.swap(s->jobs);
+        parts.swap(s->parts);
+        for (Part& p : parts) {
+            p.said = take_slot(s);
+            if (!p.said.block) continue;
+            reinterpret_cast<MeshArenaHead*>(p.said.memory())->last = 0;
+            s->said.push_back(p.said);
+        }
     }
     if (jobs.empty()) return;
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -422,7 +528,7 @@ void close_locked(MlrMTLCommandBuffer* cb) {
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd, &bi);
-    record(cmd, jobs);
+    record(cmd, jobs, parts);
     vkEndCommandBuffer(cmd);
     {
         // Behind the one start_next_chunk_locked ended: no other has been ended since, the pass was open.
@@ -431,7 +537,7 @@ void close_locked(MlrMTLCommandBuffer* cb) {
         h.prior_cmds.push_back(cmd);
         h.prior_alone.push_back(0);
     }
-    ++cb->chunk_n;
+    s->drawn_in = ++cb->chunk_n;
     g_places.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -445,20 +551,25 @@ bool expected(MlrMTLRenderCommandEncoder* enc, uint64_t attachments, const RtSig
     uint64_t kind = 1469598103934665603ull ^ (static_cast<uint64_t>(size.width) << 32 | size.height);
     for (const uint32_t k : sig.key()) kind = (kind ^ k) * 1099511628211ull;
     enc->mesh_kind = kind | 1;  // 0: not asked
-    std::vector<Arena*> gone;
+    std::vector<Block*> gone;
+    std::shared_ptr<Arena> arena;
     bool answer;
     {
         std::lock_guard lock(g_mtx);
         answer = g_history.expected(attachments, enc->mesh_kind);
         // Nothing has been drawn this way for some 10 s: the memory goes.
         const uint64_t now = g_present_count.load(std::memory_order_relaxed);
-        std::erase_if(g_free, [&](Arena* a) {
-            if (a->present + 600 > now) return false;
-            gone.push_back(a);
+        if (g_arena && g_arena->present + 600 <= now) arena.swap(g_arena);
+        std::erase_if(g_blocks, [&](Block* b) {
+            if (b->present + 600 > now) return false;
+            gone.push_back(b);
             return true;
         });
     }
-    for (Arena* a : gone) destroy(a);
+    for (Block* b : gone) {
+        destroy(b->buf);
+        delete b;
+    }
     return answer;
 }
 
@@ -535,7 +646,7 @@ bool place_locked(MlrMTLRenderCommandEncoder* enc, std::string& why) {
 }
 
 struct Drawn {  // where a draw reads
-    VkBuffer buffer = VK_NULL_HANDLE;
+    VkBuffer arena = VK_NULL_HANDLE, heads = VK_NULL_HANDLE;
     VkDeviceSize head_at = 0;
     uint64_t head = 0;
 };
@@ -545,29 +656,29 @@ bool add_draw(MlrMTLRenderCommandEncoder* enc, const std::shared_ptr<Made>& made
               const uint64_t (&groups)[3], uint64_t args, Drawn& out, std::string& why) {
     const bool object = made->stage[0] != nullptr;
     const uint32_t all = args ? 0 : static_cast<uint32_t>(groups[0] * groups[1] * groups[2]);
-    constexpr uint32_t kHeadUnits = sizeof(MeshDrawHead) / 16;
-    const uint64_t asked = kHeadUnits + uint64_t{all} * (object ? kMeshObjectUnits + made->payload_units : kMeshRecordUnits);
-    if (asked * 16 > MeshArenaSize::kMost) {
-        why = "no memory for " + std::to_string(asked / 65536) + " MiB of tables";
+    const uint64_t units = uint64_t{all} * (object ? kMeshObjectUnits + made->payload_units : kMeshRecordUnits);
+    const auto no_memory = [&] {
+        why = "no memory for " + std::to_string(units / 64) + " KiB of tables";
         return false;
-    }
-    const uint32_t units = static_cast<uint32_t>(asked);
+    };
+    if (units * 16 > MeshArenaPlan::kMost) return no_memory();
     State* s = enc->cmd_buf->mesh_work;
     std::lock_guard lock(s->mtx);
-    Arena* a = s->arenas.empty() ? nullptr : s->arenas.back();
-    if (!a || units > a->end - a->used) {
-        a = take_arena(static_cast<uint64_t>(units) * 16 + sizeof(MeshArenaHead));
-        if (!a) {
-            why = "no memory for " + std::to_string(units / 64) + " KiB of tables";
-            return false;
-        }
-        s->arenas.push_back(a);
+    if (s->parts.empty() || units > s->parts.back().arena->head.end - s->parts.back().used) {
+        constexpr uint32_t kBegins = sizeof(MeshArenaHead) / 16;
+        const Part* const full = s->parts.empty() ? nullptr : &s->parts.back();
+        std::shared_ptr<Arena> a = arena_for((full ? full->used : kBegins) + static_cast<uint32_t>(units), full ? full->arena.get() : nullptr);
+        if (!a) return no_memory();
+        if (s->arenas.empty() || s->arenas.back() != a) s->arenas.push_back(a);
+        s->parts.push_back({std::move(a), kBegins, {}});
     }
-    const uint32_t at = a->used;
-    a->used += units;
-    a->head().used = a->used;  // the GPU begins after the commit
+    const Slot slot = take_slot(s);
+    if (!slot.block) return no_memory();
+    Part& part = s->parts.back();
+    const uint32_t at = part.used;
+    part.used += static_cast<uint32_t>(units);
     MeshDrawHead h;
-    h.arena = a->buf.device_address;
+    h.arena = part.arena->buf.device_address;
     h.corners = made->corners;
     h.flags = made->flags | (object ? kMeshHeadObject : 0);
     h.prim_bytes = made->prim_bytes;
@@ -576,20 +687,21 @@ bool add_draw(MlrMTLRenderCommandEncoder* enc, const std::shared_ptr<Made>& made
     if (!args) {
         for (int i = 0; i < 3; ++i) h.grid[i] = static_cast<uint32_t>(groups[i]);
         h.groups = all;
-        (object ? h.objects_at : h.records_at) = at + kHeadUnits;
+        (object ? h.objects_at : h.records_at) = at;
         if (!object) h.meshes = all;
     }
-    out.buffer = a->buf.buffer;
-    out.head_at = VkDeviceSize{at} * 16;
-    out.head = a->buf.device_address + out.head_at;
-    std::memcpy(static_cast<uint8_t*>(a->buf.mapped) + out.head_at, &h, sizeof(h));
+    out.arena = part.arena->buf.buffer;
+    out.heads = slot.block->buf.buffer;
+    out.head_at = slot.at();
+    out.head = slot.block->buf.device_address + out.head_at;
+    std::memcpy(slot.memory(), &h, sizeof(h));
 
     Job& j = s->jobs.emplace_back();
     j.made = made;
     j.pc = pc;
     static_assert(offsetof(PushConstantsData, fs_args_bda) == kMeshHeadMember * 8 && kMeshHeadPush == kMeshHeadMember * 8);
     j.pc.fs_args_bda = out.head;
-    j.buffer = out.buffer;
+    j.heads = out.heads;
     j.head_at = out.head_at;
     for (int i = 0; i < 3; ++i) j.groups[i] = static_cast<uint32_t>(groups[i]);
     j.indirect = args != 0;
@@ -602,10 +714,10 @@ bool add_draw(MlrMTLRenderCommandEncoder* enc, const std::shared_ptr<Made>& made
 void draw_locked(MlrMTLRenderCommandEncoder* enc, const Made& made, const Drawn& d) {
     VkCommandBuffer cmd = enc->rec->cmd;
     const VkDeviceSize start = 0;
-    if (made.fetches) vkCmdBindVertexBuffers(cmd, 0, 1, &d.buffer, &start);
-    vkCmdBindIndexBuffer(cmd, d.buffer, 0, VK_INDEX_TYPE_UINT32);
+    if (made.fetches) vkCmdBindVertexBuffers(cmd, 0, 1, &d.arena, &start);
+    vkCmdBindIndexBuffer(cmd, d.arena, 0, VK_INDEX_TYPE_UINT32);
     enc->ib_cache_valid = false;
-    vkCmdDrawIndexedIndirect(cmd, d.buffer, d.head_at + offsetof(MeshDrawHead, draw), 1, sizeof(VkDrawIndexedIndirectCommand));
+    vkCmdDrawIndexedIndirect(cmd, d.heads, d.head_at + offsetof(MeshDrawHead, draw), 1, sizeof(VkDrawIndexedIndirectCommand));
 }
 
 }  // namespace mesh_fallback

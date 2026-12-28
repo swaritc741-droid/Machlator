@@ -6,6 +6,10 @@
 
 #include "core/host_window.hpp"
 
+namespace machlator::game {
+class GameProfile;
+}
+
 namespace machlator::linux_host {
 
 // The game's X11 window (through xcb) and its keyboard / mouse input. Under gamescope it is shown full screen as the
@@ -37,8 +41,6 @@ private:
     float refresh_hz_ = 60.0f;
     uint32_t delete_atom_ = 0;
     int xi_opcode_ = -1;  // XInput's major opcode once touch events are selected, else -1
-    bool touch_down_ = false;
-    uint32_t touch_id_ = 0;
     // Frame rate limit (gamescope GAMESCOPE_FPS_LIMIT / MLR_FPS_LIMIT).
     std::atomic<uint32_t> fps_limit_{0};
     bool fps_limit_locked_ = false;  // MLR_FPS_LIMIT: the root property is not watched
@@ -51,6 +53,7 @@ private:
 };
 
 // Controllers through SDL2's game controller API (opened at run time; without it there is no controller input).
-void start_gamepad_thread();
+// `profile`: of a game whose own controller support the player asked for; it is on while a controller is connected. Else null.
+void start_gamepad_thread(game::GameProfile* profile);
 
 }  // namespace machlator::linux_host

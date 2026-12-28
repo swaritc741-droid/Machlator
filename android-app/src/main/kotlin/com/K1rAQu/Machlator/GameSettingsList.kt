@@ -39,6 +39,7 @@ class GameSettingsList(private val activity: Activity, private val ui: UiKit, pr
     companion object {
         const val PICTURE = "pic"
         const val PROFILE = "prf"
+        const val NXNATIVE = "nxn"
         const val SPEED = "spd"
         const val DRIVER = "drv"
         const val CONTROLS = "ctl"
@@ -78,6 +79,7 @@ class GameSettingsList(private val activity: Activity, private val ui: UiKit, pr
         out.clear()
         section = PICTURE; picture()
         section = PROFILE; profile()
+        section = NXNATIVE; nxNative()
         section = SPEED; speed()
         section = DRIVER; driver()
         section = CONTROLS; controls()
@@ -98,6 +100,9 @@ class GameSettingsList(private val activity: Activity, private val ui: UiKit, pr
             })
         },
         GameHome.Section(PROFILE, Icon.PAINT, str(R.string.game_profile), ::profileParts).takeIf { GameProfiles.hasSettings(game.profileId) },
+        GameHome.Section(NXNATIVE, Icon.SETTINGS, "NxNative") {
+            listOfNotNull(nx?.changed().orEmpty().take(2).joinToString(", ") { nxValue(it) }.ifEmpty { null }).ifEmpty { listOf(str(R.string.nxnative_settings_brief)) }
+        }.takeIf { nx != null },
         GameHome.Section(SPEED, Icon.GAUGE, str(R.string.sec_speed)) {
             listOf(if (live.fpsLimit == 0) str(R.string.no_limit) else live.fpsLimitLabel(),
                 if (live.thermalGuard) str(R.string.guard_on) else str(R.string.guard_off))
@@ -126,7 +131,7 @@ class GameSettingsList(private val activity: Activity, private val ui: UiKit, pr
     fun quick(): Triple<String, String, Boolean> {
         val frames = when (frameGenNow()) {
             FrameGenChoice.OFF -> ""
-            FrameGenChoice.FSR -> "FSR 3.1 ×2"
+            FrameGenChoice.FSR, FrameGenChoice.NFRU -> frameGenNow().label + " ×2"
             FrameGenChoice.LSFG -> if (setup.hasLsfgDll) "LSFG ×${live.frameGen}" else ""
         }
         val top = listOf(resolutionName(), if (live.fpsLimit == 0) "" else live.fpsLimitLabel(), frames).filter { it.isNotEmpty() }.joinToString(" · ")
@@ -205,8 +210,9 @@ class GameSettingsList(private val activity: Activity, private val ui: UiKit, pr
         frameGeneration()
     }
 
-    private fun facts() = OverlayFacts(mfxUpscaler = setup.mfxRan, frameGenLaunched = setup.hasLsfgDll)
-    private fun frameGenNow() = OverlayModel.frameGenChoice(live.frameGen, live.fgEngine == LiveSettings.FG_ENGINE_FSR, facts())
+    private fun facts() = OverlayFacts(mfxUpscaler = setup.mfxRan, frameGenLaunched = setup.hasLsfgDll,
+        npu = Components.npuPossible(), nfruReady = setup.nfruReady)
+    private fun frameGenNow() = OverlayModel.frameGenChoice(live.frameGen, live.fgEngine, facts())
 
     private fun frameGeneration() {
         group = str(R.string.frame_generation)
@@ -214,19 +220,23 @@ class GameSettingsList(private val activity: Activity, private val ui: UiKit, pr
         // (user, 2026-12-09 and 2026-12-14). LSFG's own settings show only while it is on.
         fun choices() = OverlayModel.frameGenChoices(facts())
         fun lsfg() = frameGenNow() == FrameGenChoice.LSFG
-        fun fsr() = frameGenNow() == FrameGenChoice.FSR
+        fun fsr() = frameGenNow().fromVectors
+        fun nfruWithoutFiles() = frameGenNow() == FrameGenChoice.NFRU && !setup.nfruReady
         add("fg", str(R.string.frame_generation), Control.Choice(
-            { choices().map { when (it) { FrameGenChoice.OFF -> str(R.string.off_2); FrameGenChoice.LSFG -> "LSFG"; FrameGenChoice.FSR -> "FSR 3.1" } } },
+            { choices().map { it.label.ifEmpty { str(R.string.off_2) } } },
             { 0 }, { choices().indexOf(frameGenNow()).coerceAtLeast(0) }) { i ->
             when (choices()[i]) {
                 FrameGenChoice.OFF -> live.frameGen = 0
                 FrameGenChoice.LSFG -> { live.fgEngine = LiveSettings.FG_ENGINE_LSFG; live.frameGen = live.lsfgMultiplier }
-                // Built in; one generated frame per game frame.
-                FrameGenChoice.FSR -> { live.fgEngine = LiveSettings.FG_ENGINE_FSR; live.frameGen = 2 }
+                // One generated frame per game frame.
+                FrameGenChoice.FSR, FrameGenChoice.NFRU -> { live.fgEngine = choices()[i].engine; live.frameGen = 2 }
             }
-        }, { str(R.string.frames_inserted_between_the_game_s) + " " + str(R.string.smoother_picture_but_the_response_comes) },
-            { if (lsfg() && !setup.hasLsfgDll) str(R.string.lossless_dll_not_chosen_frame_generation) else "" })
+        }, { listOf(str(R.string.frames_inserted_between_the_game_s), if (FrameGenChoice.NFRU in choices()) str(R.string.nfru_in_short) else "",
+            str(R.string.smoother_picture_but_the_response_comes)).filter { it.isNotEmpty() }.joinToString(" ") },
+            { if (lsfg() && !setup.hasLsfgDll) str(R.string.lossless_dll_not_chosen_frame_generation)
+              else if (nfruWithoutFiles()) str(R.string.nfru_needs_its_files) else "" })
         add("fgdll", str(R.string.lossless_dll_is_installed_in_components), Control.Action { host.openLibrary(LibraryActivity.TAB_COMPONENTS) }) { lsfg() && !setup.hasLsfgDll }
+        add("fgnf", str(R.string.nfru_files_are_in_components), Control.Action { host.openLibrary(LibraryActivity.TAB_COMPONENTS) }) { nfruWithoutFiles() }
         choice("fgx", str(R.string.lsfg_multiplier), "", LiveSettings.LSFG_MULTIPLIERS.map { "×$it" }, 0,
             { LiveSettings.LSFG_MULTIPLIERS.indexOf(live.lsfgMultiplier).coerceAtLeast(0) }, { lsfg() }) {
             live.lsfgMultiplier = LiveSettings.LSFG_MULTIPLIERS[it]
@@ -238,6 +248,9 @@ class GameSettingsList(private val activity: Activity, private val ui: UiKit, pr
             LiveSettings.FG_FLOW_VALUES.indexOf(50), { LiveSettings.FG_FLOW_VALUES.indexOf(live.fgFlow).coerceAtLeast(0) }, { lsfg() }) {
             live.fgFlow = LiveSettings.FG_FLOW_VALUES[it]
         }
+        // NFRU has no such passes; the game's own frame generation runs through the same two generators.
+        choice("fgr", str(R.string.fg_repair), str(R.string.fg_repair_hint), listOf(str(R.string.fg_repair_on), str(R.string.fg_repair_off)), 0,
+            { if (live.fgRepair) 0 else 1 }, { frameGenNow().repairable || setup.mfxFrameGen }) { live.fgRepair = it == 0 }
         toggle("hls", str(R.string.auto_hudless), str(R.string.captures_the_scene_before_the_first), true, { live.fsrUiHudless }, { fsr() }) { live.fsrUiHudless = it }
         toggle("ffm", str(R.string.fast_motion_search), str(R.string.at_half_the_frame_s_size), true, { live.fsrHalfFlow }, { fsr() }) { live.fsrHalfFlow = it }
         toggle("fhud", str(R.string.keep_the_hud_still), str(R.string.for_games_without_a_separate_picture), true, { live.fsrHudMask }, { fsr() }) { live.fsrHudMask = it }
@@ -282,6 +295,40 @@ class GameSettingsList(private val activity: Activity, private val ui: UiKit, pr
     }
 
     // ---- speed and heat
+
+    /** What NxNative lets the player choose for a game it made; null for every other game. */
+    private val nx: NxNativeFiles.Settings? =
+        if (NxNativeGames.isOne(game)) NxNativeFiles.Settings(File(game.appDir), L10n.russian) else null
+
+    private fun nxValue(r: NxNativeFiles.Row): String {
+        val value = nx!!.value(r)
+        val name = r.values.firstOrNull { it.first == value }?.second ?: value
+        return if (r.toggle) r.label + ": " + str(if (value == r.values[0].first) R.string.on else R.string.off_2).lowercase() else name
+    }
+
+    /** NxNative's own list ([NxNativeFiles]); a choice goes into the game's folder at once, where NxNative reads it too. */
+    private fun nxNative() {
+        val nx = nx ?: return
+        if (nx.rows.isEmpty()) {
+            group = ""
+            add("nxnone", str(R.string.nxnative_no_settings), Control.Info, { str(R.string.nxnative_no_settings_about) })
+        }
+        fun choose(r: NxNativeFiles.Row, value: String) {
+            if (!nx.choose(r, value)) Toast.makeText(activity, str(R.string.nxnative_game_not_writable), Toast.LENGTH_LONG).show()
+        }
+        for (r in nx.rows) {
+            group = r.section
+            val id = "nx_" + r.name
+            when {
+                nx.fixed(r) -> add(id, r.label, Control.Info, { str(R.string.nxnative_set_by_env, nxValue(r)) }, shown = { nx.shown(r) })
+                r.toggle -> toggle(id, r.label, r.note, r.usual == r.values[0].first, { nx.value(r) == r.values[0].first }, { nx.shown(r) }) {
+                    choose(r, r.values[if (it) 0 else 1].first)
+                }
+                else -> choice(id, r.label, r.note, r.values.map { it.second }, r.values.indexOfFirst { it.first == r.usual },
+                    { r.values.indexOfFirst { it.first == nx.value(r) } }, { nx.shown(r) }) { choose(r, r.values[it].first) }
+            }
+        }
+    }
 
     private fun speed() {
         group = str(R.string.grp_frames)

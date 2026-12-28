@@ -1100,6 +1100,7 @@ void register_scaler_encode(objc::ObjcClass* scaler) {
                                   return;
                               }
                               note_other_work(cb);
+                              note_beyond_compute(cb);
                               mtlfx::encode(s, cb);
                           }));
 }

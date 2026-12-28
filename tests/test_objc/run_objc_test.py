@@ -65,6 +65,7 @@ def main() -> int:
         ROOT / "runtime" / "darwin" / "darwin_crt.cpp",
         ROOT / "runtime" / "darwin" / "darwin_tsd.cpp",
         ROOT / "runtime" / "darwin" / "freed_memory.cpp",
+        ROOT / "runtime" / "darwin" / "guest_locale.cpp",
         ROOT / "runtime" / "darwin" / "darwin_signals.cpp",
         ROOT / "tests" / "test_darwin" / "report_fault_stub.cpp",  # darwin_signals.cpp's crash report (game_runner.cpp)
         ROOT / "runtime" / "darwin" / "darwin_sync.cpp",
@@ -83,6 +84,7 @@ def main() -> int:
         # What the files above call in the rest of the runtime.
         ROOT / "runtime" / "core" / "device_info.cpp",
         ROOT / "runtime" / "darwin" / "darwin_libsystem_ext.cpp",
+    ROOT / "runtime" / "darwin" / "darwin_swift_support.cpp",
         ROOT / "runtime" / "darwin" / "darwin_mach_host.cpp",
         ROOT / "runtime" / "darwin" / "darwin_sqlite.cpp",
         ROOT / "runtime" / "darwin" / "sd_reads.cpp",
@@ -92,6 +94,7 @@ def main() -> int:
         ROOT / "runtime" / "frameworks" / "carbon_keylayout.cpp",
         ROOT / "runtime" / "frameworks" / "code_signature.cpp",
         ROOT / "runtime" / "frameworks" / "core_haptics.cpp",
+        ROOT / "runtime" / "frameworks" / "av_audio_nodes.cpp",
         ROOT / "runtime" / "frameworks" / "curl_shims.cpp",
         ROOT / "runtime" / "frameworks" / "darwin_compat_shims.cpp",
         ROOT / "runtime" / "frameworks" / "frameworks_ext.cpp",

@@ -464,8 +464,13 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
     M(cls_dev, "createEngineWithLocality:", +[](void*, SEL, void* locality) -> void* {
         const std::string name = cf_string_utf8(locality);
         const int handles = handles_of(name);
-        MLR_LOGI(kTag, "GCDeviceHaptics: engine for locality %s (%s)", name.c_str(),
-                 handles == kLeftHandle ? "left motor" : handles == kRightHandle ? "right motor" : "both motors");
+        // HITMAN World of Assassination asks for one per motor in every frame: two thirds of its log up to 0.6.24.
+        static std::atomic<uint64_t> s_n{0};
+        const uint64_t n = s_n.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 4 || (n & (n - 1)) == 0) {
+            MLR_LOGI(kTag, "GCDeviceHaptics: engine #%llu for locality %s (%s)", static_cast<unsigned long long>(n), name.c_str(),
+                     handles == kLeftHandle ? "left motor" : handles == kRightHandle ? "right motor" : "both motors");
+        }
         return objc::autorelease_object(new_engine(handles));
     });
 
@@ -510,6 +515,8 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
     M(g_cls_engine, "stoppedHandler", +[](EngineObj* e, SEL) -> void* { return e ? e->stopped_handler : nullptr; });
     M(g_cls_engine, "setResetHandler:", +[](EngineObj* e, SEL, void* blk) { if (e) s_set_block(&e->reset_handler, blk); });
     M(g_cls_engine, "resetHandler", +[](EngineObj* e, SEL) -> void* { return e ? e->reset_handler : nullptr; });
+    // The handler says whether the engine may stop once nothing plays; ours costs nothing while it is silent.
+    M(g_cls_engine, "notifyWhenPlayersFinished:", +[](EngineObj*, SEL, void*) {});
     M(g_cls_engine, "setPlaysHapticsOnly:", +[](EngineObj* e, SEL, bool v) { if (e) e->haptics_only = v; });
     M(g_cls_engine, "playsHapticsOnly", +[](EngineObj* e, SEL) -> bool { return e && e->haptics_only; });
     M(g_cls_engine, "setPlaysAudioOnly:", +[](EngineObj*, SEL, bool) {});

@@ -34,6 +34,21 @@ inside = sum(t.split_marked((t.METAL / n).read_bytes(), n, "MLR_ADDR")[1].count(
 counted = [n for n in files if b"MLR_ADDR_BEGIN" in files[n] or b"set_high_buffer_addresses" in files[n]]
 print(f"{'FAILED' if counted or not inside else 'ok'}: {inside} lines for high buffer addresses are left out {counted or ''}")
 failed += bool(counted) or not inside
+# Nor do the lines that mend functions which came out wrong before.
+mended = sum(t.split_marked((t.METAL / n).read_bytes(), n, "MLR_MENDS")[1].count(b"\n") for n in files)
+counted = [n for n in files if b"MLR_MENDS_BEGIN" in files[n]]
+print(f"{'FAILED' if counted else 'ok'}: {mended} lines that mend wrong functions are left out {counted or ''}")
+failed += bool(counted)
+# Nor those for kernels that fetch their vertices.
+fetching = sum(t.split_marked((t.METAL / n).read_bytes(), n, "MLR_STAGE_IN")[1].count(b"\n") for n in files)
+counted = [n for n in files if b"MLR_STAGE_IN_BEGIN" in files[n] or b"kStageInForm" in files[n]]
+print(f"{'FAILED' if counted or not fetching else 'ok'}: {fetching} lines for kernels with [[stage_in]] are left out {counted or ''}")
+failed += bool(counted) or not fetching
+# The runtime's own files are there, and no file that counts is made of one of them.
+gone = [n for n in t.RUNTIME_ONLY if not (t.METAL / n).is_file()]
+used = [n for n in files if any(m.decode() in t.RUNTIME_ONLY for m in t.INCLUDE.findall(files[n]))]
+print(f"{'FAILED' if gone or used else 'ok'}: files of the runtime alone do not count {gone or ''} {used or ''}")
+failed += bool(gone or used)
 everything = t.general_files(files) | t.msl_files(files)
 left_out = sorted(n for n in files if n not in everything)
 print(f"{'FAILED' if left_out else 'ok'}: no file is in neither number {left_out or ''}")

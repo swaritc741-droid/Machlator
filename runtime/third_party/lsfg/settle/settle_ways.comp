@@ -1,0 +1,113 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Machlator: the first of two passes over LSFG's generated frame. LSFG blends the two real frames along one motion a
+// point. Where a thin thing passes in front of another (a lamp post before a figure), that motion belongs to the wrong
+// one of them: the post is torn, and both frames show through each other beside it. This pass finds the tiles in which
+// the two frames do not agree along LSFG's motion, and lists for each the motions of the neighbourhood that fit.
+// settle_draw.comp then draws those tiles.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_samplerless_texture_functions : require
+#include "settle_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;   // a thread a tile
+layout(set = 0, binding = 4) uniform texture2D motion;
+layout(set = 0, binding = 5) uniform texture2D detail;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D tiles;
+
+const float kDisagree = 0.08;       // the two frames differ by more than this somewhere in the tile: LSFG failed here
+const float kWorse = 0.025;         // a motion that fits this much worse than the best is not worth a look
+const float kFar = 0.0005;          // a motion from further away has to fit a little better
+const int kSpots = 17;
+const vec2 kAt[kSpots] = vec2[](vec2(0, 0), vec2(1, 0), vec2(-1, 0), vec2(0, 1), vec2(0, -1), vec2(2, 1), vec2(-2, -1),
+                                vec2(-1, 2), vec2(1, -2), vec2(3, -1), vec2(-3, 1), vec2(1, 3), vec2(-1, -3), vec2(4, 2),
+                                vec2(-4, -2), vec2(-2, 4), vec2(2, -4));
+const vec2 kTap[8] = vec2[](vec2(1.500, 0.000), vec2(-1.916, 1.755), vec2(0.293, -3.341), vec2(2.415, 3.150),
+                            vec2(-4.432, -0.784), vec2(4.199, -2.671), vec2(-1.406, 5.217), vec2(-2.671, -5.128));
+const vec3 kWide[5] = vec3[](vec3(0, 0, 2), vec3(-5.899, 5.404, 1), vec3(0.385, -4.383, 1), vec3(4.867, 6.349, 1),
+                             vec3(-4.333, -0.767, 1));
+
+vec2 size, px;
+
+// How badly the frames fit when the picture moves by d, over a patch: q in the frame before, q + d in the frame after.
+float misfit(vec2 q, vec2 d) {
+    float sum = 0.0;
+    for (int i = 0; i < 5; ++i) sum += kWide[i].z * min(0.15, apart(before_at(q + kWide[i].xy, px), after_at(q + d + kWide[i].xy, px)));
+    return sum / 6.0;
+}
+
+void main() {
+    const ivec2 tile = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 at = ivec2(tile.x * kTexels, tile.y);
+    size = vec2(textureSize(frame_after, 0));
+    if (any(greaterThanEqual(vec2(tile * kTile), size))) return;
+    px = 1.0 / size;
+    const vec2 centre = (vec2(tile) + 0.5) * float(kTile);
+
+    // 1. LSFG's two motion fields as they are: does the tile look the same in both frames along them?
+    const vec4 own0 = textureLod(sampler2D(motion, edge), centre * px, 0.0) * inv_scale;
+    const vec4 own1 = textureLod(sampler2D(detail, edge), centre * px, 0.0) * inv_scale;
+    bool failed = false;
+    for (int i = 0; i < 16 && !failed; ++i) {
+        const vec2 p = centre + (vec2(i & 3, i >> 2) - 1.5) * 2.5;
+        for (int k = 0; k < 2; ++k) {
+            const vec4 w = k == 0 ? own0 : own1;
+            if (inside(p + w.xy, size) && inside(p + w.zw, size)) failed = failed || apart(before_at(p + w.xy, px), after_at(p + w.zw, px)) > kDisagree;
+        }
+    }
+    if (!failed) {
+        imageStore(tiles, at, vec4(kFine * 1.25));
+        return;
+    }
+
+    // 2. The motions round here, by how well they fit; the best four that differ.
+    const ivec2 field = textureSize(motion, 0);
+    const ivec2 texel = ivec2(centre * px * vec2(field));
+    const float reach = max(1.0, round(2.0 / inv_scale));   // in texels: about 8 pixels a step at any flow scale
+    vec2 way[kSpots];
+    float cost[kSpots], best = 9.0;
+    for (int i = 0; i < kSpots; ++i) {
+        const vec4 w = texelFetch(motion, clamp(texel + ivec2(kAt[i] * reach), ivec2(0), field - 1), 0) * inv_scale;
+        const vec2 d = w.zw - w.xy;
+        float sum = 0.0;
+        for (int j = 0; j < 8; ++j) {
+            const vec2 a = centre + kTap[j] - d * moment, b = a + d;
+            sum += inside(a, size) && inside(b, size) ? min(0.25, apart(before_at(a, px), after_at(b, px))) : 0.06;
+        }
+        way[i] = d;
+        cost[i] = sum * 0.125 + length(kAt[i]) * kFar;
+        best = min(best, cost[i]);
+    }
+    vec2 found[kWays];
+    found[0] = vec2(0.0);
+    for (int k = 1; k < kWays; ++k) {
+        int b = 0;
+        for (int i = 1; i < kSpots; ++i) if (cost[i] < cost[b]) b = i;
+        found[k] = cost[b] < (k == 1 ? 8.0 : best + kWorse) ? way[b] : vec2(kNoWay);
+        for (int i = 0; i < kSpots; ++i) if (distance(way[i], found[k]) < 1.4) cost[i] = 9.0;
+    }
+
+    // 3. For the points only one frame shows (something has just covered or uncovered them): a place of a frame that
+    // the other frame shows too, along any of the motions, belongs to something else. What remains is the thing itself.
+    float worth[2 * kWays];
+    for (int i = 0; i < 2 * kWays; ++i) worth[i] = 0.0;
+    if (best > 0.02) {
+        for (int k = 0; k < kWays; ++k) {
+            if (found[k].x >= kNoWay) continue;
+            for (int s = 0; s < 2; ++s) {
+                const vec2 q = centre + found[k] * (float(s) - moment);
+                if (!inside(q, size)) continue;
+                float seen = 0.15;
+                for (int j = 0; j < kWays; ++j) {
+                    if (found[j].x >= kNoWay) continue;
+                    const vec2 z = s == 0 ? q + found[j] : q - found[j];
+                    if (inside(z, size)) seen = min(seen, misfit(s == 0 ? q : z, found[j]));
+                }
+                worth[2 * k + s] = exp((seen - 0.15) * 12.5) * (k == 0 ? 0.05 : 1.0);
+            }
+        }
+    }
+    imageStore(tiles, at, vec4(found[1], found[2]));
+    imageStore(tiles, at + ivec2(1, 0), vec4(found[3], found[4]));
+    imageStore(tiles, at + ivec2(2, 0), vec4(worth[0], worth[1], worth[2], worth[3]));
+    imageStore(tiles, at + ivec2(3, 0), vec4(worth[4], worth[5], worth[6], worth[7]));
+    imageStore(tiles, at + ivec2(4, 0), vec4(worth[8], worth[9], 0.0, 0.0));
+}

@@ -482,6 +482,9 @@ public:
         // the committing thread (the RHI thread); without this the render thread got no hint.
         gfx::vk::perf_hint::add_frame_thread_prefix("RenderThread");
         gfx::vk::perf_hint::add_frame_thread_prefix("RHIThread");
+        // Unreal Engine 5 takes its Metal memory in placement heaps of up to 1 GiB and fills them bit by bit: they get memory
+        // where a buffer lies, not all of it at once (heapmem, "Placement heaps in pieces").
+        ::setenv("MACHLATOR_HEAP_PIECES", "1", /*overwrite=*/0);
         frameworks::register_foundation_extras(resolver);
         frameworks::register_darwin_compat_shims(resolver, dyld);
         check_user_resolution();

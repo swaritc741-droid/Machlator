@@ -351,7 +351,7 @@ class StoreTab(
             textSize = 13.5f
             typeface = Ui.MEDIUM
             setPadding(0, dp(8), dp(16), dp(4))
-            setOnClickListener { AlertDialog.Builder(activity).setTitle(title).setMessage(details().ifEmpty { "-" }).setPositiveButton("OK", null).show() }
+            setOnClickListener { AlertDialog.Builder(activity).setTitle(title).setMessage(details().ifEmpty { "-" }).setPositiveButton(str(android.R.string.ok), null).show() }
         }, LinearLayout.LayoutParams(wrap, wrap))
     }
 
@@ -627,7 +627,7 @@ class StoreTab(
             }
         }
         if (names.isEmpty()) return ""
-        return str(R.string.uses_online_play_may_not_work, names.joinToString(", "))
+        return str(R.string.uses_online_play_may_not_work, names.joinToString(listComma()))
     }
 
     /** A game's lines beside its state: the mark, and for a game that may run what its online services mean here. */
@@ -654,7 +654,7 @@ class StoreTab(
     private fun folderUsable(parent: File): Boolean {
         val why = DmgInstallUi.folderProblem(parent) ?: return true
         AlertDialog.Builder(activity).setTitle(str(R.string.this_folder_cannot_be_used))
-            .setMessage("${parent.absolutePath}: $why").setPositiveButton("OK", null).show()
+            .setMessage("${parent.absolutePath}: $why").setPositiveButton(str(android.R.string.ok), null).show()
         return false
     }
 
@@ -750,7 +750,7 @@ class StoreTab(
             renderRows()
             if (ok) { show(); return@runOnUiThread }
             var window: AlertDialog? = null
-            val b = AlertDialog.Builder(activity).setTitle(str(R.string.cannot_be_installed)).setMessage(plain(why)).setPositiveButton("OK", null)
+            val b = AlertDialog.Builder(activity).setTitle(str(R.string.cannot_be_installed)).setMessage(plain(why)).setPositiveButton(str(android.R.string.ok), null)
             instead { window?.dismiss() }?.let { row ->
                 b.setView(LinearLayout(activity).apply {
                     orientation = LinearLayout.VERTICAL

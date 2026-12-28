@@ -12,6 +12,7 @@
 #include "core/controller_use.hpp"
 #include "profiles/pathofexile/poe_gamepad_find.hpp"
 #include "profiles/pathofexile/poe_gamepad_state.hpp"
+#include "profiles/pathofexile/poe_menu_handover.hpp"
 #include "profiles/pathofexile/poe_weather_find.hpp"
 
 using namespace machlator;
@@ -167,6 +168,7 @@ void made_up_code() {
     for (const poe::Build* b : {&poe::kPathOfExile, &poe::kPathOfExile2}) {
         check(!poe::find_places(none, *b).missing.empty(), "other programs have none of it");
     }
+    check(!poe::find_menu(none).found(), "nor the menu");
 }
 
 // What the changed words do, for the four modes and the names' lengths (the instructions by their meaning).
@@ -227,6 +229,38 @@ void controller_names() {
     check(machlator::game_reads_controllers(), "asked");
 }
 
+void menu_handover() {
+    using Step = poe::MenuHandover::Step;
+    poe::MenuHandover h;
+    check(h.ask(false, true, 0) == Step::kStay && !h.presses_start(0), "the controller keeps its own menu");
+    check(h.ask(true, false, 10) == Step::kLeave, "without the menu the pointer takes over at once");
+    check(h.ask(true, true, 1000) == Step::kStay && h.presses_start(1000), "the menu is closed first");
+    check(h.ask(true, true, 1130) == Step::kStay && !h.presses_start(1130), "the button is let go");
+    check(h.ask(true, true, 1400) == Step::kStay && h.presses_start(1400), "and pressed again while the menu is there");
+    check(h.ask(true, false, 1450) == Step::kStay, "a closed menu settles");
+    check(!h.presses_start(1530), "nothing is pressed once it is closed");
+    check(h.ask(true, false, 1700) == Step::kLeave && !h.presses_start(1700), "the pointer takes over");
+    check(h.ask(true, true, 3000) == Step::kStay && h.ask(true, false, 3300) == Step::kLeave, "a second time the same way");
+    check(h.ask(false, false, 3340) == Step::kStay, "a controller in use again keeps its place");
+    check(h.ask(true, true, 5000) == Step::kStay && h.ask(true, true, 6300) == Step::kStay && !h.presses_start(6400),
+          "a menu that stays is left alone, with the controller");
+    check(h.ask(false, true, 6500) == Step::kStay && h.ask(true, false, 6600) == Step::kLeave, "the controller calls it off");
+
+    poe::MenuHandover c;
+    check(!c.click_waits(0, 0), "a click goes to a game that never asked");
+    c.ask(false, false, 1000);
+    check(c.click_waits(0, 1010), "a click waits while the game is on the controller");
+    c.ask(true, false, 1040);
+    check(c.click_waits(100, 1110) && !c.click_waits(130, 1140), "and goes on once the game stopped asking for it");
+    c.ask(false, false, 2000);
+    for (int64_t t = 2010; t < 3600; t += 40) c.ask(true, true, t);
+    check(c.click_waits(1590, 3600) && !c.click_waits(1600, 3610), "it does not wait for ever");
+    c.ask(true, true, 3620);
+    check(!c.click_waits(0, 3630), "nor does the next one");
+    c.ask(false, false, 3700);
+    check(c.click_waits(0, 3710), "until the controller was used again");
+}
+
 int print(const char* path) {
     File f;
     if (!f.load(path)) return 2;
@@ -238,6 +272,12 @@ int print(const char* path) {
             std::printf("%s, %s 0x%llx 0x%016llxull\n", build->name, p.name, static_cast<unsigned long long>(f.text_at + 4 * first),
                         static_cast<unsigned long long>(code::hash(&f.text[first], p.words)));
         }
+    }
+    for (size_t i = poe::kOpenMenu2[0].anchor; i + poe::kOpenMenu2[0].words < f.text.size(); ++i) {
+        if (f.text[i] != poe::kOpenMenu2[0].anchor_word) continue;
+        const size_t first = i - poe::kOpenMenu2[0].anchor;
+        std::printf("%s 0x%llx 0x%016llxull\n", poe::kOpenMenu2[0].name, static_cast<unsigned long long>(f.text_at + 4 * first),
+                    static_cast<unsigned long long>(code::hash(&f.text[first], poe::kOpenMenu2[0].words)));
     }
     return 0;
 }
@@ -294,6 +334,9 @@ void real_program(const char* path) {
     check(p.missing.empty(), "every place is in the program");
     if (!p.missing.empty()) return;
     if (build == &poe::kPathOfExile2) real_weather(path);
+    const poe::MenuPlaces menu = poe::find_menu(program(f));
+    std::printf("the menu: screens 0x%llx, active +0x%x, menu +0x%x\n", static_cast<unsigned long long>(menu.screens), menu.active, menu.escape_menu);
+    check(menu.found() == (build == &poe::kPathOfExile2), "the menu of Path of Exile 2");
     std::printf("driver's table 0x%llx, allocator 0x%llx (tag 0x%x), changed words:", static_cast<unsigned long long>(p.driver_table),
                 static_cast<unsigned long long>(p.allocate), p.allocate_tag);
     check(p.code_count == build->change_count, "every word to change");
@@ -327,6 +370,7 @@ int main(int argc, char** argv) {
     changed_words();
     pad_states();
     controller_names();
+    menu_handover();
     if (argc > 1) real_program(argv[1]);
     std::printf("%d checks, %d failed%s\n", g_checks, g_failed, argc > 1 ? "" : " (without the program itself)");
     return g_failed ? 1 : 0;

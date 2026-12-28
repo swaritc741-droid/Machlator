@@ -263,17 +263,13 @@ void register_pointer_tables() {
     using objc::ObjcObject;
     using objc::SEL;
     ObjcClass* const nsobj = objc::lookup_class("NSObject");
-    const auto cls_for = [&](const char* name, ObjcClass* super) {
-        ObjcClass* c = objc::lookup_class(name);
-        return c ? c : objc::register_class(name, super);
-    };
 #define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
 #define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
 #define AM(cls, sel, ...) add_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
     constexpr uint64_t kStrong = 0, kWeak = 5;
 
     // --- NSHashTable ----------------------------------------------------------------------------------------------
-    ObjcClass* const h = g_cls_hash_table = cls_for("NSHashTable", nsobj);
+    ObjcClass* const h = g_cls_hash_table = objc::register_class("NSHashTable", nsobj, sizeof(PointerTable));
     CM(h, "alloc", +[](ObjcClass* c, SEL) -> void* { return new_table(c, kStrong, 2); });
     CM(h, "allocWithZone:", +[](ObjcClass* c, SEL, void*) -> void* { return new_table(c, kStrong, 2); });
     CM(h, "hashTableWithOptions:", +[](ObjcClass* c, SEL, uint64_t o) -> void* { return objc::autorelease_fresh(new_table(c, o, 2)); });
@@ -320,7 +316,7 @@ void register_pointer_tables() {
     });
 
     // --- NSMapTable -----------------------------------------------------------------------------------------------
-    ObjcClass* const m = g_cls_map_table = cls_for("NSMapTable", nsobj);
+    ObjcClass* const m = g_cls_map_table = objc::register_class("NSMapTable", nsobj, sizeof(PointerTable));
     CM(m, "alloc", +[](ObjcClass* c, SEL) -> void* { return new_table(c, kStrong, kStrong); });
     CM(m, "allocWithZone:", +[](ObjcClass* c, SEL, void*) -> void* { return new_table(c, kStrong, kStrong); });
     CM(m, "mapTableWithKeyOptions:valueOptions:", +[](ObjcClass* c, SEL, uint64_t k, uint64_t v) -> void* {
@@ -378,12 +374,9 @@ void register_pointer_tables() {
     }
 
     // --- NSIndexSet / NSMutableIndexSet ---------------------------------------------------------------------------
-    ObjcClass* const ix = g_cls_index_set = cls_for("NSIndexSet", nsobj);
-    ObjcClass* const mix = g_cls_mutable_index_set = cls_for("NSMutableIndexSet", ix);
-    for (ObjcClass* c : {ix, mix}) {
-        CM(c, "alloc", +[](ObjcClass* k, SEL) -> void* { return new_index_set(k); });
-        CM(c, "allocWithZone:", +[](ObjcClass* k, SEL, void*) -> void* { return new_index_set(k); });
-    }
+    ObjcClass* const ix = g_cls_index_set = objc::register_class("NSIndexSet", nsobj);
+    ObjcClass* const mix = g_cls_mutable_index_set = objc::register_class("NSMutableIndexSet", ix);
+    for (ObjcClass* c : {ix, mix}) objc::set_object_type<IndexSetObj>(c);
     CM(ix, "indexSet", +[](ObjcClass* c, SEL) -> void* { return objc::autorelease_object(new_index_set(c)); });
     CM(ix, "indexSetWithIndex:", +[](ObjcClass* c, SEL, uint64_t i) -> void* {
         IndexSetObj* s = new_index_set(c);
@@ -496,7 +489,7 @@ void register_pointer_tables() {
     });
 
     // --- NSValue --------------------------------------------------------------------------------------------------
-    ObjcClass* const v = g_cls_nsvalue = cls_for("NSValue", nsobj);
+    ObjcClass* const v = g_cls_nsvalue = objc::register_class("NSValue", nsobj);
     CM(v, "valueWithPointer:", +[](ObjcClass*, SEL, const void* p) -> void* {
         return objc::autorelease_object(static_cast<ObjcObject*>(new_value(&p, sizeof(p), "^v")));
     });
@@ -520,7 +513,7 @@ void register_pointer_tables() {
             return objc::autorelease_object(static_cast<ObjcObject*>(value_of_type(bytes, type)));
         });
     }
-    CM(v, "alloc", +[](ObjcClass* c, SEL) -> void* { return objc::make_object<ValueObj>(c); });
+    objc::set_object_type<ValueObj>(v);
     M(v, "initWithBytes:objCType:", +[](ValueObj* s, SEL, const void* bytes, const char* type) -> void* {
         const char* p = type ? type : "";
         size_t align = 1;
@@ -553,19 +546,18 @@ void register_pointer_tables() {
     M(v, "hash", +[](const ValueObj* s, SEL) -> uint64_t { return s ? std::hash<std::string>()(s->bytes) : 0; });
 
     // --- What NSFileManager says of a file, by name -----------------------------------------------------------------
-    AM(g_cls_nsdict, "fileSize", +[](CFDictObj* d, SEL) -> uint64_t {
+    MLR_CONTAINER_METHOD(g_cls_nsdict, "fileSize", +[](CFDictObj* d, SEL) -> uint64_t {
         const auto it = d ? d->kv.find("NSFileSize") : DictStore::iterator();
         return d && it != d->kv.end() ? static_cast<uint64_t>(number_as_int(it->second)) : 0;
     });
-    const auto file_attribute = [&](const char* sel, IMP imp) { add_method(g_cls_nsdict, sel, imp); };
-    file_attribute("fileType", reinterpret_cast<IMP>(+[](CFDictObj* d, SEL) -> void* {
+    MLR_CONTAINER_METHOD(g_cls_nsdict, "fileType", +[](CFDictObj* d, SEL) -> void* {
         const auto it = d ? d->kv.find("NSFileType") : DictStore::iterator();
         return d && it != d->kv.end() ? it->second : nullptr;
-    }));
-    file_attribute("fileModificationDate", reinterpret_cast<IMP>(+[](CFDictObj* d, SEL) -> void* {
+    });
+    MLR_CONTAINER_METHOD(g_cls_nsdict, "fileModificationDate", +[](CFDictObj* d, SEL) -> void* {
         const auto it = d ? d->kv.find("NSFileModificationDate") : DictStore::iterator();
         return d && it != d->kv.end() ? it->second : nullptr;
-    }));
+    });
 #undef AM
 #undef CM
 #undef M

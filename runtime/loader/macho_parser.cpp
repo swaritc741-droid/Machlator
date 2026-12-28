@@ -406,7 +406,7 @@ bool parse_file_bytes(const std::string& name, FileBytes bytes, ParsedImage& out
                 off = bswap32(off);
                 sz = bswap32(sz);
             }
-            if (cputype == macho::kCpuTypeArm64 && static_cast<uint64_t>(off) + sz <= file_size) {
+            if (cputype == macho::kCpuTypeGuest && static_cast<uint64_t>(off) + sz <= file_size) {
                 out_image.slice_offset = off;
                 out_image.slice_size = sz;
                 found = true;
@@ -426,7 +426,7 @@ bool parse_file_bytes(const std::string& name, FileBytes bytes, ParsedImage& out
         return false;
     }
     std::memcpy(&out_image.header, data, sizeof(macho::MachHeader64));
-    if (out_image.header.magic != macho::kMhMagic64 || out_image.header.cputype != macho::kCpuTypeArm64) {
+    if (out_image.header.magic != macho::kMhMagic64 || out_image.header.cputype != macho::kCpuTypeGuest) {
         out_error = "Not an ARM64 64-bit Mach-O binary";
         return false;
     }

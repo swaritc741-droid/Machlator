@@ -1,0 +1,79 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Machlator: the second pass over LSFG's generated frame (settle_ways.comp is the first). Draws again only the tiles in
+// which the two real frames do not agree along LSFG's motion: each point goes along the motion of its neighbourhood on
+// which both frames agree; where none does, it is taken from the one frame that shows it.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_samplerless_texture_functions : require
+#include "settle_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;   // a group a tile (kTile)
+layout(set = 0, binding = 4) uniform texture2D tiles;
+layout(set = 0, binding = 5, rgba8) uniform image2D generated;
+
+const vec2 kTap = vec2(0.8, 0.5);
+const float kPatch = 5.0;           // pixels: the patch two frames are compared over
+const float kStill = 0.04;          // standing still has to fit better than a motion by this much
+const float kSoft = 0.018;          // motions that fit equally well are mixed
+const float kBoth = 0.03, kOne = 0.15;   // up to here both frames show the point; from here on one does
+
+void main() {
+    const ivec2 to = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 at = ivec2(int(gl_WorkGroupID.x) * kTexels, int(gl_WorkGroupID.y));
+    const vec4 t0 = texelFetch(tiles, at, 0);
+    if (t0.x >= kFine) return;
+    const vec2 size = vec2(textureSize(frame_after, 0));
+    if (any(greaterThanEqual(vec2(to), size))) return;
+
+    // A point both frames and LSFG show alike (the interface over a moving picture) stays.
+    const mediump vec3 there = imageLoad(generated, to).rgb;
+    const mediump vec3 old = texelFetch(frame_before, to, 0).rgb, now = texelFetch(frame_after, to, 0).rgb;
+    if (max(apart(there, old), apart(there, now)) < 0.008) return;
+
+    const vec4 t1 = texelFetch(tiles, at + ivec2(1, 0), 0);
+    const vec2 way[kWays] = vec2[](vec2(0.0), t0.xy, t0.zw, t1.xy, t1.zw);
+    const vec2 px = 1.0 / size, p = vec2(to) + 0.5;
+    float cost[kWays];
+    mediump vec3 a[kWays], b[kWays];
+    // Standing still: the two points are here already.
+    a[0] = old;
+    b[0] = now;
+    cost[0] = (2.0 * min(0.4, apart(old, now)) + min(0.4, apart(before_at(p + kTap, px), after_at(p + kTap, px))) +
+               min(0.4, apart(before_at(p - kTap, px), after_at(p - kTap, px)))) * 0.25 + kStill;
+    float best = cost[0];
+    for (int k = 1; k < kWays; ++k) {
+        cost[k] = 9.0;
+        a[k] = b[k] = vec3(0.0);
+        if (way[k].x >= kNoWay) continue;
+        const vec2 q = p - way[k] * moment, r = q + way[k];
+        a[k] = before_at(q, px);
+        b[k] = after_at(r, px);
+        if (inside(q, size) && inside(r, size)) {
+            const float sum = 2.0 * min(0.4, apart(a[k], b[k])) +
+                              min(0.4, apart(before_at(q + kTap * kPatch, px), after_at(r + kTap * kPatch, px))) +
+                              min(0.4, apart(before_at(q - kTap * kPatch, px), after_at(r - kTap * kPatch, px)));
+            cost[k] = sum * 0.25;
+        } else {
+            cost[k] = 0.3;
+        }
+        best = min(best, cost[k]);
+    }
+    vec3 both = vec3(0.0);
+    float all = 0.0;
+    for (int k = 0; k < kWays; ++k) {
+        const float w = exp((best - cost[k]) / kSoft);
+        both += w * mix(a[k], b[k], moment);
+        all += w;
+    }
+    vec3 colour = both / all;
+    const float alone = clamp((best - kBoth) / (kOne - kBoth), 0.0, 1.0);
+    if (alone > 0.0) {
+        const vec4 t2 = texelFetch(tiles, at + ivec2(2, 0), 0), t3 = texelFetch(tiles, at + ivec2(3, 0), 0);
+        const vec2 t4 = texelFetch(tiles, at + ivec2(4, 0), 0).xy;
+        const float sum = dot(t2, vec4(1.0)) + dot(t3, vec4(1.0)) + t4.x + t4.y;
+        if (sum > 0.0) {
+            const vec3 one = t2.x * a[0] + t2.y * b[0] + t2.z * a[1] + t2.w * b[1] + t3.x * a[2] + t3.y * b[2] + t3.z * a[3] + t3.w * b[3] + t4.x * a[4] + t4.y * b[4];
+            colour = mix(colour, one / sum, alone);
+        }
+    }
+    imageStore(generated, to, vec4(colour, 1.0));
+}

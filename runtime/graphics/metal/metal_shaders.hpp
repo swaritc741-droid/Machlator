@@ -704,6 +704,17 @@ constexpr uint32_t kMaxThreadgroupBytes = 32768;
 constexpr uint32_t kStageInLocations = 16;
 constexpr uint32_t kStageInIndexSpec = kStageInSpecBase + kStageInLocations * 4;
 constexpr uint32_t kStageInSpecWords = kStageInLocations * 4 + 1;
+// MLR_STAGE_IN_BEGIN
+// Two more fields of the format (2026-12-27, Sniper Elite 4): bit 8, the attribute may begin inside a word (its offset or its
+// stride is not a multiple of 4); bits 9..10, what an 8-bit unorm word really holds: 1 = 10-10-10-2 unorm, 2 = 10-10-10-2
+// snorm, 3 = the bytes of BGRA. A shader of before reads them as 0.
+constexpr uint32_t kStageInAcross = 1u << 8;
+constexpr uint32_t kStageInPackedShift = 9;
+// The lines between the MLR_STAGE_IN marks count in none of the translator's numbers (tools/translator_id.py), as they act on
+// kernels with [[stage_in]] only. So: raise this one, which is in the cache keys of those, whenever a change between the marks
+// changes a shader.
+constexpr uint32_t kStageInForm = 1;
+// MLR_STAGE_IN_END
 // MLR_MESH_BEGIN
 
 // Mesh and object functions (air_lower_mesh.cpp). [[threadgroup(n)]] parameters: n below kMeshThreadgroupSlots, the length

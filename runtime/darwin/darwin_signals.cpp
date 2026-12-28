@@ -696,7 +696,7 @@ bool guest_fault_dispatch(int lsig, void* info_raw, void* uctx_raw) {
         return page_fault && try_access_again(fault_pc, reinterpret_cast<uintptr_t>(info->si_addr));
     }
     if (n < 4) {
-        MLR_LOGI(kTag, "Fault in JIT code or the guest's VM (signal %d, Darwin %d, code %d, addr %p, pc %#llx) handled by the guest's "
+        MLR_LOGI(kTag, "Fault in JIT or managed code (signal %d, Darwin %d, code %d, addr %p, pc %#llx) handled by the guest's "
                  "handler %p: resumes at %#llx (first 4 logged)", lsig, dsig, info->si_code, info->si_addr,
                  static_cast<unsigned long long>(before.pc), act.handler, static_cast<unsigned long long>(mc.pc));
     }

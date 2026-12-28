@@ -104,6 +104,7 @@ struct StartProgram {
     bool shaders_ahead = false;  // it makes its shaders long before it draws with them (gfx::metal::compile_shaders_ahead)
     uint32_t thread_group[3] = {};  // every kernel it dispatches has groups of this size (gfx::metal::set_usual_thread_group)
     bool pipelines_for_draws = false;  // it makes a pipeline when a draw needs it (gfx::metal::set_pipelines_made_for_draws)
+    bool honest_nan = false;  // its shaders count on not-a-number and the infinities (gfx::metal::keep_honest_nan)
     bool own_present_thread = false;  // it shows its pictures from a thread of its own (gfx::metal::present_from_own_thread)
     // Shader libraries of the program to be made from other Metal source (gfx::metal::set_library_stand_in).
     const char* (*library_stand_in)(const std::vector<std::string>& functions) = nullptr;

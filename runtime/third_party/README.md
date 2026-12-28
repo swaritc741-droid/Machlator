@@ -18,6 +18,7 @@ engine (its section is below). To keep the first one contained, the LSFG code:
 | `dxbc/` | DXVK's DXBC → SPIR-V translator (v2.6.2, split out into a standalone library) | The same port (`dm/third_party/dxbc`) | zlib (`dxbc/LICENSE.md`) |
 | `fsr3/` | AMD FSR 3.1 shaders (GLSL): the upscaler (the "FSR 3.1" choice of the game's MetalFX upscaler), frame interpolation and optical flow (the "FSR 3.1" frame generation). Shaders only: `tools/build_fsr3_shaders.py` compiles them to SPIR-V (`runtime/graphics/metal/shaders/fsr3_*.spv.inc`, `fsr3fi_*.spv.inc`, `fsr3of_*.spv.inc`), which is compiled into `libmachlator.so`; the host code is our own (`metal_runtime_mtlfx.inl`, `mtlfx::fsr3`; `metal_runtime_mtlfx_fsrfg.inl`, `mtlfx::fsrfg`) | AMD FidelityFX SDK 1.1.4 (FSR 3.1.4), `sdk/include/FidelityFX/gpu` and `sdk/src/backends/vk/shaders/{fsr3upscaler,frameinterpolation,opticalflow}` | MIT (`fsr3/LICENSE.txt`) |
 | `fsr4lite/` | The FSR 4 Lite engine: AMD's FSR 4.1.2 INT8 network as Vulkan compute passes, and the same network on Qualcomm's NPU through QNN (the "FSR 4 Lite" choice of the game's MetalFX upscaler) | `michaelisomer-cyber/Winlator-NeuralScale`, commit `6d102e3386093368311ae5a1592a44b04d535591`; `fsr4lite/data/`: AMD's shaders (SPIR-V) and weights | engine **GPL-3.0** (`fsr4lite/LICENSE`), AMD's data MIT (`fsr4lite/AMD-FidelityFX-SDK-MIT.txt`) |
+| `nfru/` | The passes around the NFRU network (the "NFRU" frame generation): `tools/build_fsr3_shaders.py` compiles them to SPIR-V (`nfru_*.spv.inc`), which is compiled into `libmachlator.so`. The network itself is not here (`nfru/README.md`) | Our own GLSL, written after the Python of Arm's Neural Graphics Model Gym | Apache-2.0 (`nfru/LICENSE.txt`) |
 | `sqlite3/` | SQLite 3.50.4 (amalgamation), built as `libmlr_sqlite3.so`: macOS's `/usr/lib/libsqlite3.dylib` for the games that use it (`sqlite3/README.md`) | sqlite.org, by way of the npm package better-sqlite3 12.4.1 | public domain |
 
 FSR 4 Lite is kept apart in the same way: its own library `libmlr_fsr4lite.so` (target `mlr_fsr4lite`, `build_fsr4lite`),
@@ -34,18 +35,28 @@ player downloads them on the launcher's Components page (`NpuFiles.kt`) or insta
   - `lsfgb_set_log` sets a receiver for log lines.
   - Translator exceptions are caught.
   - The "Vulkan 1.1 through extensions" path is off: the host only enables the needed features on 1.2+.
+- `lsfg/lsfg_settle.hpp`, `lsfg/lsfg_settle.cpp`, `lsfg/settle/*.comp` (2026-12-26): ours, new. Two passes over the frame
+  LSFG generated: the tiles in which the two real frames do not agree along LSFG's motion are drawn again
+  (`settle/settle_ways.comp`). `tools/build_lsfg_settle.py` compiles them. They hook into `lsfg_chain.*`,
+  `lsfg_generate.*` (the last barrier apart), `lsfg_common.*` (a pass from SPIR-V in the library) and `lsfg_engine.*`.
 - `lsfg/lsfg_log_redirect.h`: new. It is force-included into every file in `lsfg/` and sends `__android_log_print`
   to the runtime's log (tags `MLR_FG/<engine tag>`).
 - `lsfg/lsfg_bridge.cpp` also has `#undef __android_log_print` after its includes, so its own logcat fallback is the
   real function and not the redirect (which would call itself).
-- The other files in `lsfg/`, and all of `dxbc/`, are unchanged. Only a `.gitignore` was removed from `dxbc/`.
+- All of `dxbc/` is unchanged, only a `.gitignore` was removed from it. Smaller changes to the other files in `lsfg/` are in
+  this repository's history.
 - `fsr4lite/` (2026-12-19): only the Lite engine and its NPU part are taken. `fsr4lite_bridge.*` and `fsr4lite_port.h` are
   ours. In the engine: it is called with the game's images and records into the runtime's command buffer instead of
   being a Vulkan layer's pass; any output size (AMD's shaders take theirs from push data, rounded to four pixels);
   reversed and standard depth; it works without `VK_KHR_compute_shader_derivatives`; the QNN libraries come from a folder
   it is given; a failing NPU hands the network back to the GPU; messages go to the runtime's log. The NPU's picture, ready one
   frame late, is moved to the current frame by the game's motion vectors (`late_picture.comp`, ours, GPL-3.0; its SPIR-V is
-  `data/late_picture.spv`), and it is weighed with the exposure of its own frame (2026-12-23).
+  `data/late_picture.spv`; since 2026-12-26 ground beside the feet of a character is known as uncovered too, and what the current
+  frame has nothing like around the pixel is not taken over: things without vectors of their own came out twice), and it is
+  weighed with the exposure of its own frame (2026-12-23).
+  Since 2026-12-26 the NPU part (`fsr4_qnn.*`) holds more than one network: the frame generator's (`npunet_*` in
+  `fsr4lite_bridge.h`, `runtime/graphics/nfru/`) runs before FSR 4 Lite's where both want the NPU, a run of one no longer waits
+  for a lock of the other, and the NPU is kept at its fastest while either asks for it.
   `tests/test_fsr4lite/` checks the picture on a PC.
 - `fsr3/`: only shader files are taken (the GLSL ones of the upscaler, frame interpolation and optical flow; no HLSL,
   no debug view pass, no host library). Frame interpolation and optical flow (2026-12-08), changes marked "Machlator":
@@ -59,12 +70,18 @@ player downloads them on the launcher's Components page (`NpuFiles.kt`) or insta
     (`r_mlr_hud_mask`, `rw_mlr_hud_mask`: `r8`, kept across frames; 2026-12-16);
   - `fsr3/passes/mlr_frameinterpolation_hud_mask_pass.glsl` is not AMD's but ours (MIT; 2026-12-16): for a frame that can
     only be had with its interface in it, it marks the pixels that stand still while the game's motion vectors say the
-    scene there moves;
+    scene there moves; since 2026-12-26 only beside a line that stands still too, so not the even inside of a thing that goes
+    its own way;
+  - `fsr3/passes/mlr_frameinterpolation_own_motion_pass.glsl` and `mlr_frameinterpolation_own_settle_pass.glsl` are ours too
+    (MIT; 2026-12-26): things that leave neither depth nor motion vectors (glass, a glow, smoke) get the vector they really
+    go by, found by comparing the two frames, before AMD's passes read the vectors;
   - `fsr3/gpu/frameinterpolation/ffx_frameinterpolation_common.h`, `ffx_frameinterpolation.h`,
     `ffx_frameinterpolation_inpainting.h`, `fsr3/passes/ffx_frameinterpolation_pass.glsl` and
     `ffx_frameinterpolation_inpainting_pass.glsl` (2026-12-16): with the flag
     `FFX_FRAMEINTERPOLATION_DISPATCH_MLR_HUD_MASK` in `dispatchFlags` the marked pixels keep the current frame's colour,
     and neither the interpolation nor the inpainting takes the scene's colour from them (in place of an earlier guard);
+    since 2026-12-26 a place marked in one of the two frames takes the other frame's colour only if that frame shows the
+    place (neither hidden nor off the screen), and is left to the inpainting otherwise;
   - `fsr3/gpu/frameinterpolation/ffx_frameinterpolation_inpainting.h`: with a frame without the interface
     (`HUDLess`) a translucent interface is put over the generated scene by the share of the scene seen through it;
   - `fsr3/gpu/opticalflow/ffx_opticalflow_compute_optical_flow_v5.h` and

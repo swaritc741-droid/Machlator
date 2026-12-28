@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The launcher's languages for Android 13's own list (Settings: languages of apps). "System" in the launcher follows it. -->
+<locale-config xmlns:android="http://schemas.android.com/apk/res/android">
+    <locale android:name="en" />
+    <locale android:name="es" />
+    <locale android:name="pt-BR" />
+    <locale android:name="ru" />
+    <locale android:name="uk" />
+    <locale android:name="zh-CN" />
+</locale-config>

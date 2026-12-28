@@ -112,6 +112,32 @@ void test_wstring() {
     CHECK(thrown);
 }
 
+// insert(at, other, from, n) as a library function: the headers here do without it, those of older Xcodes do not (Hytale).
+std::string& insert_part(std::string*, size_t at, const std::string& other, size_t from, size_t n) __asm__(
+    "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmRKS5_mm");
+
+void test_insert() {
+    std::string s = "abcdef";
+    const std::string digits = "12345";
+    insert_part(&s, 2, digits, 1, 3);  // a part of another string
+    CHECK(s == "ab234cdef");
+    insert_part(&s, 9, digits, 3, std::string::npos);
+    CHECK(s == "ab234cdef45");
+    insert_part(&s, 1, s, 5, 100);  // of the string itself, and it outgrows the object
+    CHECK(s == "acdef45b234cdef45");
+    CHECK(&insert_part(&s, 0, s, 0, s.size()) == &s);
+    CHECK(s == "acdef45b234cdef45acdef45b234cdef45");
+    int thrown = 0;
+    for (const auto& [at, from] : {std::pair<size_t, size_t>{35, 0}, {0, 6}}) {
+        try {
+            insert_part(&s, at, digits, from, 1);
+        } catch (const std::out_of_range&) {
+            ++thrown;
+        }
+    }
+    CHECK(thrown == 2 && s.size() == 34);
+}
+
 void test_regex() {
     const std::wregex w(L"^(\\w+)\\s*=\\s*([[:digit:]]+)$");  // what ended the game: use_facet<collate<wchar_t>>
     std::wsmatch wm;
@@ -415,6 +441,7 @@ extern "C" int guest_main(const char* dir) {
         const char* name;
         void (*fn)();
     } const tests[] = {{"wstring", &test_wstring},           {"regex", &test_regex},
+                       {"insert", &test_insert},
                        {"char streams", &test_narrow_streams}, {"wide streams", &test_wide_streams},
                        {"own buffer", &test_custom_buffer},  {"locale", &test_locale},
                        {"errors", &test_errors},             {"shared future", &test_shared_future},

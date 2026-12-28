@@ -20,6 +20,7 @@
 
 #include "../../core/device_info.hpp"
 #include "../../core/logger.hpp"
+#include "../../core/plain_float_mode.hpp"
 #include "../../darwin/thread_placement.hpp"
 #include "../../darwin/thread_placement_logic.hpp"
 #include "../../darwin/thread_policy.hpp"
@@ -618,6 +619,7 @@ VkResult create_one(VkDevice d, const VkGraphicsPipelineCreateInfo& ci, const Vk
 VKAPI_ATTR VkResult VKAPI_CALL create_graphics(VkDevice d, VkPipelineCache c, uint32_t n,
                                                const VkGraphicsPipelineCreateInfo* ci, const VkAllocationCallbacks* a,
                                                VkPipeline* out) {
+    const PlainFloatMode plain;
     if (c == VK_NULL_HANDLE && late::on()) {
         VkResult all = VK_SUCCESS;
         for (uint32_t i = 0; i < n; ++i) {
@@ -690,6 +692,7 @@ void start_late_pipelines() {
 VKAPI_ATTR VkResult VKAPI_CALL create_compute(VkDevice d, VkPipelineCache c, uint32_t n,
                                               const VkComputePipelineCreateInfo* ci, const VkAllocationCallbacks* a,
                                               VkPipeline* out) {
+    const PlainFloatMode plain;
     const int64_t t0 = now_ns();
     const VkResult r = g_drv_cs(d, cache_for(c), n, ci, a, out);
     note_pipelines("vkCreateComputePipelines", r, c, n, ci, t0, g_cs_pipes);
@@ -864,6 +867,7 @@ void start(vk::VkContext* ctx, bool goes_on_without_pipelines) {
     g_drv_alloc = reinterpret_cast<PFN_vkAllocateMemory>(dev("vkAllocateMemory"));
     g_drv_free = reinterpret_cast<PFN_vkFreeMemory>(dev("vkFreeMemory"));
     g_drv_wait = reinterpret_cast<PFN_vkWaitForFences>(dev("vkWaitForFences"));
+    if (ctx->gpu().policy.arm.retry_waits) g_drv_wait = vkWaitForFences;  // the one that asks again
     g_drv_mem2 = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2>(
         vkGetInstanceProcAddr(ctx->instance(), "vkGetPhysicalDeviceMemoryProperties2"));
     if (!g_drv_submit || !g_drv_gfx || !g_drv_cs || !g_drv_image || !g_drv_alloc || !g_drv_free || !g_drv_wait) {

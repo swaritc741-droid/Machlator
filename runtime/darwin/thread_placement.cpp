@@ -686,8 +686,8 @@ bool is_compile_thread(int tid) noexcept {
     return false;
 }
 
-void note_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period_ns) noexcept {
-    g_present_tid.store(gettid(), std::memory_order_relaxed);
+void note_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period_ns, int tid) noexcept {
+    g_present_tid.store(tid ? tid : gettid(), std::memory_order_relaxed);
     g_gpu_total_ns.store(gpu_busy_total_ns, std::memory_order_relaxed);
     g_paced_ns.store(paced_period_ns, std::memory_order_relaxed);
     g_last_present_ns.store(now_ns, std::memory_order_relaxed);

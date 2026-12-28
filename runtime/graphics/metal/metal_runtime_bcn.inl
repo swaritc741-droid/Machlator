@@ -7,32 +7,42 @@
 // mtl_pixel_format_to_vk) and every upload is decoded on the GPU first (shaders/bcn_decode.comp): the BC blocks are
 // read from the game's buffer (blit copyFromBuffer:toTexture:) or from a staging buffer (replaceRegion), the texels
 // are written into a temporary buffer and copied into the image as before. Nothing here runs when the driver has BC:
-// emulated() is false on every Adreno unless the launcher A/B switch "Decode BC textures on the GPU" forces it (a test
-// of this path on a phone that has BC). Costs: decoded textures take 2-8 times the memory of the BC data, and every
+// emulated() is false on every Adreno unless MACHLATOR_BC_DECODE=1 (Debug > Runtime switches) forces it: a look at the
+// pictures of this path on a phone that has BC. Costs: decoded textures take 2-8 times the memory of the BC data, and every
 // upload one dispatch plus one barrier pair. Where the driver samples ASTC 4x4 (every Mali), BC1 / BC2 / BC3 / BC7 are
 // re-encoded to ASTC 4x4 by the same dispatch instead of being stored as RGBA8 (2026-12-09, a Mali-G720 log: 580 MiB
 // of BC data had become 2073 MiB of texels): the BC size again (BC1: twice), and a quarter of the bandwidth of every
 // sample. Re-encoding loses a little (shaders/astc_encode.glsl; on photos 45-61 dB PSNR against the BC decode).
+// BC4, BC5 and unsigned BC6H likewise become EAC R11, EAC RG11 and ASTC 4x4 HDR (2026-12-27, shaders/bcn_small.glsl), one block
+// for one block: as texels they took 2, 2 and 8 times their size, and 126 of the 1136 MiB of Resident Evil Village's textures on
+// a Mali-G720 were 16 pictures in BC6H. Signed BC6H stays RGBA16F: ASTC HDR has no numbers below zero.
 namespace bcn {
 
 constexpr uint32_t kDecodeSpv[] = {
 #include "shaders/bcn_decode.spv.inc"
 };
+constexpr uint32_t kSmallSpv[] = {
+#include "shaders/bcn_small.spv.inc"
+};
 
 // What a BC MTLPixelFormat becomes: shader mode (bcn_decode.comp kMode*), BC block size, decoded texel size, format.
-// astc: written as ASTC 4x4 blocks (16 bytes per BC block) instead of texels.
+// out_block: the bytes of the block written for each BC block instead of texels (ASTC 4x4, EAC), 0 = texels.
+// small: by the second shader (bcn_small.glsl) instead of bcn_decode.comp's own.
 struct Kind {
     uint32_t mode = 0;
     uint32_t block_bytes = 0;
     uint32_t texel_bytes = 0;
     VkFormat decoded = VK_FORMAT_UNDEFINED;
-    bool astc = false;
+    uint32_t out_block = 0;
+    bool small = false;
 };
 
 constexpr uint32_t kAstcOut = 0x100;  // bcn_decode.comp kAstcOut
 // The RGBA8 BC formats are stored as ASTC 4x4 where the driver samples it (decided in emulated()): 1 byte a texel
 // instead of 4, the size of BC2 / BC3 / BC7 and twice that of BC1 (shaders/astc_encode.glsl re-encodes each block).
 std::atomic<bool> g_astc{false};
+// BC4 and BC5 as EAC, unsigned BC6H as ASTC 4x4 HDR (decided there too).
+std::atomic<bool> g_eac{false}, g_hdr{false};
 
 bool kind_of_raw(uint64_t mtl_fmt, Kind& k);
 bool kind_of(uint64_t mtl_fmt, Kind& k) {
@@ -40,7 +50,17 @@ bool kind_of(uint64_t mtl_fmt, Kind& k) {
     if (k.texel_bytes == 4 && g_astc.load(std::memory_order_relaxed)) {
         const bool srgb = k.decoded == VK_FORMAT_R8G8B8A8_SRGB;
         k.decoded = srgb ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
-        k.astc = true;
+        k.out_block = 16;
+    } else if (mtl_fmt >= 140 && mtl_fmt <= 143 && g_eac.load(std::memory_order_relaxed)) {
+        constexpr VkFormat kEac[] = {VK_FORMAT_EAC_R11_UNORM_BLOCK, VK_FORMAT_EAC_R11_SNORM_BLOCK, VK_FORMAT_EAC_R11G11_UNORM_BLOCK,
+                                     VK_FORMAT_EAC_R11G11_SNORM_BLOCK};
+        k.decoded = kEac[mtl_fmt - 140];
+        k.out_block = k.block_bytes;
+        k.small = true;
+    } else if (mtl_fmt == 151 && g_hdr.load(std::memory_order_relaxed)) {
+        k.decoded = VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK;
+        k.out_block = 16;
+        k.small = true;
     }
     return true;
 }
@@ -69,8 +89,9 @@ std::atomic<bool> g_force{false};  // launcher A/B: decode even though the drive
 std::atomic<int> g_state{-1};      // -1 not decided yet, 0 the driver samples BC, 1 decoded on the GPU
 std::mutex g_mtx;                  // decision and pipeline
 VkDevice g_dev = VK_NULL_HANDLE;
-VkPipeline g_pipe = VK_NULL_HANDLE;
-bool g_pipe_failed = false;
+VkPipeline g_pipes[2] = {};  // bcn_decode.comp, bcn_small.glsl
+bool g_pipe_failed[2] = {};
+char g_small_mark[512] = {};  // there while the driver compiles bcn_small.glsl: see small_formats
 
 void set_force(bool on) {
     const bool was = g_force.exchange(on, std::memory_order_relaxed);
@@ -99,6 +120,38 @@ uint64_t probe_bytes() {
     vkGetImageMemoryRequirements(g_vk->device(), img, &req);
     vkDestroyImage(g_vk->device(), img, nullptr);
     return req.size;
+}
+
+// Which of the small formats this driver samples as the texture images need it. MACHLATOR_BC_SMALL=0: none (BC4, BC5 and BC6H are
+// stored as texels, as up to 0.6.40). None either when the driver ended the game while it compiled the shader in an earlier run.
+void small_formats(const VkPhysicalDeviceFeatures& f, VkFormatFeatureFlags need) {
+    if (const char* v = std::getenv("MACHLATOR_BC_SMALL"); v && std::strcmp(v, "0") == 0) {
+        MLR_LOGI(kTag, "BC textures: BC4, BC5 and BC6H stay texels (MACHLATOR_BC_SMALL=0)");
+        return;
+    }
+    VkPhysicalDeviceProperties p{};
+    vkGetPhysicalDeviceProperties(g_vk->physical_device(), &p);
+    if (!g_debug_opts.pso_library_dir.empty()) {
+        std::snprintf(g_small_mark, sizeof(g_small_mark), "%s/bcn_small_%x_%x", g_debug_opts.pso_library_dir.c_str(), p.vendorID,
+                      p.driverVersion);
+        if (::access(g_small_mark, F_OK) == 0) {
+            MLR_LOGW(kTag, "BC textures: BC4, BC5 and BC6H stay texels, an earlier run ended while the driver compiled the shader for "
+                     "them (%s)", g_small_mark);
+            return;
+        }
+    }
+    const auto has = [&](std::initializer_list<VkFormat> formats) {
+        return std::all_of(formats.begin(), formats.end(), [&](VkFormat vf) { return (vk_format_features(vf) & need) == need; });
+    };
+    g_eac.store(f.textureCompressionETC2 == VK_TRUE && has({VK_FORMAT_EAC_R11_UNORM_BLOCK, VK_FORMAT_EAC_R11_SNORM_BLOCK,
+                                                           VK_FORMAT_EAC_R11G11_UNORM_BLOCK, VK_FORMAT_EAC_R11G11_SNORM_BLOCK}),
+                std::memory_order_relaxed);
+    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    if (p.apiVersion >= VK_API_VERSION_1_3) {
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f13};
+        vkGetPhysicalDeviceFeatures2(g_vk->physical_device(), &f2);
+    }
+    g_hdr.store(f13.textureCompressionASTC_HDR == VK_TRUE && has({VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK}), std::memory_order_relaxed);
 }
 
 // Decided once, on the first question after the Vulkan device exists (the first texture): the driver's BC feature
@@ -136,7 +189,8 @@ bool emulated() {
     const uint64_t probed = offered && !g_vk->gpu().adreno() ? probe_bytes() : 0;  // every Adreno has BC
     const bool unpacked = probed >= 2 * kProbeBlocks && has_astc && g_vk->supports_bda();
     const bool native = offered && !unpacked;
-    const bool force = g_force.load(std::memory_order_relaxed);
+    const char* const asked = std::getenv("MACHLATOR_BC_DECODE");
+    const bool force = g_force.load(std::memory_order_relaxed) || (asked && std::strcmp(asked, "1") == 0);
     bool decode = !native || force;
     if (decode && !g_vk->supports_bda()) {
         MLR_LOGE(kTag, "BC textures: the driver cannot sample them and has no buffer device address, which the GPU "
@@ -148,6 +202,7 @@ bool emulated() {
     if (decode) {
         astc = has_astc;
         g_astc.store(astc, std::memory_order_relaxed);
+        small_formats(f, need_astc);
     }
     if (probed != 0) {
         MLR_LOGI(kTag, "BC textures: this driver gives a 1024x1024 BC1 texture %llu KiB, its blocks are %llu KiB",
@@ -156,15 +211,17 @@ bool emulated() {
     if (!decode) {
         MLR_LOGI(kTag, "BC textures: sampled natively by the driver (textureCompressionBC)");
     } else {
-        MLR_LOGW(kTag, "BC textures: DECODED ON THE GPU (%s): BC1/2/3/7 -> %s, BC4 -> R8, BC5 -> RG8, BC6H -> RGBA16F; "
+        MLR_LOGW(kTag, "BC textures: DECODED ON THE GPU (%s): BC1/2/3/7 -> %s, BC4 and BC5 -> %s, BC6H -> %s; "
                  "every upload runs a decode dispatch",
-                 force && native ? "forced by the launcher A/B switch; the driver has BC"
+                 force && native ? "MACHLATOR_BC_DECODE=1, a test; the driver has BC"
                  : unpacked ? "the driver unpacks them itself, into several times the memory"
                  : f.textureCompressionBC != VK_TRUE
                      ? "the driver has no textureCompressionBC"
                      : ("formats without SAMPLED/TRANSFER_DST: " + missing).c_str(),
                  astc ? "ASTC 4x4 (re-encoded on the GPU: 1 byte a texel, as BC2/3/7)"
-                      : "RGBA8 (4 bytes a texel: the driver has no usable ASTC 4x4)");
+                      : "RGBA8 (4 bytes a texel: the driver has no usable ASTC 4x4)",
+                 g_eac.load(std::memory_order_relaxed) ? "EAC (their own size)" : "R8 and RG8 (twice their size)",
+                 g_hdr.load(std::memory_order_relaxed) ? "ASTC 4x4 HDR (its own size)" : "RGBA16F (8 times its size)");
     }
     // What else a non-Adreno GPU (Mali) lacks that the port relies on: one line, so a friend's first log says it.
     {
@@ -193,32 +250,62 @@ VkFormat decoded_format(uint64_t mtl_fmt, VkFormat vk) {
     return emulated() && kind_of(mtl_fmt, k) ? k.decoded : vk;  // emulated() first: it decides g_astc
 }
 
-// The texture's uploads go through the decoder (its MTLPixelFormat is BC and BC is emulated).
-bool upload_kind(const MlrMTLTexture* t, Kind& k) {
-    return t && t->mtl_pixel_format >= 130 && t->mtl_pixel_format <= 153 && emulated() &&
-           kind_of(t->mtl_pixel_format, k) && t->vk_img.format == k.decoded;
+// A 3D texture's format, `vk` being decoded_format's answer: ASTC and EAC blocks are for flat images, a driver need not take them
+// for volumes. Where it does not, the texture is stored as texels.
+VkFormat volume_format(uint64_t mtl_fmt, VkFormat vk) {
+    if (mtl_fmt < 130 || mtl_fmt > 153) return vk;
+    Kind k, texels;
+    if (!emulated() || !kind_of(mtl_fmt, k) || !k.out_block || !kind_of_raw(mtl_fmt, texels)) return vk;
+    static std::atomic<uint8_t> s_takes[24]{};  // by pixel format: 0 not asked yet, 1 yes, 2 no
+    std::atomic<uint8_t>& takes = s_takes[mtl_fmt - 130];
+    if (takes.load(std::memory_order_relaxed) == 0) {
+        VkImageFormatProperties ifp{};
+        const bool ok = vkGetPhysicalDeviceImageFormatProperties(
+                            g_vk->physical_device(), k.decoded, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL,
+                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &ifp) == VK_SUCCESS;
+        if (takes.exchange(ok ? 1 : 2, std::memory_order_relaxed) == 0) {
+            MLR_LOGI(kTag, "BC textures: %s volumes are stored as %s", mtl_pixel_format_name(mtl_fmt),
+                     ok ? "blocks, like flat ones" : "texels, the driver takes no such blocks in 3D");
+        }
+    }
+    return takes.load(std::memory_order_relaxed) == 1 ? vk : texels.decoded;
+}
+// The format of a view onto an image of format `image`: a volume's may be the one volume_format gave it.
+VkFormat view_format(uint64_t mtl_fmt, VkFormat vk, VkFormat image) {
+    if (mtl_fmt < 130 || mtl_fmt > 153 || vk == image) return vk;
+    Kind texels;
+    return emulated() && kind_of_raw(mtl_fmt, texels) && srgb_to_unorm(texels.decoded) == srgb_to_unorm(image) ? texels.decoded : vk;
 }
 
-// Compute pipeline of bcn_decode.comp on the shared pipeline layout (push range VK_SHADER_STAGE_ALL, 168 bytes; the
-// shader uses the first 48, descriptor sets are not touched).
-VkPipeline pipeline() {
+// The texture's uploads go through the decoder (its MTLPixelFormat is BC and BC is emulated).
+bool upload_kind(const MlrMTLTexture* t, Kind& k) {
+    if (!t || t->mtl_pixel_format < 130 || t->mtl_pixel_format > 153 || !emulated() || !kind_of(t->mtl_pixel_format, k)) return false;
+    return t->vk_img.format == k.decoded || (kind_of_raw(t->mtl_pixel_format, k) && t->vk_img.format == k.decoded);
+}
+
+// Compute pipeline of the kind's shader on the shared pipeline layout (push range VK_SHADER_STAGE_ALL, 168 bytes; the
+// shaders use the first 48, descriptor sets are not touched).
+VkPipeline pipeline(const Kind& k) {
     std::lock_guard lock(g_mtx);
     const VkDevice dev = g_vk->device();
     if (g_dev != dev) {
         g_dev = dev;
-        g_pipe = VK_NULL_HANDLE;
-        g_pipe_failed = false;
+        for (VkPipeline& p : g_pipes) p = VK_NULL_HANDLE;
+        for (bool& f : g_pipe_failed) f = false;
     }
-    if (g_pipe != VK_NULL_HANDLE || g_pipe_failed) return g_pipe;
-    g_pipe_failed = true;  // until created
+    VkPipeline& pipe = g_pipes[k.small];
+    bool& failed = g_pipe_failed[k.small];
+    if (pipe != VK_NULL_HANDLE || failed) return pipe;
+    failed = true;  // until created
     if (g_shared_pipeline_layout == VK_NULL_HANDLE) {
         MLR_LOGE(kTag, "BC decode: no shared pipeline layout yet");
-        g_pipe_failed = false;  // try again on the next upload
+        failed = false;  // try again on the next upload
         return VK_NULL_HANDLE;
     }
+    const char* const name = k.small ? "bcn_small.glsl" : "bcn_decode.comp";
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    smci.codeSize = sizeof(kDecodeSpv);
-    smci.pCode = kDecodeSpv;
+    smci.codeSize = k.small ? sizeof(kSmallSpv) : sizeof(kDecodeSpv);
+    smci.pCode = k.small ? kSmallSpv : kDecodeSpv;
     VkShaderModule mod = VK_NULL_HANDLE;
     if (vkCreateShaderModule(dev, &smci, nullptr, &mod) != VK_SUCCESS) {
         MLR_LOGE(kTag, "BC decode: vkCreateShaderModule failed: BC textures stay empty");
@@ -230,16 +317,23 @@ VkPipeline pipeline() {
     cpci.stage.module = mod;
     cpci.stage.pName = "main";
     cpci.layout = g_shared_pipeline_layout;
-    const VkResult r = vkCreateComputePipelines(dev, g_vk->pipeline_cache(), 1, &cpci, nullptr, &g_pipe);
+    if (k.small && g_small_mark[0]) {
+        if (const int fd = ::open(g_small_mark, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); fd >= 0) ::close(fd);
+    }
+    const int64_t t0 = mono_now_ns();
+    const VkResult r = vkCreateComputePipelines(dev, g_vk->pipeline_cache(), 1, &cpci, nullptr, &pipe);
     vkDestroyShaderModule(dev, mod, nullptr);
-    if (r != VK_SUCCESS) {
-        g_pipe = VK_NULL_HANDLE;
-        MLR_LOGE(kTag, "BC decode: vkCreateComputePipelines failed (%d): BC textures stay empty", static_cast<int>(r));
+    if (r != VK_SUCCESS) {  // the mark stays: the next run stores texels
+        pipe = VK_NULL_HANDLE;
+        MLR_LOGE(kTag, "BC decode: vkCreateComputePipelines failed (%d) for %s: its textures stay empty%s", static_cast<int>(r), name,
+                 k.small && g_small_mark[0] ? " in this run, the next one stores them as texels" : "");
         return VK_NULL_HANDLE;
     }
-    g_pipe_failed = false;
-    MLR_LOGI(kTag, "BC decode: pipeline ready (shaders/bcn_decode.comp, %zu bytes of SPIR-V)", sizeof(kDecodeSpv));
-    return g_pipe;
+    if (k.small && g_small_mark[0]) ::unlink(g_small_mark);
+    failed = false;
+    MLR_LOGI(kTag, "BC decode: pipeline ready (shaders/%s, %zu bytes of SPIR-V, %.0f ms)", name, smci.codeSize,
+             static_cast<double>(mono_now_ns() - t0) / 1e6);
+    return pipe;
 }
 
 // One decode: geometry of the region in blocks and both buffers' pitches.
@@ -282,10 +376,10 @@ uint64_t plan(const Kind& k, uint64_t src_addr, uint64_t bpr, uint64_t bpi, uint
     j.src_addr = src_addr;
     j.src_row = static_cast<uint32_t>(row);
     j.src_slice = static_cast<uint32_t>(slice);
-    if (k.astc) {  // one 16-byte ASTC block per BC block: dst_row = bytes between block rows
-        j.dst_row = j.blocks_x * 16u;
+    if (k.out_block) {  // one ASTC or EAC block per BC block: dst_row = bytes between block rows
+        j.dst_row = j.blocks_x * k.out_block;
         j.dst_slice = j.dst_row * j.blocks_y;
-        j.mode = k.mode | kAstcOut;
+        j.mode = k.small ? k.mode : k.mode | kAstcOut;
     } else {
         j.dst_row = j.blocks_x * 4u * k.texel_bytes;
         j.dst_slice = j.dst_row * j.blocks_y * 4u;
@@ -318,7 +412,8 @@ void note(const char* path, const Kind& k, const Job& j, uint64_t in_bytes, uint
     if (n <= 5 || (n & (n - 1)) == 0) {
         MLR_LOGI(kTag, "BC decode #%llu (%s): mode %u%s, %ux%u blocks x %u, %llu -> %llu bytes (totals: %llu blits, %llu "
                  "replaceRegion, %llu MiB -> %llu MiB, %llu skipped)", static_cast<unsigned long long>(n), path,
-                 k.mode, k.astc ? " -> ASTC 4x4" : "", j.blocks_x, j.blocks_y, j.depth,
+                 k.mode, !k.out_block ? "" : !k.small ? " -> ASTC 4x4" : k.mode == 8 ? " -> ASTC 4x4 HDR" : " -> EAC", j.blocks_x,
+                 j.blocks_y, j.depth,
                  static_cast<unsigned long long>(in_bytes),
                  static_cast<unsigned long long>(out_bytes),
                  static_cast<unsigned long long>(g_stat_blits.load(std::memory_order_relaxed)),

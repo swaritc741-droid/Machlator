@@ -70,6 +70,7 @@ struct PendingPresent {
     PresentGate gate;
     bool skip_in_flight_wait = false;  // drawable present worker: do not wait for the frame before (in_flight)
     int64_t limit_ns = 0;  // the frame rate limit is held at this present (limit_at_present::expect): shown() has to follow
+    int32_t game_tid = 0;  // the game's thread that committed it, when another one presents it (queue_ahead); 0 = this one
 };
 void present_after_commit(const PendingPresent& pp);
 
@@ -235,7 +236,7 @@ void cb_commit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
 void cb_commit(MlrMTLCommandBuffer* cb, objc::SEL) {
     if (!cb || !g_vk || cb->committed.exchange(true, std::memory_order_acq_rel)) return;
     cb->commit_call_ns = mono_now_ns();
-    rb_trace::resolve_args(cb, false);  // diagnostic: kernel argument tables as the game left them at commit
+    mirrors::flush();
     cb->status.store(2, std::memory_order_release);  // MTLCommandBufferStatusCommitted, also while it is held below
     // Behind a buffer the game enqueued earlier and has not committed yet: submitted when that one is (enqueue_order).
     const bool held = enqueue_order::hold(cb) || !cb_commit_now(cb);
@@ -249,10 +250,10 @@ bool admit(MlrMTLCommandBuffer* cb);  // metal_runtime_submit_event_order.inl
 }
 void cb_commit_final(MlrMTLCommandBuffer* cb, PendingPresent& pp);
 // The commit of a buffer whose turn it is by -enqueue. Runs on the thread that called -commit, or, for a buffer that
-// was held, on the thread that committed the buffer it waited for. False: MTLEvents decide when it goes (mtl_events), it may
-// be submitted already or not.
+// was held, on the thread that committed the buffer it waited for. False: MTLEvents (mtl_events) or how far the GPU got
+// (queue_ahead) decide when it goes, it may be submitted already or not.
 bool cb_commit_now(MlrMTLCommandBuffer* cb) {
-    if (!mtl_events::admit(cb)) return false;
+    if (!mtl_events::admit(cb) || !queue_ahead::admit(cb)) return false;
     PendingPresent pp;
     cb_commit_final(cb, pp);
     if (pp.active) present_after_commit(pp);
@@ -261,8 +262,10 @@ bool cb_commit_now(MlrMTLCommandBuffer* cb) {
 
 // The commit itself. The caller presents what is in `pp` (present_after_commit).
 void cb_commit_final(MlrMTLCommandBuffer* cb, PendingPresent& pp) {
-    cb->commit_tid = static_cast<int32_t>(gettid());
-    machlator::darwin::placement::note_commit();
+    if (!queue_ahead::on_own_thread()) {  // else admit() has noted the game's thread
+        cb->commit_tid = static_cast<int32_t>(gettid());
+        machlator::darwin::placement::note_commit();
+    }
     cb->lock_wait_at_commit_ns = stage0::rec_lock_wait_ns();
     if (MlrCAMetalDrawable* d = cb->pending_present; d && __atomic_exchange_n(&d->claimed, true, __ATOMIC_ACQ_REL)) {
         // Another command buffer has shown this drawable: its swapchain image is not ours any more.
@@ -309,11 +312,14 @@ void cb_number_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_submit_mtx) {
     enqueue_order::on_commit(cb);
     ev_order::on_commit(cb, cb->submit_seq);
     cb->submit_ns = mono_now_ns();
+    mirrors::on_commit(cb, cb->submit_seq);
     host_read_on_commit(cb);  // its copies for the CPU now carry this number (getBytes: waits for it)
     low_latency::note_commit(cb->submit_seq, cb->submit_ns, cb->pending_present != nullptr);
+    queue_ahead::on_number(cb);
     frame_probe::on_commit(cb);
     if (g_perf_diag) batch_counts::committed(cb);
     tex_dump::on_commit(cb);
+    draw_inputs::on_commit(cb);
     diag_watch::on_commit(cb);
     if (cb->cube_traced.exchange(false, std::memory_order_relaxed) && cube_trace::take_line()) {
         MLR_LOGI(kTag, "CubeTrace commit cb=%p as #%llu (frame %llu)", static_cast<void*>(cb),
@@ -342,6 +348,12 @@ struct SubmitRow {
 // texture uploads (flush_init_locked).
 SubmitRow g_taken_parts MLR_GUARDED_BY(g_submit_mtx);
 void submit_taken_parts_locked() MLR_REQUIRES(g_submit_mtx);
+// Command buffers that are in g_taken_parts as a whole (cb_commit_joined): they have their number, and they are done when the
+// submission that takes them along is. They do not outlast the g_submit_mtx section that put them here.
+std::vector<MlrMTLCommandBuffer*> g_joined MLR_GUARDED_BY(g_submit_mtx);
+// The ones the commit on this thread takes along; null: none.
+thread_local const std::vector<MlrMTLCommandBuffer*>* t_join_first = nullptr;
+void join_first_locked() MLR_REQUIRES(g_submit_mtx);
 void cb_record_present_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& fg_frame) MLR_REQUIRES(g_vk_cmd_mtx);
 
 // The commit of a command buffer that recorded with images of a swapchain destroyed since (cb_swapchain_gone, see
@@ -367,8 +379,8 @@ void cb_complete_unsubmitted_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& 
         retire_cmd_batch(std::move(sems));
     }
     fg_frame.count = 0;
+    submit_taken_parts_locked();
     if (cb->chunks_sent != 0) {  // its first parts went ahead (mtl_events): the GPU may still be at them
-        submit_taken_parts_locked();
         std::lock_guard qlock(g_vk->queue_mutex());
         vkQueueWaitIdle(g_vk->graphics_queue());
     }
@@ -389,8 +401,10 @@ void cb_commit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
             vkEndCommandBuffer(cb->cmd);
         }
         SubmitLock order;
+        join_first_locked();
         cb_number_locked(cb);
         if (cb->cmd == VK_NULL_HANDLE) {
+            submit_taken_parts_locked();
             cb_drop_unsubmitted(cb);  // a pool whose command buffer could not be allocated, its fence
             enqueue_completion(cb, VK_NULL_HANDLE, /*failed=*/true);
             return;
@@ -404,12 +418,14 @@ void cb_commit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
     }
     HeldExclusively ex(lock);
     SubmitLock order;
+    join_first_locked();
     cb_number_locked(cb);
     if (gone && cb->cmd != VK_NULL_HANDLE) {
         cb_complete_unsubmitted_locked(cb, fg_frame);
         return;
     }
     if (cb->cmd == VK_NULL_HANDLE) {
+        submit_taken_parts_locked();
         // plan() acquired nothing for a command buffer without cmd; its own acquire semaphore, pool and fence go here.
         cb_drop_unsubmitted(cb);
         enqueue_completion(cb, VK_NULL_HANDLE, /*failed=*/true);
@@ -476,7 +492,10 @@ void cb_record_present_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& fg_fra
             if (closely && nth < 200) store_log();  // before the GPU gets it
         }
     }
-    if (cb->pending_present) flash_probe::record_locked(cb, present_sync);
+    if (cb->pending_present) {
+        flash_probe::record_locked(cb, present_sync);
+        gpu_clock::record_locked(cb);
+    }
 }
 
 // Does what the game recorded write a swapchain image? Else only the present's own work at the end of the buffer does.
@@ -518,17 +537,102 @@ void ahead_failed(VkResult r, size_t taken, size_t of) {
     }
 }
 
+// The driver has the ones of g_joined, `fence` tells when they are done; or it refused them.
+void joined_done_locked(VkFence fence, bool failed) MLR_REQUIRES(g_submit_mtx) {
+    if (g_joined.empty()) return;
+    const int64_t now = mono_now_ns();
+    for (MlrMTLCommandBuffer* cb : g_joined) {
+        cb->queued_ns = now;
+        enqueue_completion(cb, failed ? VK_NULL_HANDLE : fence, failed);
+    }
+    g_joined.clear();
+}
+
 void submit_taken_parts_locked() {
     if (g_taken_parts.cmds.empty()) return;
     const SubmitRow row = std::exchange(g_taken_parts, {});
+    // Whole ones among them whose follower is not submitted after all: a fence of their own.
+    RetiredCmdBatch end;
+    if (!g_joined.empty()) {
+        end.fence = acquire_fence(g_vk->device());
+        end.seq = g_joined.back()->submit_seq;
+    }
     VkSemaphore none = VK_NULL_HANDLE;
     size_t taken = 0;
     VkResult r;
     {
         std::lock_guard qlock(g_vk->queue_mutex());
         r = submit_chunks_locked(row, row.cmds.size(), none, taken);
+        if (r == VK_SUCCESS && end.fence != VK_NULL_HANDLE) r = vkQueueSubmit(g_vk->graphics_queue(), 0, nullptr, end.fence);
     }
     if (r != VK_SUCCESS) ahead_failed(r, taken, row.cmds.size());
+    joined_done_locked(end.fence, r != VK_SUCCESS);
+    if (end.fence != VK_NULL_HANDLE) retire_cmd_batch(std::move(end));
+}
+
+// What a submitted command buffer recorded with goes back when submission `cb->submit_seq` is done.
+void retire_recording(MlrMTLCommandBuffer* cb, CmdOwnedHandles& owned, RetiredCmdBatch&& retired) {
+    retired.cmd = cb->cmd;
+    retired.seq = cb->submit_seq;
+    retired.rps = std::move(owned.rps);
+    retired.fbs = std::move(owned.fbs);
+    retired.pool = owned.pool;
+    retired.prior_cmds = std::move(owned.prior_cmds);
+    retired.secondaries = std::move(owned.secondaries);
+    cb->cmd = VK_NULL_HANDLE;
+    cb->pool = VK_NULL_HANDLE;  // owned by the retired batch now
+    cb->acquire_sem = VK_NULL_HANDLE;
+    cb->render_done_sem = VK_NULL_HANDLE;
+    cb->fence = VK_NULL_HANDLE;
+    retire_cmd_batch(std::move(retired));
+}
+
+// `t_join_first` get their numbers and stand in g_taken_parts, for the vkQueueSubmit of the one that is committed now.
+void join_first_locked() {
+    const std::vector<MlrMTLCommandBuffer*>* const first = std::exchange(t_join_first, nullptr);
+    if (!first) return;
+    for (MlrMTLCommandBuffer* cb : *first) {
+        cb->goes_on = true;
+        cb_number_locked(cb);
+        {
+            std::lock_guard init_lock(g_init_mtx);
+            flush_init_locked(cb->submit_seq);
+        }
+        CmdOwnedHandles owned = take_cmd_handles(cb);
+        trace_submit(cb, g_present_count.load(std::memory_order_relaxed));
+        gpu_timing_note_submit(cb->submit_seq, cb->timed_for_faults);
+        g_taken_parts.add(owned, cb->chunks_sent, owned.prior_cmds.size());
+        g_taken_parts.cmds.push_back(cb->cmd);
+        g_taken_parts.alone.push_back(0);
+        g_joined.push_back(cb);
+        // Its own fence never gets to the driver, and what it holds goes by its number alone.
+        std::vector<VkFence> own{cb->fence};
+        recycle_fences(g_vk->device(), own);
+        retire_recording(cb, owned, {});
+    }
+}
+
+// queue_ahead: may the next one go to the driver in one vkQueueSubmit with `cb`? Its commit then has to need nothing but its own
+// command buffer: no present, no swapchain image, no probe.
+bool cb_may_join(const MlrMTLCommandBuffer* cb) {
+    static const fg_present::Frame none;
+    return cb->cmd != VK_NULL_HANDLE && !commit_needs_exclusive(cb, none) && !cb_draws_to_swapchain(cb) && !log_kept_closely();
+}
+// The commit of `last`, with `first` (cb_may_join, all of them) in front of it in its vkQueueSubmit: they are done when it is.
+void cb_commit_joined(const std::vector<MlrMTLCommandBuffer*>& first, MlrMTLCommandBuffer* last, PendingPresent& pp) {
+    for (MlrMTLCommandBuffer* cb : first) {  // as in cb_commit_final and cb_commit_locked
+        cb->lock_wait_at_commit_ns = stage0::rec_lock_wait_ns();
+        cb->commit_unlocked_ns = mono_now_ns();
+        hot_add(kHotCommitShared);
+        RecOrExclusive lock(cb, /*exclusive=*/false, kExCommit);
+        cb_swapchain_use_ends(cb);
+        flush_compute_writes_locked(cb);
+        cb_host_barrier_locked(cb);
+        vkEndCommandBuffer(cb->cmd);
+    }
+    t_join_first = &first;
+    cb_commit_final(last, pp);
+    for (MlrMTLCommandBuffer* cb : first) args_release_refs(cb);
 }
 
 // The rest of the g_submit_mtx section of a commit whose recording has ended (vkEndCommandBuffer done).
@@ -653,6 +757,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
             dump_init_batches();
             dump_breadcrumbs();
             trail::dump();
+            loops::report();
             name_barrier_kernels(g_finished_ok_seq.load(std::memory_order_acquire) + 1);
             if (sub_res == VK_ERROR_DEVICE_LOST && g_vk) {
                 g_gpu_device_lost.store(true, std::memory_order_relaxed);
@@ -678,6 +783,12 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
                 } else {
                     MLR_LOGE(kTag, "GPU device lost: ending the run now (exit code 75). No shader was blamed, so the "
                              "next launch runs the same way and the same crash may come again.");
+                }
+                if (g_vk->gpu().qualcomm_driver() && fault_addrs.empty() && !loops::on()) {
+                    MLR_LOGW(kTag, "The GPU stopped, no wrong address is involved, and this is Qualcomm's driver. The run that tells "
+                             "more: launcher Debug -> Runtime switches -> MACHLATOR_LOOP_GUARD and MACHLATOR_DRAW_TRAIL, with \"GPU "
+                             "breadcrumbs\" on; its log and the folder of shaders it names are what is needed. A Turnip driver may "
+                             "get past this");
                 }
                 if (group_parts::on_mali()) {
                     MLR_LOGW(kTag, "ARM Mali: another Vulkan driver may get past this. In the only logs so far (Mali-G68) a PanVK "
@@ -748,27 +859,16 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
         retire_cmd_batch(std::move(sems));
     }
     // A failed submit never signals the fence: complete the command buffer without waiting on it.
+    joined_done_locked(cb->fence, sub_res != VK_SUCCESS);
     enqueue_completion(cb, sub_res == VK_SUCCESS ? cb->fence : VK_NULL_HANDLE, sub_res != VK_SUCCESS);
     RetiredCmdBatch retired;
-    retired.cmd = cb->cmd;
     retired.acquire_sem = cb->acquire_sem;
     retired.acquire_reusable = sub_res == VK_SUCCESS;  // waited on by this submission or its first chunk (R6)
     // The present's wait semaphore is retired by present_after_commit once vkQueuePresentKHR was called: the fence
     // can signal (and reap_completed_cmds run on another thread) before that.
     retired.render_done_sem = pp.active ? VK_NULL_HANDLE : cb->render_done_sem;
     retired.fence = cb->fence;
-    retired.seq = cb->submit_seq;
-    retired.rps = std::move(owned.rps);
-    retired.fbs = std::move(owned.fbs);
-    retired.pool = owned.pool;
-    retired.prior_cmds = std::move(owned.prior_cmds);
-    retired.secondaries = std::move(owned.secondaries);
-    cb->cmd = VK_NULL_HANDLE;
-    cb->pool = VK_NULL_HANDLE;  // owned by the retired batch now
-    cb->acquire_sem = VK_NULL_HANDLE;
-    cb->render_done_sem = VK_NULL_HANDLE;
-    cb->fence = VK_NULL_HANDLE;
-    retire_cmd_batch(std::move(retired));
+    retire_recording(cb, owned, std::move(retired));
 }
 
 // One vkQueuePresentKHR: swapchain image `image_index` (acquired from swapchain generation `swap_gen`) after
@@ -1290,6 +1390,12 @@ uint64_t push(uint64_t seq, int back) {
     return r;
 }
 
+// The submission of the last present.
+uint64_t last() {
+    std::lock_guard lk(g_mtx);
+    return g_recent[0];
+}
+
 // Blocks (no lock held) until submission `seq` completed; returns how long it waited.
 int64_t wait(uint64_t seq) {
     if (seq == 0) return 0;
@@ -1439,9 +1545,9 @@ void present_after_commit(const PendingPresent& pp) {
         g_last_present_ns.store(now_ns, std::memory_order_relaxed);
         alloc_log::on_present(fnum, vk::VkContext::now_ns());
         machlator::darwin::placement::note_present(now_ns, g_stat_gpu_busy_ns.load(std::memory_order_relaxed),
-                                                   g_paced_period_ns.load(std::memory_order_relaxed));
+                                                   g_paced_period_ns.load(std::memory_order_relaxed), pp.game_tid);
         vk::perf_hint::on_present(now_ns, g_stat_gpu_busy_ns.load(std::memory_order_relaxed),
-                                  g_paced_period_ns.load(std::memory_order_relaxed));
+                                  g_paced_period_ns.load(std::memory_order_relaxed), pp.game_tid);
         maybe_save_pipeline_cache();
         log_frame_pacing(fnum, g_total_draw_count.load(std::memory_order_relaxed));
         skin_stats::maybe_log(now_ns, fnum);

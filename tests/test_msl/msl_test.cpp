@@ -3005,6 +3005,31 @@ fragment float4 f(In in [[stage_in]], uint lane [[thread_index_in_simdgroup]]) {
     EXPECT_EQ(spirv("lanes_of_the_group", src), "");
 }
 
+// A constant lane that comes through a helper's parameter is still a constant: no shuffle, which Turnip makes a loop
+// (Elden Ring's depth kernel had 128 of them). A lane that is not one, or a parameter written again, stays a shuffle.
+TEST(MslSpirvCross, ConstantLaneThroughAHelper) {
+    const std::string head = std::string(kPrelude) + R"(
+template<typename T> inline T shuffle(T v, ushort lane) { return simd_shuffle(v, lane); }
+template<> inline bool shuffle(bool v, ushort lane) { return !!simd_shuffle((ushort)v, lane); }
+inline float odd(float v, ushort lane, uint i) { if (i > 3u) lane = ushort(i); return simd_shuffle(v, lane); }
+kernel void k(device float4* o [[buffer(0)]], uint i [[thread_position_in_grid]], uint own [[thread_index_in_simdgroup]]) {
+    float v = o[i].x;
+    float r = 0.0;
+)";
+    const auto shuffles = [&](const char* name, const std::string& body, int& broadcasts) {
+        std::vector<uint32_t> words;
+        EXPECT_EQ(spirv(name, head + body + "    o[i].y = r;\n}\n", &words), "");
+        broadcasts = count_op(words, 337 /* OpGroupNonUniformBroadcast */);
+        return count_op(words, 345 /* OpGroupNonUniformShuffle */);
+    };
+    int b = 0;
+    EXPECT_EQ(shuffles("lane_const", "for (uint n = 0u; n < 2u; n++) r += shuffle(v, 0u) + shuffle(v, 17u) + (shuffle(v > 1.0, ushort(31)) ? 1.0 : 0.0);\n", b), 0);
+    EXPECT_EQ(b, 6);  // the lane of either half of a 64-lane wave
+    EXPECT_EQ(shuffles("lane_own", "r = shuffle(v, own ^ 1u);\n", b), 1);
+    EXPECT_EQ(b, 0);
+    EXPECT_EQ(shuffles("lane_rewritten", "r = odd(v, 2u, i);\n", b), 1);
+    EXPECT_EQ(b, 0);
+}
 // What Hogwarts Legacy's shaders were still refused for (nxnative, 2026-12-23): a helper over the struct a pointer points
 // to, fence() of a texture, a quad lane that is a helper's parameter.
 TEST(MslSpirvCross, PoolMarksFencesAndQuadLanes) {

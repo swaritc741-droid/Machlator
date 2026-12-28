@@ -10,6 +10,7 @@ bool steam_cloud_uploading_after_game() { return false; }
 void steam_cloud_stop_upload() {}
 void set_cloud_choice_sink(CloudChoiceSink) {}
 void set_cloud_upload_sink(CloudUploadSink) {}
+void set_cloud_host_refresh_sink(CloudHostRefreshSink) {}
 }  // namespace machlator::frameworks
 
 #else
@@ -750,6 +751,12 @@ struct Remote {
 
 std::atomic<CloudChoiceSink> g_choice_sink{nullptr};
 std::atomic<CloudUploadSink> g_upload_sink{nullptr};
+std::atomic<CloudHostRefreshSink> g_host_refresh_sink{nullptr};
+
+bool refresh_steam_host() {
+    const CloudHostRefreshSink sink = g_host_refresh_sink.load();
+    return sink ? sink() : false;
+}
 
 // 0: the cloud's copies, 1: the phone's, -1: no answer. The question goes to the launcher as one line of tab-separated
 // numbers: files, first download (0/1), cloud newest time, cloud bytes, phone newest time, phone bytes.
@@ -830,12 +837,14 @@ std::string fold(std::string s) {
     return s;
 }
 
-fs::path state_file(const std::string& data_dir) { return fs::path(data_dir) / "steam_cloud.state"; }
+fs::path state_file(const std::string& data_dir, bool ufs = false) {
+    return fs::path(data_dir) / (ufs ? "steam_cloud_remote.state" : "steam_cloud.state");
+}
 
-State load_state(const std::string& data_dir, uint64_t owner) {
+State load_state(const std::string& data_dir, uint64_t owner, bool ufs = false) {
     State st;
     st.owner = owner;
-    std::ifstream f(state_file(data_dir));
+    std::ifstream f(state_file(data_dir, ufs));
     std::string line;
     if (!std::getline(f, line) || line != "machlator-cloud 1" || !std::getline(f, line) ||
         line != "owner " + std::to_string(owner)) {
@@ -853,11 +862,11 @@ State load_state(const std::string& data_dir, uint64_t owner) {
     return st;
 }
 
-void save_state(const std::string& data_dir, const State& st) {
+void save_state(const std::string& data_dir, const State& st, bool ufs = false) {
     std::string s = "machlator-cloud 1\nowner " + std::to_string(st.owner) + "\n";
     for (const auto& [name, sha] : st.base) s += sha + " " + name + "\n";
     for (const auto& [name, up] : st.sent) s += "up " + up.sha + " " + std::to_string(up.time) + " " + name + "\n";
-    const fs::path file = state_file(data_dir), part = file.string() + ".part";
+    const fs::path file = state_file(data_dir, ufs), part = file.string() + ".part";
     std::error_code ec;
     if (write_whole(part, s)) fs::rename(part, file, ec);
     else ec = std::make_error_code(std::errc::io_error);
@@ -876,6 +885,7 @@ std::string stamp() {
 // The copies of replaced files, each as <folder>/<its path in the home>, in <data_dir>/steam-cloud-backup:
 //   <time>/         the phone's, before the cloud's took their place;
 //   <time>-cloud/   the cloud's the player gave up for the phone's (the phone never had them: kept for good);
+//   <time>-steam/   copies in Valve's Remote Storage folder that no sync had seen, before others took their place;
 //   cloud/<time>/   the cloud's before an upload took their place: the last kCloudBackups syncs that replaced some.
 constexpr size_t kCloudBackups = 10;
 constexpr const char* kPart = ".mlrcloud-part";
@@ -931,6 +941,10 @@ struct Session {
     bool upload = false;
     std::vector<Mapping> maps;  // empty: the start did not get as far as the rules
     uint64_t owner = 0;
+    bool ufs = false;  // the game has no Auto-Cloud rules and keeps its saves in Remote Storage
+    std::set<std::string> cloud_names;  // ufs: what the cloud had when it was last listed, folded
+    fs::path mirror;                    // ufs: Valve's copy of those files in the Steam client's home; empty without one
+    bool mirror_changed = false;        // this start wrote files into `mirror`
 };
 // Neither is ever destroyed: the game may end on any thread, while the process already ends.
 Session& session() {
@@ -940,6 +954,23 @@ Session& session() {
 std::mutex& sync_mutex() {
     static auto* m = new std::mutex;
     return *m;
+}
+
+// Valve's Remote Storage copy of a save becomes `body`. `known`: the SHA-1 of the copy both sides last had; another one found
+// there was seen by no sync and is put aside first.
+void mirror_put(Session& s, const std::string& tail, const std::string& body, uint64_t time, const std::string& known,
+                const std::string& now) {
+    if (s.mirror.empty()) return;
+    const fs::path to = resolve(s.mirror, tail);
+    std::string old;
+    const bool had = read_whole(to, old);
+    if (had && old == body) return;
+    if ((had && sha1_hex(old) != known && !put_file(backup_root(s.data_dir) / (now + "-steam") / tail, old, time)) ||
+        !put_file(to, body, time)) {
+        MLR_LOGW(kTag, "Steam Cloud: %s could not be put in the Steam client's Remote Storage copy", tail.c_str());
+        return;
+    }
+    s.mirror_changed = true;
 }
 
 // The game's files in its Steam Cloud. `files`: those the Mac rules place in the home; `others`: the names of the rest
@@ -962,8 +993,18 @@ bool plain(const std::string& s) {
     return std::none_of(s.begin(), s.end(), [](char ch) { return static_cast<unsigned char>(ch) < 0x20; });
 }
 
+// Remote Storage games (no Auto-Cloud rules) write working copies next to their saves: *.tmp, *.backup, *.pre-repair and
+// *.corrupt (with a stamp). They belong to the device, not to the cloud: only the files the game itself keeps there go up.
+bool junk_ufs(const std::string& rel) {
+    const fs::path p(rel);
+    const std::string name = p.filename().string();
+    const std::string ext = p.extension().string();
+    if (ext == ".tmp" || ext == ".backup" || ext == ".pre-repair") return true;
+    return name.find(".corrupt") != std::string::npos;
+}
+
 // Page by page. False when Steam does not answer or an answer cannot be read.
-bool list_cloud(Client& steam, uint32_t appid, const std::vector<Mapping>& maps, Listing& out) {
+bool list_cloud(Client& steam, uint32_t appid, const std::vector<Mapping>& maps, Listing& out, bool ufs = false) {
     for (;;) {
         std::string body;
         pb_num(body, 1, appid);
@@ -987,6 +1028,10 @@ bool list_cloud(Client& steam, uint32_t appid, const std::vector<Mapping>& maps,
             // CCloud_UserFile: 3 filename, 4 timestamp, 5 size, 6 url, 9 platforms, 10 sha1.
             Remote c{f.str(3), "", fold(f.str(10)), f.str(6), f.num(5), f.num(4), nullptr, platform_mask(f.all(9))};
             const std::string key = fold(c.name);
+            if (ufs && junk_ufs(c.name)) {
+                out.others.insert(key);
+                continue;
+            }
             if (!(c.platforms & kMacOS)) {
                 ++out.other_system;
                 out.others.insert(key);
@@ -1049,7 +1094,7 @@ fs::path place(const Session& s, const Remote& c) {
 
 // The start's first half: the cloud's changes come down. `kept`: files whose copy in the cloud was put aside for good
 // here, because the player kept the phone's.
-void download(const Session& s, Client& steam, const Listing& cloud, State& state, std::set<std::string>& kept) {
+void download(Session& s, Client& steam, const Listing& cloud, State& state, std::set<std::string>& kept) {
     const auto t0 = Clock::now();
     const std::string now = stamp();
     const fs::path backup = backup_root(s.data_dir) / now;
@@ -1074,6 +1119,10 @@ void download(const Session& s, Client& steam, const Listing& cloud, State& stat
     size_t contested = 0;
     bool any_base = false;
     CloudChoiceInfo info{};
+    const auto known = [&](const std::string& key) {
+        const auto b = state.base.find(key);
+        return b == state.base.end() ? std::string() : b->second;
+    };
     for (const Remote& c : cloud.files) {
         Plan p{&c, place(s, c), fold(c.name), false, Need::kTake, 0, 0};
         std::error_code ec;
@@ -1088,6 +1137,8 @@ void download(const Session& s, Client& steam, const Listing& cloud, State& stat
             }
             if (local_sha == c.sha) {
                 ++same_here;
+                std::string body;
+                if (!s.mirror.empty() && read_whole(p.to, body)) mirror_put(s, c.tail, body, c.time, known(p.key), now);
                 state.same_now(p.key, c.sha);
                 continue;
             }
@@ -1138,6 +1189,7 @@ void download(const Session& s, Client& steam, const Listing& cloud, State& stat
     // 3. The downloads.
     for (const Plan& p : plans) {
         const Remote& c = *p.c;
+        const std::string base = known(p.key);
         std::string body;
         if (p.need == Need::kKeep || (p.need == Need::kContested && !take_cloud)) {
             ++kept_here;
@@ -1156,6 +1208,7 @@ void download(const Session& s, Client& steam, const Listing& cloud, State& stat
                 }
                 state.same_now(p.key, c.sha);
             }
+            if (!s.mirror.empty() && read_whole(p.to, body)) mirror_put(s, c.tail, body, p.phone_time, base, now);
             MLR_LOGI(kTag, "Steam Cloud: %s: the phone's copy kept (%s)", c.tail.c_str(),
                      p.need == Need::kKeep ? "changed on the phone only"
                      : kept_by_player      ? "the player's choice"
@@ -1179,6 +1232,7 @@ void download(const Session& s, Client& steam, const Listing& cloud, State& stat
             MLR_LOGW(kTag, "Steam Cloud: %s could not be written", p.to.c_str());
             continue;
         }
+        mirror_put(s, c.tail, body, c.time, base, now);
         ++got;
         bytes += c.size;
         state.same_now(p.key, c.sha);
@@ -1205,8 +1259,22 @@ struct Local {
 // The home's files the rules take, each under one name: a file two rules name goes by the one the cloud knows, else by
 // the first rule's. Files whose names differ only in case are one file to Steam: neither is taken. `newest`: the latest
 // change among them, in ns.
-std::vector<Local> list_local(const Session& s, const Listing* cloud, int64_t& newest) {
+//
+// A game with Remote Storage says itself which files are its cloud's: those the cloud has, and those Valve's copy has (a save
+// made in this session). What else lies in the same folder - logs, screenshots, caches - stays here: `not_own` of them.
+std::vector<Local> list_local(const Session& s, const Listing* cloud, int64_t& newest, size_t* not_own = nullptr) {
     std::vector<Local> out;
+    std::set<std::string> own;
+    if (s.ufs) {
+        own = s.cloud_names;
+        std::error_code ec;
+        for (auto it = s.mirror.empty() ? fs::recursive_directory_iterator()
+                                        : fs::recursive_directory_iterator(s.mirror, fs::directory_options::skip_permission_denied, ec);
+             !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            std::error_code e2;
+            if (it->is_regular_file(e2)) own.insert(fold(it->path().lexically_relative(s.mirror).generic_string()));
+        }
+    }
     std::map<fs::path, size_t> by_path;
     std::set<std::string> keys, twins;
     newest = 0;
@@ -1222,6 +1290,10 @@ std::vector<Local> list_local(const Session& s, const Listing* cloud, int64_t& n
             const std::string rel = it->path().lexically_relative(dir).generic_string();
             if (!safe_rel(rel) || !plain(rel) || !matches(m, rel) || fs::path(rel).extension() == kPart) continue;
             const std::string name = m.prefix + rel, key = fold(name);
+            if (s.ufs && (junk_ufs(rel) || !own.count(key))) {
+                if (not_own) ++*not_own;
+                continue;
+            }
             if (const auto had = by_path.find(it->path()); had != by_path.end()) {
                 Local& l = out[had->second];
                 if (cloud && !cloud->find(l.key) && cloud->find(key)) {
@@ -1392,7 +1464,12 @@ void upload(const Session& s, Client& steam, const Listing& cloud, State& state,
         const Remote* c;  // nullptr: new
     };
     int64_t newest = 0;
-    const std::vector<Local> local = list_local(s, &cloud, newest);
+    size_t not_own = 0;
+    const std::vector<Local> local = list_local(s, &cloud, newest, &not_own);
+    if (not_own) {
+        MLR_LOGI(kTag, "Steam Cloud upload: %zu other file(s) in the saves' folder are not in the game's Remote Storage: they "
+                 "stay on the phone", not_own);
+    }
     const auto folder = [](const std::string& key) { return key.substr(0, key.rfind('/') + 1); };
     std::map<std::string, std::vector<Up>> groups;
     std::set<std::string> waiting;
@@ -1524,7 +1601,7 @@ void upload(const Session& s, Client& steam, const Listing& cloud, State& state,
                      static_cast<unsigned long long>(u.l->size), u.c ? ", the cloud's older copy backed up" : "");
         }
         const int r = complete_batch(steam, s, batch, all);
-        save_state(s.data_dir, state);
+        save_state(s.data_dir, state, s.ufs);
         if (r != 1 && r != 9) {  // its record is kept: no other batch is begun over it
             MLR_LOGW(kTag, "Steam Cloud upload: the upload of %s could not be closed (EResult %d)", group.c_str(), r);
             break;
@@ -1539,34 +1616,169 @@ void upload(const Session& s, Client& steam, const Listing& cloud, State& state,
              backed_up ? "; the cloud's replaced copies backed up in " : "", backed_up ? backup.c_str() : "");
 }
 
+// A game with no Auto-Cloud save rules may still use Steam's old Remote Storage (ISteamRemoteStorage, "UFS"): the
+// cloud's names are paths below a folder the game chose in the home (Slay the Spire 2:
+// Library/Application Support/SlayTheSpire2/steam/<steamid>/profile1/saves/...). Where that folder is can be seen from
+// the files already in the home whose paths end in the cloud's names: the one with most of them. Of two alike (a game that
+// keeps copies of its saves) the one named after the Steam account, else neither: files are written there.
+bool find_name_root(const fs::path& home, const std::vector<Remote>& cloud, uint64_t steam_id, std::string& root) {
+    std::map<std::string, std::string> names;  // folded cloud name -> itself
+    for (const Remote& c : cloud) {
+        if (safe_rel(c.name) && c.name.back() != '/' && plain(c.name)) names.emplace(fold(c.name), c.name);
+    }
+    if (names.empty()) return false;
+    std::map<std::string, std::set<std::string>> hits;  // folder in the home -> cloud names found under it
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(home, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        const std::string base = it->path().filename().string();
+        std::error_code e2;
+        if (it->is_directory(e2)) {
+            if (same(base, "shader_cache") || same(base, "cache") || same(base, "caches") || same(base, "tmp") ||
+                same(base, "logs") || same(base, ".cache")) {
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        if (!it->is_regular_file(e2)) continue;
+        const std::string rel = fold(it->path().lexically_relative(home).generic_string());
+        if (rel.size() < 2) continue;
+        for (size_t pos = 0; pos < rel.size(); ++pos) {
+            if (pos && rel[pos - 1] != '/') continue;
+            const auto found = names.find(rel.substr(pos));
+            if (found == names.end()) continue;
+            const std::string folder = pos ? rel.substr(0, pos - 1) : std::string();
+            if (!folder.empty() && !safe_rel(folder)) continue;
+            hits[folder].insert(found->first);
+            break;
+        }
+    }
+    if (hits.empty()) return false;
+    size_t most = 0;
+    for (const auto& [folder, found] : hits) most = std::max(most, found.size());
+    std::vector<std::string> best, named;
+    for (const auto& [folder, found] : hits) {
+        if (found.size() != most) continue;
+        best.push_back(folder);
+        for (const auto& part : fs::path(folder)) {
+            if (part == std::to_string(steam_id) || part == std::to_string(static_cast<uint32_t>(steam_id))) {
+                named.push_back(folder);
+                break;
+            }
+        }
+    }
+    if (best.size() > 1 && named.size() != 1) {
+        MLR_LOGW(kTag, "Steam Cloud: %zu folders of the home have the names of the cloud's files alike (~/%s, ~/%s): none is taken",
+                 best.size(), best[0].c_str(), best[1].c_str());
+        return false;
+    }
+    root = best.size() > 1 ? named.front() : best.front();
+    return true;
+}
+
+// Sets s.maps from the game's rules, or from Remote Storage's names when the game has no rules (UFS), and lists the
+// cloud's files into `cloud`. kNoPlace: the game's saves have no place in the home on this launch; kNoAnswer: Steam did not
+// list them, and the end of the game asks again.
+enum class Prepared { kReady, kNoPlace, kNoAnswer };
+Prepared prepare_listing(Session& s, Client& steam, const Kv& ufs, Listing& cloud) {
+    s.maps = mac_mappings(ufs, steam.account(), s.home, app_bundle_id());
+    if (!s.maps.empty()) return list_cloud(steam, s.appid, s.maps, cloud) ? Prepared::kReady : Prepared::kNoAnswer;
+    if (ufs.get("savefiles")) {
+        MLR_LOGI(kTag, "Steam Cloud: the game's rules place no file in the Mac home: saves not synced");
+        return Prepared::kNoPlace;
+    }
+    // No Auto-Cloud rules: pass-through first, just to read the names and find the folder they live in.
+    s.maps = {Mapping{"", "", "*", true, kAllPlatforms}};
+    if (!list_cloud(steam, s.appid, s.maps, cloud, true)) {
+        s.maps.clear();
+        return Prepared::kNoAnswer;
+    }
+    std::string root;
+    if (!find_name_root(s.home, cloud.files, s.owner, root)) {
+        s.maps.clear();
+        MLR_LOGI(kTag, "Steam Cloud: the game has no save rules, and no folder of the home is known for its %zu cloud file(s) yet: "
+                 "saves not synced", cloud.files.size());
+        return Prepared::kNoPlace;
+    }
+    s.maps[0].mac = root;
+    s.ufs = true;
+    for (const auto& [key, i] : cloud.at) s.cloud_names.insert(key);
+    MLR_LOGI(kTag, "Steam Cloud: the game has no save rules; its Remote Storage files are in ~/%s: synced there",
+             root.c_str());
+    // Valve's Android client keeps the game's ISteamRemoteStorage files in its own home (the Steam host's): the game
+    // reads and writes those as "Steam Cloud" and copies them into the home on start. They have to change with the
+    // cloud's, or the game puts its old copy back over the downloaded one.
+    // Always this account's and this game's folder: another game may have files of the same names in its own.
+    const std::string own = "Steam/userdata/" + std::to_string(steam.account()) + "/" + std::to_string(s.appid) + "/remote";
+    const char* steam_home = std::getenv("MACHLATOR_STEAM_HOME");
+    std::error_code ec;
+    if (steam_home && *steam_home && fs::is_directory(resolve(steam_home, own), ec)) s.mirror = resolve(steam_home, own);
+    MLR_LOGI(kTag, "Steam Cloud: Valve's Remote Storage copy of them in the Steam client's home: %s",
+             s.mirror.empty() ? "none yet, only the home's files are synced" : "kept the same");
+    return Prepared::kReady;
+}
+
 void sync_before(Session& s) {
     Kv ufs;
     if (!read_rules(s.data_dir, ufs, 30)) return;
-    Client steam;
-    if (!steam.connect(20)) {
-        if (steam.off()) s.upload = false;
-        return;
+    bool refresh_host = false;
+    {
+        Client steam;
+        if (!steam.connect(20)) {
+            if (steam.off()) s.upload = false;
+            return;
+        }
+        s.owner = steam.steam_id();
+        Listing cloud;
+        if (const Prepared p = prepare_listing(s, steam, ufs, cloud); p != Prepared::kReady) {
+            if (p == Prepared::kNoPlace) s.upload = false;
+            return;
+        }
+        State state = load_state(s.data_dir, s.owner, s.ufs);
+        if (s.ufs && !state.base.empty()) {
+            // A state older than a sync that went on elsewhere (or from a test build) names neither side: start fresh.
+            int64_t newest = 0;
+            const std::vector<Local> local = list_local(s, &cloud, newest);
+            bool known = false;
+            for (const auto& kv : state.base) {
+                const Remote* c = cloud.find(kv.first);
+                if (c && c->sha == kv.second) { known = true; break; }
+                for (const Local& l : local) {
+                    if (l.key == kv.first && l.sha == kv.second) { known = true; break; }
+                }
+                if (known) break;
+            }
+            if (!known) {
+                state = State{};
+                state.owner = s.owner;
+                MLR_LOGI(kTag, "Steam Cloud: the old sync state matches neither side: starting fresh");
+            }
+        }
+        std::set<std::string> kept;
+        download(s, steam, cloud, state, kept);
+        save_state(s.data_dir, state, s.ufs);
+        refresh_host = s.mirror_changed;
+        if (s.upload) {
+            g_stop = false;
+            g_at_start = true;
+            upload(s, steam, cloud, state, kept, false);
+            g_at_start = false;
+            g_stop = false;
+            save_state(s.data_dir, state, s.ufs);
+        }
     }
-    s.owner = steam.steam_id();
-    s.maps = mac_mappings(ufs, steam.account(), s.home, app_bundle_id());
-    if (s.maps.empty()) {
-        s.upload = false;
-        MLR_LOGI(kTag, "Steam Cloud: the game's rules place no file in the Mac home: saves not synced");
-        return;
+    if (refresh_host) {
+        // Valve's client holds its Remote Storage file list in memory from its own start: a fresh host reads the files
+        // written above. Without that, the game goes on comparing with the old copies and puts them back in the home.
+        if (refresh_steam_host()) {
+            MLR_LOGI(kTag, "Steam Cloud: Steam client restarted to take the new Remote Storage copy");
+        } else {
+            // The game may go on from the older files, and they must not go up over the newer ones.
+            s.upload = false;
+            MLR_LOGW(kTag, "Steam Cloud: the Steam client was not restarted after its Remote Storage copy changed: the game may "
+                     "keep its older files, nothing is uploaded after it");
+        }
     }
-    Listing cloud;
-    if (!list_cloud(steam, s.appid, s.maps, cloud)) return;
-    State state = load_state(s.data_dir, s.owner);
-    std::set<std::string> kept;
-    download(s, steam, cloud, state, kept);
-    save_state(s.data_dir, state);
-    if (!s.upload) return;
-    g_stop = false;
-    g_at_start = true;
-    upload(s, steam, cloud, state, kept, false);
-    g_at_start = false;
-    g_stop = false;
-    save_state(s.data_dir, state);
 }
 
 void sync_after(Session& s) {
@@ -1575,7 +1787,7 @@ void sync_after(Session& s) {
         if (!read_rules(s.data_dir, ufs, 0)) return;
     } else {
         // A save written as the game ended is left a second to be whole. Nothing changed here: Steam is not asked.
-        const State state = load_state(s.data_dir, s.owner);
+        const State state = load_state(s.data_dir, s.owner, s.ufs);
         std::vector<Local> local;
         for (int i = 0; i < 5; ++i) {
             int64_t newest = 0;
@@ -1597,25 +1809,27 @@ void sync_after(Session& s) {
     tell_upload(true, 0, 0);
     Client steam;
     if (!steam.connect(6)) return;
+    Listing cloud;
     if (s.maps.empty()) {
         s.owner = steam.steam_id();
-        s.maps = mac_mappings(ufs, steam.account(), s.home, app_bundle_id());
-        if (s.maps.empty()) return;
-    } else if (steam.steam_id() != s.owner) {
-        MLR_LOGW(kTag, "Steam Cloud upload: another account is signed in now: nothing uploaded");
-        return;
+        if (prepare_listing(s, steam, ufs, cloud) != Prepared::kReady) return;
+    } else {
+        if (steam.steam_id() != s.owner) {
+            MLR_LOGW(kTag, "Steam Cloud upload: another account is signed in now: nothing uploaded");
+            return;
+        }
+        if (!list_cloud(steam, s.appid, s.maps, cloud, s.ufs)) return;
     }
-    Listing cloud;
-    if (!list_cloud(steam, s.appid, s.maps, cloud)) return;
-    State state = load_state(s.data_dir, s.owner);
+    State state = load_state(s.data_dir, s.owner, s.ufs);
     upload(s, steam, cloud, state, {}, true);
-    save_state(s.data_dir, state);
+    save_state(s.data_dir, state, s.ufs);
 }
 
 }  // namespace
 
 void set_cloud_choice_sink(CloudChoiceSink sink) { g_choice_sink.store(sink); }
 void set_cloud_upload_sink(CloudUploadSink sink) { g_upload_sink.store(sink); }
+void set_cloud_host_refresh_sink(CloudHostRefreshSink sink) { g_host_refresh_sink.store(sink); }
 
 void steam_cloud_before_start(const std::string& data_dir) {
     const char* mode = std::getenv("MACHLATOR_CLOUD_SAVES");

@@ -370,4 +370,133 @@ int sha384_final(uint8_t* md, void* c) { s512_final(static_cast<Sha512*>(c), md,
 uint8_t* sha512(const void* d, uint32_t n, uint8_t* md) { Sha512 s; sha512_init(&s); sha512_update(&s, d, n); sha512_final(md, &s); return md; }
 uint8_t* sha384(const void* d, uint32_t n, uint8_t* md) { Sha512 s; sha384_init(&s); sha512_update(&s, d, n); sha384_final(md, &s); return md; }
 
+// --- HMAC and PBKDF2 (.NET's HMAC classes, Rfc2898DeriveBytes) ----------------------------------------------------------
+namespace {
+struct Digest {
+    int (*init)(void*);
+    int (*update)(void*, const void*, uint32_t);
+    int (*final)(uint8_t*, void*);
+    uint32_t block, size;
+};
+constexpr Digest kDigests[] = {  // by CCHmacAlgorithm
+    {sha1_init, sha1_update, sha1_final, 64, 20},       {md5_init, md5_update, md5_final, 64, 16},
+    {sha256_init, sha256_update, sha256_final, 64, 32}, {sha384_init, sha512_update, sha384_final, 128, 48},
+    {sha512_init, sha512_update, sha512_final, 128, 64}, {sha224_init, sha256_update, sha224_final, 64, 28}};
+constexpr uint32_t kDigestCount = sizeof(kDigests) / sizeof(kDigests[0]);
+constexpr int32_t kCCParamError = -4300;
+
+struct alignas(8) Hash {
+    uint8_t state[208];
+};
+void take(const Digest& d, Hash& h, const void* data, size_t n) {  // the digests count in 32 bits
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (constexpr size_t kPiece = size_t{1} << 30; n > kPiece; p += kPiece, n -= kPiece) d.update(&h, p, kPiece);
+    if (n) d.update(&h, p, static_cast<uint32_t>(n));
+}
+// The two hashes with the key already in them.
+void take_key(const Digest& d, const void* key, size_t n, Hash& inner, Hash& outer) {
+    uint8_t pad[128] = {};
+    if (n > d.block) {
+        d.init(&inner);
+        take(d, inner, key, n);
+        d.final(pad, &inner);
+    } else if (n) {
+        std::memcpy(pad, key, n);
+    }
+    for (uint32_t i = 0; i < d.block; ++i) pad[i] ^= 0x36;
+    d.init(&inner);
+    d.update(&inner, pad, d.block);
+    for (uint32_t i = 0; i < d.block; ++i) pad[i] ^= 0x36 ^ 0x5c;
+    d.init(&outer);
+    d.update(&outer, pad, d.block);
+}
+void finish(const Digest& d, Hash& inner, Hash& outer, uint8_t* mac) {
+    uint8_t sum[64];
+    d.final(sum, &inner);
+    d.update(&outer, sum, d.size);
+    d.final(mac, &outer);
+}
+
+// Two whole hashes would not fit the caller's 384 bytes: of the outer one only the key's block is kept.
+struct HmacState {
+    uint32_t algorithm;
+    Hash inner;
+    uint8_t outer_key[128];  // the key's block for the outer hash
+};
+static_assert(sizeof(HmacState) <= 384);
+}  // namespace
+
+void hmac_init(void* c, uint32_t algorithm, const void* key, size_t key_length) {
+    if (!c) return;
+    auto* s = static_cast<HmacState*>(c);
+    s->algorithm = algorithm;
+    if (algorithm >= kDigestCount) return;
+    const Digest& d = kDigests[algorithm];
+    std::memset(s->outer_key, 0, sizeof(s->outer_key));
+    if (key_length > d.block) {
+        d.init(&s->inner);
+        take(d, s->inner, key, key_length);
+        d.final(s->outer_key, &s->inner);
+    } else if (key_length) {
+        std::memcpy(s->outer_key, key, key_length);
+    }
+    uint8_t pad[128];
+    for (uint32_t i = 0; i < d.block; ++i) pad[i] = s->outer_key[i] ^ 0x36;
+    for (uint32_t i = 0; i < d.block; ++i) s->outer_key[i] ^= 0x5c;
+    d.init(&s->inner);
+    d.update(&s->inner, pad, d.block);
+}
+void hmac_update(void* c, const void* data, size_t n) {
+    auto* s = static_cast<HmacState*>(c);
+    if (s && s->algorithm < kDigestCount) take(kDigests[s->algorithm], s->inner, data, n);
+}
+void hmac_final(void* c, void* mac) {
+    auto* s = static_cast<HmacState*>(c);
+    if (!s || !mac || s->algorithm >= kDigestCount) return;
+    const Digest& d = kDigests[s->algorithm];
+    Hash outer;
+    d.init(&outer);
+    d.update(&outer, s->outer_key, d.block);
+    finish(d, s->inner, outer, static_cast<uint8_t*>(mac));
+}
+void hmac(uint32_t algorithm, const void* key, size_t key_length, const void* data, size_t n, void* mac) {
+    HmacState s;
+    hmac_init(&s, algorithm, key, key_length);
+    hmac_update(&s, data, n);
+    hmac_final(&s, mac);
+}
+
+int32_t pbkdf2(uint32_t algorithm, const char* password, size_t password_length, const uint8_t* salt, size_t salt_length,
+               uint32_t prf, uint32_t rounds, uint8_t* key, size_t key_length) {
+    static constexpr uint8_t kDigestOf[] = {0, 5, 2, 3, 4};  // CCPseudoRandomAlgorithm 1 .. 5
+    if (algorithm != 2 /* kCCPBKDF2 */ || prf < 1 || prf > 5 || rounds == 0 || !key || key_length == 0 || (!password && password_length) ||
+        (!salt && salt_length)) {
+        return kCCParamError;
+    }
+    const Digest& d = kDigests[kDigestOf[prf - 1]];
+    Hash inner, outer;
+    take_key(d, password, password_length, inner, outer);
+    for (uint32_t block = 1; key_length != 0; ++block) {
+        uint8_t u[64], sum[64], number[4];
+        put_be32(number, block);
+        Hash in = inner, out = outer;
+        take(d, in, salt, salt_length);
+        d.update(&in, number, 4);
+        finish(d, in, out, u);
+        std::memcpy(sum, u, d.size);
+        for (uint32_t i = 1; i < rounds; ++i) {
+            in = inner;
+            out = outer;
+            d.update(&in, u, d.size);
+            finish(d, in, out, u);
+            for (uint32_t k = 0; k < d.size; ++k) sum[k] ^= u[k];
+        }
+        const size_t n = std::min<size_t>(key_length, d.size);
+        std::memcpy(key, sum, n);
+        key += n;
+        key_length -= n;
+    }
+    return 0;
+}
+
 }  // namespace machlator::darwin::cc

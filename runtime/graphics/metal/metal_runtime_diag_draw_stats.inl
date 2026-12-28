@@ -232,6 +232,16 @@ inline std::string examples_line(const std::vector<DrawRec>& v, const std::vecto
     if (idx.size() > top) out += " | ...";
     return out;
 }
+// How many of `v` (places in the frame before, in this frame's order) are out of order: all but the longest rising run.
+inline uint32_t moved(const std::vector<uint32_t>& v) {
+    std::vector<uint32_t> tail;
+    for (uint32_t x : v) {
+        auto it = std::lower_bound(tail.begin(), tail.end(), x);
+        if (it == tail.end()) tail.push_back(x);
+        else *it = x;
+    }
+    return static_cast<uint32_t>(v.size() - tail.size());
+}
 // Compares this frame's draws with the frame before's when their numbers differ by a quarter and 20 or more.
 inline void diff_frames(const std::vector<DrawRec>& cur, const std::vector<DrawRec>& prev, uint64_t fno, int64_t now_ns) {
     static int64_t s_last_ns = 0;
@@ -251,22 +261,32 @@ inline void diff_frames(const std::vector<DrawRec>& cur, const std::vector<DrawR
         std::unordered_map<DrawKey, std::vector<uint32_t>, DrawKeyHash> keys;
         keys.reserve(prev.size());
         for (uint32_t i = 0; i < prev.size(); ++i) keys[key_of(prev[i])].push_back(i);
-        uint32_t only_cur = 0, both = 0, diff = 0, more = 0;
-        for (const DrawRec& r : cur) {
+        uint32_t both = 0, diff = 0, more = 0;
+        std::vector<uint32_t> only_cur, places;
+        for (uint32_t i = 0; i < cur.size(); ++i) {
+            const DrawRec& r = cur[i];
             auto it = keys.find(key_of(r));
             if (it == keys.end() || it->second.empty()) {
-                ++only_cur;
+                only_cur.push_back(i);
                 continue;
             }
-            const DrawRec& o = prev[it->second.back()];
-            it->second.pop_back();
+            // Of several draws of one mesh the one with as many instances, else the first left.
+            std::vector<uint32_t>& c = it->second;
+            auto same = std::find_if(c.begin(), c.end(), [&](uint32_t j) { return prev[j].inst == r.inst; });
+            if (same == c.end()) same = c.begin();
+            const DrawRec& o = prev[*same];
+            places.push_back(*same);
+            c.erase(same);
             ++both;
             if (o.inst != r.inst) ++diff;
             if (r.inst > o.inst) ++more;
         }
         MLR_LOGI(kTag, "GBUF same-size #%u at frame %llu: this frame %zu draws, the one before %zu -> only in this %u, "
-                 "only in the one before %zu, in both %u (instance count differs in %u: more in this %u, fewer %u)",
-                 s_same, static_cast<unsigned long long>(fno), a, b, only_cur, b - both, both, diff, more, diff - more);
+                 "only in the one before %zu, in both %u (instance count differs in %u: more in this %u, fewer %u; %u of them "
+                 "drawn at another place in the order)%s%s",
+                 s_same, static_cast<unsigned long long>(fno), a, b, static_cast<uint32_t>(only_cur.size()), b - both, both,
+                 diff, more, diff - more, moved(places), only_cur.empty() ? "" : " | only in this: ",
+                 examples_line(cur, only_cur, 6).c_str());
         return;
     }
     if (s_reports >= 80 || now_ns - s_last_ns < 1'000'000'000LL) return;

@@ -273,6 +273,7 @@ class GameSetup(private val ctx: Context, val game: GameEntry) {
     fun lsfgDll(): File = Components.lsfgDll(ctx)
     val hasLsfgDll: Boolean get() = once("lsfg") { lsfgDll().exists() }
     val npuPack: NpuPacks.Pack? get() = once("npu") { Components.npuPack(ctx) }
+    val nfruReady: Boolean get() = npuPack != null && once("nfru") { NfruFile.installed(ctx.filesDir) }
     val npuPackCount: Int get() = once("npus") { Components.npuPacks(ctx).size }
 
     /** True if the game bundles the Steam API: detected by [MacBundles.inspect], known from the store, or found on disk. */

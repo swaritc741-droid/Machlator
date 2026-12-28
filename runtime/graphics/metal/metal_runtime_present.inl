@@ -438,6 +438,8 @@ bool record(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, VkImageView swap_view, 
         }
     }
     VkCommandBuffer cmd = cb->cmd;
+    using submit_note::ShowNote;
+    show_marks::begin(cb, fsr ? ShowNote::kFsr1 : mode == 2 ? ShowNote::kSgsr1 : ShowNote::kCopy, sw, sh, dw, dh);
     const VkImageLayout src_home = src->vk_img.current_layout;
     // Every earlier write of the frame into the drawable -> fragment shader reads.
     VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -495,6 +497,7 @@ bool record(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, VkImageView swap_view, 
                      {0.0f, 0.0f, 0.0f, 0.0f}};
         draw_pass(cmd, *mid_po, g_mid.fb, {dw, dh}, src->array_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0, dw,
                   dh, e);
+        show_marks::pass_recorded(cb);
         // RCAS from the intermediate into the swapchain image (encodes sRGB when needed, turns a pre-rotated one).
         pc.sharp = sharp;
         draw_pass(cmd, *final_po, sfb, img_ext, g_mid.sample_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -511,6 +514,7 @@ bool record(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, VkImageView swap_view, 
         draw_pass(cmd, *final_po, sfb, img_ext, src->array_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                   dst.offset.x, dst.offset.y, dst.extent.width, dst.extent.height, pc);
     }
+    show_marks::pass_recorded(cb);
     // Drawable back home; the next frame's writes into it wait for these reads.
     ib.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     ib.newLayout = src_home;
@@ -774,6 +778,9 @@ constexpr int64_t kAcquireLetGoNs = 100'000'000;
 namespace mtl_events {
 void let_present_go();  // metal_runtime_submit_event_order.inl
 }
+namespace queue_ahead {
+void let_go();  // metal_runtime_submit_queue_ahead.inl
+}
 
 // `sem` may come back changed (a returned image brings its own, or none).
 bool acquire_drawable_image(uint32_t& idx, VkSemaphore& sem, VkResult& res, AcquiredFrom& from) {
@@ -801,7 +808,10 @@ bool acquire_drawable_image(uint32_t& idx, VkSemaphore& sem, VkResult& res, Acqu
         if (res != VK_TIMEOUT && res != VK_NOT_READY) return false;
         if (g_surface_lost.load(std::memory_order_acquire)) return false;
         if (t0 > give_up) return false;
-        if (t0 > begin + kAcquireLetGoNs) mtl_events::let_present_go();
+        if (t0 > begin + kAcquireLetGoNs) {
+            mtl_events::let_present_go();
+            queue_ahead::let_go();
+        }
         acquire_retry_pause(t0);
     }
 }
@@ -835,6 +845,7 @@ void fsr_note_drawable_backing(MlrMTLTexture* tex);
 void fsr_forget_drawable_backing(MlrMTLTexture* tex);  // composite_backing_texture gave the texture up
 void fsr_note_image_write(MlrMTLTexture* tex);
 bool fsr_hudless_wanted();
+bool fsr_hudless_due(const MlrMTLTexture* tex);
 void fsr_maybe_capture_hudless(MlrMTLCommandBuffer* cb, MlrMTLTexture* tex);
 void fsr_note_pass_end(MlrMTLTexture* tex, bool was_load, uint32_t draws);
 void fsr_note_copy_write(MlrMTLTexture* dst);

@@ -114,6 +114,7 @@
     X(vkWaitForFences)                            \
     X(vkResetFences)                              \
     X(vkCreateEvent)                              \
+    X(vkDestroyEvent)                             \
     X(vkGetEventStatus)                           \
     X(vkSetEvent)                                 \
     X(vkResetEvent)                               \
@@ -217,6 +218,17 @@ struct PipelineDestroys {
     int64_t last_ns = 0;  // steady clock, 0 = none yet
 };
 PipelineDestroys pipeline_destroys();
+
+// Behind load_vulkan_device_functions, for a driver whose waits answer with errors they may not give (patient_waits.hpp): the
+// table's vkWaitForFences, vkGetFenceStatus, vkQueueWaitIdle and vkDeviceWaitIdle ask again then.
+void make_waits_patient();
+
+// Behind load_vulkan_device_functions, where the CPU sees GPU memory uncached: what is mapped of the types it can see is
+// written down for core/uncached_memory.hpp, from vkAllocateMemory, vkMapMemory, vkUnmapMemory and vkFreeMemory of the table.
+void note_uncached_maps(const VkPhysicalDeviceMemoryProperties& types);
+// The same for a whole allocation that got to its address another way than through vkMapMemory: it is at `at` now, or
+// (null) nowhere, said before it goes.
+void note_map(VkDeviceMemory memory, void* at);
 
 // After vkCreateDevice with VK_KHR_acceleration_structure enabled: resolves MLR_VK_RT_FUNCTIONS through
 // vkGetDeviceProcAddr. false (every missing name logged) when the driver lacks one of them.

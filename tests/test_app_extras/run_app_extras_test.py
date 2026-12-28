@@ -82,6 +82,30 @@ def make_code_storyboard(board: Path) -> None:
     n.save(board / f"{view}.nib")
 
 
+def make_main_nibs(folder: Path) -> None:
+    """Main nibs that say in different ways which class is the application's delegate."""
+    folder.mkdir(exist_ok=True)
+    # What ibtool writes for Unity's player: the class's name with the next string right behind it, whose marker is a letter.
+    n = Nib()
+    name, label = n.add("PlayerDelegateOfTest"), n.add("delegate")
+    owner = n.make("NSCustomObject", NSClassName="NSApplication")
+    player = n.make("NSCustomObject", NSClassName=name)
+    n.make("NSCustomObject", NSClassName="HelperOfTest")
+    window, watcher = n.make("NSWindowTemplate", NSWindowClass="GameWindow"), n.make("NSCustomObject", NSClassName="WindowWatcherOfTest")
+    n.make("NSNibOutletConnector", NSSource=window, NSDestination=watcher, NSLabel=label)
+    n.make("NSNibOutletConnector", NSSource=owner, NSDestination=player, NSLabel=label)
+    n.save(folder / "Connected.nib")
+    n = Nib()
+    n.add("PlayerDelegateOfTest")
+    n.add("delegate")
+    n.make("NSCustomObject", NSClassName="WindowWatcherOfTest")
+    n.save(folder / "Named.nib")
+    for file in ("Connected.nib", "Named.nib"):
+        assert b"PlayerDelegateOfTestX" in (folder / file).read_bytes()  # what a search of the raw bytes trips over
+    write_nib(folder / "Silent.nib", "NSApplication", "NSMenu")
+    (folder / "Archive.nib").write_bytes(b"NIBArchive\x01\0\0\0\x0a\0\0\0\x95\x80PlayerDelegateOfTest\0\x94\x80WindowWatcherOfTest\0")
+
+
 def make_app() -> Path:
     app = WORK / "Game.app"
     if app.exists():
@@ -128,6 +152,7 @@ def main() -> int:
             "CFBundleExecutable": "other", "CFBundleIdentifier": "test.other", "NXOnDevice": True, "More": LIST}, fmt=fmt))
     info = plistlib.loads((app / "Contents" / "Info.plist").read_bytes())
     (lists / "Game.plist.bin").write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
+    make_main_nibs(lists / "nibs")
     (lists / "bad.plist").write_text("not a list", encoding="utf-8")
     (lists / "empty.plist").write_bytes(b"")
     (lists / "macroman.txt").write_bytes(bytes(range(128, 256)).decode("mac_roman").encode("utf-8"))
@@ -138,9 +163,10 @@ def main() -> int:
     sources = (TEST_DIR / "app_extras_test.cpp", rt / "objc" / "objc_runtime.cpp", TEST_DIR / "frameworks_core_pc.cpp",
                rt / "frameworks" / "frameworks_ext.cpp", rt / "frameworks" / "host_net_util.cpp",
                rt / "frameworks" / "secure_transport.cpp", rt / "frameworks" / "core_haptics.cpp", rt / "loader" / "symbol_resolver.cpp",
+               rt / "frameworks" / "av_audio_nodes.cpp", rt / "audio" / "audio_converter.cpp",
                rt / "frameworks" / "image_decode.cpp",
                rt / "loader" / "macho_parser.cpp", rt / "loader" / "macho_mapper.cpp", rt / "loader" / "dyld_compat.cpp",
-               rt / "engines" / "unity" / "apple_gamecontroller_plugin.cpp")
+               rt / "engines" / "unity" / "apple_gamecontroller_plugin.cpp", rt / "engines" / "dotnet" / "native_aot.cpp")
     clang = [str(tc.ndk_tool("clang++")), "--target=x86_64-linux-android34"]
 
     def compile_one(src: Path) -> str:

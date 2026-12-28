@@ -6,8 +6,9 @@
 // 1 GiB at every zone line, and the game thread stood for 122-447 ms each time. The heap itself is made only 10-30 ms
 // before, so its creation is no time to start either. Up to two blocks of the sizes the game used last stand ready, made
 // by a thread of their own. Memory that stands idle is what gets a game ended on a phone with little of it (two blocks of
-// 1 GiB with 360-500 MiB available took Assassin's Creed Shadows close to that), so the Cronos profile alone turns it on,
-// with 14 GiB of RAM or more, and the blocks go back when MemAvailable falls under 1.5 GiB or Android asks for memory.
+// 1 GiB with 360-500 MiB available took Assassin's Creed Shadows close to that), so the blocks go back when MemAvailable falls
+// under 1.5 GiB or Android asks for memory. Up to 0.6.44 the Cronos profile turned it on with 14 GiB of RAM or more. Heaps in
+// pieces (MACHLATOR_HEAP_PIECES, every Unreal Engine game) have no such blocks, and there this switch does nothing.
 // A block of a heap that is gone is not taken over: new memory is zero, and nothing on the GPU can still be using it.
 namespace heap_reserve {
 

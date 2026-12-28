@@ -22,9 +22,9 @@ namespace machlator::gfx::vk::mali {
 // Once a minute the sampler also logs the raw sums of every counter block ("Mali counters 60 s, block N: index:value"),
 // to be read offline against the GPU's counter list: which unit (load/store, arithmetic, texture, memory) is the limit.
 //
-// start(): once, after the Vulkan device exists, on an ARM GPU (vendor 0x13B5). Opens the device and starts a sampler
-// thread (one counter dump and one clock reading a second). Returns false, logged once, when the counters cannot be
-// read; nothing else changes then.
+// start(): once, after the Vulkan device exists, on an ARM GPU (vendor 0x13B5), with MACHLATOR_MALI_COUNTERS=1. Opens the
+// device and starts a sampler thread (one counter dump and one clock reading a second). Returns false, logged once, when
+// the counters cannot be read; nothing else changes then.
 bool start();
 
 // Cumulative totals since start(): the counters' active cycles and the cycles the measured clock gave over the same

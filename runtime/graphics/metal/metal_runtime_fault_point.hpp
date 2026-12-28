@@ -25,13 +25,18 @@ inline size_t first_unwritten(const uint64_t* ts, const uint8_t* written, size_t
 // The same for one command buffer after another, in the order they ended: remembers how far the GPU has got. Its clock may
 // begin anew when the kernel resets the GPU after a fault; then every time would look old, so after several command buffers
 // that lie wholly behind the time remembered is dropped.
+//
+// `apart`: how long before the end of the one collected last a command buffer may have begun. With two queues whose parts
+// take turns by events one of them always begins long before the other has ended. 0.6.8 to 0.6.31 allowed `slack` (1 ms) here
+// as well: every command buffer of the second queue counted as skipped and was missing from the GPU profile, and its work
+// showed as pauses (Assassin's Creed Shadows, log 014230: 7.5 ms a frame).
 struct FaultPoints {
     static constexpr uint32_t kBehindMost = 8;
     uint64_t reached = 0;
     uint32_t behind = 0;
 
-    size_t look(const uint64_t* ts, const uint8_t* written, size_t n, uint64_t slack) {
-        const size_t at = first_unwritten(ts, written, n, reached, slack);
+    size_t look(const uint64_t* ts, const uint8_t* written, size_t n, uint64_t slack, uint64_t apart = 0) {
+        const size_t at = first_unwritten(ts, written, n, reached > apart ? reached - apart : 0, slack);
         if (at == n) {
             if (n != 0 && ts[n - 1] > reached) reached = ts[n - 1];
             behind = 0;

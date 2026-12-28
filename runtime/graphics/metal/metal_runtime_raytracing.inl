@@ -128,9 +128,7 @@ uint64_t vertex_size(VkFormat f) {
             return 12;
         default: break;
     }
-    uint32_t bytes = 0, dim = 0;
-    vk_format_block_info(f, bytes, dim);
-    return bytes;
+    return vk_format_block_info(f).bytes;
 }
 
 // The acceleration structure a gpuResourceID names (caller holds g_accel_mtx).
@@ -413,6 +411,7 @@ void* cb_accel_encoder(MlrMTLCommandBuffer* cb, objc::SEL) {
     auto* e = static_cast<AccelEncoder*>(objc::alloc_object(g_cls_accel_enc, sizeof(AccelEncoder)));
     e->cmd_buf = cb;
     note_other_work(cb);
+    note_beyond_compute(cb);
     if (cb) {
         RecGuard rg(cb);
         flush_compute_writes_locked(cb);  // the buffers a build reads may have been written by dispatches / copies

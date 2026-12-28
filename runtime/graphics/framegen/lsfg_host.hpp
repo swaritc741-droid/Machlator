@@ -24,6 +24,10 @@ void configure(const Config& cfg);
 // The launcher's values at start, the in-game panel's afterwards (any thread). multiplier: 0 = off, 2 = x2, 3 = x3;
 // flow_percent: LSFG's motion-field resolution, 25..100; performance: LSFG's performance chain (false = quality).
 void set_live(uint32_t multiplier, uint32_t flow_percent, bool performance);
+// Whether passes of our own repair the frames LSFG and FSR 3.1 make (lsfg_settle.hpp; own_motion and own_settle of
+// metal_runtime_mtlfx_fsrfg.inl): fewer artifacts for more work of the GPU. On until told otherwise (any thread).
+void set_repair(bool on);
+bool repair();
 // The multiplier set_live() was last given (0 = frame generation off). Also read by the runtime's built-in FSR 3.1
 // frame generation (metal_runtime_mtlfx_fsrfg.inl), which shares the on / off switch and needs no library.
 uint32_t multiplier();

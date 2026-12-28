@@ -5,12 +5,14 @@
 // the sound is handed over by every output of the runtime (audio_shim.cpp, av_media.cpp) with tap_sound. Android only:
 // elsewhere open() fails and nothing is tapped.
 //
-// The encoder takes the frames as NV12 from memory (give_frame). Through its surface it gets RGBA, which it turns into YUV
-// itself; Qualcomm's does that one picture at a time and, it seems, on the GPU: with a game that keeps the GPU busy every
-// picture waited for its turn behind the game's frames, and a file of Path of Exile 2 had 9 frames a second of 34 (logs of
-// 2026-12-22, 185125 and 205523). The surface is left for encoders that take nothing else. From memory it was 19 of 37 (log
-// 212135): so Android's own H.264 encoder, which works on the processor, gets the first two seconds as well, and the recording
-// goes on with the one that keeps up (EncoderContest).
+// The player chooses the encoder: Android's own H.264 encoder, which works on the processor (the default since 0.6.48), or the
+// phone's. A game that keeps the GPU busy holds the phone's up: of Path of Exile 2 it finished 19 pictures a second of 37 (log
+// 212135 of 2026-12-22), Android's kept up. From 0.5.73 to 0.6.47 both worked for the first two seconds and the better one went
+// on. The phone's makes the recording where Android's does not start.
+//
+// The encoder takes the frames as NV12 from memory (give_frame). Through its surface the phone's gets RGBA, which it turns
+// into YUV itself; Qualcomm's does that one picture at a time and, it seems, on the GPU, behind the game's frames: 9 frames a
+// second of 34 (logs 185125 and 205523). The surface is left for encoders that take nothing else.
 
 #include <atomic>
 #include <cstdint>
@@ -26,10 +28,14 @@ struct Format {
     int turn = 0;               // degrees clockwise a player turns the picture by
     uint32_t fps = 60;          // expected; every frame carries its own time anyway
     uint32_t quality = 1;       // 0 small file, 1 good, 2 best
-    bool hevc = false;
+    bool processor = false;     // Android's own encoder on the processor: H.264, at most processor_share of the picture
+    bool hevc = false;          // the phone's encoder only
     bool microphone = false;    // the player's voice over the game's sound (the app holds RECORD_AUDIO)
     bool surface = false;       // only through the encoder's surface (Debug switch)
 };
+
+// The player's choice for the next recording. Not one of the RecordOptions: metal_api.hpp counts for the shader translator's id.
+inline std::atomic<bool> g_on_processor{true};
 
 // Starts the encoders. False with the reason in *error. One recording at a time. *surface: null when the frames go through
 // give_frame; else the surface they are drawn into (owned by the recorder, valid until close()).

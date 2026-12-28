@@ -32,7 +32,7 @@ Only games with an arm64 or universal Mac build can run. It is not a macOS emula
 - Workarounds found on a Pixel 9a (Mali-G715) while making the game playable: crash skips for two indirect mesh draws
   that hang Mali, game-specific fixes, a thermal and frame-pacing hint (ADPF) that also reports the GPU's time, and a
   touch layout.
-- Everything else is upstream Machlator 0.6.19, including its BC texture handling for Mali (BC to ASTC) and Mali
+- Everything else is upstream Machlator 0.6.51, including its BC texture handling for Mali (BC to ASTC) and Mali
   shader fixes.
 
 ## Supported GPUs

@@ -5,13 +5,15 @@
 // the scene there has moved, and the picture does not move along them either. Both directions are tried (this pixel in the
 // previous frame, the previous pixel in this one): near one side of an element the first says nothing, near the other the
 // second. The inside of an element wider than the motion stays unmarked; there the interpolation gives the element's own
-// colour anyway. Where the vectors around a pixel or at the place compared differ, one thing covers another: the pictures
-// differ there without any interface, and no new mark is made.
+// colour anyway. Where the vectors around a pixel differ, or the one at the place compared is not what they lead to, one
+// thing covers another: the pictures differ there without any interface, and no new mark is made.
 //
-// A mark counts at once and is sure when seen twice; a sure one takes in its neighbours that have not changed. It is kept
-// while the pixel does not change (when the camera stands still nothing can be told) and a sure one lives one more frame
-// when it does (a counter that ticks). The interpolation (ffx_frameinterpolation.h) leaves marked pixels where they are
-// and takes no colour of the scene from them.
+// Once is no proof: in a moving scene many a pixel happens to look like the one that was there before it (a wall of
+// bricks, gravel), and a mark there makes the interpolation take a piece of the wrong frame. A chance does not repeat, the
+// interface does, so a pixel counts from the kSights-th sighting on, with no change of its colour in between. A sure one
+// takes in its neighbours that have not changed. A mark is kept while the pixel does not change (when the camera stands
+// still nothing can be told) and a sure one lives one more frame when it does (a counter that ticks). The interpolation
+// (ffx_frameinterpolation.h) leaves marked pixels where they are and takes no colour of the scene from them.
 
 #version 450
 
@@ -35,8 +37,11 @@ layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 const float kStill  = 0.03f;         // "has not changed": the game's dithering and film grain stay below it
 const float kFollow = 0.06f;         // "does not move with the scene"
 const float kLess   = 3.0f;          // and by this much more than it changed
-const float kSure   = 0.95f;         // a mark seen twice; its neighbours that have not changed join it at kJoined
+const float kSights = 2.0f;          // sightings in a row that make a mark; one below 0.5 does not count yet
+const float kSure   = 0.95f;         // a mark seen once more; its neighbours that have not changed join it at kJoined
 const float kJoined = 0.75f;
+const float kSame   = 0.003f;        // the same to the last bit of an 8-bit picture
+const float kEdge   = 0.10f;         // a line of the picture that stands still
 const float kFade   = 0.34f;         // what a mark loses in a frame that changes it: a sure one stays above one half once
 
 float Largest(vec3 d)
@@ -79,12 +84,32 @@ vec2 ToPrevious(vec2 uv)
     return LoadDilatedMotionVector(q) * vec2(InterpolationRectSize()) / vec2(DisplaySize());
 }
 
-// Whether the scene at uv moves as it does here. Where it does not, something in front or behind goes its own way and
-// covers one of the two places compared: the pictures differ there without any interface.
-bool SameMotion(vec2 uv, vec2 toPrev)
+// Whether the scene at uv moves as expected. Where it does not, something in front or behind goes its own way and covers
+// one of the two places compared: the pictures differ there without any interface.
+bool SameMotion(vec2 there, vec2 expected)
 {
     const vec2 size = vec2(DisplaySize());
-    return length((ToPrevious(uv) - toPrev) * size) < 1.0f + 0.2f * length(toPrev * size);
+    return length((there - expected) * size) < 1.0f + 0.2f * length(expected * size);
+}
+
+// Whether something of the picture stands still here, across the way the scene goes: the rim of an element, a letter, or a place
+// of the same colour that is marked already. The inside of a wide even thing that goes its own way (a street lamp's glass has no depth and no vectors,
+// so it seems not to follow the scene) looks as if it stood still too, but there nothing does.
+bool StandsStill(ivec2 p, vec3 cur, vec2 toPrev)
+{
+    const vec2 way = normalize(toPrev * vec2(DisplaySize()));
+    for (int i = 0; i < 8; ++i)
+    {
+        const float d = (i < 2 ? 2.0f : i < 4 ? 5.0f : i < 6 ? 10.0f : 16.0f) * ((i & 1) == 0 ? 1.0f : -1.0f);
+        const ivec2 q = clamp(p + ivec2(round(way * d)), ivec2(0), DisplaySize() - 1);
+        const vec3  there = Shown(LoadCurrentBackbuffer(q));
+        const float apart = Largest(abs(there - cur));
+        if (apart < kStill ? MlrLoadHudMask(q) > 0.5f : apart > kEdge && Largest(abs(there - Shown(LoadPreviousBackbuffer(q)))) < kStill)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 void main()
@@ -116,21 +141,25 @@ void main()
         if (length(toPrev * vec2(DisplaySize())) > 0.5f)
         {
             const vec2 edge = 2.0f / vec2(RenderSize());
-            if (SameMotion(uv + edge, toPrev) && SameMotion(uv - edge, toPrev) &&
-                SameMotion(uv + edge * vec2(1, -1), toPrev) && SameMotion(uv - edge * vec2(1, -1), toPrev))
+            const vec2 pp = ToPrevious(uv + edge), nn = ToPrevious(uv - edge);
+            const vec2 pn = ToPrevious(uv + edge * vec2(1, -1)), np = ToPrevious(uv - edge * vec2(1, -1));
+            if (SameMotion(pp, toPrev) && SameMotion(nn, toPrev) && SameMotion(pn, toPrev) && SameMotion(np, toPrev))
             {
+                // On the ground of a turning camera the vectors grow and turn along the way: this much over its length.
+                const vec2 steps = toPrev / (4.0f * edge);
+                const vec2 grown = (pp + pn - nn - np) * steps.x + (pp + np - nn - pn) * steps.y;
                 float follow = 0.0f;
-                if (IsUvInside(uv + toPrev) && SameMotion(uv + toPrev, toPrev))
+                if (IsUvInside(uv + toPrev) && SameMotion(ToPrevious(uv + toPrev), toPrev + grown))
                 {
                     follow = Outside(true, uv + toPrev, cur);
                 }
-                if (IsUvInside(uv - toPrev) && SameMotion(uv - toPrev, toPrev))
+                if (IsUvInside(uv - toPrev) && SameMotion(ToPrevious(uv - toPrev), toPrev - grown))
                 {
                     follow = max(follow, Outside(false, uv - toPrev, prev));
                 }
-                if (follow > max(kFollow, kLess * still))
+                if (follow > max(kFollow, kLess * still) && StandsStill(p, cur, toPrev))
                 {
-                    mark = mark > 0.4f ? 1.0f : 0.5f;
+                    mark = mark > 0.5f ? 1.0f : mark + 0.55f / kSights;
                 }
             }
         }
@@ -141,6 +170,15 @@ void main()
             {
                 const ivec2 d = ivec2(i == 0 ? 1 : i == 1 ? -1 : 0, i == 2 ? 1 : i == 3 ? -1 : 0);
                 around = max(around, max(MlrLoadHudMask(p + d), MlrLoadHudMask(p + d * 2)));
+            }
+            // The even inside of an element is the same to the last bit, from frame to frame and from place to place.
+            for (int i = 0; i < 4 && around <= kSure && still < kSame; ++i)
+            {
+                const ivec2 q = clamp(p + ivec2(i == 0 ? 6 : i == 1 ? -6 : 0, i == 2 ? 6 : i == 3 ? -6 : 0), ivec2(0), DisplaySize() - 1);
+                if (MlrLoadHudMask(q) > 0.5f && Largest(abs(Shown(LoadCurrentBackbuffer(q)) - cur)) < kSame)
+                {
+                    around = 1.0f;
+                }
             }
             if (around > kSure)
             {

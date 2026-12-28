@@ -7,8 +7,8 @@ runs this file:
     python3 tools/translator_id.py msl    Metal source -> AIR (MLR_MSL_TRANSLATOR_ID)
     python3 tools/translator_id.py mesh   the parts for mesh and object functions alone (MLR_MESH_TRANSLATOR_ID)
 
-The first counts everything in runtime/graphics/metal but the metal_runtime* files and the compiler for Metal source (msl_*):
-of that only the files the rest includes. When it changes, every shader is translated anew.
+The first counts everything in runtime/graphics/metal but the metal_runtime* files, those of RUNTIME_ONLY and the compiler for
+Metal source (msl_*): of that only the files the rest includes. When it changes, every shader is translated anew.
 
 The second counts the msl_* files and all they are made of: what they include, however far down, and the .cpp files beside
 those headers. A file both halves use is in both numbers. When only this one changes, the shaders of compiled libraries stay,
@@ -20,6 +20,13 @@ of games without mesh shaders. Their own number is in the cache keys of mesh and
 
 Lines between "// MLR_ADDR_BEGIN" and "// MLR_ADDR_END" count nowhere: they act only with drivers whose buffers have high
 addresses (AMD's RADV), and the cache entries made there carry a number raised by hand (kHighAddressForm in metal_shaders.hpp).
+
+Lines between "// MLR_MENDS_BEGIN" and "// MLR_MENDS_END" count nowhere either: they act only on functions that came out as an
+invalid module or read the wrong memory before, and leave every other one as it was, byte for byte. That has to be shown, not
+believed: translate the shaders of several games with and without the change (tests/test_shaders/run_air_corpus.py) and compare.
+
+Lines between "// MLR_STAGE_IN_BEGIN" and "// MLR_STAGE_IN_END" count nowhere either: they act only on kernels with [[stage_in]],
+whose cache keys carry a number raised by hand (kStageInForm in metal_shaders.hpp).
 """
 
 from __future__ import annotations
@@ -30,6 +37,9 @@ import sys
 from pathlib import Path
 
 METAL = Path(__file__).resolve().parents[1] / "runtime" / "graphics" / "metal"
+# Parts of the runtime without its name. Nothing they make is stored: how large draws are cut, and vertex functions rewritten
+# for merged draws, anew in every run.
+RUNTIME_ONLY = ("indexed_draw_split.hpp", "spirv_draw_merge.cpp", "spirv_draw_merge.hpp")
 
 
 def split_marked(text: bytes, name: str, what: str) -> tuple[bytes, bytes]:
@@ -60,8 +70,15 @@ MSL_ALSO = ("air_layout.cpp",)
 
 def sources() -> dict[str, bytes]:
     """The translator's files by name, line endings normalised, without the lines that count nowhere."""
-    return {p.name: split_marked(p.read_bytes().replace(b"\r\n", b"\n"), p.name, "MLR_ADDR")[0] for p in sorted(METAL.iterdir())
-            if p.is_file() and p.suffix in (".cpp", ".hpp", ".inl", ".h") and not p.name.startswith("metal_runtime")}
+    def counted(p: Path) -> bytes:
+        text = p.read_bytes().replace(b"\r\n", b"\n")
+        for mark in ("MLR_ADDR", "MLR_MENDS", "MLR_STAGE_IN"):
+            text = split_marked(text, p.name, mark)[0]
+        return text
+
+    return {p.name: counted(p) for p in sorted(METAL.iterdir())
+            if p.is_file() and p.suffix in (".cpp", ".hpp", ".inl", ".h") and not p.name.startswith("metal_runtime") and
+            p.name not in RUNTIME_ONLY}
 
 
 def includes(files: dict[str, bytes], name: str) -> set[str]:

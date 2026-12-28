@@ -105,6 +105,7 @@ std::unordered_map<const void*, ObjcClass*> g_raw_class_map;
 void* g_empty_cache[2] = {nullptr, nullptr};
 
 ObjcClass* g_ns_object_class = nullptr;
+ObjcClass* g_pool_class = nullptr;  // NSAutoreleasePool (register_objc_runtime)
 ObjcClass* g_ns_object_meta = nullptr;
 
 std::mutex g_imp_cache_mtx;  // cache writers (insert, grow, invalidate)
@@ -247,10 +248,19 @@ ObjcClass* raw_map_find(const void* p) {
     }
 }
 
+// --- Programs written in Swift (set_raw_class_identity, objc_runtime.hpp) ---------------------------------------------
+std::atomic<bool> g_raw_identity{false};
+inline bool raw_identity() { return g_raw_identity.load(std::memory_order_relaxed); }
+// A class object of an image that is on no list: the ready-made specialisations of Swift's generic classes
+// (_ContiguousArrayStorage<Int> of its own library). objc4 sets such a class up at its first message. nullptr when `ptr`
+// is no such class.
+ObjcClass* realize_unlisted_class(void* ptr);
+
 ObjcClass* normalize_class(void* ptr) {
     if (!ptr) return nullptr;
     if (!legacy()) {
         ObjcClass* host = raw_map_find(ptr);
+        if (!host && raw_identity()) host = realize_unlisted_class(ptr);
         return host ? host : static_cast<ObjcClass*>(ptr);
     }
     std::shared_lock lock(g_raw_mtx);
@@ -626,6 +636,29 @@ bool is_host_class(const void* p) {
     }
 }
 
+void set_raw_class_identity(bool on) {
+    g_raw_identity.store(on, std::memory_order_relaxed);
+    if (on) g_foreign_seen.store(true, std::memory_order_relaxed);
+}
+bool raw_class_identity() { return raw_identity(); }
+ObjcClass* guest_class(ObjcClass* cls) { return cls && cls->raw ? static_cast<ObjcClass*>(cls->raw) : cls; }
+ObjcClass* host_class(const void* cls) { return normalize_class(const_cast<void*>(cls)); }
+
+namespace {
+// Whether the object counts its references itself: Swift's own objects come from swift_allocObject, without the header
+// alloc_object puts in front, and their root class has its own -retain, -release and so on. objc_retain and the like send
+// the message then, as objc4 does for a class with custom reference counting.
+bool counts_itself(const ObjcObject* obj) {
+    if (!raw_identity()) return false;
+    const ObjcClass* c = normalize_class(obj->isa);  // itself: a class made at run time below such a one
+    return c && is_host_class(c) && c->own_count;
+}
+template <typename R = void*>
+R tell(ObjcObject* obj, const char* sel) {
+    return reinterpret_cast<R (*)(ObjcObject*, SEL)>(&mlr_objc_msgSend)(obj, register_selector(sel));
+}
+}  // namespace
+
 ImpCacheStats imp_cache_stats() {
     ImpCacheStats s;
     s.slow_lookups = g_imp_slow_lookups.load(std::memory_order_relaxed);
@@ -663,7 +696,8 @@ ObjcClass* create_class_pair_locked(const char* name, ObjcClass* superclass, siz
     cls->name = meta->name;
     cls->isa = meta;
     cls->superclass = superclass;
-    cls->instance_size = instance_size;
+    cls->instance_size = superclass ? std::max(instance_size, superclass->instance_size) : instance_size;
+    cls->host_alloc = superclass && superclass->host_alloc;
     cls->stats_index = g_next_stats_index.fetch_add(1, std::memory_order_relaxed);
     register_host_class(cls);
     return cls;
@@ -675,14 +709,156 @@ ObjcClass* make_isolated_class(const char* name, ObjcClass* superclass, size_t i
 }
 }  // namespace
 
+namespace {
+bool of_program(const ObjcClass* c) { return c->from_game || c->made_by_program; }
+// The runtime's own classes from `cls` down. Few and at start-up only: the table of all classes is walked. Caller holds
+// g_objc_mtx.
+template <typename Fn>
+void each_host_class_below_locked(ObjcClass* cls, Fn fn) {
+    fn(cls);
+    for (const auto& [name, k] : g_classes) {
+        if (k == cls || of_program(k)) continue;
+        int depth = 0;
+        const ObjcClass* up = k;
+        while (up && up != cls && !of_program(up) && depth++ < 64) up = up->superclass;
+        if (up == cls) fn(k);
+    }
+}
+void widen_class_locked(ObjcClass* cls, size_t instance_size) {
+    if (cls->instance_size >= instance_size) return;
+    each_host_class_below_locked(cls, [&](ObjcClass* k) { k->instance_size = std::max(k->instance_size, instance_size); });
+}
+}  // namespace
+
+void widen_class(ObjcClass* cls, size_t instance_size) {
+    if (!cls) return;
+    std::lock_guard lock(g_objc_mtx);
+    widen_class_locked(cls, instance_size);
+}
+
 ObjcClass* register_class(const char* name, ObjcClass* superclass, size_t instance_size) {
     std::lock_guard lock(g_objc_mtx);
     if (auto it = g_classes.find(std::string_view(name)); it != g_classes.end()) {
+        if (!of_program(it->second)) widen_class_locked(it->second, instance_size);
         return it->second;
     }
     ObjcClass* cls = create_class_pair_locked(name, superclass, instance_size);
     g_classes.emplace(cls->name, cls);
     return cls;
+}
+
+// --- Class clusters (objc_runtime.hpp, set_storage_class) ---------------------------------------------------------------
+namespace {
+// A class of the program's that is not foreign has one below it that is (Swift's __SwiftNativeNSString, which leaves
+// -length to the classes below): [super ...] from there and class_getMethodImplementation of it may be for either kind.
+std::atomic<bool> g_mixed_foreign{false};
+
+// The program's classes from `cls` up, until fn says true. Caller holds g_objc_mtx.
+template <typename Fn>
+bool any_of_program(ObjcClass* cls, Fn fn) {
+    int depth = 0;
+    for (ObjcClass* c = cls; c && depth < 64 && is_host_class(c) && of_program(c); c = normalize_class(superclass_of(c)), ++depth) {
+        if (fn(c)) return true;
+    }
+    return false;
+}
+
+// Caller holds g_objc_mtx. The answer is kept with the state of the method tables it was found in (g_imp_epoch): Swift hangs
+// its base classes below NSArray and the others only once it runs.
+bool foreign_class_locked(ObjcClass* cls) {
+    if (!cls || cls->is_metaclass || !is_host_class(cls) || !of_program(cls)) return false;
+    const uint64_t epoch = g_imp_epoch.load(std::memory_order_acquire);
+    const uint64_t kept = cls->foreign_state.load(std::memory_order_acquire);
+    if (kept >> 1 == epoch + 1) return (kept & 1) != 0;
+    ObjcClass* storage = cls;
+    for (int depth = 0; storage && depth < 64 && is_host_class(storage) && storage->primitives.empty(); ++depth) {
+        storage = normalize_class(superclass_of(storage));
+    }
+    bool foreign = storage && is_host_class(storage) && !storage->primitives.empty();
+    for (size_t i = 0; foreign && i < storage->primitives.size(); ++i) {
+        const std::string_view sel(storage->primitives[i]);
+        foreign = any_of_program(cls, [&](ObjcClass* c) { return c->methods.find(sel) != c->methods.end(); });
+    }
+    cls->foreign_state.store(((epoch + 1) << 1) | (foreign ? 1 : 0), std::memory_order_release);
+    if (foreign) g_foreign_seen.store(true, std::memory_order_relaxed);
+    if (foreign && !g_mixed_foreign.load(std::memory_order_acquire) &&
+        any_of_program(cls, [](ObjcClass* c) { return !foreign_class_locked(c); })) {
+        g_mixed_foreign.store(true, std::memory_order_release);
+        imp_cache_invalidate();  // [super ...] was cached for one kind only
+    }
+    return foreign;
+}
+
+// The method for a receiver, given the one found in the table of `in`.
+IMP for_receiver_locked(const ObjcClass* in, SEL op, IMP found, bool foreign) {
+    if (!foreign || in->foreign_methods.empty()) return found;
+    const auto it = in->foreign_methods.find(std::string_view(op));
+    // Another method than the adapter was made for: a category of the program's has replaced ours, and that one asks as any
+    // code of the program's does.
+    return it != in->foreign_methods.end() && it->second.own == found ? it->second.adapter : found;
+}
+// The same where only the class is known whose methods are asked for. An adapter looks at its receiver again.
+bool perhaps_foreign_locked(ObjcClass* cls) {
+    return cls && is_host_class(cls) && of_program(cls) &&
+           (foreign_class_locked(cls) || g_mixed_foreign.load(std::memory_order_acquire));
+}
+}  // namespace
+
+void set_storage_class(ObjcClass* cls, std::initializer_list<const char*> primitives) {
+    if (!cls) return;
+    std::vector<SEL> sels;
+    for (const char* p : primitives) sels.push_back(register_selector(p));
+    {
+        std::lock_guard lock(g_objc_mtx);
+        cls->primitives = std::move(sels);
+    }
+    imp_cache_invalidate();
+}
+void set_foreign_method(ObjcClass* cls, const char* sel_name, IMP own, IMP adapter) {
+    if (!cls || !sel_name || !own || !adapter) return;
+    {
+        std::lock_guard lock(g_objc_mtx);
+        cls->foreign_methods[sel_name] = ForeignMethod{own, adapter};
+    }
+    imp_cache_invalidate();
+}
+bool is_foreign(const void* obj) {
+    if (!foreign_seen()) return false;
+    auto* const cls = const_cast<ObjcClass*>(object_class(obj));
+    if (!cls || !is_host_class(cls) || !of_program(cls)) return false;
+    const uint64_t kept = cls->foreign_state.load(std::memory_order_acquire);
+    if (kept >> 1 == g_imp_epoch.load(std::memory_order_acquire) + 1) return (kept & 1) != 0;
+    std::lock_guard lock(g_objc_mtx);
+    return foreign_class_locked(cls);
+}
+bool has_own_method(const void* obj, const char* sel) {
+    auto* const cls = const_cast<ObjcClass*>(object_class(obj));
+    if (!cls || !sel) return false;
+    std::lock_guard lock(g_objc_mtx);
+    return any_of_program(cls, [&](ObjcClass* c) { return c->methods.find(std::string_view(sel)) != c->methods.end(); });
+}
+IMP storage_method(const void* obj, SEL sel) {
+    auto* c = const_cast<ObjcClass*>(object_class(obj));
+    if (!sel) return nullptr;
+    std::lock_guard lock(g_objc_mtx);
+    for (int depth = 0; c && depth < 64 && is_host_class(c); c = normalize_class(superclass_of(c)), ++depth) {
+        if (of_program(c)) continue;
+        if (const auto it = c->methods.find(std::string_view(sel)); it != c->methods.end()) return it->second;
+    }
+    return nullptr;
+}
+IMP method_of_class(const ObjcClass* cls, SEL sel) {
+    ObjcClass* const start = cls ? normalize_class(const_cast<ObjcClass*>(cls)) : nullptr;
+    if (!start || !sel) return nullptr;
+    std::lock_guard lock(g_objc_mtx);
+    const bool foreign = perhaps_foreign_locked(start);
+    ObjcClass* c = start;
+    for (int depth = 0; c && depth < 64 && is_host_class(c); c = normalize_class(superclass_of(c)), ++depth) {
+        if (const auto it = c->methods.find(std::string_view(sel)); it != c->methods.end()) {
+            return for_receiver_locked(c, sel, it->second, foreign);
+        }
+    }
+    return nullptr;
 }
 
 void register_method(ObjcClass* cls, const char* sel_name, IMP imp) {
@@ -701,6 +877,11 @@ void register_class_method(ObjcClass* cls, const char* sel_name, IMP imp) {
     {
         std::lock_guard lock(g_objc_mtx);
         cls->isa->methods[s] = imp;
+        // NSObject's own is what everything else gets, and the pools have a way of their own (rt_objc_alloc).
+        if ((std::strcmp(sel_name, "alloc") == 0 || std::strcmp(sel_name, "allocWithZone:") == 0) && cls != g_ns_object_class &&
+            cls != g_pool_class && !of_program(cls)) {
+            each_host_class_below_locked(cls, [](ObjcClass* k) { k->host_alloc = true; });
+        }
     }
     imp_cache_invalidate();
 }
@@ -727,11 +908,55 @@ std::vector<ObjcClass*> game_classes_implementing(const char* sel) {
     return out;
 }
 
+// What Swift's library sets (objc4: objc_setHook_getClass, objc_setHook_getImageName, objc_setHook_lazyClassNamer). Each
+// setter hands back the hook before it, which the new one calls for what it does not know; the first ones know nothing.
+namespace {
+using GetClassHook = bool (*)(const char* name, ObjcClass** out);
+using ImageNameHook = bool (*)(ObjcClass* cls, const char** out);
+using ClassNamerHook = const char* (*)(ObjcClass* cls);
+std::atomic<GetClassHook> g_get_class_hook{+[](const char*, ObjcClass**) { return false; }};
+std::atomic<ImageNameHook> g_image_name_hook{+[](ObjcClass*, const char**) { return false; }};
+std::atomic<ClassNamerHook> g_class_namer_hook{+[](ObjcClass*) -> const char* { return nullptr; }};
+template <typename Hook>
+void set_hook(std::atomic<Hook>& slot, Hook hook, Hook* before) {
+    // `before` first: another thread may call the new hook the moment it is there.
+    Hook old = slot.load(std::memory_order_acquire);
+    do {
+        if (before) *before = old;
+    } while (!slot.compare_exchange_weak(old, hook, std::memory_order_acq_rel));
+}
+}  // namespace
+
+const char* class_name(ObjcClass* cls) {
+    ObjcClass* c = cls ? normalize_class(cls) : nullptr;
+    if (!c || !is_host_class(c)) return nullptr;
+    if (c->name_pending) {
+        const char* given = g_class_namer_hook.load(std::memory_order_acquire)(guest_class(c));
+        if (given) {
+            std::lock_guard lock(g_objc_mtx);
+            if (c->name_pending) {
+                c->name = given;  // Swift's own copy, kept for good
+                if (c->isa) c->isa->name = given;
+                g_classes.emplace(given, c);
+                c->name_pending = false;
+            }
+        }
+    }
+    return c->name;
+}
+
+ObjcClass* find_class_for_program(const char* name) {
+    if (!name) return nullptr;
+    if (ObjcClass* c = lookup_class(name)) return guest_class(c);
+    ObjcClass* found = nullptr;
+    return g_get_class_hook.load(std::memory_order_acquire)(name, &found) ? found : nullptr;
+}
+
 // Game-facing objc_lookUpClass / objc_getClass / NSClassFromString: a nil class silently turns every message to
 // it into a no-op (how MTLVertexDescriptor went missing until 0.1.15), so unknown names are logged once.
 ObjcClass* rt_lookup_class_logged(const char* name) {
     if (name) note_controller_api(name);
-    ObjcClass* c = lookup_class(name);
+    ObjcClass* c = find_class_for_program(name);
     if (!c && name) {
         static std::mutex s_mtx;
         static std::unordered_set<std::string> s_seen;
@@ -922,7 +1147,7 @@ ObjcObject* alloc_object(ObjcClass* cls, size_t size_bytes) {
     hdr->cls = cls;
     if (cls) count_object_created(cls);
     auto* obj = reinterpret_cast<ObjcObject*>(raw + sizeof(HostObjHeader));
-    obj->isa = cls;
+    obj->isa = guest_class(cls);
     // objc4 runs the constructors at every allocation; only the destruction side follows the life cycle switch.
     if (cls && cls->cxx_construct_in_chain) run_cxx_constructors(obj, cls);
     return obj;
@@ -1042,6 +1267,7 @@ void release_game_object(ObjcObject* obj, GameObjTrailer* t) {
 std::atomic<int32_t>* count_of(ObjcObject* obj) {
     if (!is_valid_heap_objc_ptr(obj)) return nullptr;
     if (GameObjTrailer* const t = game_obj(obj)) return &t->refcount;
+    if (counts_itself(obj)) return nullptr;
     HostObjHeader* const hdr = header_of(obj);
     return hdr->magic == kHostObjMagic ? &hdr->refcount : nullptr;
 }
@@ -1053,6 +1279,10 @@ void retain_object(ObjcObject* obj) {
         t->refcount.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    if (counts_itself(obj)) {
+        tell(obj, "retain");
+        return;
+    }
     auto* hdr = reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
     if (hdr->magic == kHostObjMagic) {
         hdr->refcount.fetch_add(1, std::memory_order_relaxed);
@@ -1062,6 +1292,7 @@ void retain_object(ObjcObject* obj) {
 }
 
 bool try_retain_object(ObjcObject* obj) {
+    if (is_valid_heap_objc_ptr(obj) && counts_itself(obj)) return tell<bool>(obj, "retainWeakReference");
     std::atomic<int32_t>* const count = count_of(obj);
     if (!count) return false;
     int32_t rc = count->load(std::memory_order_relaxed);
@@ -1123,7 +1354,7 @@ ObjcClass* dispatch_class_of(ObjcObject* obj) {
         return nullptr;
     }
     log_isa_repair(obj, obj->isa, at_alloc);
-    obj->isa = at_alloc;  // the runtime's record wins: the fast path and the caches see a class again
+    obj->isa = guest_class(at_alloc);  // the runtime's record wins: the fast path and the caches see a class again
     return at_alloc;
 }
 
@@ -1153,14 +1384,35 @@ void weak_clear_for(ObjcObject* obj, const std::atomic<uint32_t>& flags) {
     }
     g_weak_table.erase(it);
 }
+// The same for an object that counts for itself (weak_store).
+void clear_weak_of(ObjcObject* obj) {
+    const std::atomic<uint32_t> watched{kHdrWeak};
+    weak_clear_for(obj, watched);
+}
+bool ns_responds_to(ObjcObject* self, SEL, SEL target);
 }  // namespace
 
 void* weak_store(void** slot, void* value) {
     if (!slot) return value;
     auto* nv = static_cast<ObjcObject*>(value);
+    // An object that counts for itself says whether it is on its way out, and is told that somebody watches it: it then
+    // ends through objc_destructInstance, which clears the variable (clear_weak_of).
+    const bool own = nv && is_valid_heap_objc_ptr(nv) && counts_itself(nv);
+    if (own) {
+        if (!tell<bool>(nv, "allowsWeakReference")) {
+            nv = nullptr;
+        } else if (ns_responds_to(nv, nullptr, "_setWeaklyReferenced")) {
+            tell<void>(nv, "_setWeaklyReferenced");
+        }
+    }
     std::lock_guard lock(g_weak_mtx);
     auto* old = static_cast<ObjcObject*>(*slot);
-    if (old && count_of(old)) weak_unregister_locked(old, slot);
+    if (old && (count_of(old) || (is_valid_heap_objc_ptr(old) && counts_itself(old)))) weak_unregister_locked(old, slot);
+    if (own) {
+        *slot = nv;
+        if (nv) weak_register_locked(nv, slot);
+        return nv;
+    }
     // An object already on its way out is stored as nil, as objc4 does for a deallocating object.
     const std::atomic<int32_t>* const count = nv ? count_of(nv) : nullptr;
     if (count) {
@@ -1179,6 +1431,7 @@ void* weak_load_retained(void** slot) {
     std::lock_guard lock(g_weak_mtx);
     auto* obj = static_cast<ObjcObject*>(*slot);
     if (!obj) return nullptr;
+    if (is_valid_heap_objc_ptr(obj) && counts_itself(obj)) return tell<bool>(obj, "retainWeakReference") ? obj : nullptr;
     std::atomic<int32_t>* const count = count_of(obj);
     if (!count) return obj;
     auto& rc = *count;
@@ -1218,6 +1471,10 @@ void release_object(ObjcObject* obj) {
     if (!is_valid_heap_objc_ptr(obj)) return;
     if (GameObjTrailer* const t = game_obj(obj)) {
         release_game_object(obj, t);
+        return;
+    }
+    if (counts_itself(obj)) {
+        tell(obj, "release");
         return;
     }
     auto* hdr = reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
@@ -1435,7 +1692,6 @@ inline PoolTls& pool_tls() {
 
 void note_thread_stats_attached() { pool_tls().owns_stats = true; }
 
-ObjcClass* g_pool_class = nullptr;  // NSAutoreleasePool (register_objc_runtime)
 
 // +alloc / objc_alloc of NSAutoreleasePool on the new paths: an object from the thread's free list, reset to what
 // alloc_object returns (zeroed body, one reference, counted as created), or a fresh one when the list is empty.
@@ -1608,9 +1864,18 @@ bool owe_to_pool(ObjcObject* obj, HostObjHeader* hdr);
 ObjcObject* autorelease_object(ObjcObject* obj) { return autorelease_from(obj, __builtin_return_address(0)); }
 
 namespace {
+// An object that counts for itself: the pool sends it -release (release_object).
+ObjcObject* autorelease_own_count(ObjcObject* obj) {
+    PoolTls& t = pool_tls();
+    t.objs.push_back(obj);
+    count_event(kStArAdded, g_ar_added);
+    if (t.depth == 0) count_event(kStArNoPool, g_ar_no_pool);
+    return obj;
+}
 // `ra`: where the call came from (the game's code for objc_autorelease and -autorelease, ours otherwise).
 ObjcObject* autorelease_from(ObjcObject* obj, const void* ra) {
     if (!is_valid_heap_objc_ptr(obj)) return obj;
+    if (counts_itself(obj)) return autorelease_own_count(obj);
     if (game_obj(obj)) {
         if (!autorelease_enabled()) return obj;
         PoolTls& t = pool_tls();
@@ -1675,6 +1940,7 @@ bool owe_to_pool(ObjcObject* obj, HostObjHeader* hdr) {
 }  // namespace
 
 ObjcObject* autorelease_made(ObjcObject* obj) {
+    if (is_valid_heap_objc_ptr(obj) && counts_itself(obj)) return autorelease_own_count(obj);
     if (!arc_program() || !autorelease_enabled() || !is_valid_heap_objc_ptr(obj) || header_of(obj)->magic != kHostObjMagic) {
         return autorelease_object(obj);
     }
@@ -1694,6 +1960,7 @@ ObjcObject* autorelease_fresh(ObjcObject* obj) {
 ObjcObject* retain_autorelease(ObjcObject* obj, const void* ra) {
     if (!is_valid_heap_objc_ptr(obj)) return obj;
     retain_object(obj);
+    if (counts_itself(obj)) return autorelease_own_count(obj);
     if (fresh_objects_freed()) return autorelease_made(obj);  // the reference is this call's own, whatever the class
     HostObjHeader* hdr = header_of(obj);
     if (hdr->magic == kHostObjMagic && hdr->cls && hdr->cls->owed_on_autorelease.load(std::memory_order_relaxed) &&
@@ -1783,6 +2050,7 @@ constexpr uint32_t kArcReturnMarker = 0xAA1D03FD;  // mov x29, x29
 
 ObjcObject* autorelease_return_value(ObjcObject* obj, const void* ra) {
     if (!is_valid_heap_objc_ptr(obj)) return obj;
+    if (counts_itself(obj)) return autorelease_own_count(obj);
     HostObjHeader* hdr = header_of(obj);
     // Constant / static object: autorelease_object ignores it too. One in the game's memory goes to the pool.
     if (hdr->magic != kHostObjMagic) return game_obj(obj) ? autorelease_object(obj) : obj;
@@ -1992,8 +2260,8 @@ void log_object_stats(double secs, uint64_t frames) {
     // Objects owed to a pool (autorelease_owed): how many the constructors handed out, how many a use that keeps no
     // pointer vouched for, how many the closing pool released, how many stayed because nobody vouched, and how many
     // were kept (keep_owed: put in a container that does not retain, or kept by the runtime) - those stay for good.
-    MLR_LOGI(kTag, "Objects owed to a pool %.1fs (strings from +stringWith... and strings the game autoreleased): "
-             "%.1f/frame made (%.1f of them autoreleased by the game), %.1f/frame used as a Metal label or debug group, "
+    MLR_LOGI(kTag, "Objects owed to a pool %.1fs (strings and data our methods made or the game autoreleased): "
+             "%.1f/frame made (%.1f of them autoreleased by the game), %.1f/frame read or used as a Metal label, "
              "%.1f/frame released when their pool closed, %.1f/frame left (no such use), %.1f/frame with no pool open "
              "(left), %.1f/frame kept by a container that does not retain or by the runtime (left)",
              secs, pf(kStOwedMade), pf(kStOwedAutoreleased), pf(kStOwedVouched), pf(kStOwedReleased), pf(kStOwedLeft),
@@ -2031,7 +2299,7 @@ bool run_initialize(ObjcClass* cls) {
         MLR_LOGI(kTag, "+[%s initialize]", c->name ? c->name : "?");
         {
             AutoreleasePoolScope pool;
-            reinterpret_cast<void (*)(ObjcClass*, SEL)>(c->own_initialize)(c, register_selector("initialize"));
+            reinterpret_cast<void (*)(ObjcClass*, SEL)>(c->own_initialize)(guest_class(c), register_selector("initialize"));
         }
         c->needs_initialize.store(false, std::memory_order_release);
     }
@@ -2048,7 +2316,9 @@ extern "C" IMP mlr_objc_lookup_imp(ObjcObject* self, SEL op) {
     ObjcClass* cls = nullptr;
     if (!legacy()) {
         // A raw guest class object as receiver: class method of its host class.
-        if (ObjcClass* host = raw_map_find(self)) cls = host->isa;
+        ObjcClass* host = raw_map_find(self);
+        if (!host && raw_identity()) host = realize_unlisted_class(self);
+        if (host) cls = host->isa;
     } else {
         std::shared_lock lock(g_raw_mtx);
         if (auto it = g_raw_class_map.find(self); it != g_raw_class_map.end()) {
@@ -2088,6 +2358,7 @@ extern "C" IMP mlr_objc_lookup_imp(ObjcObject* self, SEL op) {
     int foreign_depth = 0;
     {
         std::lock_guard lock(g_objc_mtx);
+        const bool own_storage = foreign_class_locked(cls);  // set_storage_class
         int depth = 0;
         for (ObjcClass* cur = cls; cur != nullptr && depth < 64; ++depth) {
             if (!is_host_class(cur)) {
@@ -2098,7 +2369,7 @@ extern "C" IMP mlr_objc_lookup_imp(ObjcObject* self, SEL op) {
                 break;
             }
             if (auto it = cur->methods.find(std::string_view(op)); it != cur->methods.end()) {
-                found = it->second;
+                found = for_receiver_locked(cur, op, it->second, own_storage);
                 break;
             }
             cur = normalize_class(cur->superclass);
@@ -2119,6 +2390,7 @@ IMP super_lookup_locked(ObjcSuper* sup, SEL op) {
     // in sup->super_class, so lookup MUST start at current->superclass.
     ObjcClass* start = current ? normalize_class(current->superclass) : nullptr;
     std::lock_guard lock(g_objc_mtx);
+    const bool own_storage = perhaps_foreign_locked(current);
     int depth = 0;
     for (ObjcClass* cur = start; cur != nullptr && depth < 64;
          cur = normalize_class(cur->superclass), ++depth) {
@@ -2128,7 +2400,7 @@ IMP super_lookup_locked(ObjcSuper* sup, SEL op) {
             return unimplemented_imp();
         }
         if (auto it = cur->methods.find(std::string_view(op)); it != cur->methods.end()) {
-            return it->second;
+            return for_receiver_locked(cur, op, it->second, own_storage);
         }
     }
     return unimplemented_imp();
@@ -2165,14 +2437,18 @@ extern "C" IMP mlr_objc_lookup_super_imp(ObjcSuper* sup, SEL op) {
 extern "C" IMP mlr_objc_lookup_super1_imp(ObjcSuper* sup, SEL op) {
     if (!sup || !sup->receiver || !sup->super_class || !op) return unimplemented_imp();
     ObjcClass* start = normalize_class(sup->super_class);
+    ObjcClass* const receiver_class = const_cast<ObjcClass*>(object_class(sup->receiver));
     std::lock_guard lock(g_objc_mtx);
+    const bool own_storage = foreign_class_locked(receiver_class);
     int depth = 0;
     for (ObjcClass* cur = start; cur != nullptr && depth < 64; cur = normalize_class(cur->superclass), ++depth) {
         if (!is_host_class(cur)) {
             log_foreign_class(sup->receiver, start, cur, "the superclass", op, depth);
             return unimplemented_imp();
         }
-        if (auto it = cur->methods.find(std::string_view(op)); it != cur->methods.end()) return it->second;
+        if (auto it = cur->methods.find(std::string_view(op)); it != cur->methods.end()) {
+            return for_receiver_locked(cur, op, it->second, own_storage);
+        }
     }
     return unimplemented_imp();
 }
@@ -2496,10 +2772,13 @@ ObjcObject* ns_alloc(ObjcClass* cls, SEL) {
     }
     return ns_alloc_with_zone(cls, nullptr, nullptr);
 }
-// objc_alloc / objc_opt_new: a game class with its own +alloc gets the message (objc4 callAlloc with custom AWZ).
+// objc_alloc / objc_opt_new: a class with its own +alloc gets the message (objc4 callAlloc with custom AWZ), one of the
+// runtime's as well as one of the game's.
 bool sends_alloc(ObjcClass* norm) {
-    return norm && (norm->custom_alloc || norm->custom_alloc_with_zone) &&
-           (norm->game_memory || g_lifecycle.load(std::memory_order_relaxed));
+    if (!norm) return false;
+    if (norm->host_alloc) return true;
+    return (norm->custom_alloc || norm->custom_alloc_with_zone) &&
+           (norm->game_memory || norm->raw || g_lifecycle.load(std::memory_order_relaxed));
 }
 ObjcObject* ns_init(ObjcObject* self, SEL) { return self; }
 // +new is +alloc then -init sent to the instance: a class's own -init (MTLRenderPassDescriptor's makes its attachment
@@ -2550,7 +2829,7 @@ void nspool_add_object(NSAutoreleasePoolObj*, SEL, ObjcObject* obj) { autoreleas
 ObjcClass* class_of(ObjcObject* self) {
     if (!self || !is_valid_heap_objc_ptr(self) || !self->isa) return nullptr;
     const ObjcClass* isa = normalize_class(self->isa);
-    if (isa && isa->is_metaclass) return normalize_class(self);
+    if (isa && isa->is_metaclass) return guest_class(normalize_class(self));
     return self->isa;
 }
 ObjcClass* ns_class(ObjcObject* self, SEL) { return class_of(self); }
@@ -2598,6 +2877,7 @@ bool ns_responds_to(ObjcObject* self, SEL, SEL target) {
     bool whole = true;  // the chain was walked to its end
     {
         std::lock_guard lock(g_objc_mtx);
+        const bool own_storage = foreign_class_locked(cls);
         int depth = 0;
         for (ObjcClass* c = cls; c; c = normalize_class(c->superclass), ++depth) {
             if (!is_host_class(c) || depth >= 64) {
@@ -2605,7 +2885,7 @@ bool ns_responds_to(ObjcObject* self, SEL, SEL target) {
                 break;
             }
             if (auto it = c->methods.find(std::string_view(target)); it != c->methods.end()) {
-                found = it->second;
+                found = for_receiver_locked(c, target, it->second, own_storage);
                 break;
             }
         }
@@ -2668,7 +2948,7 @@ void* rt_objc_retain(void* obj) {
 // waiting", MlrMTLRenderCommandEncoder +27 live per frame, "NSAutoreleasePool objects 0.0/frame reused".
 void rt_objc_release(void* obj) {
     auto* o = static_cast<ObjcObject*>(obj);
-    if (g_pool_class && is_valid_heap_objc_ptr(o)) {
+    if (g_pool_class && is_valid_heap_objc_ptr(o) && !counts_itself(o)) {
         const HostObjHeader* hdr = header_of(o);
         if (hdr->magic == kHostObjMagic && hdr->cls == g_pool_class) {
             nspool_drain(static_cast<NSAutoreleasePoolObj*>(o), nullptr);
@@ -2729,12 +3009,15 @@ IMP rt_class_getMethodImplementation(ObjcClass* cls, SEL sel) {
     ObjcClass* c = cls ? normalize_class(cls) : nullptr;
     if (!c || !sel) return unimplemented_imp();
     std::lock_guard lock(g_objc_mtx);
+    const bool own_storage = perhaps_foreign_locked(c);
     for (int depth = 0; c != nullptr && depth < 64; c = normalize_class(c->superclass), ++depth) {
         if (!is_host_class(c)) {
             log_foreign_class(cls, nullptr, c, depth == 0 ? "the class" : "a superclass link", sel, depth);
             return unimplemented_imp();
         }
-        if (auto it = c->methods.find(std::string_view(sel)); it != c->methods.end()) return it->second;
+        if (auto it = c->methods.find(std::string_view(sel)); it != c->methods.end()) {
+            return for_receiver_locked(c, sel, it->second, own_storage);
+        }
     }
     return unimplemented_imp();
 }
@@ -2751,7 +3034,16 @@ ObjcClass* rt_objc_allocateClassPair(ObjcClass* superclass, const char* name, si
     ObjcClass* super = superclass ? normalize_class(superclass) : nullptr;
     const size_t size = (super ? super->instance_size : sizeof(ObjcObject)) + extra_bytes;
     ObjcClass* cls = register_class(name, super, size);
-    if (cls) cls->dynamic_unregistered = true;
+    if (cls) cls->dynamic_unregistered = cls->made_by_program = true;
+    if (cls && super) cls->host_alloc = super->host_alloc;
+    if (cls && super && super->raw) {  // below a class of a Swift program: Swift reads the superclass link itself
+        __atomic_store_n(&cls->superclass, guest_class(super), __ATOMIC_RELEASE);
+        cls->own_count = super->own_count;
+        cls->custom_alloc = super->custom_alloc;
+        cls->custom_alloc_with_zone = super->custom_alloc_with_zone;
+        cls->lifecycle_in_chain = super->lifecycle_in_chain;
+        cls->cxx_construct_in_chain = super->cxx_construct_in_chain;
+    }
     MLR_LOGI(kTag, "objc_allocateClassPair(%s, \"%s\", extra %zu) -> %p (instance size %zu), caller=%p",
              super && super->name ? super->name : "nil", name, extra_bytes, static_cast<void*>(cls), size,
              __builtin_return_address(0));
@@ -2800,7 +3092,7 @@ void* rt_objc_constructInstance(ObjcClass* cls, void* bytes) {
         if (norm->cxx_construct_in_chain) run_cxx_constructors(obj, norm);
         return obj;
     }
-    static_cast<ObjcObject*>(bytes)->isa = cls;
+    static_cast<ObjcObject*>(bytes)->isa = guest_class(normalize_class(cls));
     remember_guest_isa(bytes, cls);  // the game owns this memory: no header, so keep the class it was given
     return bytes;
 }
@@ -2811,11 +3103,16 @@ void* rt_objc_destructInstance(void* p) {
         run_cxx_destructors(obj, static_cast<ObjcClass*>(obj->isa));
         if (t->flags.load(std::memory_order_acquire) & kHdrAssoc) drop_associations(obj);
         t->magic = 0;  // the caller gives the memory away next: a late release of this address does nothing
+    } else if (counts_itself(obj)) {  // Swift, before it frees an object that ObjC code watched or hung values on
+        clear_weak_of(obj);
+        run_cxx_destructors(obj, normalize_class(obj->isa));
+        drop_associations(obj);
     }
     return p;
 }
 ObjcClass* rt_object_getClass(void* obj) {
     if (!obj || !is_valid_heap_objc_ptr(obj)) return nullptr;
+    if (raw_identity()) normalize_class(obj);  // a class asked before its first message: its metaclass is known from here on
     return static_cast<ObjcObject*>(obj)->isa;
 }
 ObjcClass* rt_object_setClass(void* obj, ObjcClass* cls) {
@@ -2823,7 +3120,7 @@ ObjcClass* rt_object_setClass(void* obj, ObjcClass* cls) {
     ObjcClass* old = static_cast<ObjcObject*>(obj)->isa;
     // Unreal sets the class objc_constructInstance has just set, for every object it makes: no reason to drop the cache.
     if (normalize_class(old) == normalize_class(cls) && game_obj(static_cast<ObjcObject*>(obj))) return old;
-    static_cast<ObjcObject*>(obj)->isa = cls;
+    static_cast<ObjcObject*>(obj)->isa = guest_class(normalize_class(cls));
     remember_guest_isa(obj, cls);
     imp_cache_invalidate();  // the cache is keyed by isa: an isa swap to a class with other methods must not hit
     return old;
@@ -2866,6 +3163,10 @@ void rt_objc_setAssociatedObject(void* obj, const void* key, void* value, uintpt
     if (!obj) return;
     const bool owned = value && (policy & 1) != 0;
     if (owned) value = (policy & 2) ? copy_for_property(value) : rt_objc_retain(value);
+    auto* const target = static_cast<ObjcObject*>(obj);
+    const bool own_count = is_valid_heap_objc_ptr(target) && counts_itself(target);
+    // A Swift object then ends through objc_destructInstance, which lets the values go (objc4 tells it the same way).
+    if (own_count && value && ns_responds_to(target, nullptr, "_noteAssociatedObjects")) tell<void>(target, "_noteAssociatedObjects");
     Association old{};
     {
         std::lock_guard lock(g_objc_mtx);
@@ -2874,7 +3175,7 @@ void rt_objc_setAssociatedObject(void* obj, const void* key, void* value, uintpt
             old = slot;
             slot = {value, owned};
             auto* o = static_cast<ObjcObject*>(obj);
-            if (is_valid_heap_objc_ptr(o)) {
+            if (is_valid_heap_objc_ptr(o) && !own_count) {
                 if (GameObjTrailer* const t = game_obj(o)) {
                     t->flags.fetch_or(kHdrAssoc, std::memory_order_release);
                 } else if (header_of(o)->magic == kHostObjMagic) {
@@ -2947,7 +3248,7 @@ void* copy_for_property(void* value) {
     if (!ns_responds_to(obj, nullptr, s_copy)) {
         static std::atomic<uint32_t> s_logs{0};
         if (s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
-            const ObjcClass* c = class_of(obj);
+            const ObjcClass* c = normalize_class(class_of(obj));
             MLR_LOGW(kTag, "A `copy` property is given a %s, which has no -copyWithZone:: the object itself is kept "
                      "(first 8 logged)", c && c->name ? c->name : "?");
         }
@@ -3054,7 +3355,7 @@ void run_pending_loads() {
         MLR_LOGI(kTag, "+[%s%s%s load]", l.cls->name ? l.cls->name : "?", l.category ? " / " : "",
                  l.category ? l.category : "");
         AutoreleasePoolScope pool;
-        reinterpret_cast<void (*)(ObjcClass*, SEL)>(l.imp)(l.cls, register_selector("load"));
+        reinterpret_cast<void (*)(ObjcClass*, SEL)>(l.imp)(guest_class(l.cls), register_selector("load"));
     }
 }
 
@@ -3064,6 +3365,143 @@ void (*g_constant_dictionary_hook)(void*, size_t) = nullptr;
 }  // namespace
 void set_constant_array_hook(void (*fn)(void* first, size_t count)) { g_constant_array_hook = fn; }
 void set_constant_dictionary_hook(void (*fn)(void* first, size_t count)) { g_constant_dictionary_hook = fn; }
+
+namespace {
+struct PendingClass {
+    RawObjcClass* raw;
+    const RawObjcClassRo* ro;
+    ObjcClass* host;
+};
+
+// The raw -> host mapping of a class and its metaclass. Both views of the map change together (normalize_class reads the
+// lock-free one on the new paths, g_raw_class_map on the legacy paths).
+void map_raw_class(RawObjcClass* rc, ObjcClass* host) {
+    std::unique_lock lock(g_raw_mtx);
+    g_raw_class_map[rc] = host;
+    raw_map_set_locked(rc, host);
+    if (rc->isa && host->isa) {
+        g_raw_class_map[reinterpret_cast<const void*>(rc->isa)] = host->isa;
+        raw_map_set_locked(reinterpret_cast<const void*>(rc->isa), host->isa);
+    }
+    if (raw_identity()) {
+        host->raw = rc;
+        if (host->isa) host->isa->raw = reinterpret_cast<void*>(rc->isa);
+    }
+}
+
+// Its superclass (known by now), its methods and its class's methods.
+void link_guest_class(const PendingClass& pc) {
+    ObjcClass* super_cls = g_ns_object_class;
+    if (pc.raw->superclass) {
+        super_cls = normalize_class(reinterpret_cast<void*>(pc.raw->superclass));
+    } else if (raw_identity()) {
+        super_cls = nullptr;  // a root of its own, as Swift's SwiftObject: nothing of NSObject's is in it
+    }
+    // Atomic stores: isKindOfClass reads the links without a lock on the new paths (superclass_of).
+    __atomic_store_n(&pc.host->superclass, super_cls, __ATOMIC_RELEASE);
+    if (pc.host->isa && super_cls && super_cls->isa) {
+        __atomic_store_n(&pc.host->isa->superclass, super_cls->isa, __ATOMIC_RELEASE);
+    } else if (pc.host->isa && !super_cls) {
+        __atomic_store_n(&pc.host->isa->superclass, pc.host, __ATOMIC_RELEASE);  // a root metaclass's superclass, objc4
+    }
+    load_raw_method_list(pc.host, pc.ro->base_methods);
+    note_class_protocols(pc.host, pc.ro->base_protocols);
+    if (pc.raw->isa && pc.host->isa) {
+        const auto* meta_rc = reinterpret_cast<const RawObjcClass*>(pc.raw->isa);
+        const auto* meta_ro = reinterpret_cast<const RawObjcClassRo*>(meta_rc->data & ~0x7ULL);
+        if (meta_ro) {
+            load_raw_method_list(pc.host->isa, meta_ro->base_methods);
+        }
+    }
+    {
+        std::lock_guard lock(g_objc_mtx);
+        auto own = [&](const char* sel) -> IMP {
+            auto it = pc.host->methods.find(std::string_view(sel));
+            return it != pc.host->methods.end() ? it->second : nullptr;
+        };
+        pc.host->own_cxx_construct = own(".cxx_construct");
+        pc.host->own_cxx_destruct = own(".cxx_destruct");
+        pc.host->own_dealloc = own("dealloc");
+        pc.host->from_game = true;
+        if (pc.host->isa) {
+            pc.host->isa->from_game = true;
+            if (auto it = pc.host->isa->methods.find(std::string_view("initialize"));
+                it != pc.host->isa->methods.end() && it->second) {
+                pc.host->own_initialize = it->second;
+                pc.host->needs_initialize.store(true, std::memory_order_release);
+                g_any_initialize.store(true, std::memory_order_release);
+            }
+        }
+    }
+    MLR_LOGI(kTag, "Registered guest ObjC class: %s (inst=%u)", pc.host->name, pc.ro->instance_size);
+}
+
+struct TraitCounts {
+    size_t with_lifecycle = 0, with_custom_alloc = 0, with_ctor = 0, in_game_memory = 0;
+};
+// Whether an instance needs the object life cycle (constructors at +alloc, -dealloc and destructors at the last
+// release): any class from it up to the root has one of them. Superclasses of other images are linked already.
+void note_class_traits(const PendingClass& pc, TraitCounts& n) {
+    bool any = false, ctor = false, host_alloc = false;
+    for (const ObjcClass* c = pc.host; c; c = c->superclass) {
+        if (c->host_alloc) host_alloc = true;
+        if (c->own_cxx_construct || c->own_cxx_destruct || c->own_dealloc) any = true;
+        if (c->own_cxx_construct) ctor = true;
+    }
+    pc.host->lifecycle_in_chain = any;
+    pc.host->cxx_construct_in_chain = ctor;
+    pc.host->host_alloc = host_alloc;
+    n.with_lifecycle += any ? 1 : 0;
+    n.with_ctor += ctor ? 1 : 0;
+    // Class methods of the game's classes in the chain (a +alloc of the runtime's classes: host_alloc, above).
+    bool alloc = false, awz = false, game_root = false;
+    {
+        std::lock_guard lock(g_objc_mtx);
+        for (const ObjcClass* c = pc.host; c && c != g_ns_object_class; c = c->superclass) {
+            if (!c->isa || !c->from_game) continue;
+            alloc = alloc || c->isa->methods.count("alloc") != 0;
+            awz = awz || c->isa->methods.count("allocWithZone:") != 0;
+            for (const std::string& r : g_game_mem_roots) game_root = game_root || (c->name && r == c->name);
+        }
+    }
+    if (pc.host->raw) {
+        std::lock_guard lock(g_objc_mtx);
+        bool own = false;
+        for (const ObjcClass* c = pc.host; c && c->from_game && !own; c = c->superclass) {
+            own = c->methods.count("retain") != 0 || c->methods.count("release") != 0;
+        }
+        pc.host->own_count = own;
+    }
+    pc.host->custom_alloc = alloc;
+    pc.host->custom_alloc_with_zone = awz;
+    n.with_custom_alloc += (alloc || awz) ? 1 : 0;
+    if (game_root && (alloc || awz)) {
+        mark_game_memory_class(pc.host);
+        n.in_game_memory += pc.host->game_memory ? 1 : 0;
+    }
+}
+}  // namespace
+
+namespace {
+using LoadImageFunc = void (*)(const void* mach_header);
+std::mutex g_load_image_mtx;
+std::vector<const void*> g_registered_images;
+std::vector<LoadImageFunc> g_load_image_funcs;
+// Where the images lie, for readers without a lock.
+struct ImageSpan {
+    uintptr_t start, end;
+};
+constexpr uint32_t kMaxImageSpans = 1024;
+ImageSpan g_image_spans[kMaxImageSpans];
+std::atomic<uint32_t> g_image_span_count{0};
+bool in_an_image(uintptr_t p) {
+    const uint32_t n = g_image_span_count.load(std::memory_order_acquire);
+    for (uint32_t i = 0; i < n; ++i) {
+        if (p >= g_image_spans[i].start && p < g_image_spans[i].end) return true;
+    }
+    return false;
+}
+}  // namespace
 
 void register_macho_objc_metadata(const loader::LoadedImage& img) {
     if (img.parsed.header.filetype == macho::kMhExecute) {
@@ -3093,11 +3531,6 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
     }
 
     // Pass 1: register all guest classes from __objc_classlist and record raw -> host ObjcClass* mapping
-    struct PendingClass {
-        RawObjcClass* raw;
-        const RawObjcClassRo* ro;
-        ObjcClass* host;
-    };
     std::vector<PendingClass> pending;
 
     for (const char* seg_name : {"__DATA_CONST", "__DATA"}) {
@@ -3113,7 +3546,7 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
                 const size_t inst_size = std::max<size_t>(ro->instance_size, sizeof(ObjcObject));
                 ObjcClass* existing = lookup_class(cname);
                 ObjcClass* registered = nullptr;
-                if (existing && existing->from_game) {
+                if (existing && (existing->from_game || raw_identity())) {
                     // Another guest image already defined a class with this name (e.g. HttpClient.framework and
                     // PlayFabMultiplayerFramework_macOS both embed private SessionDelegate / RequestBodyStream classes
                     // with incompatible HC_CALL struct layouts). Isolate this image's RawObjcClass* onto its own
@@ -3127,17 +3560,7 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
                     // The runtime has a class of that name: the game's variables need their room in it all the same.
                     registered->instance_size = std::max(registered->instance_size, inst_size);
                 }
-                {
-                    // Both views of the map change together (normalize_class reads the lock-free one on the new
-                    // paths, g_raw_class_map on the legacy paths).
-                    std::unique_lock lock(g_raw_mtx);
-                    g_raw_class_map[rc] = registered;
-                    raw_map_set_locked(rc, registered);
-                    if (rc->isa && registered->isa) {
-                        g_raw_class_map[reinterpret_cast<const void*>(rc->isa)] = registered->isa;
-                        raw_map_set_locked(reinterpret_cast<const void*>(rc->isa), registered->isa);
-                    }
-                }
+                map_raw_class(rc, registered);
                 pending.push_back({rc, ro, registered});
             }
         }
@@ -3173,83 +3596,13 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
     }
 
     // Pass 2: link superclasses (including guest-to-guest) & load instance + class methods
-    for (const auto& pc : pending) {
-        ObjcClass* super_cls = g_ns_object_class;
-        if (pc.raw->superclass) {
-            super_cls = normalize_class(reinterpret_cast<void*>(pc.raw->superclass));
-        }
-        // Atomic stores: isKindOfClass reads the links without a lock on the new paths (superclass_of).
-        __atomic_store_n(&pc.host->superclass, super_cls, __ATOMIC_RELEASE);
-        if (pc.host->isa && super_cls && super_cls->isa) {
-            __atomic_store_n(&pc.host->isa->superclass, super_cls->isa, __ATOMIC_RELEASE);
-        }
-        load_raw_method_list(pc.host, pc.ro->base_methods);
-        note_class_protocols(pc.host, pc.ro->base_protocols);
-        if (pc.raw->isa && pc.host->isa) {
-            const auto* meta_rc = reinterpret_cast<const RawObjcClass*>(pc.raw->isa);
-            const auto* meta_ro = reinterpret_cast<const RawObjcClassRo*>(meta_rc->data & ~0x7ULL);
-            if (meta_ro) {
-                load_raw_method_list(pc.host->isa, meta_ro->base_methods);
-            }
-        }
-        {
-            std::lock_guard lock(g_objc_mtx);
-            auto own = [&](const char* sel) -> IMP {
-                auto it = pc.host->methods.find(std::string_view(sel));
-                return it != pc.host->methods.end() ? it->second : nullptr;
-            };
-            pc.host->own_cxx_construct = own(".cxx_construct");
-            pc.host->own_cxx_destruct = own(".cxx_destruct");
-            pc.host->own_dealloc = own("dealloc");
-            pc.host->from_game = true;
-            if (pc.host->isa) {
-                pc.host->isa->from_game = true;
-                if (auto it = pc.host->isa->methods.find(std::string_view("initialize"));
-                    it != pc.host->isa->methods.end() && it->second) {
-                    pc.host->own_initialize = it->second;
-                    pc.host->needs_initialize.store(true, std::memory_order_release);
-                    g_any_initialize.store(true, std::memory_order_release);
-                }
-            }
-        }
-        MLR_LOGI(kTag, "Registered guest ObjC class: %s (inst=%u)", pc.host->name, pc.ro->instance_size);
-    }
-    // Whether an instance needs the object life cycle (constructors at +alloc, -dealloc and destructors at the last
-    // release): any class from it up to the root has one of them. Superclasses of other images are linked already.
-    size_t with_lifecycle = 0, with_custom_alloc = 0, with_ctor = 0, in_game_memory = 0;
-    for (const auto& pc : pending) {
-        bool any = false, ctor = false;
-        for (const ObjcClass* c = pc.host; c; c = c->superclass) {
-            if (c->own_cxx_construct || c->own_cxx_destruct || c->own_dealloc) any = true;
-            if (c->own_cxx_construct) ctor = true;
-        }
-        pc.host->lifecycle_in_chain = any;
-        pc.host->cxx_construct_in_chain = ctor;
-        with_lifecycle += any ? 1 : 0;
-        with_ctor += ctor ? 1 : 0;
-        // Class methods of the game's classes in the chain (host classes below never count: their +alloc is ours).
-        bool alloc = false, awz = false, game_root = false;
-        {
-            std::lock_guard lock(g_objc_mtx);
-            for (const ObjcClass* c = pc.host; c && c != g_ns_object_class; c = c->superclass) {
-                if (!c->isa || !c->from_game) continue;
-                alloc = alloc || c->isa->methods.count("alloc") != 0;
-                awz = awz || c->isa->methods.count("allocWithZone:") != 0;
-                for (const std::string& r : g_game_mem_roots) game_root = game_root || (c->name && r == c->name);
-            }
-        }
-        pc.host->custom_alloc = alloc;
-        pc.host->custom_alloc_with_zone = awz;
-        with_custom_alloc += (alloc || awz) ? 1 : 0;
-        if (game_root && (alloc || awz)) {
-            mark_game_memory_class(pc.host);
-            in_game_memory += pc.host->game_memory ? 1 : 0;
-        }
-    }
+    for (const auto& pc : pending) link_guest_class(pc);
+    TraitCounts traits;
+    for (const auto& pc : pending) note_class_traits(pc, traits);
     MLR_LOGI(kTag, "Guest classes with .cxx_construct / .cxx_destruct / -dealloc in their chain: %zu of %zu (constructors "
              "run at +alloc: %zu), with their own +alloc / +allocWithZone: %zu, of them in the game's own memory, with "
-             "their -dealloc: %zu (object life cycle of the others %s%s)", with_lifecycle, pending.size(), with_ctor,
-             with_custom_alloc, in_game_memory, object_lifecycle() ? "on" : "off",
+             "their -dealloc: %zu (object life cycle of the others %s%s)", traits.with_lifecycle, pending.size(),
+             traits.with_ctor, traits.with_custom_alloc, traits.in_game_memory, object_lifecycle() ? "on" : "off",
              arc_program() ? "; an ARC program: its autoreleases count for every class" : "");
     // Pass 2b: categories (__objc_catlist), after every class of the image is known. Lies of P (UE4) adds methods to
     // host classes this way (NSThread +gameThread / -isGameThread, NSWindow, NSApplication, NSString helpers), and to
@@ -3316,7 +3669,7 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
                 size_t cnt = sec->size / sizeof(void*);
                 for (size_t i = 0; i < cnt; ++i) {
                     if (refs[i]) {
-                        refs[i] = normalize_class(refs[i]);
+                        refs[i] = guest_class(normalize_class(refs[i]));
                     }
                 }
             }
@@ -3350,7 +3703,110 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
             }
         }
     }
+
+    // Who asked to be told of images (objc_addLoadImageFunc: Swift looks through each one's types and conformances).
+    std::vector<LoadImageFunc> told;
+    {
+        std::lock_guard lock(g_load_image_mtx);
+        g_registered_images.push_back(reinterpret_cast<const void*>(img.base));
+        if (const uint32_t n = g_image_span_count.load(std::memory_order_relaxed); n < kMaxImageSpans) {
+            g_image_spans[n] = {img.span_start, img.span_start + img.span_size};
+            g_image_span_count.store(n + 1, std::memory_order_release);
+        }
+        told = g_load_image_funcs;
+    }
+    for (LoadImageFunc fn : told) fn(reinterpret_cast<const void*>(img.base));
 }
+
+namespace {
+// Classes that Swift makes or finishes while the program runs: generic ones, and those whose size depends on a type of
+// another library. Everything of the class lies in memory of Swift's, laid out as in an image.
+std::recursive_mutex g_late_class_mtx;
+ObjcClass* register_late_class(void* cls, const void* in_place_of) {
+    auto* rc = static_cast<RawObjcClass*>(cls);
+    if (!rc) return nullptr;
+    std::lock_guard one_at_a_time(g_late_class_mtx);
+    const auto* ro = reinterpret_cast<const RawObjcClassRo*>(rc->data & ~0x7ULL);
+    if (!ro) return nullptr;
+    // Swift has laid its variables out behind the superclass as the compiler saw it, and written their offsets down where
+    // `ivars` points to. They move behind the superclass as it is, as those of an image's classes do (objc4 does it here too).
+    const auto size_behind = [&](const ObjcClass* self) {
+        const ObjcClass* up = rc->superclass ? normalize_class(reinterpret_cast<void*>(rc->superclass)) : nullptr;
+        const uint32_t by = up && up != self && is_host_class(up)
+                                ? move_ivars(ro->instance_start, up->instance_size, reinterpret_cast<const RawObjcIvarList*>(ro->ivars))
+                                : 0;
+        return std::max<size_t>(size_t{ro->instance_size} + by, sizeof(ObjcObject));
+    };
+    if (ObjcClass* known = raw_map_find(rc)) {  // of an image's list
+        known->instance_size = size_behind(known);
+        return known;
+    }
+    const size_t inst_size = size_behind(nullptr);
+    const char* name = reinterpret_cast<const char*>(ro->name);
+    ObjcClass* host = make_isolated_class(name ? name : "(a generic Swift class)", g_ns_object_class, inst_size);
+    host->name_pending = name == nullptr;
+    if (name) {
+        std::lock_guard lock(g_objc_mtx);
+        g_classes.emplace(host->name, host);
+    }
+    map_raw_class(rc, host);
+    if (in_place_of && in_place_of != rc) {
+        std::unique_lock lock(g_raw_mtx);
+        g_raw_class_map[in_place_of] = host;
+        raw_map_set_locked(in_place_of, host);
+    }
+    const PendingClass pc{rc, ro, host};
+    link_guest_class(pc);
+    TraitCounts traits;
+    note_class_traits(pc, traits);
+    imp_cache_invalidate();
+    return host;
+}
+ObjcClass* realize_unlisted_class(void* ptr) {
+    const auto at = reinterpret_cast<uintptr_t>(ptr);
+    if ((at & 7) != 0 || is_host_class(ptr) || !in_an_image(at) || !in_an_image(at + sizeof(RawObjcClass) - 1)) return nullptr;
+    // Two flags of Swift's in `data`, and a metaclass that says it is one: nothing else in an image looks like this.
+    const auto* rc = static_cast<const RawObjcClass*>(ptr);
+    if ((rc->data & 3) == 0 || (rc->isa & 7) != 0 || !in_an_image(rc->isa)) return nullptr;
+    const uint64_t ro = reinterpret_cast<const RawObjcClass*>(rc->isa)->data & ~0x7ULL;
+    if (!in_an_image(ro) || (reinterpret_cast<const RawObjcClassRo*>(ro)->flags & 1) == 0) return nullptr;
+    return register_late_class(ptr, nullptr);
+}
+// objc_readClassPair(cls, image info): the class itself when it could be used as it is.
+void* rt_objc_readClassPair(void* cls, const void*) { return register_late_class(cls, nullptr) ? cls : nullptr; }
+// _objc_realizeClassFromSwift(cls, previously): `previously` is cls, or the stub an image has for it.
+void* rt_objc_realizeClassFromSwift(void* cls, void* previously) {
+    return register_late_class(cls, previously) ? cls : nullptr;
+}
+// Swift puts its native collections' base classes below NSArray, NSDictionary and so on when it starts.
+void* rt_class_setSuperclass(ObjcClass* cls, ObjcClass* new_super) {
+    ObjcClass* c = cls ? normalize_class(cls) : nullptr;
+    ObjcClass* up = new_super ? normalize_class(new_super) : nullptr;
+    if (!c || !is_host_class(c) || (up && !is_host_class(up))) return nullptr;
+    ObjcClass* before = normalize_class(superclass_of(c));
+    __atomic_store_n(&c->superclass, up, __ATOMIC_RELEASE);
+    if (up && up->host_alloc) c->host_alloc = true;
+    if (c->isa) __atomic_store_n(&c->isa->superclass, up ? up->isa : c, __ATOMIC_RELEASE);
+    if (auto* rc = static_cast<RawObjcClass*>(c->raw)) {
+        rc->superclass = reinterpret_cast<uint64_t>(guest_class(up));
+        if (auto* meta = reinterpret_cast<RawObjcClass*>(rc->isa)) {
+            meta->superclass = reinterpret_cast<uint64_t>(up ? guest_class(up->isa) : static_cast<ObjcClass*>(c->raw));
+        }
+    }
+    imp_cache_invalidate();
+    return guest_class(before);
+}
+void rt_objc_addLoadImageFunc(LoadImageFunc fn) {
+    if (!fn) return;
+    std::vector<const void*> now;
+    {
+        std::lock_guard lock(g_load_image_mtx);
+        g_load_image_funcs.push_back(fn);
+        now = g_registered_images;
+    }
+    for (const void* header : now) fn(header);
+}
+}  // namespace
 
 namespace {
 void log_paths_mode(const char* source) {
@@ -3429,7 +3885,7 @@ ReflMethod* refl_method_handle(ObjcClass* cls, SEL sel) {
 IMP refl_lookup_imp(ObjcClass* cls, SEL sel) {
     if (!cls || !sel) return nullptr;
     std::lock_guard lock(g_objc_mtx);
-    for (ObjcClass* c = cls; c; c = superclass_of(c)) {
+    for (ObjcClass* c = cls; c; c = normalize_class(superclass_of(c))) {
         if (!is_host_class(c)) break;
         if (auto it = c->methods.find(std::string_view(sel)); it != c->methods.end()) return it->second;
     }
@@ -3437,20 +3893,20 @@ IMP refl_lookup_imp(ObjcClass* cls, SEL sel) {
 }
 
 const char* refl_class_getName(ObjcClass* cls) {
-    ObjcClass* c = cls ? normalize_class(cls) : nullptr;
-    return (c && c->name) ? c->name : "nil";
+    const char* name = class_name(cls);
+    return name ? name : "nil";
 }
 ObjcClass* refl_class_getSuperclass(ObjcClass* cls) {
     ObjcClass* c = cls ? normalize_class(cls) : nullptr;
-    return c ? superclass_of(c) : nullptr;
+    return c ? guest_class(normalize_class(superclass_of(c))) : nullptr;
 }
 bool refl_class_isMetaClass(ObjcClass* cls) {
     ObjcClass* c = cls ? normalize_class(cls) : nullptr;
     return c && c->is_metaclass;
 }
 ObjcClass* refl_objc_getMetaClass(const char* name) {
-    ObjcClass* c = name ? lookup_class(name) : nullptr;
-    return c ? c->isa : nullptr;
+    ObjcClass* c = normalize_class(find_class_for_program(name));
+    return c ? guest_class(c->isa) : nullptr;
 }
 bool refl_class_respondsToSelector(ObjcClass* cls, SEL sel) {
     ObjcClass* c = cls ? normalize_class(cls) : nullptr;
@@ -3531,9 +3987,8 @@ SEL refl_sel_getUid(const char* name) { return name ? register_selector(name) : 
 bool refl_sel_isEqual(SEL a, SEL b) { return a == b || (a && b && std::strcmp(a, b) == 0); }
 
 const char* refl_object_getClassName(void* obj) {
-    ObjcClass* c = obj ? rt_object_getClass(obj) : nullptr;
-    c = c ? normalize_class(c) : nullptr;
-    return (c && c->name) ? c->name : "nil";
+    const char* name = obj ? class_name(rt_object_getClass(obj)) : nullptr;
+    return name ? name : "nil";
 }
 void* refl_object_copy(void* obj, size_t extra_bytes) {
     if (!obj || !is_valid_heap_objc_ptr(obj)) return nullptr;
@@ -3559,6 +4014,7 @@ void* refl_object_dispose(void* obj) {
 void* refl_class_createInstance(ObjcClass* cls, size_t extra_bytes) {
     ObjcClass* c = cls ? normalize_class(cls) : nullptr;
     if (!c) return nullptr;
+    if (c->host_alloc && extra_bytes == 0) return rt_objc_alloc(cls);
     return alloc_object(c, std::max(c->instance_size, sizeof(ObjcObject)) + extra_bytes);
 }
 // --- Instance variables added at run time (class_addIvar) --------------------------------------------------------
@@ -3668,7 +4124,7 @@ int refl_objc_getClassList(ObjcClass** buffer, int buffer_count) {
     int n = 0;
     for (const auto& [name, cls] : g_classes) {
         (void)name;
-        if (buffer && n < buffer_count) buffer[n] = cls;
+        if (buffer && n < buffer_count) buffer[n] = guest_class(cls);
         ++n;
     }
     return n;
@@ -3679,7 +4135,7 @@ ObjcClass** refl_objc_copyClassList(unsigned int* out_count) {
     unsigned int n = 0;
     for (const auto& [name, cls] : g_classes) {
         (void)name;
-        list[n++] = cls;
+        list[n++] = guest_class(cls);
     }
     if (out_count) *out_count = n;
     return list;
@@ -3711,12 +4167,14 @@ struct ReflMethodDescription {
 void register_objc_runtime(loader::SymbolResolver& resolver) {
     if (!g_ns_object_class) {
         g_ns_object_meta = new ObjcClass();
-        g_ns_object_meta->name = "NSObject";
+        // Swift reads the word at this place of a class it does not know as `data` and its two low bits as flags.
+        alignas(16) static const char s_nsobject[] = "NSObject";
+        g_ns_object_meta->name = s_nsobject;
         g_ns_object_meta->is_metaclass = true;
         g_ns_object_meta->isa = g_ns_object_meta;
 
         g_ns_object_class = new ObjcClass();
-        g_ns_object_class->name = "NSObject";
+        g_ns_object_class->name = s_nsobject;
         g_ns_object_class->isa = g_ns_object_meta;
         g_ns_object_meta->superclass = g_ns_object_class;
         g_ns_object_meta->stats_index = g_next_stats_index.fetch_add(1, std::memory_order_relaxed);
@@ -3845,7 +4303,21 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
         return it != g_class_protocols.end() && it->second.count(name) != 0;
     });
     reg("_class_copyProtocolList", +[](ObjcClass*, unsigned int* out) -> void* { return refl_empty_list(out); });
-    reg("_class_getImageName", +[](ObjcClass*) -> const char* { return nullptr; });
+    reg("_class_getImageName", +[](ObjcClass* cls) -> const char* {
+        const char* name = nullptr;
+        return cls && g_image_name_hook.load(std::memory_order_acquire)(cls, &name) ? name : nullptr;
+    });
+    // What Swift's library asks of the ObjC runtime (libswiftCore, macOS 13 on).
+    reg("_objc_setHook_getClass", +[](GetClassHook h, GetClassHook* before) { set_hook(g_get_class_hook, h, before); });
+    reg("_objc_setHook_getImageName", +[](ImageNameHook h, ImageNameHook* before) { set_hook(g_image_name_hook, h, before); });
+    reg("_objc_setHook_lazyClassNamer", +[](ClassNamerHook h, ClassNamerHook* before) { set_hook(g_class_namer_hook, h, before); });
+    reg("_objc_addLoadImageFunc", &rt_objc_addLoadImageFunc);
+    reg("_objc_readClassPair", &rt_objc_readClassPair);
+    reg("__objc_realizeClassFromSwift", &rt_objc_realizeClassFromSwift);
+    reg("_class_setSuperclass", &rt_class_setSuperclass);
+    reg("__objc_rootAutorelease", +[](ObjcObject* obj) -> ObjcObject* {
+        return is_valid_heap_objc_ptr(obj) && counts_itself(obj) ? autorelease_own_count(obj) : autorelease_made(obj);
+    });
     reg("_ivar_getName", &refl_ivar_getName);
     reg("_ivar_getOffset", &refl_ivar_getOffset);
     reg("_ivar_getTypeEncoding", &refl_ivar_getTypeEncoding);

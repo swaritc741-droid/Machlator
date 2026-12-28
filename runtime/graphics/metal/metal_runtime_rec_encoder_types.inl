@@ -123,6 +123,7 @@ struct MlrMTLRenderCommandEncoder {
     VkPipeline bound_pipeline = VK_NULL_HANDLE;
     // The point / line variant of it that rec->cmd holds instead since the last draw (apply_raster_state_locked).
     VkPipeline sent_class_pipeline = VK_NULL_HANDLE;
+    bool thin_prims = false;  // its last draw was of points or lines (g_state_fix.no_cull_of_lines only)
     VkFramebuffer active_fb = VK_NULL_HANDLE;
     // Framebuffer fetch (active_sig.fetch): set kFetchSet with the pass's color attachments as input attachments,
     // owned by the framebuffer cache entry (fetch_set_for_fb). Bound before each draw of a fetch pipeline.
@@ -262,6 +263,10 @@ struct MlrMTLRenderCommandEncoder {
     // Auto-HUDLess capture (FSR 3.1 present FG): single colour target of a pass without depth/stencil, noted at pass end.
     MlrMTLTexture* fg_color0 = nullptr;
     bool fg_color0_load = false;
+    // scene_split: the pass to go on with after the copy between the scene and the interface (null: no such copy), whether
+    // the first draw was recorded, whether it filled the target without blending, and whether there was such a pass at all.
+    bool scene_drawn = false, scene_fills = false, scene_could = false;
+    VkRenderPass scene_again = VK_NULL_HANDLE;
     // Per-draw breadcrumbs (forensic mode with VK_AMD_buffer_marker, draw_breadcrumb_locked): this encoder's draws in
     // recording order. A sub-encoder's list joins its root's when the parallel encoder ends; the root's (or a plain
     // encoder's) goes to its render-pass breadcrumb at endEncoding. Null until the first marked draw.
@@ -360,6 +365,15 @@ struct MlrMTLRenderCommandEncoder {
     uint64_t icb_at_gen = 0;
     uint32_t trail_pass = 0;   // draw trail: the number of this pass (0 = the trail is off)
     bool trail_begun = false;  // ... and whether this encoder has drawn
+    // Draw trail without the driver's markers (trail::g_apart): the pass to go on with after each draw (null: this pass stays
+    // whole), the number of the draw being recorded, the number that is not written yet, the next draw's own arguments.
+    VkRenderPass trail_again = VK_NULL_HANDLE;
+    uint32_t trail_next = 0, trail_due = 0;
+    struct TrailArgs {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize at = 0;
+        uint32_t bytes = 0;
+    } trail_args{};
 };
 
 // A compute encoder's state. Zero when the encoder is made, but for `obj` and `cmd_buf`.

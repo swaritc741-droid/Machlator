@@ -581,6 +581,8 @@ void log() {
     if (g_seq > g_completed_seq.load(std::memory_order_acquire)) return;
     uint64_t n[2] = {}, empty[2] = {}, draws[2] = {}, most[2] = {}, by_size[4] = {};
     struct { uint64_t n, empty, small, vertices; } one[3] = {};  // single draws: G-buffer, depth only, others
+    uint64_t endless = 0;   // no vertices, but instances by the million (skip_empty_indirect)
+    uint32_t instances = 0;  // the most of them
     for (const Entry& e : g_entries) {
         if (!e.copied || e.cb) continue;
         const uint32_t* words = static_cast<const uint32_t*>(g_buf.mapped) + size_t{e.slot} * 2;
@@ -591,6 +593,10 @@ void log() {
             o.empty += vertices == 0;
             o.small += vertices != 0 && vertices <= 384;
             o.vertices += vertices;
+            if (words[0] == 0 && endless_draw(words[0], words[1])) {
+                ++endless;
+                instances = std::max(instances, words[1]);
+            }
             continue;
         }
         const uint32_t have = std::min(words[0], g_slots[e.slot].most);
@@ -620,7 +626,9 @@ void log() {
                           static_cast<unsigned long long>(one[k].small), static_cast<unsigned long long>(one[k].vertices / 1000));
         }
         MLR_LOGI(kTag, "Single draws of the GPU's size, frame %llu | passes with three attachments and more: %s | depth only: %s | "
-                 "others: %s", static_cast<unsigned long long>(frame), part[0], part[1], part[2]);
+                 "others: %s | no vertices but a million instances and more: %llu (up to %u)",
+                 static_cast<unsigned long long>(frame), part[0], part[1], part[2], static_cast<unsigned long long>(endless),
+                 instances);
     }
     g_entries.clear();
     g_slots.clear();
@@ -794,9 +802,7 @@ void store(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncoder::MsaaResolv
         r.dst_layer >= di.array_layers) {
         return skip("level or slice outside the texture");
     }
-    uint32_t sbb = 4, sbd = 1, dbb = 4, dbd = 1;
-    vk_format_block_info(si.format, sbb, sbd);
-    vk_format_block_info(di.format, dbb, dbd);
+    const auto sblk = vk_format_block_info(si.format), dblk = vk_format_block_info(di.format);
     const bool s_depth = vk_format_is_depth(si.format), d_depth = vk_format_is_depth(di.format);
     const uint32_t sw = std::max(1u, si.width >> r.src_mip), sh = std::max(1u, si.height >> r.src_mip);
     const uint32_t dw = std::max(1u, di.width >> r.dst_mip), dh = std::max(1u, di.height >> r.dst_mip);
@@ -809,7 +815,7 @@ void store(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncoder::MsaaResolv
     // and blue swapped.
     const bool screen_convert = !r.inside && screen_copy_converts(src, sfmt, dst, dfmt, blit_ok);
     const bool copy_ok = same_size && !screen_convert &&
-                         (si.format == di.format || (sbb == dbb && sbd == dbd && !s_depth && !d_depth));
+                         (si.format == di.format || (sblk == dblk && !s_depth && !d_depth));
     if (!copy_ok && !blit_ok && !(s_depth && si.samples > 1)) return skip("formats can be neither copied nor blitted");
     const bool samples = si.samples > 1 && !r.inside;
     const uint32_t layers = std::min({std::max(1u, r.layers), si.array_layers - r.src_layer, di.array_layers - r.dst_layer});
@@ -934,6 +940,8 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
     enc->vs_args_dirty = true;
     enc->fs_args_dirty = true;
     note_other_work(cb);
+    note_beyond_compute(cb);
+    if (cb) cb->has_render.store(true, std::memory_order_relaxed);
     if (!cb || cb->cmd == VK_NULL_HANDLE || !rpd || !g_vk) return enc;
     enc->vis_buf = static_cast<MlrMTLBuffer*>(rpd->visibility_buffer);
     {
@@ -1122,7 +1130,12 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
         (rpd->depth_attachment && rpd->depth_attachment->texture) ? rpd->depth_attachment : nullptr;
     MlrMTLRenderPassColorAttachment* sa =
         (rpd->stencil_attachment && rpd->stencil_attachment->texture) ? rpd->stencil_attachment : nullptr;
-    if (da && sa && sa->texture != da->texture) {
+    // Two texture objects may be one image: a view, or the same texture made twice in a heap (heap_twin_of).
+    const auto same_texels = [](const MlrMTLTexture* a, const MlrMTLTexture* b) {
+        return a == b || (a && b && a->vk_img.image != VK_NULL_HANDLE && a->vk_img.image == b->vk_img.image &&
+                          a->view_base_mip == b->view_base_mip && a->view_base_layer == b->view_base_layer);
+    };
+    if (da && sa && !same_texels(sa->texture, da->texture)) {
         static std::atomic<uint32_t> s_warn{0};
         if (s_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
             MLR_LOGW(kTag, "Render pass with separate depth (id=0x%llx) and stencil (id=0x%llx) textures: Vulkan has one "
@@ -1306,28 +1319,6 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
                  static_cast<void*>(cb), static_cast<void*>(enc), static_cast<unsigned long long>(ds_tex->gpu_id),
                  cube_trace::level_of(ds_tex, dsa->level), cube_trace::layer_of(ds_tex, dsa->slice), ext.width,
                  ext.height);
-    }
-    if (rb_trace::on() && !enc->parallel_child) {  // readback trace: this pass's line (written at endEncoding)
-        std::string d;
-        char b[200];
-        std::snprintf(b, sizeof(b), "R cb=%p enc=%p %ux%u:", static_cast<void*>(cb), static_cast<void*>(enc), ext.width,
-                      ext.height);
-        d = b;
-        auto att = [&](const char* name, const MlrMTLRenderPassColorAttachment* a) {
-            if (!a || !a->texture) return;
-            const MlrMTLTexture* t = a->texture;
-            std::snprintf(b, sizeof(b), " %s[id=0x%llx fmt=%d %ux%u L%u/%u ld%llu st%llu%s]", name,
-                          static_cast<unsigned long long>(t->gpu_id), static_cast<int>(t->vk_img.format),
-                          t->vk_img.width, t->vk_img.height, t->view_base_mip + static_cast<uint32_t>(a->level),
-                          t->vk_img.mip_levels, static_cast<unsigned long long>(a->load_action),
-                          static_cast<unsigned long long>(a->store_action),
-                          rb_trace::watched(t->vk_img.image) ? " *W*" : "");
-            d += b;
-        };
-        static const char* const kC[] = {"c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"};
-        for (uint32_t i = 0; i < kMaxColorAttachments && i < 8; ++i) att(kC[i], catts[i]);
-        att("ds", dsa);
-        rb_trace::pass_begin(enc, std::move(d));
     }
     if (tex_hist::on()) {  // texture write history (diagnostic a game profile turns on)
         for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
@@ -1538,7 +1529,7 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
             r.layers = fb_layers;
             r.filter = static_cast<uint32_t>(da->depth_resolve_filter);
             r.action = da->store_action;
-            r.stencil = sa && sa->resolve_texture == da->resolve_texture;
+            r.stencil = sa && same_texels(sa->resolve_texture, da->resolve_texture);
             r.stencil_action = sa ? sa->store_action : 0;
             enc->resolves[enc->resolve_n++] = r;
         }
@@ -1726,9 +1717,11 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
         }
         return rp;
     };
-    if (enc->overlapping || (mesh_fallback::active() && kept && !parallel)) {
-        // The pass to go on with (pass_overlap::wait_locked, mesh_fallback::place_locked): the same attachments with what they
-        // hold by then.
+    const bool scene_split = scene_split::may_come(enc, kept, parallel, probe, n_color, sig.ds != VK_FORMAT_UNDEFINED);
+    const bool trail_apart = trail::g_on && trail::takes_apart(enc, n_color, kept, parallel, probe);
+    if (enc->overlapping || scene_split || trail_apart || (mesh_fallback::active() && kept && !parallel)) {
+        // The pass to go on with (pass_overlap::wait_locked, mesh_fallback::place_locked, scene_split::before_pipeline,
+        // trail::apart_locked): the same attachments with what they hold by then.
         const PassAttList<VkAttachmentDescription> asked = ads;
         for (VkAttachmentDescription& ad : ads) {
             const bool ds = vk_format_is_depth(ad.format);
@@ -1739,6 +1732,11 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
         const VkRenderPass again = render_pass_for(false);
         if (mesh_fallback::active()) enc->mesh_again = again;
         if (enc->overlapping) enc->overlap_again = again;
+        if (trail_apart) enc->trail_again = again;
+        if (scene_split) {
+            enc->scene_again = again;
+            enc->scene_could = again != VK_NULL_HANDLE;
+        }
         enc->overlapping = enc->overlapping && again != VK_NULL_HANDLE;
         ads = asked;
     }
@@ -1921,6 +1919,7 @@ void enc_bind_pso_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipeline
 
 void enc_set_pso(MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLRenderPipelineState* pso) {
     if (!enc || !enc->cmd_buf || !pso) return;
+    if (__builtin_expect(enc->scene_again != VK_NULL_HANDLE, 0)) scene_split::before_pipeline(enc, pso);
     enc->active_pso = pso;
     if (pass_overlap::on() || pass_join::on()) {
         enc->overlap_pso = nullptr;
@@ -1931,7 +1930,7 @@ void enc_set_pso(MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLRenderPipelin
     // Read first (no write while unchanged): parallel sub-encoders of one command buffer share this line.
     const bool new_trace = enc->cmd_buf->last_traced_pso.load(std::memory_order_relaxed) != pso &&
                            enc->cmd_buf->last_traced_pso.exchange(pso, std::memory_order_relaxed) != pso;
-    if (new_trace || want_pass_desc || rb_trace::on()) {
+    if (new_trace || want_pass_desc) {
         // "vs:<hash>+fs:<hash>" on the stack: this runs on every change of pipeline state, in every run. The two tags were
         // written when their functions were made and are only copied here (up to 0.5.89 snprintf put them together).
         char tag_buf[96];
@@ -1948,9 +1947,6 @@ void enc_set_pso(MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLRenderPipelin
         add(pso->fragment_fn);
         const std::string_view tag(tag_buf, tag_len);
         if (new_trace) trace_cb(enc->cmd_buf, tag);
-        if (rb_trace::on()) {
-            rb_trace::pass_pso((enc->parallel_child && enc->parallel_root) ? enc->parallel_root : enc, tag);
-        }
         if (want_pass_desc) {
             std::lock_guard lock(g_trace_mtx);
             MlrMTLRenderCommandEncoder* trace_key = (enc->parallel_child && enc->parallel_root) ? enc->parallel_root : enc;
@@ -2113,6 +2109,7 @@ void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc, VkPipeline by_cl
     VkCommandBuffer cmd = enc->rec->cmd;
     if (__builtin_expect(trail::g_on, 0)) trail::before_draw_locked(enc);  // every draw comes by here
     if (__builtin_expect(enc->vis_how != 0, 0)) vis_mark::before_draw_locked(enc, by_class);
+    if (__builtin_expect(enc->scene_again != VK_NULL_HANDLE, 0) && !enc->scene_drawn) scene_split::first_draw_locked(enc);
     ++enc->draw_seq;
     if (__builtin_expect(pass_overlap::on() || pass_join::on(), 0) && enc->overlap_pso != enc->active_pso) {
         enc->overlap_pso = enc->active_pso;
@@ -2143,6 +2140,10 @@ void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc, VkPipeline by_cl
                 hot_add(kHotPipeBinds);
             }
             enc->pipe_pending = false;
+            if (__builtin_expect(g_state_fix.resend, 0)) {
+                enc->dyn_valid = false;
+                enc->vb_pipe_rebound = true;  // the strides too (bind_vertex_buffers_locked comes behind this)
+            }
         }
         if (enc->vp_pending) {
             vkCmdSetViewport(cmd, 0, 1, &enc->cur_vp);
@@ -2168,6 +2169,15 @@ void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc, VkPipeline by_cl
             g_pfn_set_shading_rate(cmd, &size, ops);
             enc->vrs_sent = want;
             ++calls;
+        }
+    }
+    if (__builtin_expect(g_state_fix.no_cull_of_lines, 0)) {
+        const int32_t t = enc->rec->cur_prim_topology;  // this draw's: set before this function
+        const bool thin = t >= VK_PRIMITIVE_TOPOLOGY_POINT_LIST && t <= VK_PRIMITIVE_TOPOLOGY_LINE_STRIP &&
+                          !(enc->active_pso && enc->active_pso->mesh);
+        if (thin != enc->thin_prims) {
+            enc->thin_prims = thin;
+            r.dirty = true;
         }
     }
     if (!g_dyn_ds.ok || (!r.dirty && !owner_changed && enc->dyn_valid)) {
@@ -2206,6 +2216,7 @@ void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc, VkPipeline by_cl
         v.st_ref[f] = refs[f];
     }
     v.cull = static_cast<uint8_t>(r.cull == 1 ? VK_CULL_MODE_FRONT_BIT : (r.cull == 2 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE));
+    if (enc->thin_prims) v.cull = VK_CULL_MODE_NONE;  // Metal and Vulkan cull triangles only
     v.front_face = static_cast<uint8_t>(r.winding == 1 ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
     v.bias_enable = (has_d && (r.bias != 0.0f || r.bias_slope != 0.0f)) ? 1 : 0;
     v.bias[0] = r.bias;
@@ -2404,7 +2415,7 @@ void bind_vertex_buffers_locked(MlrMTLRenderCommandEncoder* enc) MLR_REQUIRES_SH
     while (changed) {
         const uint32_t first = static_cast<uint32_t>(__builtin_ctz(changed));
         const uint32_t rest = ~(changed >> first);  // 0 only when all 32 bindings changed
-        const uint32_t n = rest ? static_cast<uint32_t>(__builtin_ctz(rest)) : 32u;
+        const uint32_t n = dyn && g_state_fix.one_binding ? 1u : rest ? static_cast<uint32_t>(__builtin_ctz(rest)) : 32u;
         if (dyn) {
             g_pfn_bind_vb2(enc->rec->cmd, first, n, &enc->vb_last_buf[first], &enc->vb_last_off[first], nullptr,
                            &enc->vb_last_stride[first]);

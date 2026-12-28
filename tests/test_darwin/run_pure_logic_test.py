@@ -5,6 +5,7 @@
   clock_wait_test    runtime/darwin/clock_wait.hpp: which clock reads are busy waiting and get a sleep
   shell_open_test    runtime/darwin/shell_open.hpp: sh -c "sleep 3; open <app>", a game starting itself again
   memory_pressure_test runtime/darwin/memory_pressure.hpp: when a program hears that memory runs low
+  swift_ticks_test   runtime/darwin/swift_ticks.hpp: the deadlines of Swift's concurrency library, in ticks on ARM
   this returned      every C++ constructor and destructor the runtime offers to games returns the object, as Apple's arm64
                      ABI wants (ThisReturning in libcxx_layout.hpp): read from the sources
 
@@ -72,6 +73,7 @@ def main() -> int:
     ok = cpp_test("clock_wait_test") and ok
     ok = cpp_test("shell_open_test") and ok
     ok = cpp_test("memory_pressure_test") and ok
+    ok = cpp_test("swift_ticks_test") and ok
     ok = this_returned() and ok
     print("pure logic: OK" if ok else "pure logic: FAILED")
     return 0 if ok else 1

@@ -227,6 +227,23 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
             if (err) *err = make_ns_error("MTLCounterErrorDomain", 2, "GPU counters are not available");
             return nullptr;
         }));
+    // Tile functions: kernels that run in the middle of a render pass over the tiles of a tile-based GPU, with the
+    // attachments and memory of the tile at hand. Vulkan has nothing like them; nil and an error, and the encoder's methods
+    // for them do nothing. What reads such memory later in the pass finds zeros (air_lower_interface.cpp).
+    static const auto s_no_tiles = [] {
+        if (log_first_time("tile functions refused")) {
+            MLR_LOGW(kTag, "Tile functions: not supported, what the game makes with them is missing from the picture");
+        }
+        return make_ns_error("MTLLibraryErrorDomain", 3 /* MTLLibraryErrorCompileFailure */, "tile functions are not supported");
+    };
+    objc::register_method(g_cls_device, "newRenderPipelineStateWithTileDescriptor:options:reflection:error:",
+        reinterpret_cast<IMP>(+[](void*, SEL, void*, uint64_t, void**, void** err) -> void* {
+            void* e = s_no_tiles();
+            if (err) *err = e;
+            return nullptr;
+        }));
+    objc::register_method(g_cls_device, "newRenderPipelineStateWithTileDescriptor:options:completionHandler:",
+        reinterpret_cast<IMP>(+[](void*, SEL, void*, uint64_t, void* block) { call_handler(block, nullptr, s_no_tiles(), true, "Tile pipeline"); }));
     // The names a game compares a counter set's with, in Apple's texts: weak imports, read without asking for null.
     static const std::pair<const char*, const char*> kCounterNames[] = {
         {"_MTLCommonCounterSetTimestamp", "timestamp"}, {"_MTLCommonCounterSetStageUtilization", "stageutilization"},

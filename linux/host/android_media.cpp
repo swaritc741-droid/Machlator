@@ -572,6 +572,13 @@ int64_t AMediaExtractor_getSampleTime(AMediaExtractor* e) {
     if (ts == AV_NOPTS_VALUE) return 0;
     return ff().rescale_q(ts, e->fmt->streams[e->pkt->stream_index]->time_base, kMicros);
 }
+// The track and the size of the current sample, -1 at the end.
+int AMediaExtractor_getSampleTrackIndex(AMediaExtractor* e) {
+    return e->fmt && (e->have || e->load()) ? e->pkt->stream_index : -1;
+}
+ssize_t AMediaExtractor_getSampleSize(AMediaExtractor* e) {
+    return e->fmt && (e->have || e->load()) ? e->pkt->size : -1;
+}
 bool AMediaExtractor_advance(AMediaExtractor* e) { return e->fmt && e->load(); }
 
 AMediaDataSource* AMediaDataSource_new() { return new AMediaDataSource(); }

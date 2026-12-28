@@ -203,7 +203,7 @@ object NetHosts {
             AlertDialog.Builder(activity)
                 .setTitle(str(R.string.the_pc_is_not_paired))
                 .setMessage(str(R.string.this_game_lives_on_a_pc))
-                .setPositiveButton("OK", null)
+                .setPositiveButton(str(android.R.string.ok), null)
                 .show()
             return
         }
@@ -224,7 +224,7 @@ object NetHosts {
                         AlertDialog.Builder(activity)
                             .setTitle(str(R.string.cannot_be_reached, host.name))
                             .setMessage(why)
-                            .setPositiveButton("OK", null)
+                            .setPositiveButton(str(android.R.string.ok), null)
                             .show()
                     }
                 }

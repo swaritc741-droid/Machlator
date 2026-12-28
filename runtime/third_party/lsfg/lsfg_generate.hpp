@@ -31,7 +31,10 @@ public:
     void ForgetTargets();
 
     void Dispatch(VkCommandBuffer cmdbuf, uint64_t frame_count, size_t slot, uint32_t target,
-                  VkImage image, VkExtent2D extent);
+                  VkImage image, VkExtent2D extent, bool more = false);   // more: another pass follows, which calls Finish
+
+    // The generated image for whoever draws or copies it.
+    static void Finish(VkCommandBuffer cmdbuf, VkImage image);
 
     [[nodiscard]] bool Valid() const {
         return pass.Valid() && allocated;

@@ -389,6 +389,48 @@ def nil_kernel() -> Kernel:
     return k
 
 
+# Whole numbers and bit patterns kept in floats, as Apple's shader converter keeps the registers of a DirectX shader: 1, 7,
+# 0x807FFFFF and 0x7FFFFF are tiny floats, 0x7FA00001 and 0xFF800001 signalling NaNs. No conversion may touch them.
+KEPT = (1, 7, 0x807FFFFF, 0x7FFFFF, 0x00800000, 0x7FA00001, 0xFF800001, 0x7FC00001, 0x80000000, 0x3F800000)
+
+
+def float_text(bits: int) -> str:
+    """The float of these bits as LLVM's assembler wants it: the double of the same value, in hexadecimal."""
+    sign, e, m = bits >> 31, bits >> 23 & 255, bits & 0x7FFFFF
+    if e == 0 and m:
+        up = 24 - m.bit_length()
+        m, e = m << up & 0x7FFFFF, 1 - up
+    e = 0x7FF if e == 255 else e + 896 if m or e else 0
+    return f"0x{sign << 63 | e << 52 | m << 29:016X}"
+
+
+def kept_kernel() -> Kernel:
+    k = Kernel()
+    yes = k.name()
+    k.body.append(f"  {yes} = icmp ne i32 {k.load('i32', struct.pack('<I', 5))}, 0")
+    for i, bits in enumerate(KEPT):
+        v, w = k.name(), k.name()  # chosen at run time, then read as the whole number it is
+        k.body += [f"  {v} = select i1 {yes}, float {float_text(bits)}, float 5.000000e-01", f"  {w} = bitcast float {v} to i32"]
+        k.store("i32", w, f"{bits:#010x} kept in a float", "I", [bits])
+    lanes = ", ".join("float " + float_text(b) for b in KEPT[:4])
+    v, w = k.name(), k.name()
+    k.body += [f"  {v} = select i1 {yes}, <4 x float> <{lanes}>, <4 x float> zeroinitializer", f"  {w} = bitcast <4 x float> {v} to <4 x i32>"]
+    k.store("<4 x i32>", w, "four of them in a vector", "I", KEPT[:4])
+    return k
+
+
+def float_constants(spv: bytes) -> set:
+    w, i, floats, out = struct.unpack(f"<{len(spv) // 4}I", spv), 5, set(), set()
+    while i < len(w):
+        n, op = w[i] >> 16, w[i] & 0xFFFF
+        if op == 22 and w[i + 2] == 32:  # OpTypeFloat
+            floats.add(w[i + 1])
+        elif op == 43 and w[i + 1] in floats:  # OpConstant
+            out.add(w[i + 3])
+        i += n
+    return out
+
+
 def loops_kernel() -> Kernel:
     """Loops that end when their counter is equal to a count: the same results whether that test is written as "equal" or, for
     drivers that lose the exact number (MLR_CORPUS_LOOP_EXITS), as "reached or passed"."""
@@ -547,6 +589,7 @@ entry:
 RUN = {"math_float": math_kernel(False), "math_half": math_kernel(True), "integers": int_kernel(), "memory": memory_kernel(),
        "static_init": static_init_kernel(), "atomics_64": atomic64_kernel(), "group_argument": GroupArgument(),
        "widths": widths_kernel(), "bits": bits_kernel(), "nil": nil_kernel(), "loops": loops_kernel(),
+       "kept_in_floats": kept_kernel(),
        "entry_second": second_kernel()}
 
 # --- modules that must be valid / refused --------------------------------------------------------------------------
@@ -793,6 +836,7 @@ def main() -> int:
     work = corpus.WORK / "air_forms"
     modules = {**{c: ("cs", k.ir()) for c, k in RUN.items()}, **VALID, **REFUSED}
     got, out_dir = translate(work, modules)
+    got_first = got
     exe, bad, ran = gpu_exec(work), [], 0
     for case, (stage, _) in modules.items():
         ok, reason = got[case]
@@ -828,6 +872,16 @@ def main() -> int:
             bad.append("loops that end past their count: the shader is the usual one")
         elif exe:
             bad += [f"loops that end past their count: {w}" for w in run_kernel(exe, work, spv, RUN["loops"]) or []]
+    lost = set(KEPT) - float_constants((out_dir / "0000_cs_kept_in_floats_cs_abcdef0123456789.spv").read_bytes())
+    if lost:
+        bad.append("kept_in_floats: these bits are not among the constants: " + ", ".join(f"{x:#010x}" for x in sorted(lost)))
+    # On a thread of a game that takes tiny floats for 0 and rounds down: the same shaders to the byte.
+    flushed, flushed_dir = translate(work / "flush", modules, {"MLR_CORPUS_FLUSH": "1"})
+    other = [c for c, (stage, _) in modules.items() if flushed[c][0] != got_first[c][0] or flushed[c][0] and
+             (flushed_dir / f"0000_{stage}_{c}_{stage}_abcdef0123456789.spv").read_bytes() !=
+             (out_dir / f"0000_{stage}_{c}_{stage}_abcdef0123456789.spv").read_bytes()]
+    if other:
+        bad.append("on a thread that flushes tiny numbers these come out otherwise: " + ", ".join(other))
     if why := damaged(work / "damaged", wrap_bitcode((work / "memory.bc").read_bytes())):
         bad.append(why)
     for b in bad:

@@ -3600,6 +3600,47 @@ bool AirLowering::call_render_command(const AirInst& inst, const std::string& cn
     return true;
 }
 
+// The lane 0..31 the value `vid` names when it is a constant, ~0u otherwise. A helper of the shader (SPIRV-Cross's
+// spvSubgroupShuffle(value, lane)) reaches this place inlined: its constant argument is stored to the parameter's local and
+// loaded back, with casts between. Only the low 5 bits are wanted, which every integer cast keeps.
+uint32_t AirLowering::constant_lane(uint32_t vid) {
+    for (int step = 0; step < 8 && vid < mod.values.size(); ++step) {
+        const AirValue& v = mod.values[vid];
+        if (v.kind == AirValue::Const) {
+            if (v.ce_rec_code != 0 || v.is_undef || !v.elems.empty()) return ~0u;
+            return static_cast<uint32_t>(v.u_val) & 31u;
+        }
+        const AirInst* d = def_of(vid);
+        if (!d || d->args.empty()) return ~0u;
+        if (d->rec_code == 3 /* CAST */ && d->op_kind <= 2 /* TRUNC, ZEXT, SEXT */) {
+            vid = d->args[0];
+            continue;
+        }
+        if (d->rec_code != 20 /* LOAD */) return ~0u;
+        const uint32_t ptr = d->args[0];
+        const uint32_t et = ptr < mod.values.size() ? mod.values[ptr].local_alloca_elem_air_type : UINT32_MAX;
+        if (!alloca_vars.count(ptr) || et >= mod.types.size() || mod.types[et].kind != AirType::Int) return ~0u;
+        // The last store to the local in the load's own block. Any other use of it there (a call given it, a cast of it) may
+        // write it unseen: then nothing is known.
+        uint32_t stored = ~0u;
+        for (const AirInst* prev = d; prev != mod.insts.data() && stored == ~0u;) {
+            --prev;
+            if (prev->bb_idx != d->bb_idx) return ~0u;
+            if (prev->rec_code == 20 /* LOAD */) continue;
+            if ((prev->rec_code == 44 || prev->rec_code == 24) /* STORE */ && prev->args.size() >= 2 && prev->args[0] == ptr &&
+                prev->args[1] != ptr) {
+                stored = prev->args[1];
+                break;
+            }
+            for (size_t a = 0; a < prev->args.size(); ++a) {
+                if (prev->args[a] == ptr && !prev->names_block(a)) return ~0u;
+            }
+        }
+        vid = stored;
+    }
+    return ~0u;
+}
+
 // air.simd_shuffle., air.simd_shuffle_xor., air.quad_shuffle_xor., air.simd_shuffle_up., air.simd_shuffle_down.
 bool AirLowering::call_simd_shuffle(const AirInst& inst, const std::string& cname) {
     if (!((cname.rfind("air.simd_shuffle.", 0) == 0 || cname.rfind("air.simd_shuffle_xor.", 0) == 0 ||
@@ -3663,11 +3704,12 @@ bool AirLowering::call_simd_shuffle(const AirInst& inst, const std::string& cnam
             if (bi->bb_idx != inst.bb_idx) return 0;
             return get_val(bi->args[0]);
         };
-        const auto& lv = mod.values[inst.args[1]];
+        const uint32_t fixed = op == 345 ? constant_lane(inst.args[1]) : ~0u;
         uint32_t pred = 0;
-        if (op == 345 && lv.kind == AirValue::Const) {
-            // Constant cluster lane: the same uniform lane in both clusters.
-            const uint32_t c = spv.const_u32(static_cast<uint32_t>(lv.u_val) & 31u);
+        if (fixed != ~0u) {
+            // Constant cluster lane: the same uniform lane in both clusters. As an absolute shuffle, a lane no driver can see is
+            // the same in both, each one is a loop in Turnip: Elden Ring's depth kernel had 128 of them, 16 ms of a frame.
+            const uint32_t c = spv.const_u32(fixed);
             res = sg_cluster_read(x, rt, inst.explicit_type, c, c);
         } else if (op == 345 && (pred = ballot_ctz_pred(inst.args[1])) != 0) {
             res = sg_read_first_of(x, rt, inst.explicit_type, sg_ballot_vec(pred));

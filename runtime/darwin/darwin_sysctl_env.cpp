@@ -8,7 +8,9 @@
 #include <poll.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#if defined(__aarch64__)
 #include <asm/hwcap.h>
+#endif
 #include <sys/auxv.h>
 #include <sys/ioctl.h>
 #include <sys/sysinfo.h>
@@ -129,6 +131,7 @@ PerfLevels perf_levels() {
 // a feature macOS knows answers 0 or 1; anything else stays ENOENT, as on a Mac. CoherentGT (Control) reads
 // armv8_2_sha3 / armv8_2_sha512 and picks its hash code by them.
 int cpu_feature(const std::string& k) {
+#if defined(__aarch64__)  // the PC bench (tests/test_swift) has none of these features
     const unsigned long h1 = getauxval(AT_HWCAP), h2 = getauxval(AT_HWCAP2);
     struct Feat {
         const char* key;
@@ -167,6 +170,7 @@ int cpu_feature(const std::string& k) {
     for (const auto& f : kFeats) {
         if (k == f.key || (f.key2 && k == f.key2)) return ((f.hw == 1 ? h1 : h2) & f.bit) ? 1 : 0;
     }
+#endif
     if (k == "hw.optional.floatingpoint" || k == "hw.optional.neon_hpfp" || k == "hw.optional.arm.FEAT_AdvSIMD" ||
         k == "hw.optional.arm.FEAT_FP") {
         return 1;
@@ -557,6 +561,8 @@ extern "C" int darwin_sysctl(
         if (namelen == 2 && (name[1] == 16 || name[1] == 17 || name[1] == 18 || name[1] == 20)) {
             return write_sysctl_val<int64_t>(oldp, oldlenp, name[1] == 16 ? 64 : name[1] == 20 ? 4 * 1024 * 1024 : 64 * 1024);
         }
+    } else if (name[0] == 2 /* CTL_VM */ && name[1] == 5 /* VM_SWAPUSAGE */ && namelen == 2) {
+        return darwin_sysctlbyname("vm.swapusage", oldp, oldlenp, nullptr, 0);  // .NET's garbage collector
     }
     MLR_LOGW(kTag, "Unhandled sysctl MIB [%d, %d] (len=%u)", name[0], name[1], namelen);
     *darwin_errno_ptr() = kDarwinENOENT;
@@ -584,6 +590,7 @@ extern "C" int darwin_sysctlnametomib(const char* name, int* mibp, size_t* sizep
         {"hw.pagesize", {kCtlHw, kHwPagesize}, 2},
         {"hw.memsize", {kCtlHw, kHwMemsize}, 2},
         {"hw.availcpu", {kCtlHw, kHwAvailcpu}, 2},
+        {"vm.swapusage", {2, 5}, 2},
     };
     const Entry* found = nullptr;
     for (const Entry& e : kNames) {
@@ -857,6 +864,7 @@ bool is_system_libc_dylib(const char* path) {
         "libc.dylib",       "libSystem.dylib",  "libSystem.B.dylib", "libm.dylib",        "libdl.dylib",
         "libpthread.dylib", "libobjc.dylib",    "libobjc.A.dylib",   "libc++.dylib",      "libc++.1.dylib",
         "libc++abi.dylib",  "libiconv.dylib",   "libiconv.2.dylib",  "libz.dylib",        "libz.1.dylib",
+        "libproc.dylib",
 #ifdef __ANDROID__  // the Linux tool does not build the library
         // SQLite (darwin_sqlite.cpp, libmlr_sqlite3.so). Magic The Gathering Arena: [DllImport("sqlite3")] tries "sqlite3",
         // ... "libsqlite3.dylib", which dyld finds in /usr/lib on a Mac.
@@ -1000,7 +1008,9 @@ extern "C" void* darwin_dlopen(const char* path, int /*mode*/) {
     std::string err;
     // Found in any letter case, as on a default macOS volume: Stray asks for libAPEXFramework.dylib and ships
     // libApexFramework.dylib.
-    std::string file = path[0] == '@' ? std::string(path) : remap_darwin_path(path);
+    std::string file = path[0] == '@' ? g_dyld->opened_library_file(path) : std::string(path);
+    if (file[0] != '@') file = remap_darwin_path(file.c_str());
+    if (std::string own = g_dyld->system_library_file(path); !own.empty()) file = std::move(own);  // Swift's libraries
     // Not there: the folders of the launch script's DYLD_LIBRARY_PATH, by file name, as dyld does. Terraria (FNA on
     // Mono, 0.4.91 log 20261219_014016): its script sets "./osx/", where libSDL3.0.dylib and the other native libraries
     // are, and Mono asks for the bare name after the folders it knows: DllNotFoundException before the first window.
@@ -1322,7 +1332,6 @@ constexpr uint32_t kNoteSeconds = 0x1;
 constexpr uint32_t kNoteUseconds = 0x2;
 constexpr uint32_t kNoteNseconds = 0x4;
 constexpr uint32_t kNoteAbsolute = 0x8;
-constexpr uint32_t kNoteMachContinuousTime = 0x80;
 constexpr uint32_t kNoteMachtime = 0x100;
 constexpr unsigned kDarwinKeventFlagImmediate = 0x1;  // KEVENT_FLAG_IMMEDIATE: poll, never wait
 
@@ -1436,13 +1445,13 @@ int apply_timer_change(KqState& st, const Kev& c) {
     t.kev = c;
     t.enabled = !(c.flags & kEvDisable);
     if (c.fflags & kNoteAbsolute) {
-        // A mach-time deadline is on mach_absolute_time (or mach_continuous_time); any other unit is calendar time.
-        t.clock = (units == kNoteMachtime) ? ((c.fflags & kNoteMachContinuousTime) ? CLOCK_BOOTTIME : CLOCK_MONOTONIC)
-                                           : CLOCK_REALTIME;
+        // A mach-time deadline is on mach_absolute_time (or mach_continuous_time, NOTE_MACH_CONTINUOUS_TIME: the same clock
+        // here, see dispatch_timeout_remaining_ns); any other unit is calendar time.
+        t.clock = units == kNoteMachtime ? CLOCK_MONOTONIC : CLOCK_REALTIME;
         t.deadline = span;
         t.period = 0;
     } else {
-        t.clock = (c.fflags & kNoteMachContinuousTime) ? CLOCK_BOOTTIME : CLOCK_MONOTONIC;
+        t.clock = CLOCK_MONOTONIC;
         t.deadline = saturating_add(clock_ns(t.clock), span);
         t.period = (c.flags & kEvOneshot) ? 0 : span;
     }

@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "../audio/audio_shim.hpp"
+#include "av_audio_nodes.hpp"
 #include "../core/device_info.hpp"
 #include "../core/logger.hpp"
 #include "../core/thread_annotations.hpp"
@@ -60,6 +61,7 @@
 #include "av_objects.hpp"
 #include "host_net.hpp"
 #include "host_net_util.hpp"
+#include "newest_input.hpp"
 #include "pad_tap_logic.hpp"
 #include "responder_logic.hpp"
 #include "secure_transport.hpp"
@@ -69,6 +71,7 @@
 extern "C" void* darwin_Block_copy(void* blk);
 extern "C" void darwin_Block_release(void* blk);
 extern "C" void darwin_dispatch_drain_main_queue();
+extern "C" int darwin_dladdr(const void* addr, void* info);
 extern "C" void darwin_main_run_loop_perform_f(void* context, void (*fn)(void*));
 extern "C" void darwin_dispatch_set_main_queue_waker(void (*waker)());
 extern "C" uint8_t darwin_dispatch_main_q[256];
@@ -97,6 +100,11 @@ bool input_path_first(const std::string& key) {
     return seen.size() < 256 && seen.insert(key).second;
 }
 
+// The class above. In a program with Swift's libraries the link of a class leads to the class object in the image
+// (objc::set_raw_class_identity), which has no method table of ours.
+const objc::ObjcClass* class_above(const objc::ObjcClass* c) {
+    return objc::raw_class_identity() ? objc::host_class(c->superclass) : c->superclass;
+}
 const char* objc_class_name(const void* obj) {
     const objc::ObjcClass* cls = obj ? objc::object_class(obj) : nullptr;
     return cls && cls->name ? cls->name : "?";
@@ -192,6 +200,8 @@ objc::ObjcClass* g_cls_nscursor = nullptr;
 objc::ObjcClass* g_cls_nsworkspace = nullptr;
 objc::ObjcClass* g_cls_cametallayer = nullptr;
 
+#include "frameworks_foreign.inl"
+
 objc::ObjcObject* g_shared_app = nullptr;
 objc::ObjcObject* g_process_info = nullptr;
 objc::ObjcObject* g_file_manager = nullptr;
@@ -219,12 +229,14 @@ struct NotifEntry {
     void* token = nullptr;
     std::string name;
     void* object = nullptr;
+    uint64_t number = 0;  // in the order they began to observe, from 1
 };
 
 std::mutex g_timer_mtx;
 std::vector<NSTimerObj*> g_timers;
 std::mutex g_notif_mtx;
 std::vector<NotifEntry> g_notif_entries;
+uint64_t g_notif_added = 0;  // g_notif_mtx; the number of the newest observer
 
 // Input devices the game was told about once ("GC...DidConnectNotification"), and observers that came after that. On a Mac
 // the system finds a pad some time after the program's start, so a program that begins to observe while its input system
@@ -450,6 +462,10 @@ bool plausible_object(const void* p) {
 // constants such as NSWindowDidBecomeKeyNotification) uses the same class. They are told apart by the
 // Apple layout's info word at +8: 0x7c8 (8-bit) / 0x7d0 (UTF-16). That value never starts a valid
 // libc++ std::string (short mode would mean size 100 > 22; long mode has the low bit set).
+// A string of a program's own class that keeps its text itself (frameworks_foreign.inl) is neither.
+bool is_foreign_string(const objc::ObjcObject* obj) {
+    return objc::foreign_seen() && obj->isa != g_cls_nsstring && obj->isa != g_cls_nsmutablestring && objc::is_foreign(obj);
+}
 bool is_host_nsstring(const objc::ObjcObject* obj) {
     if (g_cls_nsmutablestring && obj->isa == g_cls_nsmutablestring) return true;
     if (obj->isa != g_cls_nsstring) return false;
@@ -476,10 +492,7 @@ objc::ObjcClass* g_cls_notification = nullptr;
 
 bool object_responds(void* obj, const char* sel) {
     if (!obj) return false;
-    for (auto* c = static_cast<objc::ObjcObject*>(obj)->isa; c; c = c->superclass) {
-        if (c->methods.count(sel)) return true;
-    }
-    return false;
+    return objc::method_of_class(objc::object_class(obj), sel) != nullptr;
 }
 
 NSNotificationObj* make_notification(void* name, void* object, void* user_info) {
@@ -501,6 +514,7 @@ NSNotificationObj* make_notification(void* name, void* object, void* user_info) 
 enum NSEventType : uint64_t {
     kEvLeftMouseDown = 1, kEvLeftMouseUp = 2, kEvRightMouseDown = 3, kEvRightMouseUp = 4, kEvMouseMoved = 5,
     kEvLeftMouseDragged = 6, kEvRightMouseDragged = 7, kEvKeyDown = 10, kEvKeyUp = 11, kEvFlagsChanged = 12,
+    kEvMouseEntered = 8, kEvMouseExited = 9, kEvCursorUpdate = 17,
     kEvScrollWheel = 22, kEvOtherMouseDown = 25, kEvOtherMouseUp = 26, kEvOtherMouseDragged = 27,
 };
 
@@ -520,7 +534,19 @@ struct NSEventObj : objc::ObjcObject {
     int64_t data1, data2;
     int64_t clicks;   // clickCount
     bool repeat;      // isARepeat
+    void* tracking;   // trackingArea, while mouseEntered: / mouseExited: / cursorUpdate: is told
 };
+
+struct TrackingAreaObj : objc::ObjcObject {
+    NSRect rect;
+    uint64_t options;
+    void* owner;      // not retained, as on a Mac
+    void* user_info;  // retained
+};
+// The views' tracking areas (frameworks_controls.inl): their owners are told that the mouse came in or went. `views` is what
+// lies under the mouse. After ui_tracks_reset() the next event tells anew where the mouse is.
+void ui_track_mouse(const std::vector<void*>& views, const NSEventObj* e);
+void ui_tracks_reset();
 
 // Key code of a keyDown / keyUp that carries text from the Android keyboard which no key of a US keyboard types (no key of
 // a Mac keyboard: kVK 0x34 is unassigned): -characters is the text, the engine sees a printable character of an unknown key.
@@ -538,6 +564,7 @@ struct PendingInputEvent {
     uint32_t text_cp = 0;
     bool repeat = false;
     bool android_text = false;  // from the Android keyboard (push_text)
+    int64_t pressed_ms = 0;     // steady_ms() of a button down (set_click_waits), 0 = something else
 };
 
 objc::ObjcClass* g_cls_nsevent = nullptr;
@@ -548,6 +575,13 @@ std::atomic<int> g_cursor_mode{kCursorUnknown};
 std::mutex g_input_mtx;
 std::vector<PendingInputEvent> g_input_queue;  // FIFO, popped from the front (short: coalesced, capped)
 size_t g_input_head = 0;
+std::atomic<bool (*)(int64_t)> g_click_waits{nullptr};
+
+int64_t steady_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
 double g_cursor_x = -1.0, g_cursor_y = -1.0;   // < 0: not placed yet (centre)
 uint32_t g_mouse_buttons = 0;                  // bit MouseButton
 // -clickCount: presses of one button within the double-click time and near one another count up, as AppKit counts them.
@@ -680,7 +714,14 @@ uint64_t move_type_locked() {
     return kEvMouseMoved;
 }
 
+std::mutex g_newest_input_mtx;  // a leaf: taken under g_input_mtx and under g_gp_mtx
+NewestInput g_newest_input;
+
 void enqueue_move_locked(double dx, double dy) {
+    {
+        std::lock_guard lock(g_newest_input_mtx);
+        g_newest_input.pointer_moved(dx, dy);
+    }
     g_last_delta_x += dx;
     g_last_delta_y += dy;
     PendingInputEvent e;
@@ -832,6 +873,8 @@ void* input_next_event(uint64_t mask, bool dequeue) {
         while (at < g_input_queue.size() && g_input_queue[at].type < 64 && !(mask & (1ull << g_input_queue[at].type))) ++at;
         if (at >= g_input_queue.size()) return nullptr;
         e = g_input_queue[at];
+        const auto waits = g_click_waits.load(std::memory_order_acquire);
+        if (e.pressed_ms != 0 && waits && waits(steady_ms() - e.pressed_ms)) return nullptr;
         if (dequeue) {
             if (at == g_input_head) ++g_input_head;
             else g_input_queue.erase(g_input_queue.begin() + static_cast<ptrdiff_t>(at));
@@ -874,6 +917,7 @@ void* input_next_event(uint64_t mask, bool dequeue) {
     slot->timestamp = event_timestamp();
     slot->subtype = 0;
     slot->data1 = slot->data2 = 0;
+    slot->tracking = nullptr;
     const bool key = e.type == kEvKeyDown || e.type == kEvKeyUp;
     if (key && e.key_code == kTextKeyCode && e.text_cp) {
         slot->chars_raw = slot->chars = key_string(e.text_cp);
@@ -1042,8 +1086,8 @@ void* responder_for(void* r, const char* sel) {
 // Who gets a mouse event: the view under the pointer, then the views it lies in. A game's input library may put a clear
 // view of its own over the picture and take the mouse there (No Man's Sky: GainputMacInputView in its ForgeMTLView).
 // `sel` has to be a method of one of them; null when none has it (the content view's responder chain is next).
-void* view_for_mouse(void* content, const char* sel, double x, double y) {
-    for (void* v : ui_views_at(content, x, y)) {
+void* view_for_mouse(void* content, const char* sel, const std::vector<void*>& under) {
+    for (void* v : under) {
         if (object_responds(v, sel)) return v;
         if (v == content) break;  // its chain is looked at by the caller, the window's delegate and all
     }
@@ -1076,7 +1120,12 @@ void nsapp_sendEvent(objc::ObjcObject*, objc::SEL, void* ev) {
     const bool key = e->type == kEvKeyDown || e->type == kEvKeyUp || e->type == kEvFlagsChanged;
     void* target = nullptr;
     if (key && sel) target = responder_for(g_first_responder.load(std::memory_order_acquire), sel);
-    if (!key && sel) target = view_for_mouse(g_event_view.load(std::memory_order_acquire), sel, e->x, e->y);
+    if (!key && sel) {
+        void* content = g_event_view.load(std::memory_order_acquire);
+        const std::vector<void*> under = ui_views_at(content, e->x, e->y);
+        ui_track_mouse(under, e);
+        target = view_for_mouse(content, sel, under);
+    }
     if (!target && sel) target = responder_for(g_event_view.load(std::memory_order_acquire), sel);
     // -[NSWindow acceptsMouseMovedEvents]: AppKit sends the movements to the first responder as well.
     if (!target && sel && !key) target = responder_for(g_first_responder.load(std::memory_order_acquire), sel);
@@ -1113,14 +1162,16 @@ void nsapp_sendEvent(objc::ObjcObject*, objc::SEL, void* ev) {
 }
 
 // Deliver a notification to NSNotificationCenter observers whose name/object filter matches
-// (empty name / nil object = any). Observers are called on the posting thread, outside the lock.
-size_t post_notification(NSNotificationObj* n) {
+// (empty name / nil object = any). Observers are called on the posting thread, outside the lock. [up_to] leaves out those
+// that began to observe later (NotifEntry::number).
+size_t post_notification(NSNotificationObj* n, uint64_t up_to = UINT64_MAX) {
     if (!n) return 0;
     const std::string name = extract_cfstring(n->name);
     std::vector<NotifEntry> hits;
     {
         std::lock_guard lock(g_notif_mtx);
         for (const NotifEntry& e : g_notif_entries) {
+            if (e.number > up_to) continue;
             if (!e.name.empty() && e.name != name) continue;
             if (e.object && e.object != n->object) continue;
             hits.push_back(e);
@@ -1143,8 +1194,8 @@ size_t post_notification(NSNotificationObj* n) {
 
 // Posts a notification made here (make_notification, +1) and drops that reference afterwards, as the autorelease pool
 // around a Foundation post would; an observer that keeps it retains it. Until 2026-12-09 each one leaked.
-size_t post_new_notification(NSNotificationObj* n) {
-    const size_t c = post_notification(n);
+size_t post_new_notification(NSNotificationObj* n, uint64_t up_to = UINT64_MAX) {
+    const size_t c = post_notification(n, up_to);
     if (n) objc::release_object(n);
     return c;
 }
@@ -1310,6 +1361,13 @@ void set_screen_size(uint32_t width, uint32_t height, const char* why) {
     send_window_event(w, "windowDidChangeScreen:", "NSWindowDidChangeScreenNotification");
 }
 
+// The application becomes active once, after its launch, as on a Mac; one that turns its own event loop and never asks for a
+// launch does with its first window. It stays active from then on (-[NSApplication isActive] says the same): when the player
+// leaves, its windows lose the key state. Until 0.6.45 nobody was told. Path of Exile 2 took no skill, no aim and no click
+// in the world without it since its update of December 2026: before, its delegate set that flag at the launch (issue 223).
+bool g_launch_told = false, g_active_told = false;  // main thread
+void tell_application(const char* delegate_sel, const char* note_name);
+
 void look_whether_game_follows() {
     if (g_screen_change.at == 0.0 || event_timestamp() - g_screen_change.at < kFollowSeconds) return;
     g_screen_change.at = 0.0;
@@ -1332,6 +1390,12 @@ void deliver_pending_window_events() {
         set_screen_size(nw, nh, "");
     }
     look_whether_game_follows();
+    const bool activate = !g_active_told && (g_launch_told || g_key_window_pending.load(std::memory_order_acquire));
+    if (activate) {
+        g_active_told = true;
+        MLR_LOGI(kTag, "The application becomes active");
+        tell_application("applicationWillBecomeActive:", "NSApplicationWillBecomeActiveNotification");
+    }
     if (void* w = g_main_window_pending.exchange(nullptr, std::memory_order_acq_rel)) {
         // AppKit tells the window that became main (-makeMainWindow) and posts the notification, as for key below.
         send_window_event(w, "windowDidBecomeMain:", "NSWindowDidBecomeMainNotification");
@@ -1345,10 +1409,12 @@ void deliver_pending_window_events() {
             send_window_event(w, "windowDidBecomeKey:", "NSWindowDidBecomeKeyNotification");
         }
     }
+    if (activate) tell_application("applicationDidBecomeActive:", "NSApplicationDidBecomeActiveNotification");
     const int change = g_focus_change_pending.exchange(0, std::memory_order_acq_rel);
     void* w = g_key_window.load(std::memory_order_acquire);
     if (!change || !w) return;
     const bool active = change > 0;
+    if (!active) ui_tracks_reset();
     g_window_occluded.store(!active, std::memory_order_relaxed);
     if (active) {
         send_window_event(w, "windowDidChangeOcclusionState:", "NSWindowDidChangeOcclusionStateNotification");
@@ -1455,6 +1521,7 @@ const char* cf_string_get_cstr_ptr(void* s) {
     }
     auto* obj = static_cast<objc::ObjcObject*>(s);
     if (is_host_nsstring(obj)) return static_cast<CFStringObj*>(obj)->utf8.c_str();
+    if (is_foreign_string(obj)) return foreign_c_string(obj);
     auto* cstr = static_cast<AppleCFConstantString*>(s);
     if (cstr->flags == kCFConstUtf16) return utf16_constant_as_utf8(cstr);
     return cstr->str ? cstr->str : "";
@@ -1466,6 +1533,7 @@ const char* cf_string_get_cstr_ptr(void* s) {
 const char* cf_string_get_cstr_ptr_enc(void* s, uint32_t enc) {
     if (!s || !cf_is_string(s)) return nullptr;
     const bool utf8_compat = enc == 0x08000100 || enc == 0x0600 || enc == 0x0BFF;
+    if (is_foreign_string(static_cast<const objc::ObjcObject*>(s))) return utf8_compat ? foreign_own_c_string(s) : nullptr;
     if (utf8_compat) return cf_string_get_cstr_ptr(s);
     // For ASCII-only strings, ISO/Windows Latin-1 and MacRoman match UTF-8 bytes directly; otherwise let caller fall back.
     if (enc == 0x0201 || enc == 0x0500 || enc == 0) {
@@ -1626,10 +1694,14 @@ void* cf_array_create(void*, const void** vals, long count, void* callbacks) {
     return arr;
 }
 long cf_array_get_count(void* arr_raw) {
+    if (is_foreign_storage<CFArrayObj>(arr_raw)) return ask<long>(arr_raw, MLR_SEL("count"));
     auto* arr = static_cast<CFArrayObj*>(arr_raw);
     return arr ? static_cast<long>(arr->items.size()) : 0;
 }
 const void* cf_array_get_value(void* arr_raw, long idx) {
+    if (is_foreign_storage<CFArrayObj>(arr_raw)) {
+        return idx >= 0 && idx < ask<long>(arr_raw, MLR_SEL("count")) ? ask(arr_raw, MLR_SEL("objectAtIndex:"), idx) : nullptr;
+    }
     auto* arr = static_cast<CFArrayObj*>(arr_raw);
     if (!arr || idx < 0 || static_cast<size_t>(idx) >= arr->items.size()) return nullptr;
     return arr->items[static_cast<size_t>(idx)];
@@ -1638,7 +1710,8 @@ const void* cf_array_get_value(void* arr_raw, long idx) {
 // native plugin (DREDGE) walks a gamepad's elements with it; unresolved, the pad had no buttons and no axes for it.
 void cf_array_apply(void* arr_raw, long location, long length, void (*applier)(const void*, void*), void* ctx) {
     if (!arr_raw || !applier || cf_kind_of(arr_raw) != CfKind::kArray) return;
-    const auto& items = static_cast<CFArrayObj*>(arr_raw)->items;
+    const Readable<CFArrayObj> array(arr_raw);
+    const auto& items = array->items;
     const long n = static_cast<long>(items.size());
     if (location < 0 || length <= 0 || location >= n) return;
     const auto first = items.begin() + location;
@@ -1658,6 +1731,35 @@ std::string cf_plain_key(const void* key) {
     std::snprintf(buf, sizeof(buf), "\x03%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(key)));
     return buf;
 }
+// What `kv` has, or is to have, the object `key` under: cf_dictionary_key, which tells an object of any other class by its
+// address alone. In a program with Swift's libraries (a Dictionary with keys of the program's own type, handed over as an
+// NSDictionary) an object whose class has an -isEqual: of its own is found by it and by -hash, as in Foundation. Those with
+// one hash are numbered without a gap (last_with_hash keeps it so). `held` gives the object that is under a text now.
+constexpr char kOwnEquality[] = "\x05\x01";
+template <typename Held>
+std::string own_equality_key(const void* key, const Held& held) {
+    char stem[32];
+    std::snprintf(stem, sizeof(stem), "%s%llx.", kOwnEquality, static_cast<unsigned long long>(ask<uint64_t>(key, MLR_SEL("hash"))));
+    for (unsigned n = 0;; ++n) {
+        std::string text = stem + std::to_string(n);
+        const void* const other = held(text);
+        if (!other || other == key || ask<bool>(other, MLR_SEL("isEqual:"), key)) return text;
+    }
+}
+// The last object with the hash of the one under `k` (such a text), which has to take its place when that one goes.
+template <typename Held>
+std::string last_with_hash(const std::string& k, const Held& held) {
+    const std::string stem = k.substr(0, k.rfind('.') + 1);
+    unsigned n = static_cast<unsigned>(std::strtoul(k.c_str() + stem.size(), nullptr, 10));
+    while (held(stem + std::to_string(n + 1))) ++n;
+    return stem + std::to_string(n);
+}
+std::string object_key(const DictStore& kv, const void* key) {
+    if (!objc::foreign_seen() || !objc::raw_class_identity()) [[likely]] return cf_dictionary_key(key);
+    if (std::string text; cf_value_key(key, &text)) return text;
+    if (!game_equality(key)) return cf_dictionary_key(key);
+    return own_equality_key(key, [&](const std::string& text) { return kv.held_key(text); });
+}
 }  // namespace
 bool cf_plain_key_value(const std::string& text, void** out) {
     if (text.empty() || text[0] != '\x03') return false;
@@ -1667,7 +1769,7 @@ bool cf_plain_key_value(const std::string& text, void** out) {
 std::string cf_key_in(const void* dict, const void* key) {
     const auto* d = static_cast<const CFDictObj*>(dict);
     const bool plain = d->keys == CfKeys::kPlain || (d->keys == CfKeys::kUndecided && d->kv.empty());
-    return plain ? cf_plain_key(key) : cf_dictionary_key(key);
+    return plain ? cf_plain_key(key) : object_key(d->kv, key);
 }
 std::string cf_key_to_put(void* dict, const void* key) {
     auto* d = static_cast<CFDictObj*>(dict);
@@ -1701,6 +1803,11 @@ void* cf_dict_create(void*, const void** keys, const void** vals, long count, vo
     return d;
 }
 bool cf_dict_get_value_if_present(void* dict_raw, const void* key, const void** out_val) {
+    if (is_foreign_storage<CFDictObj>(dict_raw)) {
+        const void* const v = key ? ask(dict_raw, MLR_SEL("objectForKey:"), key) : nullptr;
+        if (v && out_val) *out_val = v;
+        return v != nullptr;
+    }
     auto* d = static_cast<CFDictObj*>(dict_raw);
     if (!d || (!key && d->keys == CfKeys::kObjects)) return false;
     auto it = d->kv.find(cf_key_in(d, key));
@@ -1832,7 +1939,10 @@ void* nsdata_dataWithBytes(objc::ObjcClass* cls, objc::SEL, const void* bytes, s
     }
     return objc::autorelease_fresh(d);
 }
+// Whoever reads the bytes has them until the pool closes, as on a Mac. Nothing of ours keeps a data object by plain pointer:
+// what is handed one copies its bytes or takes a reference (gone through on 2026-12-27).
 const void* nsdata_bytes(CFDataObj* self, objc::SEL) {
+    objc::vouch_unkept(self);
     return self && !self->bytes.empty() ? self->bytes.data() : nullptr;
 }
 size_t nsdata_length(CFDataObj* self, objc::SEL) {
@@ -1971,7 +2081,7 @@ void dict_put(CFDictObj* d, const std::string& k, void* v, void* key = nullptr) 
 }
 // An entry of a dictionary being made, before it owns its values (make_owning_dict).
 void dict_fill(CFDictObj* d, void* key, void* v) {
-    const std::string k = cf_dictionary_key(key);
+    const std::string k = object_key(d->kv, key);
     d->kv[k] = v;
     d->kv.hold_key(k, key);
 }
@@ -1979,7 +2089,20 @@ void dict_erase(CFDictObj* d, const std::string& k) {
     auto it = d->kv.find(k);
     if (it == d->kv.end()) return;
     void* old = it->second;
-    d->kv.erase(it);
+    const std::string last = k.starts_with(kOwnEquality) ? last_with_hash(k, [&](const std::string& text) { return d->kv.held_key(text); }) : std::string();
+    if (!last.empty() && last != k) [[unlikely]] {
+        const std::string place = k;  // may be the entry's own text
+        void* const key = d->kv.held_key(last);
+        void* const value = d->kv.find(last)->second;
+        dict_key_retain(key);
+        d->kv.erase(it);
+        d->kv.erase(d->kv.find(last));
+        d->kv.emplace(place, value);
+        d->kv.hold_key(place, key);
+        dict_key_release(key);
+    } else {
+        d->kv.erase(it);
+    }
     if (d->owns_values) ns_value_release(old);
 }
 void dict_clear(CFDictObj* d) {
@@ -2045,12 +2168,12 @@ void* nsdict_objectForKey(CFDictObj* self, objc::SEL, void* key) {
     if (!self || !key) return nullptr;
     // A string's key is its text (cf_value_key); one made at run time has it at hand.
     const bool has_text = cf_is_string(key) && is_host_nsstring(static_cast<const objc::ObjcObject*>(key));
-    auto it = has_text ? self->kv.find(static_cast<const CFStringObj*>(key)->utf8) : self->kv.find(cf_dictionary_key(key));
+    auto it = has_text ? self->kv.find(static_cast<const CFStringObj*>(key)->utf8) : self->kv.find(object_key(self->kv, key));
     return (it != self->kv.end()) ? it->second : nullptr;
 }
 void nsdict_setObjectForKey(CFDictObj* self, objc::SEL, void* val, void* key) {
     if (!self || !key) return;
-    std::string k = cf_dictionary_key(key);
+    std::string k = object_key(self->kv, key);
     if (val) dict_put(self, k, val, key);
     else dict_erase(self, k);
 }
@@ -2065,7 +2188,7 @@ void* nsmdict_cls_dict(objc::ObjcClass* cls, objc::SEL s) {
 void nsnc_addObserver(objc::ObjcObject*, objc::SEL, void* observer, objc::SEL sel, void* name, void* obj) {
     if (!observer || !sel) return;
     std::lock_guard lock(g_notif_mtx);
-    g_notif_entries.push_back({observer, sel, nullptr, nullptr, name ? extract_cfstring(name) : "", obj});
+    g_notif_entries.push_back({observer, sel, nullptr, nullptr, name ? extract_cfstring(name) : "", obj, ++g_notif_added});
     note_observer_locked(g_notif_entries.back());
 }
 // The center keeps its own copy of the block (Foundation copies it): the caller may pass a stack block, which is gone
@@ -2076,7 +2199,7 @@ void* nsnc_addObserverForName(objc::ObjcObject*, objc::SEL, void* name, void* ob
     void* copy = darwin_Block_copy(block);
     auto* tok = objc::alloc_object(objc::lookup_class("NSObject"), sizeof(objc::ObjcObject));
     std::lock_guard lock(g_notif_mtx);
-    g_notif_entries.push_back({nullptr, nullptr, copy, tok, name ? extract_cfstring(name) : "", obj});
+    g_notif_entries.push_back({nullptr, nullptr, copy, tok, name ? extract_cfstring(name) : "", obj, ++g_notif_added});
     note_observer_locked(g_notif_entries.back());
     return tok;
 }
@@ -2252,28 +2375,32 @@ objc::ObjcObject* nsapp_delegate(objc::ObjcObject*, objc::SEL) {
 }
 bool nsapp_setActivationPolicy(objc::ObjcObject*, objc::SEL, int64_t) { return true; }
 void nsapp_activateIgnoringOtherApps(objc::ObjcObject*, objc::SEL, bool) {}
-void nsapp_finishLaunching(objc::ObjcObject*, objc::SEL) {
-    if (g_app_delegate) {
-        // Both get the notification of that name, whose object is the application (Sniper Elite 4 asks it for that).
-        const auto tell = [](objc::SEL sel, const char* name) {
-            NSNotificationObj* n = make_notification(framework_string_constant(name), g_shared_app, nullptr);
-            objc::mlr_objc_msgSend(g_app_delegate, sel, n);
-            objc::release_object(n);
-        };
-        // NSApplicationDelegate methods are optional: AppKit only sends the ones the delegate implements
-        // (GameApplicationDelegate has no applicationWillFinishLaunching:, which logged as unimplemented).
-        objc::SEL will_sel = objc::register_selector("applicationWillFinishLaunching:");
-        const bool has_will = reinterpret_cast<bool (*)(void*, objc::SEL, objc::SEL)>(objc::mlr_objc_msgSend)(
-            g_app_delegate, objc::register_selector("respondsToSelector:"), will_sel);
-        if (has_will) tell(will_sel, "NSApplicationWillFinishLaunchingNotification");
-        objc::SEL did_sel = objc::register_selector("applicationDidFinishLaunching:");
-        const bool has_did = reinterpret_cast<bool (*)(void*, objc::SEL, objc::SEL)>(objc::mlr_objc_msgSend)(
-            g_app_delegate, objc::register_selector("respondsToSelector:"), did_sel);
-        if (!has_did) return;
-        MLR_LOGI(kTag, "Invoking [delegate applicationDidFinishLaunching:]");
-        tell(did_sel, "NSApplicationDidFinishLaunchingNotification");
-        MLR_LOGI(kTag, "Returned from [delegate applicationDidFinishLaunching:]");
+bool delegate_responds(const char* name) {
+    return g_app_delegate && reinterpret_cast<bool (*)(void*, objc::SEL, objc::SEL)>(objc::mlr_objc_msgSend)(
+        g_app_delegate, objc::register_selector("respondsToSelector:"), objc::register_selector(name));
+}
+// An event of the application itself: its delegate's method, where it has one (all of NSApplicationDelegate is optional),
+// and the notification of that name, whose object is the application (Sniper Elite 4 asks it for that). On a Mac the
+// delegate is one of the observers. One that begins to observe while the delegate still works is not told of this event
+// any more: Path of Exile's loads for seconds in -applicationDidFinishLaunching:.
+void tell_application(const char* delegate_sel, const char* note_name) {
+    uint64_t known = 0;
+    {
+        std::lock_guard lock(g_notif_mtx);
+        known = g_notif_added;
     }
+    NSNotificationObj* n = make_notification(framework_string_constant(note_name), g_shared_app, nullptr);
+    if (delegate_responds(delegate_sel)) {
+        MLR_LOGI(kTag, "Invoking [delegate %s]", delegate_sel);
+        objc::mlr_objc_msgSend(g_app_delegate, objc::register_selector(delegate_sel), n);
+        MLR_LOGI(kTag, "Returned from [delegate %s]", delegate_sel);
+    }
+    if (const size_t observers = post_new_notification(n, known)) MLR_LOGI(kTag, "%s told to %zu observer(s)", note_name, observers);
+}
+void nsapp_finishLaunching(objc::ObjcObject*, objc::SEL) {
+    tell_application("applicationWillFinishLaunching:", "NSApplicationWillFinishLaunchingNotification");
+    tell_application("applicationDidFinishLaunching:", "NSApplicationDidFinishLaunchingNotification");
+    g_launch_told = true;
 }
 // --- The player's "quit" (request_app_quit) -----------------------------------------------------------------------
 // As Cmd+Q does on a Mac, on the main thread: -applicationShouldTerminate: of the delegate (it may save and answer
@@ -2283,10 +2410,6 @@ std::atomic<bool> g_quit_requested{false};
 std::atomic<int> g_quit_state{0};  // 0 none, 1 asked, 2 the game is done
 bool g_in_nsapp_run = false;       // main thread only
 
-bool delegate_responds(const char* name) {
-    return g_app_delegate && reinterpret_cast<bool (*)(void*, objc::SEL, objc::SEL)>(objc::mlr_objc_msgSend)(
-        g_app_delegate, objc::register_selector("respondsToSelector:"), objc::register_selector(name));
-}
 void finish_quit_on_main() {
     if (delegate_responds("applicationWillTerminate:")) {
         objc::mlr_objc_msgSend(g_app_delegate, objc::register_selector("applicationWillTerminate:"), nullptr);
@@ -2375,6 +2498,7 @@ void nsapp_run(objc::ObjcObject* self, objc::SEL sel) {
     }
     darwin_dispatch_set_main_queue_waker(nullptr);
     MLR_LOGI(kTag, "nsapp_run exited (should_quit=%d)", g_should_quit.load() ? 1 : 0);
+    if (g_should_quit.load(std::memory_order_relaxed)) audio::audio_shutdown_for_exit();
 }
 void nsapp_terminate(objc::ObjcObject*, objc::SEL sel, void*) {
     MLR_LOGW(kTag, "nsapp_terminate called via selector %s", sel ? sel : "?");
@@ -2387,12 +2511,8 @@ void nsapp_terminate(objc::ObjcObject*, objc::SEL sel, void*) {
 // Unity's player calls it from PlayerMain (UnityPlayer.dylib +0xd38888, Disco Elysium 0.1.80) and has no other
 // reference to its delegate class PlayerAppDelegate: only MainMenu.nib names it. The Witcher 2 (eON) calls it too.
 //
-// Nibs are not decoded here. The delegate is found from what is certain in the nib: the names of the classes it
-// instantiates are plain ASCII in both nib formats (NIBArchive class table, NSKeyedArchiver $classname / NSClassName),
-// so every identifier in the nib's files is looked up among the game's ObjC classes, and the ones that implement
-// -applicationDidFinishLaunching: or -applicationWillFinishLaunching: themselves are delegate candidates. Exactly one
-// becomes NSApp's delegate (alloc / init / setDelegate:); none or several: logged, no delegate. The menu and the other
-// objects of the nib are not made.
+// The objects of the nib are not made here (nor the menu), only its delegate (alloc / init / setDelegate:), see
+// app_delegate_class: what the nib connects to the application's "delegate" outlet, or else what its class names say.
 namespace {
 std::string read_file_bytes(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
@@ -2458,6 +2578,134 @@ void window_shown(void* window);
 bool window_waits_to_show(const void* window);
 // Builds a NIBArchive main nib that has a view of the game's class (frameworks_controls.inl).
 void load_main_nib(const std::string& nib);
+// What a keyed-archive nib file says: its strings, and the class at the other end of the application's "delegate" outlet
+// ("" when it has none) (frameworks_app_extra.inl).
+void read_nib_names(const std::string& file, std::vector<std::string>& strings, std::string& app_delegate);
+namespace {
+// Of several classes the one that belongs to the image `caller` lies in: more of its methods are there than elsewhere.
+// Who calls NSApplicationMain is the program or its engine; a plug-in's class with the same callbacks is of another image.
+// nullptr when that is not true of exactly one. (By the methods, not by the callback itself: a plug-in may have exchanged
+// it, as UniversalDeepLink.framework does in its +load.)
+objc::ObjcClass* class_of_the_callers_image(const std::vector<objc::ObjcClass*>& classes, const void* caller) {
+    const auto image_of = [](const void* address) -> const void* {
+        struct {
+            const char* file = nullptr;
+            const void* base = nullptr;
+            const char* symbol = nullptr;
+            const void* symbol_at = nullptr;
+        } info;  // Dl_info
+        return darwin_dladdr(address, &info) ? info.base : nullptr;
+    };
+    const void* const own = image_of(caller);
+    if (!own) return nullptr;
+    objc::ObjcClass* found = nullptr;
+    for (objc::ObjcClass* c : classes) {
+        size_t here = 0;
+        for (const auto& [name, imp] : c->methods) here += image_of(reinterpret_cast<const void*>(imp)) == own ? 1 : 0;
+        if (here * 2 <= c->methods.size()) continue;
+        if (found) return nullptr;
+        found = c;
+    }
+    return found;
+}
+}  // namespace
+
+// The class of the application's delegate, from the compiled files of the main nib or storyboard `what`; nullptr when
+// nothing says it. In this order:
+//  - what a keyed-archive nib connects to the "delegate" outlet of the application;
+//  - the only class of the game that the files name and that has a launch callback of its own
+//    (-applicationDidFinishLaunching: / -applicationWillFinishLaunching:). A keyed archive's strings are read one by one:
+//    in the raw bytes a name runs into the marker of the next object ("PlayerAppDelegateXdelegate", Gear.Club Stradale
+//    1.32.0). In a NIBArchive the class names stand apart, every identifier of the file is looked up;
+//  - the only class of the game with such a callback at all;
+//  - of several, the one of the image that called NSApplicationMain (`caller`).
+// Without a delegate a Unity player never starts: its run loop waits for ever with no frame (Paralives 0.3.33).
+objc::ObjcClass* app_delegate_class(const std::vector<std::string>& files, const std::string& what, const void* caller) {
+    std::vector<objc::ObjcClass*> candidates;
+    std::unordered_set<std::string> seen;
+    std::string classes_found;
+    std::string sizes;          // bytes read from each nib file, for the log
+    std::string classes_other;  // names that are classes of the runtime, not of the game (not NS*)
+    const auto consider = [&](const std::string& name) {
+        if (!seen.insert(name).second) return;
+        objc::ObjcClass* cls = objc::lookup_class(name.c_str());
+        if (!cls) return;
+        if (!cls->from_game) {
+            if (name.rfind("NS", 0) != 0) classes_other += (classes_other.empty() ? "" : ", ") + name;
+            return;
+        }
+        classes_found += (classes_found.empty() ? "" : ", ") + name;
+        if (class_implements_itself(cls, "applicationDidFinishLaunching:") ||
+            class_implements_itself(cls, "applicationWillFinishLaunching:")) {
+            candidates.push_back(cls);
+        }
+    };
+    for (const auto& f : files) {
+        const std::string bytes = read_file_bytes(f);
+        sizes += (sizes.empty() ? "" : ", ") + std::to_string(bytes.size());
+        if (bytes.empty()) {
+            MLR_LOGW(kTag, "NSApplicationMain: nib file %s read empty (errno %d)", f.c_str(), errno);
+            continue;
+        }
+        char head[3 * 8 + 1] = {};
+        for (size_t k = 0; k < 8 && k < bytes.size(); ++k) {
+            std::snprintf(head + k * 3, 4, "%02x ", static_cast<unsigned char>(bytes[k]));
+        }
+        const size_t zeros = static_cast<size_t>(std::count(bytes.begin(), bytes.end(), '\0'));
+        MLR_LOGI(kTag, "NSApplicationMain: nib file %s: %zu bytes, starts %s(%zu zero bytes)", f.c_str(), bytes.size(),
+                 head, zeros);
+        if (bytes.compare(0, 6, "bplist") == 0) {
+            std::vector<std::string> strings;
+            std::string name;
+            read_nib_names(f, strings, name);
+            if (objc::ObjcClass* cls = objc::lookup_class(name.c_str()); cls && cls->from_game) {
+                MLR_LOGI(kTag, "NSApplicationMain: nib '%s' connects the application's delegate to %s", what.c_str(), name.c_str());
+                return cls;
+            }
+            for (const std::string& s : strings) consider(s);
+            continue;
+        }
+        for (size_t i = 0; i < bytes.size();) {
+            const auto c = static_cast<unsigned char>(bytes[i]);
+            if (!(std::isalpha(c) || c == '_')) {
+                ++i;
+                continue;
+            }
+            size_t j = i;
+            while (j < bytes.size() && (std::isalnum(static_cast<unsigned char>(bytes[j])) || bytes[j] == '_')) ++j;
+            if (j - i >= 3 && j - i < 128) consider(bytes.substr(i, j - i));
+            i = j;
+        }
+    }
+    if (files.empty()) {
+        MLR_LOGW(kTag, "NSApplicationMain: main nib / storyboard '%s' not found under %s/Contents/Resources: no delegate from it",
+                 what.c_str(), g_bundle_dir.c_str());
+    } else {
+        MLR_LOGI(kTag, "NSApplicationMain: nib '%s' (%zu file(s), %s bytes) names game classes: %s; other classes: %s",
+                 what.c_str(), files.size(), sizes.c_str(), classes_found.empty() ? "none" : classes_found.c_str(),
+                 classes_other.empty() ? "none" : classes_other.c_str());
+    }
+    if (candidates.empty()) {
+        candidates = objc::game_classes_implementing("applicationDidFinishLaunching:");
+        for (objc::ObjcClass* c : objc::game_classes_implementing("applicationWillFinishLaunching:")) {
+            if (std::find(candidates.begin(), candidates.end(), c) == candidates.end()) candidates.push_back(c);
+        }
+        std::string names;
+        for (const objc::ObjcClass* c : candidates) names += (names.empty() ? "" : ", ") + std::string(c->name ? c->name : "?");
+        MLR_LOGW(kTag, "NSApplicationMain: no delegate from the nib; game classes with a launch callback: %s",
+                 names.empty() ? "none" : names.c_str());
+    }
+    if (candidates.size() > 1) {
+        if (objc::ObjcClass* own = class_of_the_callers_image(candidates, caller)) {
+            MLR_LOGI(kTag, "NSApplicationMain: of %zu classes with a launch callback %s is the caller's", candidates.size(), own->name);
+            return own;
+        }
+    }
+    if (candidates.size() == 1) return candidates[0];
+    MLR_LOGW(kTag, "NSApplicationMain: %zu delegate candidates (classes implementing applicationDidFinishLaunching: / "
+             "applicationWillFinishLaunching:): no delegate set", candidates.size());
+    return nullptr;
+}
 
 int ns_application_main(int argc, const char** argv) {
     (void)argv;  // the program arguments are already the runtime's (darwin_set_program_args, _NSGetArgv)
@@ -2491,88 +2739,14 @@ int ns_application_main(int argc, const char** argv) {
         std::vector<std::string> files;
         if (!nib.empty()) add_nib_files(find_ui_resource(nib + ".nib"), files);
         for (const std::string& n : list_nibs(storyboard_dir)) add_nib_files(storyboard_dir + "/" + n, files);
-        std::vector<objc::ObjcClass*> candidates;
-        std::unordered_set<std::string> seen;
-        std::string classes_found;
-        std::string sizes;  // bytes read from each nib file, for the log
-        std::string classes_other;  // names that are classes of the runtime, not of the game (not NS*)
-        for (const auto& f : files) {
-            const std::string bytes = read_file_bytes(f);
-            sizes += (sizes.empty() ? "" : ", ") + std::to_string(bytes.size());
-            if (bytes.empty()) {
-                MLR_LOGW(kTag, "NSApplicationMain: nib file %s read empty (errno %d)", f.c_str(), errno);
-            } else {
-                char head[3 * 8 + 1] = {};
-                for (size_t k = 0; k < 8 && k < bytes.size(); ++k) {
-                    std::snprintf(head + k * 3, 4, "%02x ", static_cast<unsigned char>(bytes[k]));
-                }
-                const size_t zeros = static_cast<size_t>(std::count(bytes.begin(), bytes.end(), '\0'));
-                MLR_LOGI(kTag, "NSApplicationMain: nib file %s: %zu bytes, starts %s(%zu zero bytes)", f.c_str(),
-                         bytes.size(), head, zeros);
-            }
-            size_t i = 0;
-            while (i < bytes.size()) {
-                const auto c = static_cast<unsigned char>(bytes[i]);
-                if (!(std::isalpha(c) || c == '_')) {
-                    ++i;
-                    continue;
-                }
-                size_t j = i;
-                while (j < bytes.size() && (std::isalnum(static_cast<unsigned char>(bytes[j])) || bytes[j] == '_')) ++j;
-                if (j - i >= 3 && j - i < 128) {
-                    std::string name = bytes.substr(i, j - i);
-                    if (seen.insert(name).second) {
-                        objc::ObjcClass* cls = objc::lookup_class(name.c_str());
-                        if (cls && !cls->from_game && name.rfind("NS", 0) != 0) {
-                            classes_other += (classes_other.empty() ? "" : ", ") + name;
-                        }
-                        if (cls && cls->from_game) {
-                            classes_found += (classes_found.empty() ? "" : ", ") + name;
-                            if (class_implements_itself(cls, "applicationDidFinishLaunching:") ||
-                                class_implements_itself(cls, "applicationWillFinishLaunching:")) {
-                                candidates.push_back(cls);
-                            }
-                        }
-                    }
-                }
-                i = j;
-            }
-        }
-        if (files.empty()) {
-            MLR_LOGW(kTag, "NSApplicationMain: main nib '%s' / storyboard '%s' not found under %s/Resources: no delegate from it",
-                     nib.c_str(), storyboard.c_str(), contents.c_str());
-        } else {
-            MLR_LOGI(kTag, "NSApplicationMain: nib '%s' (%zu file(s), %s bytes) names game classes: %s; other classes: %s",
-                     nib.empty() ? storyboard.c_str() : nib.c_str(), files.size(), sizes.c_str(),
-                     classes_found.empty() ? "none" : classes_found.c_str(),
-                     classes_other.empty() ? "none" : classes_other.c_str());
-        }
-        // Nothing usable from the nib (not found, not read, or no class of it is a delegate): the game's own classes
-        // that implement the launch callbacks. Without a delegate a Unity player never starts (Paralives 0.3.33: the
-        // run loop waited for ever with no frame).
-        if (candidates.empty()) {
-            std::vector<objc::ObjcClass*> all = objc::game_classes_implementing("applicationDidFinishLaunching:");
-            for (objc::ObjcClass* c : objc::game_classes_implementing("applicationWillFinishLaunching:")) {
-                if (std::find(all.begin(), all.end(), c) == all.end()) all.push_back(c);
-            }
-            std::string names;
-            for (const objc::ObjcClass* c : all) names += (names.empty() ? "" : ", ") + std::string(c->name ? c->name : "?");
-            MLR_LOGW(kTag, "NSApplicationMain: no delegate from the nib; game classes with a launch callback: %s",
-                     names.empty() ? "none" : names.c_str());
-            if (all.size() == 1) candidates = all;
-        }
-        if (candidates.size() == 1) {
+        if (objc::ObjcClass* cls = app_delegate_class(files, nib.empty() ? storyboard : nib, __builtin_return_address(0))) {
             static const objc::SEL s_alloc = objc::register_selector("alloc");
             static const objc::SEL s_init = objc::register_selector("init");
             static const objc::SEL s_set_delegate = objc::register_selector("setDelegate:");
-            void* del = objc::mlr_objc_msgSend(objc::mlr_objc_msgSend(candidates[0], s_alloc), s_init);
+            void* del = objc::mlr_objc_msgSend(objc::mlr_objc_msgSend(cls, s_alloc), s_init);
             objc::mlr_objc_msgSend(app, s_set_delegate, del);
             objc::release_object(static_cast<objc::ObjcObject*>(del));  // NSApp keeps it (nsapp_setDelegate)
-            MLR_LOGI(kTag, "NSApplicationMain: delegate from the nib: %s %p", candidates[0]->name, del);
-        } else if (!files.empty()) {
-            MLR_LOGW(kTag, "NSApplicationMain: %zu delegate candidates in the nib (classes implementing "
-                     "applicationDidFinishLaunching: / applicationWillFinishLaunching:): no delegate set",
-                     candidates.size());
+            MLR_LOGI(kTag, "NSApplicationMain: delegate %s %p", cls->name, del);
         }
     }
     if (!storyboard_dir.empty()) show_initial_controller(storyboard_dir);
@@ -2955,7 +3129,7 @@ std::atomic<double> g_gp_when_s[kSlotCount];
 std::atomic<double> g_gp_shown_s{0.0};
 GCControllerObj* g_vctrl = nullptr;
 std::function<GCControllerObj*(bool snapshot)> g_gc_build_controller;  // register_virtual_game_controller
-std::atomic<bool> g_gc_handlers_set{false};  // the game installed a value / pressed-changed handler
+std::atomic<bool> g_gc_handlers_set{false};  // the game installed a value / pressed-changed handler on the pad
 bool pad_has_handlers() { return g_gc_handlers_set.load(std::memory_order_acquire); }
 std::atomic<bool> g_gc_element_handlers_set{false};  // ... on single buttons / sticks, not on the whole pad only
 std::atomic<bool> g_gc_pad_read{false};       // the game asked the controller for its profile (gc_gamepad_read_by_game)
@@ -3102,9 +3276,14 @@ using GcPadFn = void (*)(void*, void*, float, float);
 using GcGamepadFn = void (*)(void*, void*, void*);
 using GcPausedFn = void (*)(void*, void*);  // GCControllerPausedHandler void (^)(GCController*)
 
-void gc_set_handler(void** slot, void* block, const char* what, const char* elem, bool whole_pad = false) {
-    if (block) g_gc_handlers_set.store(true, std::memory_order_release);
-    if (block && !whole_pad) g_gc_element_handlers_set.store(true, std::memory_order_release);
+// What a handler is set on. One on the keyboard or the mouse says nothing of how the game takes the pad: up to 0.6.47 it
+// counted as one on a single button, and the pad waited for a player index that nobody would ever set. Sniper Elite 4
+// sets -[GCKeyboardInput setKeyChangedHandler:] and reads the pad itself, from +[GCController current], each frame.
+enum GcHandlerOn { kOnPadElement, kOnWholePad, kOnOtherDevice };
+
+void gc_set_handler(void** slot, void* block, const char* what, const char* elem, GcHandlerOn on = kOnPadElement) {
+    if (block && on != kOnOtherDevice) g_gc_handlers_set.store(true, std::memory_order_release);
+    if (block && on == kOnPadElement) g_gc_element_handlers_set.store(true, std::memory_order_release);
     void* copy = block ? darwin_Block_copy(block) : nullptr;
     void* old = nullptr;
     {
@@ -3113,6 +3292,11 @@ void gc_set_handler(void** slot, void* block, const char* what, const char* elem
     }
     if (old) darwin_Block_release(old);  // outside the lock: what the block holds may go with it
     MLR_LOGI(kTag, "GameController: %s %s on %s", what, block ? "set" : "cleared", elem ? elem : "?");
+}
+
+// The keys and the mouse's buttons are elements of the same classes as the pad's.
+GcHandlerOn gc_handler_on(int slot, bool whole_pad = false) {
+    return is_key_slot(slot) || is_mouse_slot(slot) ? kOnOtherDevice : whole_pad ? kOnWholePad : kOnPadElement;
 }
 
 void gc_fire_gamepad(GCElementObj* e) {
@@ -3650,7 +3834,7 @@ void register_virtual_game_controller() {
         return elem_value(e) > 0.0f;
     }));
     objc::register_method(cls_btn, "setValueChangedHandler:", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL, void* blk) {
-        if (e) gc_set_handler(&e->value_handler, blk, "valueChangedHandler", e->name);
+        if (e) gc_set_handler(&e->value_handler, blk, "valueChangedHandler", e->name, gc_handler_on(e->slot));
     }));
     objc::register_method(cls_btn, "valueChangedHandler", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* {
         return e ? __atomic_load_n(&e->value_handler, __ATOMIC_ACQUIRE) : nullptr;
@@ -3658,7 +3842,8 @@ void register_virtual_game_controller() {
     // A handler on the home button says nothing about players: a program may watch it for a menu of its own and read the
     // rest of the pad in another way, naming a player at the first press (nxnative's front ends).
     objc::register_method(cls_btn, "setPressedChangedHandler:", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL, void* blk) {
-        if (e) gc_set_handler(&e->pressed_handler, blk, "pressedChangedHandler", e->name, e->slot == kSlotHome);
+        if (e) gc_set_handler(&e->pressed_handler, blk, "pressedChangedHandler", e->name,
+                              gc_handler_on(e->slot, e->slot == kSlotHome));
     }));
     objc::register_method(cls_btn, "pressedChangedHandler", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* {
         return e ? __atomic_load_n(&e->pressed_handler, __ATOMIC_ACQUIRE) : nullptr;
@@ -3667,7 +3852,7 @@ void register_virtual_game_controller() {
         return elem_value(e);
     }));
     objc::register_method(cls_axis, "setValueChangedHandler:", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL, void* blk) {
-        if (e) gc_set_handler(&e->value_handler, blk, "valueChangedHandler", e->name);
+        if (e) gc_set_handler(&e->value_handler, blk, "valueChangedHandler", e->name, gc_handler_on(e->slot));
     }));
     objc::register_method(cls_axis, "valueChangedHandler", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* {
         return e ? __atomic_load_n(&e->value_handler, __ATOMIC_ACQUIRE) : nullptr;
@@ -3684,7 +3869,7 @@ void register_virtual_game_controller() {
     };
     for (int k = 0; k < 6; ++k) objc::register_method(cls_pad, kPartSels[k], kPartImps[k]);
     objc::register_method(cls_pad, "setValueChangedHandler:", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL, void* blk) {
-        if (e) gc_set_handler(&e->value_handler, blk, "valueChangedHandler", e->name);
+        if (e) gc_set_handler(&e->value_handler, blk, "valueChangedHandler", e->name, gc_handler_on(e->slot));
     }));
     objc::register_method(cls_pad, "valueChangedHandler", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* {
         return e ? __atomic_load_n(&e->value_handler, __ATOMIC_ACQUIRE) : nullptr;
@@ -3708,7 +3893,7 @@ void register_virtual_game_controller() {
     objc::register_method(cls_gp, "controller", reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->controller : nullptr; }));
     objc::register_method(cls_gp, "device", reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->controller : nullptr; }));
     objc::register_method(cls_gp, "setValueChangedHandler:", reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL, void* blk) {
-        if (g) gc_set_handler(&g->value_handler, blk, "valueChangedHandler", "extendedGamepad", true);
+        if (g) gc_set_handler(&g->value_handler, blk, "valueChangedHandler", "extendedGamepad", kOnWholePad);
     }));
     objc::register_method(cls_gp, "valueChangedHandler", reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* {
         return g ? __atomic_load_n(&g->value_handler, __ATOMIC_ACQUIRE) : nullptr;
@@ -3760,7 +3945,7 @@ void register_virtual_game_controller() {
         objc::register_method(cls_min, "scroll", reinterpret_cast<IMP>(+[](GCMouseInputObj* m, objc::SEL) -> void* { return m ? m->scroll : nullptr; }));
         objc::register_method(cls_min, "device", reinterpret_cast<IMP>(+[](GCMouseInputObj* m, objc::SEL) -> void* { return m ? m->mouse : nullptr; }));
         objc::register_method(cls_min, "setMouseMovedHandler:", reinterpret_cast<IMP>(+[](GCMouseInputObj* m, objc::SEL, void* blk) {
-            if (m) gc_set_handler(&m->moved_handler, blk, "mouseMovedHandler", "mouseInput");
+            if (m) gc_set_handler(&m->moved_handler, blk, "mouseMovedHandler", "mouseInput", kOnOtherDevice);
         }));
         objc::register_method(cls_min, "mouseMovedHandler", reinterpret_cast<IMP>(+[](GCMouseInputObj* m, objc::SEL) -> void* {
             return m ? __atomic_load_n(&m->moved_handler, __ATOMIC_ACQUIRE) : nullptr;
@@ -3814,7 +3999,7 @@ void register_virtual_game_controller() {
         g_vkeyboard = kb;
 
         objc::register_method(cls_kin, "setKeyChangedHandler:", reinterpret_cast<IMP>(+[](GCKeyboardInputObj* k, objc::SEL, void* blk) {
-            if (k) gc_set_handler(&k->key_handler, blk, "keyChangedHandler", "keyboardInput");
+            if (k) gc_set_handler(&k->key_handler, blk, "keyChangedHandler", "keyboardInput", kOnOtherDevice);
         }));
         objc::register_method(cls_kin, "keyChangedHandler", reinterpret_cast<IMP>(+[](GCKeyboardInputObj* k, objc::SEL) -> void* {
             return k ? __atomic_load_n(&k->key_handler, __ATOMIC_ACQUIRE) : nullptr;
@@ -3993,7 +4178,7 @@ void register_virtual_game_controller() {
     // macOS 10.9's way to hear of the pause button, still called on a press of the menu button (pump_virtual_gamepad),
     // as well as the button's own handlers. Up to 0.5.44 the block was dropped: Baldur's Gate 3's Start did nothing.
     objc::register_method(cls_ctrl, "setControllerPausedHandler:", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL, void* blk) {
-        if (c) gc_set_handler(&c->paused_handler, blk, "controllerPausedHandler", "controller", true);
+        if (c) gc_set_handler(&c->paused_handler, blk, "controllerPausedHandler", "controller", kOnWholePad);
     }));
     objc::register_method(cls_ctrl, "controllerPausedHandler", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL) -> void* {
         return c ? __atomic_load_n(&c->paused_handler, __ATOMIC_ACQUIRE) : nullptr;
@@ -4175,6 +4360,7 @@ std::string cf_string_utf8(const void* s) {
     }
     const auto* obj = static_cast<const objc::ObjcObject*>(s);
     if (is_host_nsstring(obj)) return static_cast<const CFStringObj*>(obj)->utf8;
+    if (is_foreign_string(obj)) return foreign_string(obj);
     const auto* c = static_cast<const AppleCFConstantString*>(s);
     if (!c->str || c->length >= (1u << 24)) return {};
     if (c->flags == kCFConstUtf16) return utf16_to_utf8(reinterpret_cast<const char16_t*>(c->str), c->length);
@@ -4186,14 +4372,44 @@ std::string_view cf_string_view(const void* s, std::string& made) {
         const auto* obj = static_cast<const objc::ObjcObject*>(s);
         if (is_host_nsstring(obj)) return static_cast<const CFStringObj*>(obj)->utf8;
         const auto* c = static_cast<const AppleCFConstantString*>(s);
-        if (c->str && c->length < (1u << 24) && c->flags != kCFConstUtf16) return {c->str, c->length};
+        if (!is_foreign_string(obj) && c->str && c->length < (1u << 24) && c->flags != kCFConstUtf16) return {c->str, c->length};
     }
     made = cf_string_utf8(s);
     return made;
 }
 
+namespace {
+// The UTF-16 text of `s`. Swift's String over a string of ours that is not ASCII reads it unit by unit or a few at a time
+// (-characterAtIndex:, -getCharacters:range:), and the whole text turned for each made counting the characters of 65000
+// take minutes. In a program with Swift's libraries the last long one a thread has read is kept with its text; it is held,
+// so nothing else can come to its address, and one that can change is not kept. Otherwise `made` gets it.
+std::u16string_view string_units(const void* s, std::u16string& made) {
+    const auto* str = static_cast<const CFStringObj*>(s);
+    if (objc::foreign_seen() && objc::raw_class_identity() && s && plausible_object(s) && str->isa == g_cls_nsstring && is_host_nsstring(str) && str->utf8.size() > 64) {
+        struct Kept {
+            void* of = nullptr;
+            std::u16string units;
+            ~Kept() { ns_value_release(of); }
+        };
+        static thread_local Kept t_kept;
+        if (t_kept.of != s) {
+            t_kept.units = utf8_to_utf16(str->utf8);
+            void* const before = std::exchange(t_kept.of, const_cast<void*>(s));
+            ns_value_retain(t_kept.of);
+            ns_value_release(before);
+        }
+        return t_kept.units;
+    }
+    made = cf_string_utf16(s);
+    return made;
+}
+}  // namespace
+
 uint16_t cf_string_unit(const void* s, uint64_t i) {
     if (s && cf_is_string(s) && !is_host_nsstring(static_cast<const objc::ObjcObject*>(s))) {
+        if (is_foreign_string(static_cast<const objc::ObjcObject*>(s))) {
+            return i < ask<uint64_t>(s, MLR_SEL("length")) ? ask<uint16_t>(s, MLR_SEL("characterAtIndex:"), i) : 0;
+        }
         const auto* c = static_cast<const AppleCFConstantString*>(s);
         if (c->flags == kCFConstUtf16 && c->str && c->length < (1u << 24)) {
             return i < c->length ? static_cast<uint16_t>(reinterpret_cast<const char16_t*>(c->str)[i]) : 0;
@@ -4210,14 +4426,15 @@ uint16_t cf_string_unit(const void* s, uint64_t i) {
     }
     while (k < want && static_cast<uint8_t>(t[k]) < 0x80) ++k;
     if (k == want) return i < t.size() ? static_cast<uint8_t>(t[static_cast<size_t>(i)]) : 0;
-    const std::u16string u = utf8_to_utf16(t);
+    std::u16string units;
+    const std::u16string_view u = string_units(s, units);
     return i < u.size() ? static_cast<uint16_t>(u[static_cast<size_t>(i)]) : 0;
 }
 
 std::u16string cf_string_utf16(const void* s) {
     if (s && cf_is_string(s) && !is_host_nsstring(static_cast<const objc::ObjcObject*>(s))) {
         const auto* c = static_cast<const AppleCFConstantString*>(s);
-        if (c->flags == kCFConstUtf16 && c->str && c->length < (1u << 24)) {
+        if (!is_foreign_string(static_cast<const objc::ObjcObject*>(s)) && c->flags == kCFConstUtf16 && c->str && c->length < (1u << 24)) {
             return std::u16string(reinterpret_cast<const char16_t*>(c->str), c->length);
         }
     }
@@ -4225,6 +4442,16 @@ std::u16string cf_string_utf16(const void* s) {
 }
 
 void* cf_make_string(const std::string& utf8) { return make_nsstring(utf8); }
+
+bool cf_is_foreign_kind(const void* obj, CfKind kind) {
+    switch (kind) {
+        case CfKind::kArray: return is_foreign_storage<CFArrayObj>(obj);
+        case CfKind::kDictionary: return is_foreign_storage<CFDictObj>(obj);
+        case CfKind::kData: return is_foreign_storage<CFDataObj>(obj);
+        default: return false;
+    }
+}
+void* cf_copy_of_foreign(const void* obj) { return own_copy(obj, false); }
 
 namespace {
 struct KeyContents {
@@ -4271,7 +4498,8 @@ bool cf_value_key(const void* key, std::string* text) {
         return *text = buf, true;
     }
     if (cf_kind_of(key) == CfKind::kData) {
-        const auto& b = static_cast<const CFDataObj*>(key)->bytes;
+        const Readable<CFDataObj> data(key);
+        const auto& b = data->bytes;
         *text = '\x04';
         text->append(reinterpret_cast<const char*>(b.data()), b.size());
         return true;
@@ -4348,6 +4576,7 @@ bool cf_number_value(const void* obj, CfNumberValue* out) {
     }
     if (instance_of(obj, g_cls_nsnumber)) {  // NSNumber and __NSCFBoolean
         const auto* n = static_cast<const CFNumberObj*>(obj);
+        if (n->isa != g_cls_nsnumber && n->isa != g_cls_cfboolean && objc::is_foreign(obj)) return foreign_number(obj, out);
         *out = CfNumberValue{n->i64, n->f64, n->is_float, false};
         return true;
     }
@@ -4375,7 +4604,10 @@ void request_display_resize(uint32_t width, uint32_t height) {
     wake_main_run_loop();
 }
 
-void set_virtual_gamepad_state(const VirtualGamepadState& st) {
+void set_virtual_gamepad_state(const VirtualGamepadState& given) {
+    // A stick at rest is 0 and not -0, which the axes that are turned round (up is down on Android) come as.
+    VirtualGamepadState st = given;
+    for (float* axis : {&st.lx, &st.ly, &st.rx, &st.ry}) *axis += 0.0f;
     {
         std::lock_guard lock(g_gp_mtx);
         const VirtualGamepadState& o = g_gp_pending;
@@ -4394,14 +4626,24 @@ void set_virtual_gamepad_state(const VirtualGamepadState& st) {
         g_polled_lt.feed(st.lt);
         g_polled_rt.feed(st.rt);
         constexpr float kMoved = 0.3f;
-        g_pad_used = g_pad_used || st.buttons != 0 || st.lt > kMoved || st.rt > kMoved || std::fabs(st.lx) > kMoved ||
-                     std::fabs(st.ly) > kMoved || std::fabs(st.rx) > kMoved || std::fabs(st.ry) > kMoved;
+        const bool in_use = st.buttons != 0 || st.lt > kMoved || st.rt > kMoved || std::fabs(st.lx) > kMoved ||
+                            std::fabs(st.ly) > kMoved || std::fabs(st.rx) > kMoved || std::fabs(st.ry) > kMoved;
+        g_pad_used = g_pad_used || in_use;
+        std::lock_guard newest_lock(g_newest_input_mtx);
+        g_newest_input.pad(in_use);
     }
     g_gp_seq.fetch_add(1, std::memory_order_release);
     // The main run loop shows it to the game: as a GameController pad (pump_virtual_gamepad) and as a HID game pad
     // (pump_hid_gamepad), for games that look for it there.
     wake_main_run_loop();
 }
+
+bool pointer_is_newest_input() {
+    std::lock_guard lock(g_newest_input_mtx);
+    return g_newest_input.pointer();
+}
+
+void set_click_waits(bool (*waits)(int64_t waited_ms)) { g_click_waits.store(waits, std::memory_order_release); }
 
 bool gc_gamepad_read_by_game() { return g_gc_pad_read.load(std::memory_order_acquire); }
 void note_gamepad_read_by_game() { g_gc_pad_read.store(true, std::memory_order_release); }
@@ -4513,6 +4755,10 @@ void push_mouse_button(int button, bool down) {
         const uint32_t bit = 1u << button;
         if (((g_mouse_buttons & bit) != 0) == down) return;
         g_mouse_buttons = down ? (g_mouse_buttons | bit) : (g_mouse_buttons & ~bit);
+        if (down) {
+            std::lock_guard newest_lock(g_newest_input_mtx);
+            g_newest_input.pointer_pressed();
+        }
         PendingInputEvent e;
         static constexpr uint64_t kDown[3] = {kEvLeftMouseDown, kEvRightMouseDown, kEvOtherMouseDown};
         static constexpr uint64_t kUp[3] = {kEvLeftMouseUp, kEvRightMouseUp, kEvOtherMouseUp};
@@ -4523,6 +4769,7 @@ void push_mouse_button(int button, bool down) {
         e.flags = g_modifier_flags;
         e.button = button;
         e.clicks = down ? count_click_locked(button, event_timestamp()) : button == g_click_button ? g_click_count : 1;
+        if (down) e.pressed_ms = steady_ms();
         input_enqueue_locked(e, false);
     }
     // MouseButton order (left, right, other) is GCMouseInput's left / right / middle (no auxiliary buttons there).
@@ -4648,11 +4895,18 @@ int cursor_mode() { return g_cursor_mode.load(std::memory_order_acquire); }
 
 namespace {
 std::atomic<int> g_cursor_hides{0};
+void note_cursor(bool hidden) {
+    static std::atomic<uint32_t> s_logs{0};
+    if (s_logs.fetch_add(1, std::memory_order_relaxed) < 12) MLR_LOGI(kInputTag, "Cursor: %s", hidden ? "hidden by the game" : "shown again");
 }
-void cursor_hide() { g_cursor_hides.fetch_add(1, std::memory_order_acq_rel); }
+}
+void cursor_hide() {
+    if (g_cursor_hides.fetch_add(1, std::memory_order_acq_rel) == 0) note_cursor(true);
+}
 void cursor_unhide() {
     int n = g_cursor_hides.load(std::memory_order_acquire);
     while (n > 0 && !g_cursor_hides.compare_exchange_weak(n, n - 1, std::memory_order_acq_rel)) {}
+    if (n == 1) note_cursor(false);
 }
 bool cursor_hidden() { return g_cursor_hides.load(std::memory_order_acquire) > 0; }
 
@@ -4764,6 +5018,7 @@ objc::ObjcObject* make_char_set(objc::ObjcClass* cls, bool alnum, const char* ex
 #include "frameworks_foundation_more.inl"
 #include "frameworks_gc_live_input.inl"
 #include "frameworks_controls.inl"
+#include "frameworks_swift.inl"
 
 void note_shown_resize() {
 #ifndef __ANDROID__
@@ -4772,12 +5027,20 @@ void note_shown_resize() {
 #endif
 }
 
+// What av_audio_nodes.cpp asks of a format; the formats are registered below.
+static bool (*g_sound_format)(const void*, SoundFormat*) = nullptr;
+static void* (*g_stereo_sound_format)() = nullptr;
+bool sound_format(const void* format, SoundFormat* out) { return format && g_sound_format && g_sound_format(format, out); }
+void* stereo_sound_format() { return g_stereo_sound_format ? g_stereo_sound_format() : nullptr; }
+
 void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::ObjcClass* nsobj = objc::lookup_class("NSObject");
 
     // Register core ObjC classes
     g_cls_nsstring = objc::register_class("NSString", nsobj, sizeof(CFStringObj));
     objc::set_owed_on_autorelease(g_cls_nsstring, true);  // a string the game autoreleases: objc::autorelease_owed
+    // The classes a program may have its own kinds of, and what such a kind answers itself (frameworks_foreign.inl).
+    objc::set_storage_class(g_cls_nsstring, {"length", "characterAtIndex:"});
     objc::register_class_method(g_cls_nsstring, "stringWithUTF8String:", reinterpret_cast<objc::IMP>(&nsstr_stringWithUTF8String));
     objc::register_class_method(g_cls_nsstring, "stringWithCString:encoding:", reinterpret_cast<objc::IMP>(&nsstr_stringWithCStringEncoding));
     objc::register_method(g_cls_nsstring, "initWithUTF8String:", reinterpret_cast<objc::IMP>(&nsstr_initWithUTF8String));
@@ -4815,6 +5078,10 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }));
 
     g_cls_nsdata = objc::register_class("NSData", nsobj, sizeof(CFDataObj));
+    // Sniper Elite 4 reads its files piece by piece, each in a pool of its own: none of the pieces was ever freed, and 2 GB
+    // of them were there when the menu came (log 0.6.46 230936).
+    objc::set_owed_on_autorelease(g_cls_nsdata, true);
+    objc::set_storage_class(g_cls_nsdata, {"length", "bytes"});
     objc::register_class_method(g_cls_nsdata, "dataWithBytes:length:", reinterpret_cast<objc::IMP>(&nsdata_dataWithBytes));
     // Palworld (0.1.62 log 162337, HTTP request bodies): the bytes are copied. A buffer handed over to be freed is
     // left alone: it may come from the game's own allocator (UE's FMemory), which free() must not see; a leak of a
@@ -4827,40 +5094,39 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         +[](objc::ObjcClass* c, objc::SEL s, void* bytes, size_t len) -> void* {
             return nsdata_dataWithBytes(c, s, bytes, len);
         }));
-    objc::register_method(g_cls_nsdata, "bytes", reinterpret_cast<objc::IMP>(&nsdata_bytes));
-    objc::register_method(g_cls_nsdata, "length", reinterpret_cast<objc::IMP>(&nsdata_length));
-    objc::register_method(g_cls_nsdata, "initWithBytesNoCopy:length:freeWhenDone:", reinterpret_cast<objc::IMP>(
-        +[](CFDataObj* self, objc::SEL, const void* bytes, size_t len, bool) -> void* {
+    MLR_CONTAINER_METHOD(g_cls_nsdata, "bytes", &nsdata_bytes);
+    MLR_CONTAINER_METHOD(g_cls_nsdata, "length", &nsdata_length);
+    MLR_CONTAINER_METHOD(g_cls_nsdata, "initWithBytesNoCopy:length:freeWhenDone:", +[](CFDataObj* self, objc::SEL, const void* bytes, size_t len, bool) -> void* {
             return nsdata_init_no_copy(self, bytes, len);
-        }));
-    objc::register_method(g_cls_nsdata, "initWithBytesNoCopy:length:", reinterpret_cast<objc::IMP>(
-        +[](CFDataObj* self, objc::SEL, const void* bytes, size_t len) -> void* {
+        });
+    MLR_CONTAINER_METHOD(g_cls_nsdata, "initWithBytesNoCopy:length:", +[](CFDataObj* self, objc::SEL, const void* bytes, size_t len) -> void* {
             return nsdata_init_no_copy(self, bytes, len);
-        }));
+        });
     g_cls_nsmutable_data = objc::register_class("NSMutableData", g_cls_nsdata, sizeof(CFDataObj));
+    objc::set_owed_on_autorelease(g_cls_nsmutable_data, true);
 
     g_cls_nsarray = objc::register_class("NSArray", nsobj, sizeof(CFArrayObj));
+    objc::set_storage_class(g_cls_nsarray, {"count", "objectAtIndex:"});
     objc::register_class_method(g_cls_nsarray, "array", reinterpret_cast<objc::IMP>(&nsarr_cls_array));
-    objc::register_method(g_cls_nsarray, "init", reinterpret_cast<objc::IMP>(&nsarr_init));
-    objc::register_method(g_cls_nsarray, "count", reinterpret_cast<objc::IMP>(&nsarr_count));
-    objc::register_method(g_cls_nsarray, "objectAtIndex:", reinterpret_cast<objc::IMP>(&nsarr_objectAtIndex));
-    objc::register_method(g_cls_nsarray, "objectAtIndexedSubscript:", reinterpret_cast<objc::IMP>(&nsarr_objectAtIndex));
-    objc::register_method(g_cls_nsarray, "firstObject", reinterpret_cast<objc::IMP>(+[](CFArrayObj* s, objc::SEL) -> void* {
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "init", &nsarr_init);
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "count", &nsarr_count);
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "objectAtIndex:", &nsarr_objectAtIndex);
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "objectAtIndexedSubscript:", &nsarr_objectAtIndex);
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "firstObject", +[](CFArrayObj* s, objc::SEL) -> void* {
         return (s && !s->items.empty()) ? s->items.front() : nullptr;
-    }));
-    objc::register_method(g_cls_nsarray, "lastObject", reinterpret_cast<objc::IMP>(+[](CFArrayObj* s, objc::SEL) -> void* {
+    });
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "lastObject", +[](CFArrayObj* s, objc::SEL) -> void* {
         return (s && !s->items.empty()) ? s->items.back() : nullptr;
-    }));
-    objc::register_method(g_cls_nsarray, "containsObject:", reinterpret_cast<objc::IMP>(+[](CFArrayObj* s, objc::SEL, void* obj) -> bool {
+    });
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "containsObject:", +[](CFArrayObj* s, objc::SEL, void* obj) -> bool {
         return s && std::find(s->items.begin(), s->items.end(), obj) != s->items.end();
-    }));
-    objc::register_method(g_cls_nsarray, "indexOfObject:", reinterpret_cast<objc::IMP>(+[](CFArrayObj* s, objc::SEL, void* obj) -> uint64_t {
+    });
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "indexOfObject:", +[](CFArrayObj* s, objc::SEL, void* obj) -> uint64_t {
         if (!s) return INT64_MAX;  // NSNotFound
         auto it = std::find(s->items.begin(), s->items.end(), obj);
         return it == s->items.end() ? static_cast<uint64_t>(INT64_MAX) : static_cast<uint64_t>(it - s->items.begin());
-    }));
-    objc::register_method(g_cls_nsarray, "countByEnumeratingWithState:objects:count:",
-        reinterpret_cast<objc::IMP>(+[](CFArrayObj* s, objc::SEL, void* state_raw, void**, size_t) -> size_t {
+    });
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "countByEnumeratingWithState:objects:count:", +[](CFArrayObj* s, objc::SEL, void* state_raw, void**, size_t) -> size_t {
             struct FastEnumState {
                 unsigned long state;
                 void** itemsPtr;
@@ -4874,7 +5140,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             st->itemsPtr = s->items.data();
             st->mutationsPtr = &s_mut;
             return s->items.size();
-        }));
+        });
     struct CFEnumeratorObj : objc::ObjcObject {
         CFArrayObj* arr = nullptr;
         size_t idx = 0;
@@ -4894,20 +5160,20 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         }
         return out;
     }));
-    objc::register_method(g_cls_nsarray, "objectEnumerator", reinterpret_cast<objc::IMP>(+[](CFArrayObj* s, objc::SEL) -> void* {
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "objectEnumerator", +[](CFArrayObj* s, objc::SEL) -> void* {
         auto* e = static_cast<CFEnumeratorObj*>(objc::alloc_object(cls_nsenum, sizeof(CFEnumeratorObj)));
         e->arr = s;
         e->idx = 0;
         return e;
-    }));
+    });
     g_cls_nsmutable_array = objc::register_class("NSMutableArray", g_cls_nsarray, sizeof(CFArrayObj));
     objc::register_class_method(g_cls_nsmutable_array, "array", reinterpret_cast<objc::IMP>(&nsmarr_cls_array));
     objc::register_class_method(g_cls_nsmutable_array, "arrayWithCapacity:", reinterpret_cast<objc::IMP>(&nsmarr_cls_array));
-    objc::register_method(g_cls_nsmutable_array, "init", reinterpret_cast<objc::IMP>(&nsmarr_init));
-    objc::register_method(g_cls_nsmutable_array, "initWithCapacity:", reinterpret_cast<objc::IMP>(&nsmarr_init));
-    objc::register_method(g_cls_nsmutable_array, "addObject:", reinterpret_cast<objc::IMP>(&nsarr_addObject));
-    objc::register_method(g_cls_nsmutable_array, "removeObject:", reinterpret_cast<objc::IMP>(&nsarr_removeObject));
-    objc::register_method(g_cls_nsmutable_array, "removeAllObjects", reinterpret_cast<objc::IMP>(&nsarr_removeAll));
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_array, "init", &nsmarr_init);
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_array, "initWithCapacity:", &nsmarr_init);
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_array, "addObject:", &nsarr_addObject);
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_array, "removeObject:", &nsarr_removeObject);
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_array, "removeAllObjects", &nsarr_removeAll);
     // @[...] of constants, laid out by the compiler in the image (-fobjc-constant-literals): {isa, count, objects}.
     // Rewritten in place to what the array methods read of a CFArrayObj, {isa, first, last + 1}; such an array is never
     // changed or freed, so nothing looks at what would follow (the next literal).
@@ -4926,6 +5192,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     });
 
     g_cls_nsdict = objc::register_class("NSDictionary", nsobj, sizeof(CFDictObj));
+    objc::set_storage_class(g_cls_nsdict, {"count", "objectForKey:", "keyEnumerator"});
     // Released with its pool only after CoreHaptics read it (core_haptics.cpp, the one place that vouches for one).
     objc::set_owed_on_autorelease(g_cls_nsdict, true);
     objc::register_class_method(g_cls_nsdict, "dictionary", reinterpret_cast<objc::IMP>(&nsdict_cls_dict));
@@ -4940,12 +5207,12 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             // and releases its own reference (0x4ff4), so the array was freed before CoreHaptics read it (-4812).
             return literal(own_if_mutable(d));
         }));
-    objc::register_method(g_cls_nsdict, "init", reinterpret_cast<objc::IMP>(&nsdict_init));
-    objc::register_method(g_cls_nsdict, "count", reinterpret_cast<objc::IMP>(+[](CFDictObj* self, objc::SEL) -> uint64_t {
+    MLR_CONTAINER_METHOD(g_cls_nsdict, "init", &nsdict_init);
+    MLR_CONTAINER_METHOD(g_cls_nsdict, "count", +[](CFDictObj* self, objc::SEL) -> uint64_t {
         return self ? self->kv.size() : 0;
-    }));
-    objc::register_method(g_cls_nsdict, "objectForKey:", reinterpret_cast<objc::IMP>(&nsdict_objectForKey));
-    objc::register_method(g_cls_nsdict, "objectForKeyedSubscript:", reinterpret_cast<objc::IMP>(&nsdict_objectForKey));
+    });
+    MLR_CONTAINER_METHOD(g_cls_nsdict, "objectForKey:", &nsdict_objectForKey);
+    MLR_CONTAINER_METHOD(g_cls_nsdict, "objectForKeyedSubscript:", &nsdict_objectForKey);
     register_property_list_files();  // +dictionaryWithContentsOfFile: and its like, of arrays too
     // @{...} of constants (-fobjc-constant-literals): {isa, options, count, keys, objects}. Rewritten in place to the
     // dictionary every function here reads; like a constant array, it is never changed or freed.
@@ -4973,10 +5240,11 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     g_cls_nsmutable_dict = objc::register_class("NSMutableDictionary", g_cls_nsdict, sizeof(CFDictObj));
     objc::register_class_method(g_cls_nsmutable_dict, "dictionary", reinterpret_cast<objc::IMP>(&nsmdict_cls_dict));
     objc::register_class_method(g_cls_nsmutable_dict, "dictionaryWithCapacity:", reinterpret_cast<objc::IMP>(&nsmdict_cls_dict));
-    objc::register_method(g_cls_nsmutable_dict, "init", reinterpret_cast<objc::IMP>(&nsmdict_init));
-    objc::register_method(g_cls_nsmutable_dict, "initWithCapacity:", reinterpret_cast<objc::IMP>(&nsmdict_init));
-    objc::register_method(g_cls_nsmutable_dict, "setObject:forKey:", reinterpret_cast<objc::IMP>(&nsdict_setObjectForKey));
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_dict, "init", &nsmdict_init);
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_dict, "initWithCapacity:", &nsmdict_init);
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_dict, "setObject:forKey:", &nsdict_setObjectForKey);
     g_cls_nsnumber = objc::register_class("NSNumber", nsobj, sizeof(CFNumberObj));
+    objc::set_storage_class(g_cls_nsnumber, {"objCType", "getValue:"});
     objc::register_class_method(g_cls_nsnumber, "numberWithInt:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, int v) -> void* {
         auto* n = static_cast<CFNumberObj*>(objc::alloc_object(c ? c : g_cls_nsnumber, sizeof(CFNumberObj)));
         n->i64 = v; n->f64 = static_cast<double>(v); n->is_float = false; return n;
@@ -4989,15 +5257,15 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         auto* n = static_cast<CFNumberObj*>(objc::alloc_object(c ? c : g_cls_nsnumber, sizeof(CFNumberObj)));
         n->i64 = v; n->f64 = static_cast<double>(v); n->is_float = false; return n;
     }));
-    objc::register_method(g_cls_nsnumber, "intValue", reinterpret_cast<objc::IMP>(+[](CFNumberObj* n, objc::SEL) -> int { return n ? static_cast<int>(n->i64) : 0; }));
-    objc::register_method(g_cls_nsnumber, "unsignedIntValue", reinterpret_cast<objc::IMP>(+[](CFNumberObj* n, objc::SEL) -> uint32_t { return n ? static_cast<uint32_t>(n->i64) : 0; }));
-    objc::register_method(g_cls_nsnumber, "integerValue", reinterpret_cast<objc::IMP>(+[](CFNumberObj* n, objc::SEL) -> int64_t { return n ? n->i64 : 0; }));
-    objc::register_method(g_cls_nsnumber, "unsignedIntegerValue", reinterpret_cast<objc::IMP>(+[](CFNumberObj* n, objc::SEL) -> uint64_t { return n ? static_cast<uint64_t>(n->i64) : 0; }));
-    objc::register_method(g_cls_nsnumber, "doubleValue", reinterpret_cast<objc::IMP>(+[](CFNumberObj* n, objc::SEL) -> double { return n ? n->f64 : 0.0; }));
-    objc::register_method(g_cls_nsnumber, "floatValue", reinterpret_cast<objc::IMP>(+[](CFNumberObj* n, objc::SEL) -> float { return n ? static_cast<float>(n->f64) : 0.0f; }));
-    objc::register_method(g_cls_nsnumber, "boolValue", reinterpret_cast<objc::IMP>(+[](CFNumberObj* n, objc::SEL) -> bool {
+    MLR_CONTAINER_METHOD(g_cls_nsnumber, "intValue", +[](CFNumberObj* n, objc::SEL) -> int { return n ? static_cast<int>(n->i64) : 0; });
+    MLR_CONTAINER_METHOD(g_cls_nsnumber, "unsignedIntValue", +[](CFNumberObj* n, objc::SEL) -> uint32_t { return n ? static_cast<uint32_t>(n->i64) : 0; });
+    MLR_CONTAINER_METHOD(g_cls_nsnumber, "integerValue", +[](CFNumberObj* n, objc::SEL) -> int64_t { return n ? n->i64 : 0; });
+    MLR_CONTAINER_METHOD(g_cls_nsnumber, "unsignedIntegerValue", +[](CFNumberObj* n, objc::SEL) -> uint64_t { return n ? static_cast<uint64_t>(n->i64) : 0; });
+    MLR_CONTAINER_METHOD(g_cls_nsnumber, "doubleValue", +[](CFNumberObj* n, objc::SEL) -> double { return n ? n->f64 : 0.0; });
+    MLR_CONTAINER_METHOD(g_cls_nsnumber, "floatValue", +[](CFNumberObj* n, objc::SEL) -> float { return n ? static_cast<float>(n->f64) : 0.0f; });
+    MLR_CONTAINER_METHOD(g_cls_nsnumber, "boolValue", +[](CFNumberObj* n, objc::SEL) -> bool {
         return n && (n->is_float ? n->f64 != 0.0 : n->i64 != 0);
-    }));
+    });
     // @123 and @1.5 laid out by the compiler (-fobjc-constant-literals) hold their value in another layout than the
     // numbers made here: their own accessors, all through cf_number_value. Until 0.4.0 the integer ones answered no
     // accessor at all ([@5 intValue] was 0), and the other two were not known.
@@ -5114,6 +5382,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         objc::register_method(g_cls_nsapp, "mainMenu", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return s_main_menu; }));
         objc::register_method(g_cls_nsapp, "setWindowsMenu:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void* m) { s_windows_menu = m; }));
         objc::register_method(g_cls_nsapp, "windowsMenu", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return s_windows_menu; }));
+        // There is no Dock whose picture of the program could change.
+        objc::register_method(g_cls_nsapp, "setApplicationIconImage:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
         // Palworld (UE5, 0.1.58 log 150915): the Window menu entries and the Services menu have no menu bar to live in.
         objc::register_method(g_cls_nsapp, "addWindowsItem:title:filename:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*, bool) {}));
         objc::register_method(g_cls_nsapp, "changeWindowsItem:title:filename:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*, bool) {}));
@@ -5129,6 +5399,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_class_method(g_cls_nsscreen, "screens", reinterpret_cast<objc::IMP>(&nsscreen_screens));
     objc::register_method(g_cls_nsscreen, "frame", reinterpret_cast<objc::IMP>(&nsscreen_frame));
     objc::register_method(g_cls_nsscreen, "visibleFrame", reinterpret_cast<objc::IMP>(&nsscreen_frame));
+    // UIScreen's word for it; Sniper Elite 4 asks an NSScreen for the shape of its picture with it.
+    objc::register_method(g_cls_nsscreen, "bounds", reinterpret_cast<objc::IMP>(&nsscreen_frame));
     objc::register_method(g_cls_nsscreen, "backingScaleFactor", reinterpret_cast<objc::IMP>(&nsscreen_backingScaleFactor));
     objc::register_method(g_cls_nsscreen, "convertRectToBacking:", reinterpret_cast<objc::IMP>(&nsrect_to_backing));
     objc::register_method(g_cls_nsscreen, "convertRectFromBacking:", reinterpret_cast<objc::IMP>(&nsrect_from_backing));
@@ -5272,6 +5544,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                !g_window_occluded.load(std::memory_order_relaxed);
     }));
     objc::register_method(g_cls_nswindow, "isMainWindow", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> bool { return true; }));
+    objc::register_method(g_cls_nswindow, "inLiveResize", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> bool { return false; }));
     objc::register_method(g_cls_nswindow, "windowNumber", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> int64_t { return 1; }));
     // makeKeyAndOrderFront: makes the window key; the didBecomeKey/occlusion callbacks follow from the run loop.
     objc::register_method(g_cls_nswindow, "makeKeyAndOrderFront:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, void*) {
@@ -5560,8 +5833,6 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         void* w = AppKitState::views()[v].window;
         return w ? w : AppKitState::main_window();
     }));
-    objc::register_method(g_cls_nsview, "addTrackingArea:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
-    objc::register_method(g_cls_nsview, "removeTrackingArea:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
     objc::register_method(g_cls_nsview, "inLiveResize", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> bool { return false; }));
     objc::register_method(g_cls_nsview, "setAutoresizingMask:",reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, uint64_t) {}));
     objc::register_method(g_cls_nsview, "setWantsBestResolutionOpenGLSurface:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, bool) {}));
@@ -5681,13 +5952,14 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     for (const char* cname : extra_classes) {
         objc::register_class(cname, nsobj);
     }
-    // What the game asked for, given back; the mouse's events go to the view without it (the pointer never leaves the window).
-    struct TrackingArea : objc::ObjcObject {
-        NSRect rect;
-        uint64_t options;
-        void* owner;  // not retained, as on a Mac
-        void* user_info;
-    };
+    // These have a structure behind them and no +alloc of their own: the room for it in what the program makes itself.
+    objc::register_class("NSDate", nsobj, sizeof(NSDateObj));
+    objc::register_class("NSTimer", nsobj, sizeof(NSTimerObj));
+    objc::register_class("NSEvent", nsobj, sizeof(NSEventObj));
+    objc::register_class("NSCharacterSet", nsobj, sizeof(CharSetObj));
+    objc::register_class("GCController", nsobj, sizeof(GCControllerObj));
+    // What a view does with it: register_controls.
+    using TrackingArea = TrackingAreaObj;
     objc::ObjcClass* tracking = objc::register_class("NSTrackingArea", nsobj, sizeof(TrackingArea));
     objc::register_method(tracking, "initWithRect:options:owner:userInfo:", reinterpret_cast<objc::IMP>(
         +[](TrackingArea* a, objc::SEL, NSRect r, uint64_t options, void* owner, void* info) -> void* {
@@ -6269,6 +6541,12 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         }));
         objc::register_method(track_cls, "naturalSize", reinterpret_cast<objc::IMP>(+[](TrackObj* t, objc::SEL) -> CGSizeV {
             return t && t->video ? CGSizeV{double(t->info.width), double(t->info.height)} : CGSizeV{0.0, 0.0};
+        }));
+        // How the pictures are to be turned for showing: not at all, the movies of games are stored upright. Unity's movie
+        // player reads it (issue 123); unanswered, the caller's structure kept whatever was on its stack.
+        struct CGAffineTransformV { double a, b, c, d, tx, ty; };
+        objc::register_method(track_cls, "preferredTransform", reinterpret_cast<objc::IMP>(+[](TrackObj*, objc::SEL) -> CGAffineTransformV {
+            return {1.0, 0.0, 0.0, 1.0, 0.0, 0.0};
         }));
         objc::register_method(track_cls, "timeRange", reinterpret_cast<objc::IMP>(+[](TrackObj* t, objc::SEL) -> CMTimeRangeV {
             return CMTimeRangeV{cm_from_us(0), cm_from_us(t ? to_item(t->info.duration_us, t->scale->load()) : 0)};
@@ -7188,9 +7466,33 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         }
     };
     static const audio::ChannelLayoutDesc s_stereo_desc = audio::default_channel_layout(2);
+    g_sound_format = +[](const void* format, SoundFormat* out) -> bool {
+        std::lock_guard lock(s_av_mtx);
+        const auto it = s_av_fmts.find(const_cast<void*>(format));
+        if (it == s_av_fmts.end()) return false;
+        out->sample_rate = it->second.sample_rate;
+        out->common_format = it->second.common_format;
+        out->interleaved = it->second.interleaved;
+        out->layout = it->second.layout;
+        static_assert(sizeof(out->desc) == sizeof(it->second.asbd));
+        std::memcpy(&out->desc, &it->second.asbd, sizeof(out->desc));
+        return true;
+    };
+    g_stereo_sound_format = +[]() -> void* {
+        static objc::ObjcObject* const s_format = [] {
+            auto* f = objc::alloc_object(objc::lookup_class("AVAudioFormat"), sizeof(objc::ObjcObject));
+            AVHelpers::init_format(f, 1, 48000.0, false, s_stereo_desc, nullptr);
+            return f;
+        }();
+        return s_format;
+    };
+    register_av_audio_nodes(nsobj);
 
     if (auto* cls_av_eng = objc::lookup_class("AVAudioEngine")) {
-        static auto engine_dtor = +[](objc::ObjcObject* o) { audio::av_engine_forget(o); };
+        static auto engine_dtor = +[](objc::ObjcObject* o) {
+            audio::av_engine_forget(o);
+            sound_engine_forget(o);
+        };
         // The output node reports the stereo AAudio device (outputFormatForBus: below). Whether the game's Wwise sink
         // then renders stereo or its 36-channel spatial mix does not depend on this node or its class (the sink never
         // checks either); audio::apply_output_mode decides that (runtime audit O2, audio_shim.hpp).
@@ -7205,26 +7507,41 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         objc::register_method(cls_av_eng, "attachNode:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void* node) {
             objc::set_object_dtor(self, engine_dtor);
             audio::av_engine_attach(self, node);
+            sound_node_attach(self, node);
         }));
         objc::register_method(cls_av_eng, "detachNode:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void* node) {
             audio::av_engine_detach(self, node);
+            sound_node_detach(self, node);
         }));
-        objc::register_method(cls_av_eng, "connect:to:format:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void* src, void*, void*) {
-            audio::av_engine_set_connected(self, src, true);
+        static const auto s_connect = [](void* engine, void* src, void* dst, void* format) {
+            audio::av_engine_set_connected(engine, src, true);
+            sound_node_connect(engine, src, dst, format);
+            if (audio::av_engine_is_running(engine)) sound_engine_prepare(engine);
+        };
+        objc::register_method(cls_av_eng, "connect:to:format:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void* src, void* dst, void* format) {
+            s_connect(self, src, dst, format);
         }));
+        objc::register_method(cls_av_eng, "connect:to:fromBus:toBus:format:", reinterpret_cast<objc::IMP>(
+            +[](objc::ObjcObject* self, objc::SEL, void* src, void* dst, uint64_t, uint64_t, void* format) { s_connect(self, src, dst, format); }));
         objc::register_method(cls_av_eng, "disconnectNodeOutput:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void* node) {
             audio::av_engine_set_connected(self, node, false);
+            sound_node_disconnect_output(node);
         }));
-        objc::register_method(cls_av_eng, "disconnectNodeInput:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
+        objc::register_method(cls_av_eng, "disconnectNodeInput:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void* node) {
+            sound_node_disconnect_input(node);
+        }));
         objc::register_method(cls_av_eng, "startAndReturnError:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void** error) -> bool {
             objc::set_object_dtor(self, engine_dtor);
             if (error) *error = nullptr;
+            sound_engine_prepare(self);
             audio::av_engine_start(self);
             return true;
         }));
-        objc::register_method(cls_av_eng, "stop", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) {
-            audio::av_engine_stop(self);
-        }));
+        for (const char* sel : {"stop", "pause"}) {
+            objc::register_method(cls_av_eng, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) {
+                audio::av_engine_stop(self);
+            }));
+        }
         objc::register_method(cls_av_eng, "isRunning", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> bool {
             return audio::av_engine_is_running(self);
         }));
@@ -7247,15 +7564,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         objc::register_method(cls_reverb, "loadFactoryReverbPreset:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, int64_t) {}));
 
         // The output device is the stereo AAudio stream.
-        auto stereo_format = +[](objc::ObjcObject*, objc::SEL, uint64_t) -> void* {
-            static objc::ObjcObject* fmt = nullptr;
-            static std::once_flag once;
-            std::call_once(once, [] {
-                fmt = objc::alloc_object(objc::lookup_class("AVAudioFormat"), sizeof(objc::ObjcObject));
-                AVHelpers::init_format(fmt, 1, 48000.0, false, s_stereo_desc, nullptr);
-            });
-            return fmt;
-        };
+        auto stereo_format = +[](objc::ObjcObject*, objc::SEL, uint64_t) -> void* { return stereo_sound_format(); };
         objc::register_method(cls_av_env, "outputFormatForBus:", reinterpret_cast<objc::IMP>(stereo_format));
         objc::register_method(cls_av_env, "inputFormatForBus:", reinterpret_cast<objc::IMP>(stereo_format));
         objc::register_method(cls_av_env, "setOutputVolume:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, float) {}));
@@ -8078,6 +8387,7 @@ void main_run_loop_tick() {
     quit_if_asked_on_main();
     tick_run_loop_timers();
 }
+void main_run_loop_wakes_for_blocks() { darwin_dispatch_set_main_queue_waker(&wake_main_run_loop); }
 void main_run_loop_wait(int64_t wait_ms) {
     if (wait_ms > 0) wait_main_run_loop(wait_ms);
 }

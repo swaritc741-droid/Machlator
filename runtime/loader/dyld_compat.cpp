@@ -147,6 +147,28 @@ bool DyldRuntime::is_host_provided_dylib(const std::string& path_or_name) const 
                        [&](const std::string& h) { return strcasecmp(h.c_str(), base.c_str()) == 0; });
 }
 
+void DyldRuntime::set_system_library_dir(const std::string& prefix, const std::string& dir) {
+    std::lock_guard lock(mtx_);
+    system_library_prefix_ = prefix;
+    system_library_dir_ = dir;
+}
+
+std::string DyldRuntime::system_library_file(const std::string& install_name) const {
+    std::lock_guard lock(mtx_);
+    if (system_library_dir_.empty() || system_library_prefix_.empty()) return {};
+    if (install_name.compare(0, system_library_prefix_.size(), system_library_prefix_) != 0) return {};
+    const std::string rest = install_name.substr(system_library_prefix_.size());
+    if (rest.empty() || rest.find("..") != std::string::npos) return {};
+    std::error_code ec;
+    const std::filesystem::path file = std::filesystem::path(system_library_dir_) / rest;
+    return std::filesystem::is_regular_file(file, ec) ? file.lexically_normal().string() : std::string();
+}
+
+std::string DyldRuntime::opened_library_file(const std::string& path) const {
+    std::lock_guard lock(mtx_);
+    return executable_ ? resolve_dylib_path(path, executable_->parsed) : path;
+}
+
 void DyldRuntime::set_before_initializers_hook(std::function<void()> hook) {
     std::lock_guard lock(mtx_);
     before_initializers_ = std::move(hook);
@@ -193,12 +215,15 @@ std::string DyldRuntime::resolve_dylib_path(const std::string& dylib_ref, const 
             if (fs::exists(candidate)) {
                 return candidate.string();
             }
+            // "@rpath/libswift_Concurrency.dylib" with the run path /usr/lib/swift.
+            if (std::string file = system_library_file(candidate.generic_string()); !file.empty()) return file;
         }
         for (const auto& rp : extra_rpaths_) {
             fs::path candidate = (fs::path(rp) / rel).lexically_normal();
             if (fs::exists(candidate)) {
                 return candidate.string();
             }
+            if (std::string file = system_library_file(candidate.generic_string()); !file.empty()) return file;
         }
         if (!loader_dir.empty()) {
             fs::path sibling = (fs::path(loader_dir) / rel).lexically_normal();
@@ -286,7 +311,8 @@ LoadedImage* DyldRuntime::load_image_locked(const std::string& path, std::string
         ~LoadingGuard() { set.erase(key); }
     } loading_guard{loading_, loading_key};
     for (const auto& dep : parsed.dylibs) {
-        if (is_apple_system_path(dep.name)) {
+        const std::string system_file = system_library_file(dep.name);
+        if (system_file.empty() && is_apple_system_path(dep.name)) {
             continue;
         }
         if (is_host_provided_dylib(dep.name)) {
@@ -297,7 +323,7 @@ LoadedImage* DyldRuntime::load_image_locked(const std::string& path, std::string
             MLR_LOGI(kTag, "Bundled dylib %s is a crash reporter: not mapped, as if absent", dep.name.c_str());
             continue;
         }
-        std::string dep_path = resolve_dylib_path(dep.name, parsed);
+        std::string dep_path = system_file.empty() ? resolve_dylib_path(dep.name, parsed) : system_file;
         if (!std::filesystem::exists(dep_path)) {
             if (std::string found = find_in_library_path(dep.name); !found.empty()) dep_path = std::move(found);
         }

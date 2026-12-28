@@ -5,7 +5,9 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "game/program_image.hpp"
@@ -94,6 +96,55 @@ TEST(Program, Kinds) {
     EXPECT_EQ(kind_of(fat(true, kArm64)), ProgramKind::kArm64);
     EXPECT_EQ(kind_of(fat(false, kX86)), ProgramKind::kOtherCpu);
     EXPECT_EQ(kind_of(be32(0xCAFEBABE) + be32(52) + std::string(64, '\0')), ProgramKind::kUnknown);  // a Java class
+}
+
+// A thin arm64 program with these load commands of libraries: {command, path}.
+std::string with_libraries(const std::vector<std::pair<uint32_t, std::string>>& libraries, uint32_t cpu = kArm64) {
+    std::string commands;
+    for (const auto& [command, name] : libraries) {
+        std::string text = name + '\0';
+        while (text.size() % 8) text += '\0';
+        commands += le32(command) + le32(static_cast<uint32_t>(24 + text.size())) + le32(24) + le32(0) + le32(0) + le32(0) + text;
+    }
+    return le32(0xFEEDFACF) + le32(cpu) + le32(0) + le32(2) + le32(static_cast<uint32_t>(libraries.size())) +
+           le32(static_cast<uint32_t>(commands.size())) + le32(0) + le32(0) + commands;
+}
+bool needs(const std::string& bytes, const std::string& library) {
+    const std::string path = "needs.bin";
+    std::ofstream(path, std::ios::binary).write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    const bool r = program_needs_library(path, library);
+    std::remove(path.c_str());
+    return r;
+}
+
+TEST(Program, NeedsLibrary) {
+    constexpr uint32_t kLoad = 0xC, kWeak = 0x80000018, kReexport = 0x8000001F;
+    const std::string swift = "libswiftCore.dylib", system = "/usr/lib/swift/libswiftCore.dylib";
+    EXPECT_TRUE(needs(with_libraries({{kLoad, "/usr/lib/libSystem.B.dylib"}, {kLoad, system}}), swift));
+    EXPECT_TRUE(needs(with_libraries({{kLoad, "@rpath/libswiftCore.dylib"}}), swift));
+    EXPECT_TRUE(needs(with_libraries({{kReexport, system}}), swift));
+    EXPECT_FALSE(needs(with_libraries({{kWeak, system}}), swift));  // a program that runs without it too
+    EXPECT_FALSE(needs(with_libraries({{kLoad, "/usr/lib/swift/libswiftCoreAudio.dylib"}, {kLoad, "/x/mylibswiftCore.dylib"}}), swift));
+    EXPECT_FALSE(needs(with_libraries({{kLoad, system}}, kX86), swift));  // no arm64 code
+    // Universal: the arm64 slice counts, not the first one.
+    std::string fat = be32(0xCAFEBABE) + be32(2);
+    for (uint32_t i = 0; i < 2; ++i) fat += be32(i ? kArm64 : kX86) + be32(0) + be32(0x100 * (i + 1)) + be32(200) + be32(8);
+    std::string one = fat, other = fat;
+    one.resize(0x100, '\0');
+    other.resize(0x100, '\0');
+    one += with_libraries({}, kX86);
+    other += with_libraries({{kLoad, system}}, kX86);
+    one.resize(0x200, '\0');
+    other.resize(0x200, '\0');
+    EXPECT_TRUE(needs(one + with_libraries({{kLoad, system}}), swift));
+    EXPECT_FALSE(needs(other + with_libraries({}), swift));
+    // Damaged files are read no further than they go.
+    const std::string whole = with_libraries({{kLoad, "/usr/lib/libSystem.B.dylib"}, {kLoad, system}});
+    for (size_t n = 0; n < whole.size(); ++n) EXPECT_FALSE(needs(whole.substr(0, n), swift)) << n;
+    std::string huge = whole;
+    huge.replace(32 + 4, 4, le32(0xFFFFFFF0));
+    EXPECT_FALSE(needs(huge, swift));
+    EXPECT_FALSE(program_needs_library("no/such/file", swift));
 }
 
 TEST(Program, PlistString) {

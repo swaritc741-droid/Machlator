@@ -1,6 +1,9 @@
 #include "host_input.hpp"
+#include "pad_axis.hpp"
+#include "touch_click.hpp"
 
 #include <dlfcn.h>
+#include <poll.h>
 #include <unistd.h>
 #include <xcb/xcb.h>
 #include <xcb/xinput.h>
@@ -14,6 +17,7 @@
 #include <thread>
 
 #include "frameworks/frameworks_core.hpp"
+#include "game/game_profile.hpp"
 
 namespace machlator::linux_host {
 namespace {
@@ -274,12 +278,27 @@ void HostWindow::start_input_thread() {
     std::thread([this] { input_loop(); }).detach();
 }
 
+static xcb_generic_event_t* next_event(xcb_connection_t* c, TouchClick& touch) {
+    while (touch.waiting()) {
+        const auto now = std::chrono::steady_clock::now();
+        touch.tick(now);
+        if (auto* ev = xcb_poll_for_event(c)) return ev;
+        if (xcb_connection_has_error(c)) return nullptr;
+        if (!touch.waiting()) break;
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(touch.due() - now);
+        pollfd ready{xcb_get_file_descriptor(c), POLLIN, 0};
+        poll(&ready, 1, static_cast<int>(left.count()));
+    }
+    return xcb_wait_for_event(c);
+}
+
 void HostWindow::input_loop() {
     auto* c = static_cast<xcb_connection_t*>(native_.xcb_connection);
     int last_x = -1, last_y = -1;
     xcb_generic_event_t* pending = nullptr;
+    TouchClick touch(fw::push_mouse_move_absolute, [](bool down) { fw::push_mouse_button(fw::kMouseLeft, down); });
     for (;;) {
-        xcb_generic_event_t* ev = pending ? pending : xcb_wait_for_event(c);
+        xcb_generic_event_t* ev = pending ? pending : next_event(c, touch);
         pending = nullptr;
         if (!ev) break;
         switch (ev->response_type & 0x7F) {
@@ -357,24 +376,18 @@ void HostWindow::input_loop() {
             }
             case XCB_GE_GENERIC: {
                 // The first finger is the mouse, as the Android launcher does it: it moves the pointer to where it
-                // touches and holds the left button until it lifts. Other fingers are ignored.
+                // touches, presses the left button a moment later and holds it until it lifts, so the game sees the
+                // pointer there before the click. Other fingers are ignored.
                 auto* ge = reinterpret_cast<xcb_ge_generic_event_t*>(ev);
                 if (xi_opcode_ < 0 || ge->extension != xi_opcode_) break;
                 auto* t = reinterpret_cast<xcb_input_touch_begin_event_t*>(ev);
                 const float nx = static_cast<float>(t->event_x) / 65536.0f / static_cast<float>(width_);
                 const float ny = static_cast<float>(t->event_y) / 65536.0f / static_cast<float>(height_);
-                if (ge->event_type == XCB_INPUT_TOUCH_BEGIN && !touch_down_) {
-                    touch_down_ = true;
-                    touch_id_ = t->detail;
-                    fw::push_mouse_move_absolute(nx, ny);
-                    fw::push_mouse_button(fw::kMouseLeft, true);
-                } else if (touch_down_ && t->detail == touch_id_) {
-                    fw::push_mouse_move_absolute(nx, ny);
-                    if (ge->event_type == XCB_INPUT_TOUCH_END) {
-                        fw::push_mouse_button(fw::kMouseLeft, false);
-                        touch_down_ = false;
-                    }
-                }
+                const auto now = std::chrono::steady_clock::now();
+                touch.tick(now);
+                if (ge->event_type == XCB_INPUT_TOUCH_BEGIN) touch.down(t->detail, nx, ny, now);
+                else if (ge->event_type == XCB_INPUT_TOUCH_END) touch.up(t->detail, nx, ny);
+                else touch.move(t->detail, nx, ny);
                 break;
             }
             case XCB_FOCUS_IN: fw::set_app_focused(true); break;
@@ -459,8 +472,6 @@ bool load_sdl(Sdl& s) {
            (sym(s.GameControllerRumble, "SDL_GameControllerRumble") || true);
 }
 
-float axis(int16_t v) { return std::fmax(-1.0f, static_cast<float>(v) / 32767.0f); }
-
 Sdl g_sdl;
 std::mutex g_pad_mtx;  // the pad is closed on its thread, the game's threads shake it
 void* g_pad = nullptr;
@@ -473,7 +484,7 @@ void rumble(int left, int right, int duration_ms) {
     }
 }
 
-void gamepad_loop() {
+void gamepad_loop(game::GameProfile* profile) {
     // SDL button index -> VirtualGamepadButton.
     static const int kMap[][2] = {
         {0, fw::kVgpA}, {1, fw::kVgpB}, {2, fw::kVgpX}, {3, fw::kVgpY},
@@ -491,6 +502,7 @@ void gamepad_loop() {
             std::lock_guard lock(g_pad_mtx);
             g_sdl.GameControllerClose(g_pad);
             g_pad = nullptr;
+            if (profile) profile->set_own_gamepad(false);
         }
         if (!g_pad && now >= next_scan) {
             next_scan = now + std::chrono::seconds(1);
@@ -500,6 +512,7 @@ void gamepad_loop() {
                 std::lock_guard lock(g_pad_mtx);
                 g_pad = pad;
             }
+            if (g_pad && profile) profile->set_own_gamepad(true);
         }
         fw::VirtualGamepadState st{};
         if (g_pad) {
@@ -507,12 +520,12 @@ void gamepad_loop() {
             for (const auto& m : kMap) {
                 if (g_sdl.GameControllerGetButton(g_pad, m[0])) st.buttons |= 1u << m[1];
             }
-            st.lx = axis(g_sdl.GameControllerGetAxis(g_pad, 0));
-            st.ly = -axis(g_sdl.GameControllerGetAxis(g_pad, 1));
-            st.rx = axis(g_sdl.GameControllerGetAxis(g_pad, 2));
-            st.ry = -axis(g_sdl.GameControllerGetAxis(g_pad, 3));
-            st.lt = std::fmax(0.0f, axis(g_sdl.GameControllerGetAxis(g_pad, 4)));
-            st.rt = std::fmax(0.0f, axis(g_sdl.GameControllerGetAxis(g_pad, 5)));
+            st.lx = stick_axis(g_sdl.GameControllerGetAxis(g_pad, 0));
+            st.ly = 0.0f - stick_axis(g_sdl.GameControllerGetAxis(g_pad, 1));
+            st.rx = stick_axis(g_sdl.GameControllerGetAxis(g_pad, 2));
+            st.ry = 0.0f - stick_axis(g_sdl.GameControllerGetAxis(g_pad, 3));
+            st.lt = trigger_axis(g_sdl.GameControllerGetAxis(g_pad, 4));
+            st.rt = trigger_axis(g_sdl.GameControllerGetAxis(g_pad, 5));
         }
         if (std::memcmp(&st, &last, sizeof(st)) != 0) {
             fw::set_virtual_gamepad_state(st);
@@ -524,19 +537,19 @@ void gamepad_loop() {
 
 }  // namespace
 
-void start_gamepad_thread() {
+void start_gamepad_thread(game::GameProfile* profile) {
     if (!load_sdl(g_sdl)) {
         std::fprintf(stderr, "machlator: libSDL2-2.0.so.0 not found: no controller input\n");
         return;
     }
-    std::thread([] {
+    std::thread([profile] {
         // SDL's events are pumped by the thread that started it.
         if (g_sdl.Init(kSdlInitGameController | kSdlInitEvents) != 0) {
             std::fprintf(stderr, "machlator: SDL_Init(GAMECONTROLLER) failed: no controller input\n");
             return;
         }
         fw::set_haptics_sink(rumble);
-        gamepad_loop();
+        gamepad_loop(profile);
     }).detach();
 }
 

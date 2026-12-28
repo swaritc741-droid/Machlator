@@ -71,7 +71,9 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
                 RuntimeSwitch("MACHLATOR_APPLE8", "1", str(R.string.switch_apple8))))
             .plus(if (!GameProfiles.isBaldursGate3(setup.game.bundleId)) emptyList() else listOf(
                 RuntimeSwitch("MACHLATOR_BG3_SLICES", "0", str(R.string.switch_bg3_slices), onByDefault = true),
-                RuntimeSwitch("MACHLATOR_BG3_PATCHES", "0", str(R.string.switch_bg3_patches), onByDefault = true))),
+                RuntimeSwitch("MACHLATOR_BG3_PATCHES", "0", str(R.string.switch_bg3_patches), onByDefault = true)))
+            .plus(if (!GameProfiles.isDeathStranding(setup.game.bundleId)) emptyList() else listOf(
+                RuntimeSwitch("MACHLATOR_QUEUE_AHEAD", "0", str(R.string.switch_queue_ahead), onByDefault = true))),
         str(R.string.picture_checks) to listOf(
             RuntimeSwitch("MACHLATOR_EVENT_ORDER", "0", str(R.string.switch_event_order), onByDefault = true),
             RuntimeSwitch("MACHLATOR_JOIN_SUBMITS", "0", str(R.string.switch_join_submits), onByDefault = true),
@@ -108,11 +110,13 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_LAZY_CODE", "1", str(R.string.switch_lazy_code)),
             RuntimeSwitch("MACHLATOR_ARGS_RING_LEAN", "1", str(R.string.switch_args_ring_lean)),
             RuntimeSwitch("MACHLATOR_MEMORY_TWICE", "0", str(R.string.switch_memory_twice), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_BC_SMALL", "0", str(R.string.switch_bc_small), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_BC_DECODE", "1", str(R.string.switch_bc_decode)),
             RuntimeSwitch("MACHLATOR_MEM_RESERVE_MIB", "1024", str(R.string.switch_mem_reserve)),
             RuntimeSwitch("MACHLATOR_HEAP_SCAN", "1", str(R.string.every_30_s_logs_how_much)),
             forCronos("MACHLATOR_KEEP_MEMORY", "1", str(R.string.switch_keep_memory)),
-            // The profile asks for as much memory as here (cronos_profile.cpp).
-            forCronos("MACHLATOR_HEAP_RESERVE", "1", str(R.string.switch_heap_reserve), cronosWithTurnip && GameSetup.DEVICE_RAM_MB >= 14 * 1024),
+            RuntimeSwitch("MACHLATOR_HEAP_PIECES", "0", str(R.string.switch_heap_pieces), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_HEAP_RESERVE", "1", str(R.string.switch_heap_reserve)),
             RuntimeSwitch(RuntimeVars.SPARSE_HEAPS, "1", str(R.string.experimental_the_game_s_placement_heaps)),
             RuntimeSwitch("MACHLATOR_HEAP_RANGES", "0", str(R.string.switch_heap_ranges), onByDefault = true),
             RuntimeSwitch("MACHLATOR_SPARSE_KEEP", "1", str(R.string.only_with_machlator_sparse_heaps_memory)),
@@ -131,6 +135,13 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("ZINK_DEBUG", "noshobj,nobgc", str(R.string.opengl_games_the_driver_builds_a)),
             RuntimeSwitch("MACHLATOR_GL_PROBE", "1", str(R.string.a_few_seconds_after_the_start))),
         str(R.string.crashes) to listOf(
+            RuntimeSwitch("MACHLATOR_LOOP_GUARD", "1", str(R.string.switch_loop_guard)),
+            RuntimeSwitch("MACHLATOR_ARM_FIXES", "0", str(R.string.switch_arm_fixes), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_UNCACHED_ATOMICS", "0", str(R.string.switch_uncached_atomics), onByDefault = true),
+            (GameProfiles.isNba2k(setup.game.bundleId) && !File("/dev/kgsl-3d0").exists()).let { itself ->
+                RuntimeSwitch("MACHLATOR_CPU_COPY", if (itself) "0" else "1", str(if (itself) R.string.switch_cpu_copy_on else R.string.switch_cpu_copy), onByDefault = itself)
+            },
+            RuntimeSwitch("MACHLATOR_MALI_COUNTERS", "1", str(R.string.switch_mali_counters)),
             RuntimeSwitch("MACHLATOR_ADDRESS_REPORT", "1", str(R.string.when_the_graphics_driver_fails_the)),
             RuntimeSwitch("MACHLATOR_GPU_FAULT_GO_ON", "0", str(R.string.switch_gpu_fault_go_on), onByDefault = true),
             RuntimeSwitch("MACHLATOR_RECORD_SURFACE", "1", str(R.string.video_recording_the_old_way)),

@@ -110,6 +110,6 @@ fun PowerShown.text(): String = when (kind) {
     PowerKind.USE -> str(R.string.hud_watts, PowerMeter.figure(watts))
     PowerKind.CHARGING -> "+" + str(R.string.hud_watts, PowerMeter.figure(watts))
     PowerKind.HELPING -> "\u2212" + str(R.string.hud_watts, PowerMeter.figure(watts))
-    PowerKind.BYPASS -> "bypass"
+    PowerKind.BYPASS -> str(R.string.hud_bypass)
     PowerKind.MAINS -> str(R.string.hud_from_the_charger)
 }

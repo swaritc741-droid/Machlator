@@ -34,6 +34,9 @@ LSFGB_API int lsfgb_status(void);              // LSFGB_*
 LSFGB_API const char *lsfgb_reason(void);      // why it is not ready ("Lossless.dll: ...", "unsupported: driver lacks ...")
 // The engine on the host's device (once the cache is built: LSFGB_CACHED). 1 when it is up (LSFGB_READY).
 LSFGB_API int lsfgb_init(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, VkPhysicalDevice pd, VkDevice dev);
+// Whether two passes of our own check the generated frames and draw again what LSFG got wrong (lsfg_settle.hpp): from the
+// next lsfgb_prepare on. 1 at start.
+LSFGB_API void lsfgb_set_settle(int on);
 // The chain for a w x h input of fmt, the frames wanted (2 = 2x, 3 = 3x), the display's refresh (Hz), the flow scale
 // (0.25..1: the flow field's resolution) and the chain: performance (1) or quality (0). A changed size, format, flow
 // scale or mode rebuilds the chain's images after vkDeviceWaitIdle: the caller holds its queue lock and no command

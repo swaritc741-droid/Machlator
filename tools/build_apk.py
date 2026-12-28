@@ -535,6 +535,11 @@ def main() -> int:
     so_out = WORK / "lib" / "arm64-v8a" / "libmachlator.so"
     core_sources = cmake_sources("machlator")
     profile_sources = [] if args.core_only else cmake_sources("machlator", "target_sources", "PRIVATE")
+    if profile_sources:
+        # Engine modules and profiles register themselves: one left out of the list links without an error and is only missing.
+        on_disk = [p for d in ("engines", "profiles") for p in (ROOT / "runtime" / d).rglob("*.cpp")]
+        if forgotten := sorted({p.resolve() for p in on_disk} - {p.resolve() for p in profile_sources}):
+            raise SystemExit(f"{CMAKE_LISTS}: not in target_sources(machlator ...): " + ", ".join(map(str, forgotten)))
     objs = compile_units(
         core_sources + profile_sources,
         common_flags + [
@@ -703,6 +708,7 @@ def main() -> int:
     app_assets = APP_DIR / "src" / "main" / "assets"
     (WORK / "assets" / "game_files.tsv").unlink(missing_ok=True)
     shutil.copytree(app_assets, WORK / "assets", dirs_exist_ok=True)
+    launcher_strings.write_tables(WORK / "assets" / "l10n")  # L10n.kt: where the system gives another language than asked for
 
     # 5. Link APK resources/manifest via aapt2, bundle dex & .so, zipalign & sign. One compiled set of classes and
     # libraries goes into every variant: the variants differ only in the manifest (package name, label, authority).

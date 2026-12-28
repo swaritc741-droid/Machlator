@@ -98,6 +98,11 @@ void set_virtual_gamepad_state(const VirtualGamepadState& st);
 // The state last set (any thread): what the player holds now, whether or not the game has read it yet. Used by the
 // game frame generation (metal_runtime_mtlfx.inl), which must not continue a camera turn the player has let go of.
 VirtualGamepadState current_virtual_gamepad_state();
+// The player used the mouse or a finger after the controller (newest_input.hpp). Any thread.
+bool pointer_is_newest_input();
+// A press of a mouse button stays in the queue, with everything behind it, while `waits` says so (asked each time the game looks
+// for events, with the time since the press): for a game that is still changing over to the pointer. One such function, null = none.
+void set_click_waits(bool (*waits)(int64_t waited_ms));
 
 // What an engine module tells the frameworks about its engine, from an image hook (engine_module.hpp) when its library is
 // mapped, before the game's first frame. The core knows no engine's names.
@@ -457,6 +462,10 @@ std::string info_plist_string(const std::string& bytes, const std::string& key);
 // Kind of a host Foundation / CF object (CFGetTypeID).
 enum class CfKind { kNull, kString, kData, kArray, kDictionary, kNumber, kBoolean, kOther };
 CfKind cf_kind_of(const void* obj);
+// An array, a dictionary or data of a program's own class, which has nothing of the structures these files read (what
+// Swift hands over; frameworks_foreign.inl): it is asked by messages, or its contents are copied into one of ours, +1.
+bool cf_is_foreign_kind(const void* obj, CfKind kind);
+void* cf_copy_of_foreign(const void* obj);
 // Value of a number object: NSNumber, kCFBooleanTrue / False, the game's NSConstantIntegerNumber literals.
 struct CfNumberValue {
     int64_t i = 0;
@@ -492,6 +501,8 @@ void wake_main_run_loop_now();
 // tick), and a wait of up to wait_ms for a wake-up (or the next NSTimer).
 void main_run_loop_tick();
 void main_run_loop_wait(int64_t wait_ms);
+// From here on a block for the main queue ends that wait.
+void main_run_loop_wakes_for_blocks();
 
 // Foundation / CoreFoundation beyond the core's own set (frameworks_core_extra.inl): NSString formatting, NSNumber,
 // mutable arrays and dictionaries, NSFileManager, NSError, NSURL, NSLocale, NSUserDefaults, NSCondition, mutable

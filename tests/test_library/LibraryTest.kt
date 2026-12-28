@@ -257,6 +257,48 @@ private fun testStubLauncher(tmp: File) {
     tmp.deleteRecursively()
 }
 
+// A program whose main() is SwiftUI's (Jacob Mod Manager, issue 158) is not a game.
+private fun testSwiftUiProgram(tmp: File) {
+    println("-- a SwiftUI program (synthetic bundle)")
+    tmp.deleteRecursively()
+    val app = File(tmp, "Tool.app")
+    val macos = File(app, "Contents/MacOS").apply { mkdirs() }
+    File(app, "Contents/Info.plist").writeText(
+        """<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>Tool</string>
+        <key>CFBundleIdentifier</key><string>com.test.tool</string></dict></plist>""")
+    fun le32(v: Int) = byteArrayOf(v.toByte(), (v ushr 8).toByte(), (v ushr 16).toByte(), (v ushr 24).toByte())
+    // Load commands: one library, and the names either behind the chained fixups or the symbol table.
+    fun program(library: String, names: String, chained: Boolean, gap: Int = 0): ByteArray {
+        val path = library.toByteArray() + ByteArray(8 - library.length % 8)
+        val dylib = le32(0xC) + le32(24 + path.size) + le32(24) + le32(0) + le32(0) + le32(0) + path
+        val text = ByteArray(gap) + names.toByteArray(Charsets.ISO_8859_1)
+        val at = 32 + dylib.size + if (chained) 16 else 24
+        val table = if (chained) le32(0x80000034.toInt()) + le32(16) + le32(at) + le32(text.size)
+            else le32(2) + le32(24) + le32(0) + le32(0) + le32(at) + le32(text.size)
+        return le32(0xFEEDFACF.toInt()) + le32(MachO.CPU_ARM64) + le32(0) + le32(MachO.MH_EXECUTE) + le32(2) +
+            le32(dylib.size + table.size) + le32(0) + le32(0) + dylib + table + text
+    }
+    val ui = "/System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI"
+    val main = "\u0000_\$s7SwiftUI4ViewMp\u0000_\$s7SwiftUI3AppPAAE4mainyyFZ\u0000"
+    val exe = File(macos, "Tool")
+    fun said(bytes: ByteArray): Boolean { exe.writeBytes(bytes); return MacBundles.inspect(app)?.problem?.contains("SwiftUI") == true }
+    check("its main() is SwiftUI's", said(program(ui, main, chained = true)))
+    check("the same by the symbol table", said(program(ui, main, chained = false)))
+    check("the name across two pieces of the file", said(program(ui, main, chained = true, gap = (1 shl 18) - 30)))
+    val b = MacBundles.inspect(app)
+    check("in three languages", b?.problemRu?.contains("SwiftUI") == true && b.problemUk?.contains("SwiftUI") == true)
+    check("a game that only draws a view with it", !said(program(ui, "\u0000_\$s7SwiftUI4ViewMp\u0000", chained = true)))
+    check("without the library the name says nothing", !said(program("/usr/lib/libSystem.B.dylib", main, chained = true)))
+    check("a file cut short", !said(program(ui, main, chained = true).copyOf(60)))
+    val whole = program(ui, main, chained = true)
+    val universal = byteArrayOf(0xCA.toByte(), 0xFE.toByte(), 0xBA.toByte(), 0xBE.toByte()) + be32(1) + be32(MachO.CPU_ARM64) + be32(0) +
+        be32(4096) + be32(whole.size) + be32(12)
+    check("a universal file", said(universal.copyOf(4096) + whole))
+    File(macos, "dmhost").writeBytes(thinArm64(MachO.MH_EXECUTE))
+    check("the game's program stands beside it", !said(whole))
+    tmp.deleteRecursively()
+}
+
 private fun testIcns() {
     println("-- icns")
     check("not an icns", Icns.bestPng("hello, this is not an icon".toByteArray()) == null)
@@ -313,6 +355,7 @@ fun main(args: Array<String>) {
     testGeneratedPlists(generated)
     testGameGuide(File(generated, "gameguide"))
     testStubLauncher(File(generated, "stub"))
+    testSwiftUiProgram(File(generated, "swiftui"))
     var games = 0
     for (arg in args.drop(1)) {
         val (key, path) = arg.split("=", limit = 2)

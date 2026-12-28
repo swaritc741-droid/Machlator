@@ -47,16 +47,13 @@ public:
         by_default("MACHLATOR_KEEP_MEMORY", "1");    // it makes and frees large textures all the time
         // The GPU waits for the CPU here. How far the measured device went in heat (2) is for one with a fan like it.
         by_default("MACHLATOR_CLOCK_STARVED", ::strcasecmp(device::info().manufacturer.c_str(), "AYN") == 0 ? "2" : "1");
-        // A heap made ahead is 256 MiB and more that nothing uses yet.
-        const uint64_t memory = memory_mib();
-        if (memory >= 14 * 1024) by_default("MACHLATOR_HEAP_RESERVE", "1");
         // The way around a mistake of Turnip's costs time in every pixel shader; the contributor's runs did without it.
         by_default("MACHLATOR_TURNIP_HELPER_TEX", "0");
         // Far shadow cascades are kept between frames. A line of the player's for the same variable comes first and wins.
         const char* cvars = std::getenv("MACHLATOR_UE_PROFILE_CVARS");
         ::setenv("MACHLATOR_UE_PROFILE_CVARS", ((cvars ? std::string(cvars) + "\n" : std::string()) + "r.Shadow.CSMCaching=1").c_str(), 1);
         MLR_LOGI(kTag, "Turnip: this game's switches are on where the player set nothing (%llu MiB of memory)",
-                 static_cast<unsigned long long>(memory));
+                 static_cast<unsigned long long>(memory_mib()));
     }
 
     // Vulkan runs by now, so the GPU is known, and the game has not drawn yet.

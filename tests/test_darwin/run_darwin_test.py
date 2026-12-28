@@ -57,7 +57,7 @@ def main() -> int:
         ROOT / "runtime" / "loader" / "dyld_compat.cpp",
         ROOT / "runtime" / "darwin" / "darwin_errno_fs.cpp",
         ROOT / "runtime" / "darwin" / "darwin_memory.cpp",
-    ROOT / "runtime" / "darwin" / "cold_memory.cpp",
+        ROOT / "runtime" / "darwin" / "cold_memory.cpp",
         ROOT / "runtime" / "darwin" / "darwin_threads.cpp",
         ROOT / "runtime" / "darwin" / "thread_placement.cpp",
         ROOT / "runtime" / "darwin" / "darwin_dispatch.cpp",
@@ -65,6 +65,7 @@ def main() -> int:
         ROOT / "runtime" / "darwin" / "darwin_crt.cpp",
         ROOT / "runtime" / "darwin" / "darwin_tsd.cpp",
         ROOT / "runtime" / "darwin" / "freed_memory.cpp",
+        ROOT / "runtime" / "darwin" / "guest_locale.cpp",
         # The Darwin layer links against the rest of the runtime it calls (signals, futex sync, ObjC objects of
         # dispatch, libc++ bridge, frameworks, audio).
         ROOT / "runtime" / "darwin" / "darwin_signals.cpp",
@@ -87,6 +88,7 @@ def main() -> int:
         ROOT / "runtime" / "darwin" / "darwin_libsystem_ext.cpp",
         ROOT / "runtime" / "darwin" / "darwin_mach_host.cpp",
         ROOT / "runtime" / "darwin" / "darwin_sqlite.cpp",
+        ROOT / "runtime" / "darwin" / "darwin_swift_support.cpp",
         ROOT / "runtime" / "darwin" / "sd_reads.cpp",
         ROOT / "runtime" / "media" / "game_recorder.cpp",
         ROOT / "runtime" / "darwin" / "darwin_fts.cpp",
@@ -94,6 +96,7 @@ def main() -> int:
         ROOT / "runtime" / "frameworks" / "carbon_keylayout.cpp",
         ROOT / "runtime" / "frameworks" / "code_signature.cpp",
         ROOT / "runtime" / "frameworks" / "core_haptics.cpp",
+        ROOT / "runtime" / "frameworks" / "av_audio_nodes.cpp",
         ROOT / "runtime" / "frameworks" / "curl_shims.cpp",
         ROOT / "runtime" / "frameworks" / "darwin_compat_shims.cpp",
         ROOT / "runtime" / "frameworks" / "frameworks_ext.cpp",

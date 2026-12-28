@@ -46,6 +46,19 @@ struct Context {
 void set_npu_files(const std::string& dir, const std::string& arch);
 bool npu_files();
 
+// The same library runs another network on the NPU (fsr4lite_bridge.h, npunet_*; graphics/nfru). Null with the reason; *dir:
+// the folder with the NPU's files.
+struct NpuNet {
+    void* (*open)(const char* dir, const void* wpack, uint64_t wpack_bytes, const char* name, uint64_t bytes, const uint64_t in_offs[2],
+                  const uint64_t out_offs[2]) = nullptr;
+    const char* (*error)() = nullptr;
+    void* (*buffer)(const void* net) = nullptr;
+    int (*run)(void* net, int slot, double* ms) = nullptr;
+    void (*awake)(int on) = nullptr;
+    void (*close)(void* net) = nullptr;
+};
+const NpuNet* npu_net(std::string* dir, std::string* why);
+
 // Builds one on a thread of its own (some seconds the first time). Never null; a failure is its state.
 std::shared_ptr<Context> build(vk::VkContext* vk, uint32_t out_w, uint32_t out_h, bool depth_reversed);
 bool record(Context& c, VkCommandBuffer cmd, const Frame& f, Result* r, std::string* why);
