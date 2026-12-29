@@ -762,7 +762,16 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
             if (sub_res == VK_ERROR_DEVICE_LOST && g_vk) {
                 g_gpu_device_lost.store(true, std::memory_order_relaxed);
                 if (g_perf_diag && g_vk->supports_executable_stats()) note_lost_pipelines(lost_pipelines());
-                const std::vector<uint64_t> fault_addrs = g_vk->log_device_fault();
+                std::vector<uint64_t> fault_addrs = g_vk->log_device_fault();
+                if (fault_addrs.empty()) {
+                    // Mesa drivers (PanVK) name the address only in their own log, read by another thread: wait a moment for it.
+                    for (int i = 0; i < 10 && core::g_driver_fault_va.load(std::memory_order_acquire) == 0; ++i)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    if (const uint64_t va = core::g_driver_fault_va.load(std::memory_order_acquire)) {
+                        MLR_LOGE(kTag, "The driver's own log names the faulting address 0x%llx", static_cast<unsigned long long>(va));
+                        fault_addrs.push_back(va);
+                    }
+                }
                 std::vector<uint64_t> wild;
                 for (uint64_t a : fault_addrs) {
                     heapmem::describe_range_address(a);

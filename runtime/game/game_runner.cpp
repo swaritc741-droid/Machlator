@@ -1,3 +1,4 @@
+#include "../core/driver_fault.hpp"
 #include "game_runner.hpp"
 #include "../core/boot_phase.hpp"
 #include "cpu_compat.hpp"
@@ -1489,6 +1490,13 @@ void start_mesa_capture(const char* label, const char* file_var) {
                     if (line.empty()) continue;
                     ++window_lines;
                     ++total_lines;
+                    if (const size_t sb = line.find("sideband 0x");
+                        sb != std::string::npos && (line.find("fatal error") != std::string::npos ||
+                                                    line.find("group fault") != std::string::npos)) {
+                        uint64_t expected = 0;
+                        core::g_driver_fault_va.compare_exchange_strong(
+                            expected, std::strtoull(line.c_str() + sb + 9, nullptr, 16), std::memory_order_release);
+                    }
                     if (rp_mode && take_render_pass(line)) continue;
                     std::string key;
                     key.reserve(line.size());
