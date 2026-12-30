@@ -432,6 +432,9 @@ bool ensure_bindless_infra() {
             const char* e = getenv("MACHLATOR_SG_EMU");
             const bool emu = e && e[0] == '1' && wave > 0 && wave < 32;
             set_subgroup_emulation(emu);
+            const char* fl = getenv("MACHLATOR_ADDR_FLOOR");
+            set_addr_floor(fl && fl[0] == '1');
+            if (fl && fl[0] == '1') MLR_LOGW(kTag, "ADDR_FLOOR: shader pointers below 0x4000000000 read as nil");
             if (emu) MLR_LOGW(kTag, "SG_EMU: compute-shader SIMD-group shuffles / reductions emulated through shared memory (wave %u)", wave);
         }
         set_translated_wave_size(wave);  // per-shader "Subgroups@<size>" lines below 64 lanes (diagnostics only)

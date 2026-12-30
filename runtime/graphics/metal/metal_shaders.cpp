@@ -1314,6 +1314,7 @@ std::string disk_cache_dir() {
 // group reductions differs between the two settings, so the two variants have separate cache entries.
 std::atomic<bool> g_subgroup_clustered{true};
 std::atomic<bool> g_subgroup_emu{false};
+std::atomic<bool> g_addr_floor{false};
 std::atomic<bool> g_u64_bitcast_split{true};
 // MLR_ADDR_BEGIN
 std::atomic<bool> g_high_addresses{false};
@@ -1376,7 +1377,8 @@ std::string disk_cache_variant_suffix() {
                        (const_hoist() ? 0 : 262144) |
                        (fragment_barycentric() ? 0 : 524288) |
                        (loop_exit_bounds() ? 1048576 : 0) |
-                       (g_subgroup_emu.load(std::memory_order_relaxed) ? 2097152 : 0);
+                       (g_subgroup_emu.load(std::memory_order_relaxed) ? 2097152 : 0) |
+                       (g_addr_floor.load(std::memory_order_relaxed) ? 4194304 : 0);
     // "_a<mask>": translator A/B switches (kTranslatorAb*, marker machlator_translator_ab).
     const uint32_t env = translator_env_switches();
     const uint32_t ab = translator_ab() & kTranslatorAbCacheBits;
@@ -1873,6 +1875,8 @@ bool subgroup_clustered_supported() { return g_subgroup_clustered.load(std::memo
 
 void set_subgroup_emulation(bool on) { g_subgroup_emu.store(on, std::memory_order_relaxed); }
 bool subgroup_emulation() { return g_subgroup_emu.load(std::memory_order_relaxed); }
+void set_addr_floor(bool on) { g_addr_floor.store(on, std::memory_order_relaxed); }
+bool addr_floor() { return g_addr_floor.load(std::memory_order_relaxed); }
 
 void set_u64_split_by_bitcast_ok(bool ok) { g_u64_bitcast_split.store(ok, std::memory_order_relaxed); }
 

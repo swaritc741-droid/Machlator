@@ -144,6 +144,11 @@ bool subgroup_clustered_supported();
 void set_subgroup_emulation(bool on);
 bool subgroup_emulation();
 
+// MACHLATOR_ADDR_FLOOR=1 (Mali): the pointer guard also redirects addresses below 2^38 (every GPU buffer lies above it),
+// so a descriptor word read as a pointer (0x1f00000000 in Cyberpunk 2077) reads zeros instead of losing the device.
+void set_addr_floor(bool on);
+bool addr_floor();
+
 // Whether the driver's compiler handles OpBitcast u64 -> uvec2 correctly (the address guard splits every pointer it
 // checks that way). Qualcomm's does not: for a value loaded from a push constant or from memory the low word comes
 // back with its upper 16 bits cleared, so guarded addresses pointed elsewhere and the GPU faulted (DEVICE_LOST in

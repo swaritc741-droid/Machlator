@@ -66,6 +66,10 @@ uint32_t AirLowering::addr_valid(uint32_t lo, uint32_t hi) {
     // Every buffer of this driver lies at 0xffff8000'00000000 or above (high_buffer_addresses).
     if (high_buffer_addresses()) return op(174 /* OpUGreaterThanEqual */, t_bool, {hi, spv.const_u32(kHighAddressWord)});
     // MLR_ADDR_END
+    if (addr_floor()) {  // valid: 0x40 <= hi < 0x100 (the upper limit stays 2^40)
+        const uint32_t h1 = op(130 /* OpISub */, t_u32, {hi, spv.const_u32(0x40)});
+        return op(176 /* OpULessThan */, t_bool, {h1, spv.const_u32(0xC0)});
+    }
     static_assert(kMinValidAddr == (1ULL << 24) && kWildAddrLimit == (1ULL << (32 + 8)), "one compare covers both limits");
     const uint32_t top = op(194 /* OpShiftRightLogical */, t_u32, {lo, spv.const_u32(24)});
     const uint32_t t = op(197 /* OpBitwiseOr */, t_u32, {hi, top});
