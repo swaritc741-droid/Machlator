@@ -1662,6 +1662,12 @@ void dump_breadcrumbs(BcDump why = BcDump::kLost) {
         const uint64_t ia = g_bc_indirect_addr[s % kBcSlots];
         MLR_LOGE("MLR_MTL", "  %s #%u: %s%s", k == sus_idx ? "SUSPECT  " : (landed(s) ? "completed" : "pending  "), s,
                  g_bc_desc[s % kBcSlots].c_str(), ia ? (" " + describe_indirect_args(ia)).c_str() : "");
+        if (k == sus_idx) {  // the kernel the GPU stopped in: its files go to the dump folder (no subgroup / barrier needed)
+            const std::string& d = g_bc_desc[s % kBcSlots];
+            if (const size_t at = d.find("cs:"); at != std::string::npos) {
+                dump_shader_by_tag(d.substr(at, d.find_first_of(" ,)", at) - at), "the dispatch the GPU stopped in (suspect)");
+            }
+        }
     }
     if (stopped.size() > 1) {
         MLR_LOGE("MLR_MTL", "  the command buffers that stopped halfway (oldest first), and the unit each stopped in:");
