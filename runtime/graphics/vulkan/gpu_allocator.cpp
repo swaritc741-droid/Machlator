@@ -849,6 +849,11 @@ void GpuAllocator::tick(bool trim_all) {
                         if (b->live != 0) continue;
                         if (!trim_all) {
                             if (now - b->empty_since_ns < kIdleBlockNs) continue;
+                            // Cyberpunk 2077 reads images it already released (log 20261230_081851: a 256x256 image freed 142 s
+                            // before the read); in an unmapped block that is a Mali TRANSLATION_FAULT, device lost.
+                            // MACHLATOR_KEEP_BLOCKS=1: an emptied block stays mapped (costs the RAM of the empty blocks).
+                            static const bool keep_blocks = [] { const char* v = std::getenv("MACHLATOR_KEEP_BLOCKS"); return v && v[0] == '1'; }();
+                            if (keep_blocks) continue;
                             // A pool in use keeps its low-water mark of free space.
                             if (active && p.free_bytes - (b->size - b->fence_bytes) < low_water(p)) continue;
                         }
