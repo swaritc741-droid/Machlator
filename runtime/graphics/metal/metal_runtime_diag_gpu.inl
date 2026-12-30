@@ -1662,10 +1662,16 @@ void dump_breadcrumbs(BcDump why = BcDump::kLost) {
         const uint64_t ia = g_bc_indirect_addr[s % kBcSlots];
         MLR_LOGE("MLR_MTL", "  %s #%u: %s%s", k == sus_idx ? "SUSPECT  " : (landed(s) ? "completed" : "pending  "), s,
                  g_bc_desc[s % kBcSlots].c_str(), ia ? (" " + describe_indirect_args(ia)).c_str() : "");
-        if (k == sus_idx) {  // the kernel the GPU stopped in: its files go to the dump folder (no subgroup / barrier needed)
+        if (k == sus_idx) {  // the suspect's kernels / shaders (cs, vs, fs; at most 24): their files go to the dump folder
             const std::string& d = g_bc_desc[s % kBcSlots];
-            if (const size_t at = d.find("cs:"); at != std::string::npos) {
-                dump_shader_by_tag(d.substr(at, d.find_first_of(" ,)", at) - at), "the dispatch the GPU stopped in (suspect)");
+            std::vector<std::string> seen;
+            for (const char* kind : {"cs:", "vs:", "fs:"}) {
+                for (size_t at = d.find(kind); at != std::string::npos && seen.size() < 24; at = d.find(kind, at + 3)) {
+                    std::string tag = d.substr(at, 15);
+                    if (std::find(seen.begin(), seen.end(), tag) != seen.end()) continue;
+                    seen.push_back(tag);
+                    dump_shader_by_tag(tag, "in the work the GPU stopped in (suspect)");
+                }
             }
         }
     }
