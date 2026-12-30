@@ -139,6 +139,11 @@ bool read_cached_spirv(const std::string& path, std::vector<uint32_t>& out_spirv
 void set_subgroup_clustered_supported(bool supported);
 bool subgroup_clustered_supported();
 
+// Shared-memory emulation of Metal's 32-lane SIMD-group shuffles and reductions on 16-lane waves (Mali), compute
+// shaders only: needs the whole workgroup to reach the operation (it uses workgroup barriers). Opt-in, MACHLATOR_SG_EMU=1.
+void set_subgroup_emulation(bool on);
+bool subgroup_emulation();
+
 // Whether the driver's compiler handles OpBitcast u64 -> uvec2 correctly (the address guard splits every pointer it
 // checks that way). Qualcomm's does not: for a value loaded from a push constant or from memory the low word comes
 // back with its upper 16 bits cleared, so guarded addresses pointed elsewhere and the GPU faulted (DEVICE_LOST in

@@ -428,6 +428,12 @@ bool ensure_bindless_infra() {
         // The size translated shaders run at: the device's subgroupSize, or 64 where the pipelines pin it (Adreno
         // 6xx / 7xx report 128; vk_context.cpp "Wave size" line).
         const uint32_t wave = g_vk->translated_subgroup_size();
+        {
+            const char* e = getenv("MACHLATOR_SG_EMU");
+            const bool emu = e && e[0] == '1' && wave > 0 && wave < 32;
+            set_subgroup_emulation(emu);
+            if (emu) MLR_LOGW(kTag, "SG_EMU: compute-shader SIMD-group shuffles / reductions emulated through shared memory (wave %u)", wave);
+        }
         set_translated_wave_size(wave);  // per-shader "Subgroups@<size>" lines below 64 lanes (diagnostics only)
         if ((sgp.supportedOperations & kUsed) != kUsed || (sgp.supportedStages & kStages) != kStages ||
             wave != vk::VkContext::kTranslatorWave) {

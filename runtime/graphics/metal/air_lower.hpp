@@ -594,6 +594,7 @@ private:
 
     // --- State set up by declare_subgroup_and_demote() (or used from there on).
     uint32_t var_sg_lane{};
+    uint32_t var_sg_emu{};  // workgroup uint[1024]: shared-memory SIMD-group emulation (compute, 16-lane waves)
     bool fs_helper_query{};  // air.simd_is_helper_thread -> OpIsHelperInvocationEXT
     // Fragment discard (irconverter_discard(cond) -> air.discard_fragment) = demote to helper invocation
     // (SPV_EXT_demote_to_helper_invocation, Vulkan 1.3 core): the fragment's outputs and its later buffer/texture
@@ -1080,6 +1081,9 @@ private:
     uint32_t sg_first_lane();
     uint32_t sg_xfer(uint16_t op, uint32_t val, uint32_t rt, uint32_t air_t, uint32_t src);
     uint32_t sg_shuffle(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t src);
+    bool sg_emu_type_ok(uint32_t air_t, uint32_t& n) const;
+    uint32_t sg_emu_read(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t src_lane);
+    uint32_t sg_emu_reduce(uint16_t op, uint32_t val, uint32_t rt, uint32_t air_t);
     uint32_t sg_ballot_vec(uint32_t pred);
     uint32_t sg_cluster_read(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t c0, uint32_t c1);
     uint32_t sg_read_first_of(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t bal);

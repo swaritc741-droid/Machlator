@@ -296,6 +296,121 @@ uint32_t AirLowering::sg_xfer(uint16_t op, uint32_t val, uint32_t rt, uint32_t a
     return res;
 }
 
+// --- Shared-memory emulation of the 32-lane SIMD-group (compute, 16-lane waves; see subgroup_emulation) ----------------
+// shortcut: every lane of the workgroup must reach the operation (workgroup barriers), the workgroup size must be a
+// multiple of 32, only 32-bit scalars / vectors; anything else keeps the 16-lane path. Upgrade if a game hangs here.
+bool AirLowering::sg_emu_type_ok(uint32_t air_t, uint32_t& n) const {
+    n = 1;
+    if (var_sg_emu == 0 || air_t >= mod.types.size()) return false;
+    if (mod.types[air_t].kind == AirType::Vector && !mod.types[air_t].elems.empty()) {
+        n = mod.types[air_t].count;
+        air_t = mod.types[air_t].elems[0];
+        if (n < 2 || n > 4 || air_t >= mod.types.size()) return false;
+    }
+    const AirType& e = mod.types[air_t];
+    return e.kind == AirType::Float || (e.kind == AirType::Int && e.bits == 32);
+}
+
+namespace {
+constexpr uint32_t kEmuBarrierSem = 0x108;  // AcquireRelease | WorkgroupMemory
+}
+
+uint32_t AirLowering::sg_emu_read(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t src_lane) {
+    uint32_t n = 1;
+    sg_emu_type_ok(air_t, n);
+    const uint32_t t_ptr = spv.type_pointer(kSpvStorageWorkgroup, t_u32);
+    uint32_t idx = spv.alloc_id();
+    spv.emit_op(61 /* OpLoad */, {t_u32, idx, in_lidx});
+    uint32_t base = sg_and(idx, ~31u);
+    uint32_t src = spv.alloc_id();
+    spv.emit_op(197 /* OpBitwiseOr */, {t_u32, src, base, sg_and(src_lane, 31u)});
+    uint32_t elem_rt = rt;
+    uint32_t elem_air = air_t;
+    if (n > 1) {
+        elem_air = mod.types[air_t].elems[0];
+        elem_rt = map_type(elem_air);
+    }
+    std::vector<uint32_t> parts;
+    for (uint32_t c = 0; c < n; ++c) {
+        uint32_t comp = val;
+        if (n > 1) {
+            comp = spv.alloc_id();
+            spv.emit_op(81 /* OpCompositeExtract */, {elem_rt, comp, val, c});
+        }
+        uint32_t bits = comp;
+        if (elem_rt != t_u32) {
+            bits = spv.alloc_id();
+            spv.emit_op(124 /* OpBitcast */, {t_u32, bits, comp});
+        }
+        uint32_t p = spv.alloc_id();
+        spv.emit_op(65 /* OpAccessChain */, {t_ptr, p, var_sg_emu, idx});
+        spv.emit_op(62 /* OpStore */, {p, bits});
+        spv.emit_op(224 /* OpControlBarrier */, {spv.const_u32(2), spv.const_u32(2), spv.const_u32(kEmuBarrierSem)});
+        uint32_t q = spv.alloc_id(), got = spv.alloc_id();
+        spv.emit_op(65 /* OpAccessChain */, {t_ptr, q, var_sg_emu, src});
+        spv.emit_op(61 /* OpLoad */, {t_u32, got, q});
+        spv.emit_op(224 /* OpControlBarrier */, {spv.const_u32(2), spv.const_u32(2), spv.const_u32(kEmuBarrierSem)});
+        uint32_t back = got;
+        if (elem_rt != t_u32) {
+            back = spv.alloc_id();
+            spv.emit_op(124 /* OpBitcast */, {elem_rt, back, got});
+        }
+        parts.push_back(back);
+    }
+    if (n == 1) return parts[0];
+    uint32_t r = spv.alloc_id();
+    std::vector<uint32_t> ops{rt, r};
+    ops.insert(ops.end(), parts.begin(), parts.end());
+    spv.emit_op(80 /* OpCompositeConstruct */, ops);
+    return r;
+}
+
+// Reduction `op` (the SPIR-V non-uniform opcode) over the 32 lanes of this lane's SIMD-group, scalar 32-bit only.
+uint32_t AirLowering::sg_emu_reduce(uint16_t op, uint32_t val, uint32_t rt, uint32_t air_t) {
+    (void)air_t;
+    const uint32_t t_ptr = spv.type_pointer(kSpvStorageWorkgroup, t_u32);
+    uint32_t idx = spv.alloc_id();
+    spv.emit_op(61 /* OpLoad */, {t_u32, idx, in_lidx});
+    uint32_t bits = val;
+    if (rt != t_u32) {
+        bits = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {t_u32, bits, val});
+    }
+    uint32_t p = spv.alloc_id();
+    spv.emit_op(65 /* OpAccessChain */, {t_ptr, p, var_sg_emu, idx});
+    spv.emit_op(62 /* OpStore */, {p, bits});
+    spv.emit_op(224 /* OpControlBarrier */, {spv.const_u32(2), spv.const_u32(2), spv.const_u32(kEmuBarrierSem)});
+    const uint32_t base = sg_and(idx, ~31u);
+    uint32_t acc = 0;
+    for (uint32_t k = 0; k < 32; ++k) {
+        uint32_t a = spv.alloc_id(), q = spv.alloc_id(), w = spv.alloc_id();
+        spv.emit_op(128 /* OpIAdd */, {t_u32, a, base, spv.const_u32(k)});
+        spv.emit_op(65 /* OpAccessChain */, {t_ptr, q, var_sg_emu, a});
+        spv.emit_op(61 /* OpLoad */, {t_u32, w, q});
+        uint32_t x = w;
+        if (rt != t_u32) {
+            x = spv.alloc_id();
+            spv.emit_op(124 /* OpBitcast */, {rt, x, w});
+        }
+        if (k == 0) { acc = x; continue; }
+        uint32_t r = spv.alloc_id();
+        switch (op) {
+            case 349: spv.emit_op(128 /* OpIAdd */, {rt, r, acc, x}); break;
+            case 350: spv.emit_op(129 /* OpFAdd */, {rt, r, acc, x}); break;
+            case 359: spv.emit_op(199 /* OpBitwiseAnd */, {rt, r, acc, x}); break;
+            case 360: spv.emit_op(197 /* OpBitwiseOr */, {rt, r, acc, x}); break;
+            case 361: spv.emit_op(198 /* OpBitwiseXor */, {rt, r, acc, x}); break;
+            default: {
+                const uint32_t g = op == 358 ? 40 : op == 355 ? 37 : op == 357 ? 41 : op == 356 ? 42 : op == 354 ? 38 : 39;
+                spv.emit_op(12 /* OpExtInst */, {rt, r, glsl_ext, g, acc, x});
+            }
+        }
+        acc = r;
+    }
+    spv.emit_op(224 /* OpControlBarrier */, {spv.const_u32(2), spv.const_u32(2), spv.const_u32(kEmuBarrierSem)});
+    return acc;
+}
+
 uint32_t AirLowering::sg_shuffle(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t src) {
     return sg_xfer(345, val, rt, air_t, src);
 }
@@ -2737,6 +2852,12 @@ bool AirLowering::call_simd_reduce(const AirInst& inst, const std::string& cname
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
     const uint32_t val = get_val(inst.args[0]);
+    if (uint32_t en = 0; sg_emu_type_ok(inst.explicit_type, en) && en == 1) {
+        res = sg_emu_reduce(op, val, rt, inst.explicit_type);
+        result_of(inst).spv_id = res;
+        result_of(inst).spv_type = rt;
+        return true;
+    }
     // Identity of the reduction: 32 / 64-bit integers, float and half, scalar or vector (a vector gets its
     // component's identity in every lane); 0 = none. Until 2026-12-09 only u32 and f32 scalars had one, and every other
     // type took the clustered path below even on drivers without clustered operations (Qualcomm's compiler crashes on
@@ -3668,6 +3789,34 @@ bool AirLowering::call_simd_shuffle(const AirInst& inst, const std::string& cnam
     }
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = 0;
+    if (uint32_t en = 0; sg_emu_type_ok(inst.explicit_type, en)) {
+        // 32-lane SIMD-group through workgroup memory: source lane in the group, own value when outside (up / down).
+        const uint32_t x = get_val(inst.args[0]);
+        uint32_t idx = spv.alloc_id();
+        spv.emit_op(61 /* OpLoad */, {t_u32, idx, in_lidx});
+        const uint32_t cl = sg_and(idx, 31u);
+        uint32_t src = sg_and(lane, 31u);
+        if (op == 346) {
+            uint32_t xr = spv.alloc_id();
+            spv.emit_op(198 /* OpBitwiseXor */, {t_u32, xr, cl, src});
+            src = xr;
+        } else if (op == 347 || op == 348) {
+            uint32_t s = spv.alloc_id(), inside = spv.alloc_id(), pick = spv.alloc_id();
+            if (op == 347) {
+                spv.emit_op(130 /* OpISub */, {t_u32, s, cl, lane});
+                spv.emit_op(174 /* OpUGreaterThanEqual */, {t_bool, inside, cl, lane});
+            } else {
+                spv.emit_op(128 /* OpIAdd */, {t_u32, s, cl, lane});
+                spv.emit_op(176 /* OpULessThan */, {t_bool, inside, s, spv.const_u32(32)});
+            }
+            spv.emit_op(169 /* OpSelect */, {t_u32, pick, inside, s, cl});
+            src = pick;
+        }
+        res = sg_emu_read(x, rt, inst.explicit_type, src);
+        result_of(inst).spv_id = res;
+        result_of(inst).spv_type = rt;
+        return true;
+    }
     if (var_sg_lane != 0 && op != 346) {
         // 32-lane SIMD-group (see var_sg_lane): source lane inside this lane's cluster. Metal leaves
         // a source outside the group undefined; up/down keep the own value there.
@@ -3844,6 +3993,11 @@ void AirLowering::declare_subgroup_and_demote() {
             spv.add_decorate(var_sg_lane, kSpvDecBuiltIn, {41 /* SubgroupLocalInvocationId */});
             if (fn.stage == ShaderStage::Fragment) spv.add_decorate(var_sg_lane, 14 /* Flat */);
             iface_vars.push_back(var_sg_lane);
+        }
+        if (uses_simd && fn.stage == ShaderStage::Compute && subgroup_emulation()) {
+            var_sg_emu = spv.add_variable(spv.type_pointer(kSpvStorageWorkgroup, spv.type_array(t_u32, spv.const_u32(1024))),
+                                          kSpvStorageWorkgroup);
+            iface_vars.push_back(var_sg_emu);
         }
         fs_helper_query = uses_helper && fn.stage == ShaderStage::Fragment;
     }
