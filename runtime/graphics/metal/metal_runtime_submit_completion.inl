@@ -1176,6 +1176,15 @@ void completion_thread_main() {
                              static_cast<unsigned long long>(pc.seq), static_cast<int>(r));
                     name_barrier_kernels(pc.seq);
                 }
+                // The game stops itself (a breakpoint) when it is told of the error, and its crash handler ends the process
+                // before the report of the lost device (the next submit, metal_runtime_submit_commit.inl) is written: the
+                // 20261229_234844 and 20261230_084825 logs stop there with no fault address. That report ends the run
+                // itself (_exit 75), so the game hears of the error only if no submit comes within a few seconds.
+                if (r == VK_ERROR_DEVICE_LOST) {
+                    for (int i = 0; i < 80 && !g_gpu_device_lost.load(std::memory_order_acquire); ++i)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    if (g_gpu_device_lost.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::seconds(10));
+                }
                 break;
             }
         }
