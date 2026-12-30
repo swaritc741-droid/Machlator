@@ -56,6 +56,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             },
             forCronos("MACHLATOR_VOLUMES_DIRECT", "1", str(R.string.switch_volumes_direct), why = R.string.switch_on_with_turnip_830),
             RuntimeSwitch("MACHLATOR_ZONE_BLOCKS", "0", str(R.string.switch_zone_blocks)),
+            RuntimeSwitch("MACHLATOR_KEEP_BLOCKS", "1", str(R.string.switch_keep_blocks)),
             RuntimeSwitch("MACHLATOR_JOIN_PASSES", "1", str(R.string.switch_join_passes)),
             forCronos("MACHLATOR_VIS_MARK", "1", str(R.string.switch_vis_mark)),
             forCronos("MACHLATOR_DRAW_MERGE", "1", str(R.string.switch_draw_merge)),

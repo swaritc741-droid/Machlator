@@ -197,6 +197,7 @@
     <string name="switch_on_with_turnip">On by itself for this game with the Turnip driver (measured on one device with an Adreno 830). Untick to compare.</string>
     <string name="switch_on_with_turnip_830">On by itself for this game with the Turnip driver on an Adreno 830, and only there. Untick to compare.</string>
     <string name="switch_helper_tex_off">Off by itself for this game with the Turnip driver, for speed. If the game closes with an error of the graphics chip, tick it.</string>
+    <string name="switch_keep_blocks">Emptied GPU memory blocks stay allocated instead of being given back after 4 seconds. For games that read images they already released (Cyberpunk 2077 on Mali: GPU device lost). Costs RAM.</string>
     <string name="switch_zone_blocks">The game\'s large memory blocks are taken from Android one by one, as before. Turn it on only if a game started to crash after an update: without it a long game can run out of them.</string>
     <string name="switch_bc_small">On by default on Mali: light maps, normal maps and pictures of the sky (BC4, BC5 and BC6H) are kept in the small formats the graphics chip reads. Off, they are unpacked and take two to eight times the memory, as up to 0.6.40. Try it when such a surface looks wrong. Has no effect on Adreno.</string>
     <string name="switch_bc_decode">A picture test for phones with Adreno: the game\'s textures are converted as they are on Mali, into the formats a Mali reads. For seeing on this phone whether they look right there. Loading takes longer. On Mali it is always so.</string>
