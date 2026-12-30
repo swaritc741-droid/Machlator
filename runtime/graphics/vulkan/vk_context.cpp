@@ -3080,14 +3080,18 @@ bool VkContext::create_buffer(
     VkMemoryAllocateFlagsInfo flags_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
     flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    mai.allocationSize = req.size;
+    // A mapped tail after the buffer: Cyberpunk 2077's GPU-driven kernels read 160 KB past the end of a 22 MB buffer (Mali
+    // TRANSLATION_FAULT, device lost, PanVK and the system driver); Apple's GPUs never fault on that. The pool blocks have
+    // the same tail (gpu_allocator.cpp). shortcut: only reads within 512 KiB of the end are covered.
+    const VkDeviceSize alloc_size = req.size + 512 * 1024;
+    mai.allocationSize = alloc_size;
     mai.memoryTypeIndex = mem_type;
     if (has_bda_) mai.pNext = &flags_info;
 
-    out_buf.memory_bytes = req.size;
+    out_buf.memory_bytes = alloc_size;
     const bool reused = reuse != kFreshMemory && allocator_ &&
-                        allocator_->reuse_buffer_memory(mem_type, req.size,
-                                                        req.size + req.size / (reuse == kReuseShortLived ? 2 : 4),
+                        allocator_->reuse_buffer_memory(mem_type, alloc_size,
+                                                        alloc_size + req.size / (reuse == kReuseShortLived ? 2 : 4),
                                                         out_buf.memory, out_buf.memory_bytes);
     if (!reused && alloc_memory(mai, out_buf.memory, kAllocBuffer) != VK_SUCCESS) {
         out_buf.memory = VK_NULL_HANDLE;
