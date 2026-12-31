@@ -1169,6 +1169,52 @@ void scan_buffers_for_fault_pointers(std::vector<uint64_t> addrs) {
     }
 }
 
+// What a bound buffer holds, three hops deep (top-level argument buffer -> table -> entry), as it is now in memory: the first
+// 6 qwords of the buffer; each that points into a mapped buffer is followed once (4 qwords), and every qword at the
+// last hop is marked "ok" (points into a buffer) or "BAD" (looks like an address, is in no buffer). Names the table whose
+// entry the GPU read wrongly. Caller holds neither g_buf_range_mtx nor a lock above it.
+std::string describe_pointer_chain(uint64_t addr) {
+    std::unique_lock lock(g_buf_range_mtx);
+    auto find = [&](uint64_t a, uint64_t* base) -> const decltype(g_buf_ranges)::mapped_type* {
+        auto it = g_buf_ranges.upper_bound(a);
+        if (it == g_buf_ranges.begin()) return nullptr;
+        --it;
+        if (!it->second.mapped || a < it->first || a - it->first + 8 > it->second.size) return nullptr;
+        *base = it->first;
+        return &it->second;
+    };
+    auto qword = [&](uint64_t a, uint64_t* v) {
+        uint64_t b = 0;
+        const auto* r = find(a, &b);
+        if (!r) return false;
+        std::memcpy(v, static_cast<const uint8_t*>(r->mapped) + (a - b), 8);
+        return true;
+    };
+    auto mark = [&](uint64_t v) -> const char* {
+        uint64_t b = 0;
+        if (find(v, &b)) return "ok";
+        return v >= (1ULL << 24) ? "BAD" : "";
+    };
+    std::string out;
+    char s[96];
+    for (int i = 0; i < 6; ++i) {
+        uint64_t v = 0;
+        if (!qword(addr + i * 8, &v)) break;
+        std::snprintf(s, sizeof(s), " [+%x]=%llx%s%s", i * 8, static_cast<unsigned long long>(v), *mark(v) ? ":" : "", mark(v));
+        out += s;
+        if (std::strcmp(mark(v), "ok") != 0) continue;
+        out += "{";
+        for (int j = 0; j < 4; ++j) {
+            uint64_t w = 0;
+            if (!qword(v + j * 8, &w)) break;
+            std::snprintf(s, sizeof(s), "%s%llx%s%s", j ? " " : "", static_cast<unsigned long long>(w), *mark(w) ? ":" : "", mark(w));
+            out += s;
+        }
+        out += "}";
+    }
+    return out;
+}
+
 VkDescriptorSetLayout g_bindless_set_layout = VK_NULL_HANDLE;
 VkDescriptorPool g_bindless_pool = VK_NULL_HANDLE;
 VkDescriptorSet g_bindless_set = VK_NULL_HANDLE;

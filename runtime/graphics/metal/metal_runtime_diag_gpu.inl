@@ -294,6 +294,7 @@ struct DrawBcInfo {
 };
 // Defined with the buffer-range registry: the `words` argument words of an indirect draw as they are in memory now.
 bool read_indirect_draw_args(uint64_t addr, uint32_t words, uint32_t* out, std::string* label);
+std::string describe_pointer_chain(uint64_t addr);  // metal_runtime_core_state.inl
 std::mutex g_draw_bc_mtx;
 std::vector<DrawBcInfo>* g_draw_bc_info = nullptr;           // kDrawBcSlots entries, guarded by g_draw_bc_mtx
 std::array<std::vector<uint32_t>, kBcSlots> g_bc_pass_draws;  // render-pass breadcrumb -> its draws (g_trace_mtx)
@@ -1387,6 +1388,12 @@ bool dump_pass_draws(uint32_t pass_seq) {
             const std::string args = describe_draw_args(in, &endless);
             garbage = garbage || endless;
             MLR_LOGE("MLR_MTL", "    draw %zu (#%u): %s%s", k + 1, draws[k], in.desc.c_str(), args.c_str());
+            if (!known) {  // what each buffer of the first draw of every pipeline holds now, to find the table with a bad entry
+                for (const DrawBcBuf& b : in.bufs) {
+                    MLR_LOGE("MLR_MTL", "      %s buffer(%u) 0x%llx:%s", b.stage ? "fs" : "vs", b.slot,
+                             static_cast<unsigned long long>(b.addr), describe_pointer_chain(b.addr).c_str());
+                }
+            }
             ++lines;
         }
         return garbage;
