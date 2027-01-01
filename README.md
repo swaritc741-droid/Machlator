@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="android-app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="128" alt="Machlator Mali icon">
+  <img src="docs/icon.png" width="128" alt="Machlator Mali icon">
 </p>
 
 <h1 align="center">Machlator Mali</h1>
