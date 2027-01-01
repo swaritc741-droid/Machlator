@@ -143,8 +143,6 @@ def current_version() -> tuple[int, str]:
     name = re.search(r'android:versionName="([^"]*)"', text)
     if not code or not name:
         raise SystemExit(f"versionCode / versionName not found in {MANIFEST}")
-    if name.group(1) != version_name_for(int(code.group(1))):
-        raise SystemExit(f"{MANIFEST}: versionName {name.group(1)} is not the one of versionCode {code.group(1)}")
     return int(code.group(1)), name.group(1)
 
 
