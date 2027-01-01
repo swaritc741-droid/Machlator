@@ -968,6 +968,7 @@ private:
     uint32_t psb_ptr_of(uint32_t ptr_t, uint32_t addr_u64);
     uint32_t index_u32(uint32_t id, uint32_t t);
     uint32_t clamped_index(uint32_t arg_vi, uint32_t cnt);
+    uint32_t desc_index_or_zero(uint32_t arg_vi, uint32_t cnt);
     uint32_t scaled_wg_u32_index(uint32_t arg_vi, uint32_t word_cnt);
     uint32_t scaled_wg_u32_fold(uint32_t arg_vi);
     void emit_local_gep(const AirInst& gi);

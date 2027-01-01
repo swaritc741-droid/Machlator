@@ -1520,6 +1520,18 @@ uint32_t AirLowering::clamped_index(uint32_t arg_vi, uint32_t cnt) {
     return clamped;
 }
 
+// A descriptor-table index from game data (ADDR_FLOOR): one past what a table can hold (or negative) reads entry 0 instead
+// of an address gigabytes past the table. shortcut: entry 0 is some texture, not "nothing"; upgrade with the table length.
+uint32_t AirLowering::desc_index_or_zero(uint32_t arg_vi, uint32_t cnt) {
+    const auto& idx_av = mod.values[arg_vi];
+    const uint32_t idx_spv_t = idx_av.spv_type ? idx_av.spv_type : map_type(idx_av.type_id);
+    const uint32_t idx_u32 = index_u32(get_val(arg_vi), idx_spv_t);
+    const uint32_t ok = spv.alloc_id(), r = spv.alloc_id();
+    spv.emit_op(176 /* OpULessThan */, {t_bool, ok, idx_u32, spv.const_u32(cnt)});
+    spv.emit_op(169 /* OpSelect */, {t_u32, r, ok, idx_u32, spv.const_u32(0)});
+    return r;
+}
+
 uint32_t AirLowering::scaled_wg_u32_index(uint32_t arg_vi, uint32_t word_cnt) {
     const auto& idx_av = mod.values[arg_vi];
     if (idx_av.kind == AirValue::Const && idx_av.ce_rec_code == 0) {
@@ -2202,6 +2214,10 @@ void AirLowering::lower_gep(const AirInst& inst) {
                 uint64_t stride = air_type_byte_size(mod, cur_air_t);
                 if (is_const_idx) {
                     const_delta += idx_av.i_val * static_cast<int64_t>(stride);
+                } else if (addr_floor() && cur_air_t < mod.types.size() && mod.types[cur_air_t].kind == AirType::Struct &&
+                           mod.types[cur_air_t].name.rfind("struct__desc", 0) == 0) {
+                    clamped_terms.emplace_back(desc_index_or_zero(idx_vid, 1u << 20), stride);
+                    reach_known = false;
                 } else {
                     dyn_terms.emplace_back(idx_vid, stride);
                     reach_known = false;  // ptr[i]: no bound
