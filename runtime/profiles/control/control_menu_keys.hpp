@@ -13,9 +13,10 @@
 // The events of passes without a picture are kept here and put back when the next picture begins. With a picture in every
 // pass nothing is different.
 //
-// The places are first looked for as they are in the build that was read. Version 1.371 of the program (two players' logs)
+// The places are first looked for as they are in the build that was read. Version 1.371 of the program (three players' logs)
 // has the loop's piece unchanged and the other two not: there they are found by what they do, and the lists' offsets are
-// read from the code and compared with what the key manager's own turn stores (Lists).
+// read from the code: from the function that reads all three and what the key manager's own turn stores, or - in 1.371
+// nothing reads all three - from the page that asks for one key after another (pressed_read).
 //
 // Header only, nothing here touches the system or runs the game's code: the PC test (tests/test_loader/
 // run_control_keys_test.py) runs it on the player's copy of the program.
@@ -34,12 +35,14 @@
 namespace machlator::profiles::control {
 
 // The key manager's three lists of one byte per key, one after another: pressed (and repeated while held), went down,
-// went up. After them, in the same form: is held. The numbers are those of the build that was read.
+// went up. After them, in the same form: is held. The numbers are those of the build that was read. Where only the first
+// list is known, `count` is 1 and `keys` the ones the pages are seen to ask for.
 struct Lists {
     size_t at = 0x26C;
     size_t keys = 21;
+    size_t count = 3;
 
-    size_t bytes() const { return 3 * keys; }
+    size_t bytes() const { return count * keys; }
 };
 constexpr size_t kMaxKeys = 32;
 
@@ -206,15 +209,61 @@ inline bool lists_stored(const uint32_t* text, size_t words, size_t update, cons
     return copied && within(1) >= kSome && within(2) >= kSome && within(3) == lists.keys;
 }
 
+// The lists as the key manager's turn at words[update] alone has them: one place and one length for which lists_stored() says
+// yes. False: none or several.
+inline bool lists_of_turn(const uint32_t* text, size_t words, size_t update, Lists& out) {
+    constexpr size_t kFunction = 480;
+    std::set<uint32_t> starts;
+    for (size_t k = update; k < words && k < update + kFunction; ++k) {
+        if (game::code::is_add_imm(text[k]) && imm12(text[k]) >= 0x100) starts.insert(imm12(text[k]));
+    }
+    size_t matches = 0;
+    for (const uint32_t at : starts) {
+        for (size_t keys = 8; keys <= kMaxKeys; ++keys) {
+            Lists lists;
+            lists.at = at;
+            lists.keys = keys;
+            if (!lists_stored(text, words, update, lists)) continue;
+            out = lists;
+            ++matches;
+        }
+    }
+    return matches == 1;
+}
+
+// The page's function that turns events into the page's own ("OnNavigateUp" ...): behind the pointer to the key manager at
+// words[at] it reads the pressed bytes one by one and does something for each that is set. True: at least five different
+// ones lie close together; `out` is the first list from the lowest to the highest of them.
+inline bool pressed_read(const uint32_t* text, size_t words, size_t at, Lists& out) {
+    constexpr size_t kFunction = 48, kSome = 5;
+    std::set<uint32_t> asked;
+    for (size_t k = at + 2; k + 2 < words && k < at + kFunction; ++k) {
+        if (!is_ldrb(text[k]) || imm12(text[k]) < 0x100) continue;
+        const uint32_t w = text[k] & 31u, next = text[k + 1];
+        const bool zero = (next & 0xFE00001Fu) == (0x34000000u | w);                                       // cbz / cbnz Ww
+        const bool one = next == (0x7100041Fu | w << 5) && (text[k + 2] & 0xFF00001Eu) == 0x54000000u;  // cmp Ww, #1; b.eq / b.ne
+        if (!zero && !one) return false;
+        asked.insert(imm12(text[k]));
+    }
+    if (asked.size() < kSome || *asked.rbegin() - *asked.begin() >= kMaxKeys) return false;
+    out.at = *asked.begin();
+    out.keys = *asked.rbegin() - *asked.begin() + 1;
+    out.count = 1;
+    return true;
+}
+
 }  // namespace detail
 
 // What a log needs of a build whose places are not found: the machine code of the few places that look like them.
-inline std::vector<std::string> looks_like_them(const uint32_t* text, size_t words, uint64_t text_at, uint64_t manager) {
+// `turn`: the index of the key manager's turn, when that much is known; its whole code comes last.
+inline std::vector<std::string> looks_like_them(const uint32_t* text, size_t words, uint64_t text_at, uint64_t manager,
+                                                size_t turn = SIZE_MAX) {
     using namespace detail;
-    constexpr size_t kLines = 24, kPerLine = 12;
+    constexpr size_t kPerLine = 12, kTurn = 480;
+    size_t room = 24;  // lines
     std::vector<std::string> out;
     const auto add = [&](const char* what, size_t from, size_t count) {
-        for (size_t line = 0; line < count && out.size() < kLines; line += kPerLine) {
+        for (size_t line = 0; line < count && out.size() < room && from + line < words; line += kPerLine) {
             char text8[16];
             std::snprintf(text8, sizeof(text8), "%llx", static_cast<unsigned long long>(text_at + 4 * (from + line)));
             std::string s = std::string(what) + " " + text8 + ":";
@@ -232,6 +281,10 @@ inline std::vector<std::string> looks_like_them(const uint32_t* text, size_t wor
             if (bytes >= 2) add("pointer", i, 48);
         }
         if (i >= 12 && is_bl(text[i]) && text[i - 1] == 0x52800022u && text[i - 2] == 0x52800021u) add("call", i - 6, 12);
+    }
+    if (turn < words) {
+        room = out.size() + kTurn / kPerLine;
+        add("turn", turn, kTurn);
     }
     return out;
 }
@@ -277,20 +330,28 @@ inline Places find_places(const uint32_t* text, size_t words, uint64_t text_at) 
     if (found[kReader].once()) {
         if (out.manager != page(kReader, kReaderManager)) out.missing = "the key manager that both the loop and the pages use";
     } else {
-        std::set<std::pair<size_t, size_t>> seen;
+        const size_t turn = static_cast<size_t>((out.update - text_at) / 4);
+        std::set<std::pair<size_t, size_t>> seen, asked;
         for (size_t i = 0; i + 1 < words; ++i) {
+            if (!uses_variable(text, i, text_at + 4 * i, out.manager)) continue;
             Lists lists;
-            if (uses_variable(text, i, text_at + 4 * i, out.manager) && lists_read(text, words, i, lists) &&
-                lists_stored(text, words, static_cast<size_t>((out.update - text_at) / 4), lists)) {
-                seen.insert({lists.at, lists.keys});
-            }
+            if (lists_read(text, words, i, lists) && lists_stored(text, words, turn, lists)) seen.insert({lists.at, lists.keys});
+            if (pressed_read(text, words, i, lists)) asked.insert({lists.at, lists.keys});
         }
+        Lists stored;
         if (seen.size() == 1) {
             out.lists.at = seen.begin()->first;
             out.lists.keys = seen.begin()->second;
             out.by_meaning = true;
+        } else if (seen.empty() && asked.size() == 1) {
+            out.lists.at = asked.begin()->first;
+            out.lists.keys = asked.begin()->second;
+            out.lists.count = 1;
+            // All three lists when the turn says where they are and this page reads the first of them.
+            if (lists_of_turn(text, words, turn, stored) && stored.at == out.lists.at && out.lists.keys <= stored.keys) out.lists = stored;
+            out.by_meaning = true;
         } else {
-            missing(kReader, seen.size());
+            missing(kReader, seen.empty() ? asked.size() : seen.size());
         }
     }
     if (!out.missing.empty()) return out;

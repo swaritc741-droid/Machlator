@@ -44,6 +44,8 @@ public:
     // `prefix` ("/usr/lib/swift/") is looked for in `dir`. One that is there is mapped like a bundled dylib; one that is
     // not is left to the host shims, as every other system library. Without a call nothing of the system is mapped.
     void set_system_library_dir(const std::string& prefix, const std::string& dir);
+    // One library of the system by its install name, mapped from `file` like a library of the game's own.
+    void add_system_library(const std::string& install_name, const std::string& file);
     // The file behind such an install name; empty when there is none.
     std::string system_library_file(const std::string& install_name) const;
     // A path given to dlopen that begins with @executable_path, @loader_path or @rpath, as dyld expands it for a library the
@@ -63,6 +65,9 @@ public:
 
     LoadedImage* find_loaded(const std::string& path_or_name) const;
     void* lookup_symbol(LoadedImage* image, const std::string& name) const;
+    // The same, and then in the bundled libraries the image needs, theirs after them: what dlsym with a handle looks through.
+    // `where`: the image that has it.
+    void* lookup_symbol_with_needed(LoadedImage* image, const std::string& name, LoadedImage** where) const;
 
     uint32_t image_count() const;
     const void* image_header(uint32_t idx) const;
@@ -108,6 +113,7 @@ private:
     std::function<void()> before_initializers_;
     std::function<void(LoadedImage&)> image_mapped_;
     std::vector<std::string> host_provided_;  // basenames, see add_host_provided_dylib
+    std::unordered_map<std::string, std::string> system_libraries_;  // install name -> file
     std::string system_library_prefix_, system_library_dir_;  // see set_system_library_dir
     // Written under mtx_ (entry first, then the count with release), read without a lock.
     ImageRange ranges_[kMaxImageRanges];

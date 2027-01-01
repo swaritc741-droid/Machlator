@@ -16,7 +16,6 @@
     <string name="closing_it_here_loses">如果它的画面已经消失，说明它卡住了。在这里关闭会立即结束游戏：未保存的进度将会丢失。</string>
     <string name="close_the_game">关闭游戏</string>
     <string name="a_game_is_running_close_it">有游戏正在运行。请先关闭它。</string>
-    <string name="a_game_protected_by_steam_s">受 Steam 的 DRM 封装层保护的游戏会下载完成，但无法启动；该封装层不会被移除。</string>
     <string name="a_game_thread_that_waits_for">一个通过反复读取时钟来等待下一帧的游戏线程，会像以前一样占满一个核心；不开启此项时，它会以较短的间隔休眠。用于比较负载和流畅度。</string>
     <string name="a_large_game_takes_a_minute">大型游戏可能需要一两分钟才能启动。</string>
     <string name="a_reset_brings_them_back_if">重置会让它们恢复；如果某个着色器确实导致 GPU 崩溃，它会在两次故障后被再次禁用。\n%1$s</string>
@@ -155,6 +154,39 @@
     <string name="delete_the_nfru_network">要删除 NFRU 网络吗？</string>
     <string name="download_the_nfru_network">要下载 NFRU 网络吗？</string>
     <string name="downloading_the_nfru_network">正在下载 NFRU 网络</string>
+    <string name="fetching_dotnet">正在从 Microsoft 下载 .NET</string>
+    <string name="folder_game_dotnet">%1$s 依赖 Microsoft 的 .NET：还会从 Microsoft 下载约 30 MB。</string>
+    <string name="folder_game_needs">没有 %2$s，%1$s 无法启动：请将 %2$s 安装到同一文件夹（%3$s）。</string>
+    <string name="free_game_add">添加到账户</string>
+    <string name="free_game_not_added">Steam 未能将 %1$s 添加到您的账户：%2$s</string>
+    <string name="free_game_to_account">%1$s 在 Steam 上免费，但您的账户中还没有它。Machlator 会像 Steam 的“安装”按钮那样将其添加到账户，然后下载。</string>
+    <string name="intel_can_be_tried">可以尝试此类游戏：设置 → Intel Mac 游戏。</string>
+    <string name="intel_games">Intel Mac 游戏</string>
+    <string name="intel_note">仅为 Intel Mac 制作：代码在运行时翻译。此功能为实验性。</string>
+    <string name="intel_speed">翻译代码的速度</string>
+    <string name="intel_speed_average">平均</string>
+    <string name="intel_speed_failed">测试提前结束：%1$s</string>
+    <string name="intel_speed_legend">100 % 表示与手机自身代码一样快。第一个数字是游戏的运行方式；第二个是不保持内存访问顺序时的结果（游戏“调试”部分中的开关：更快，但游戏可能崩溃）。</string>
+    <string name="intel_speed_measure">速度测试</string>
+    <string name="intel_speed_note">用手机自身代码和 Intel 代码执行相同任务。约需 20 秒。</string>
+    <string name="intel_speed_running">正在测量…</string>
+    <string name="intel_speed_start">开始</string>
+    <string name="intel_store_mark">适用于 Intel Mac：代码经翻译运行，实验性</string>
+    <string name="intel_switch">Intel Mac 游戏（实验性）</string>
+    <string name="intel_switch_note">显示并启动只为 Intel Mac 制作的游戏。其代码在运行时翻译，因此速度较慢，有些游戏无法启动。Apple 芯片游戏不受影响。</string>
+    <string name="intel_task_back">系统排序</string>
+    <string name="intel_task_calls">函数调用</string>
+    <string name="intel_task_double">双精度运算</string>
+    <string name="intel_task_float">浮点运算</string>
+    <string name="intel_task_locks">线程锁</string>
+    <string name="intel_task_numbers">整数运算</string>
+    <string name="intel_task_objects">对象与虚函数调用</string>
+    <string name="intel_task_small">大量小函数</string>
+    <string name="intel_task_sorting">排序</string>
+    <string name="intel_task_system">系统函数</string>
+    <string name="intel_task_unpacking">数据解压</string>
+    <string name="intel_task_vectors">向量与矩阵</string>
+    <string name="intel_verdict">Intel，实验性</string>
     <string name="nfru_files_are_in_components">请在“设置 → 驱动与组件”中安装 NFRU 文件</string>
     <string name="nfru_in_short">NFRU（测试）：与 FSR 3.1 类似，但由 Arm 的小型神经网络在手机的 NPU 上合成画面。需要游戏使用 MetalFX 超分辨率，并在“设置 → 驱动与组件”中安装该网络和 NPU 文件。</string>
     <string name="nfru_needs_its_files">NFRU 需要先在启动器的“设置 → 驱动与组件”中安装其网络和 NPU 文件，然后才能启动游戏</string>
@@ -167,6 +199,8 @@
     <string name="switch_shaders_steady">由 nxnative 打包的游戏：提前编译的着色器一次编译一两个，并且避开最快的核心，因此手机发热更少。“0” = 最多同时编译四个，可使用任意核心。</string>
     <string name="switch_limit_at_present">由 nxnative 打包的游戏：帧率上限在画面呈现时执行，让帧间隔更均匀。“0” = 沿用以前的做法，在游戏请求下一帧时执行。</string>
     <string name="switch_factory_objects">由 nxnative 打包的游戏：运行时为游戏读取的文件、文本和着色器描述在使用后即被释放。“0” = 它们会一直留在内存中，直到游戏结束。</string>
+    <string name="switch_fetch_readers">默认开启，仅适用于 Turnip：有些游戏的着色器会读取正在绘制的画面（Sniper Elite 4、Paralives、Saleblazers），此时只有读取画面的绘制才会等待之前的绘制完成。不勾选时，该渲染通道中的所有绘制都会等待，与 0.6.51 及更早版本一样，速度较慢。如果光照、天空或物体看起来不对，可取消勾选并进行对比。对其他游戏无影响。</string>
+    <string name="switch_gl_wait">默认开启，适用于 OpenGL 游戏：图形芯片还在绘制当前画面时，游戏就开始准备下一帧。不勾选时，每帧结束都会等待芯片完成，与 0.6.62 及更早版本一样，速度较慢。如果画面闪烁或出现上一帧的残留，可取消勾选。</string>
     <string name="switch_mesh_shaders">默认开启：游戏用网格着色器绘制的内容（某些游戏中的草、树叶、地面）会交给图形驱动自带的网格着色器处理，前提是驱动支持 VK_EXT_mesh_shader。“0” = 改用计算着色器实现，与不支持网格着色器的驱动上的做法相同（参见 MACHLATOR_MESH_FALLBACK）。</string>
     <string name="switch_mesh_fallback">默认开启：如果图形驱动没有网格着色器（VK_EXT_mesh_shader），或 MACHLATOR_MESH_SHADERS 为“0”，游戏用网格着色器绘制的内容会在渲染通道之前由计算着色器实现。“0” = 这些绘制会被略去，与 0.6.10 及更早版本相同。</string>
     <string name="switch_metal4_scaler">由 nxnative 打包、且设置中要求使用 MetalFX 的游戏：画面由 MetalFX 放大。“0” = 游戏找不到 MetalFX，会用自己的方式放大画面。</string>
@@ -196,13 +230,24 @@
     <string name="switch_on_with_turnip">使用 Turnip 驱动时，此游戏会自动开启（在一台搭载 Adreno 830 的设备上测得）。取消勾选即可对比。</string>
     <string name="switch_on_with_turnip_830">使用 Turnip 驱动且设备为 Adreno 830 时，此游戏会自动开启，且仅限该芯片。取消勾选即可对比。</string>
     <string name="switch_helper_tex_off">使用 Turnip 驱动时，此项会针对此游戏自动关闭，以提升速度。如果游戏因图形芯片错误而退出，请勾选它。</string>
+    <string name="switch_x86_order">游戏翻译代码的内存访问不保持顺序。更快，但游戏可能崩溃或卡死。</string>
+    <string name="switch_x86_store">每次启动都重新翻译游戏代码，不保存。用于判断错误是否由已保存的翻译引起。</string>
+    <string name="switch_x86_tier">游戏翻译代码中运行最多的部分不会集中放在一起。用于比较速度，或在游戏开始崩溃时使用。</string>
+    <string name="translated_code_ask">要删除已翻译的代码吗？</string>
+    <string name="translated_code_delete">删除已翻译的代码</string>
+    <string name="translated_code_deleted">已翻译的代码已删除</string>
+    <string name="translated_code_none">尚未保存任何内容。游戏首次运行时翻译的代码会保存下来，之后启动更快。</string>
+    <string name="translated_code_note">游戏的 Intel 代码，在之前运行时翻译并保存，使启动更快：%1$s。删除后，下次启动时会重新翻译。存档和设置会保留。</string>
     <string name="switch_zone_blocks">游戏的大型内存块会像以前一样，从 Android 逐个获取。仅在游戏更新后开始崩溃时才开启：关闭此项时，长时间游玩的游戏可能会耗尽系统允许的内存映射名额（达到上限后游戏会结束）。</string>
     <string name="switch_bc_small">在 Mali 上默认开启：光照贴图、法线贴图和天空图像（BC4、BC5 和 BC6H）以图形芯片可直接读取的小体积格式保存。关闭后会将其解包，占用 2 到 8 倍的内存，与 0.6.40 及之前版本相同。如果这类表面显示异常，请尝试关闭。对 Adreno 没有影响。</string>
     <string name="switch_bc_decode">面向 Adreno 手机的画面测试：游戏纹理会像在 Mali 上那样转换为 Mali 可读取的格式，用于在这部手机上查看它们在 Mali 上是否显示正常。加载时间会更长。在 Mali 上始终如此。</string>
     <string name="switch_arm_fixes">在使用手机自带驱动的 Mali 上默认开启：在绘制、等待图形芯片以及着色器中绕过该驱动的已知错误。如果某个游戏在 0.6.41 中表现变差，请尝试关闭。下次启动会重新构建着色器。对其他图形芯片没有影响。</string>
     <string name="switch_uncached_atomics">在 Xclipse 以及 Mali 等芯片（处理器访问显存时不经过缓存）的手机上默认开启：游戏放在显存里的锁和计数器会以安全的方式处理。关闭后，NBA 2K 等游戏可能会闪退或使手机重启，与 0.6.42 及更早版本相同。只有当游戏从 0.6.43 起变慢时才需要尝试关闭。对骁龙手机没有影响。</string>
     <string name="switch_cpu_copy">用于测试在 Xclipse 或 Mali 手机上运行缓慢的游戏（这类芯片上处理器访问显存时不经过缓存）：游戏的大型共享缓冲区（32 MB 及以上）放在普通内存中，只有发生变化的内容才会传给图形芯片。最多会占用相当于这些缓冲区两倍大小的内存。如果游戏的着色器会写入这类缓冲区，可能会出现错误。</string>
+    <string name="switch_cpu_copy_cold">游戏有一段时间没有写入的副本部分会被跳过，直到再次写入为止，因此每帧需要比较的内容少得多。关闭后每次都会检查全部内容。仅与 MACHLATOR_CPU_COPY 一起使用时有效。</string>
     <string name="switch_cpu_copy_on">在处理器访问显存时不经过缓存的非骁龙手机上，NBA 2K 默认开启：游戏的对象放在普通内存中，只有发生变化的内容才会传给图形芯片。关闭后，游戏直接使用显存，与 0.6.43 及更早版本相同。</string>
+    <string name="switch_cpu_copy_small">与 MACHLATOR_CPU_COPY 一起使用的测试项，适用于大型缓冲区已在普通内存中但仍然很慢的游戏：把游戏的所有共享缓冲区都放进普通内存，而不仅是大型的。大约多占用 200 MB 内存。</string>
+    <string name="switch_cpu_copy_small_on">在非骁龙手机上的 NBA 2K 中默认开启：游戏的所有共享缓冲区都放在普通内存中，而不仅是最大的那个。大约多占用 200 MB 内存。关闭后只有最大的那个在普通内存中，与 0.6.66 及更早版本相同。</string>
     <string name="switch_mali_counters">仅用于 Mali：从图形芯片自带的计数器读取其负载和频率并写入日志。只有少数手机允许读取；不允许时日志会注明。对其他图形芯片没有影响。</string>
     <string name="switch_mali_const_hoist">针对使用手机自带驱动的 Mali 的速度测试。着色器会在用到常量时再读取，而不是在开始时全部读取；使用 PanVK 时一直如此。请在同一位置对比开启和不开启时的 FPS。开启后首次启动会重新构建着色器。</string>
     <string name="blue">蓝色</string>
@@ -1002,7 +1047,7 @@
     <string name="mali_drivers_note">本机配备 Mali GPU：目前游戏在它上面只能部分运行。如果游戏在场景出现时就退出，可以试试 PanVK 驱动。这些驱动由各自的作者提供，属于实验性内容；请获取 adrenotools 格式的包，并在此处安装。</string>
     <string name="map">地图</string>
     <string name="marked_buttons">带标记的按键</string>
-    <string name="marked_buttons_only_while_a_button">“带标记的按键”：仅在按住开启了“按住或锁定按钮时使用陀螺仪”的按键时生效，例如瞄准键。连接手柄时：按住其左扳机键期间生效。如果手柄自带陀螺仪，就使用它自己的陀螺仪；如果视角自行漂移，请把手柄放下两秒钟，它会重新找到静止位置。</string>
+    <string name="marked_buttons_only_while_a_button">“带标记的按键”：仅在按住开启了“按住或锁定按钮时使用陀螺仪”的按键时生效，例如瞄准键。连接手柄时：按住其左扳机键期间生效。如果手柄自带陀螺仪，就使用它自己的陀螺仪，否则使用手机的陀螺仪；如果视角自行漂移，请把手柄放下两秒钟，它会重新找到静止位置。</string>
     <string name="max_clock">最高频率</string>
     <string name="max_clock_the_highest_clock_heat">最高频率：发热所允许的最高频率。保持唤醒：GPU 永不休眠。这两种模式都会更热。</string>
     <string name="may_need_a_restart">可能需要重启游戏</string>
@@ -1133,6 +1178,7 @@
     <string name="nothing_is_being_downloaded">当前没有正在下载的内容。</string>
     <string name="nothing_to_enlarge_in_this_run">本次运行没有可放大的内容</string>
     <string name="nothing_yet">（暂无）</string>
+    <string name="notice_closing">正在保存并关闭…</string>
     <string name="notice_game_running">游戏正在运行</string>
     <string name="notice_running_in">正在 %1$s 中运行</string>
     <string name="now">当前：</string>
@@ -1255,6 +1301,7 @@
     <string name="presses">按键动作</string>
     <string name="presses_per_second">每秒按键次数</string>
     <string name="probe">探测</string>
+    <string name="problem_encrypted">%1$s 已加密：该游戏的防拷贝保护使其代码保持锁定，因此无法在此启动</string>
     <string name="problem_executable_missing">找不到可执行文件 %1$s</string>
     <string name="problem_no_executable">Info.plist 未指定可执行文件（CFBundleExecutable）</string>
     <string name="problem_not_arm64">可执行文件%1$s 仅有 %2$s 版本：需要 Apple Silicon（arm64）构建版本</string>
@@ -1263,6 +1310,8 @@
     <string name="problem_script_target_missing">启动脚本 %1$s 启动了 %2$s，但该文件不存在</string>
     <string name="problem_script_unreadable">无法读取启动脚本 %1$s</string>
     <string name="processor">处理器</string>
+    <string name="processor_too_old">这部手机的处理器太旧</string>
+    <string name="processor_too_old_about">Mac 游戏是为 Apple M1 及更新的芯片制作的，使用了 %1$s 没有的处理器指令（ARMv8.1 原子指令），因此这里无法运行任何 Mac 游戏，Machlator 本身也无法运行。任何设置或驱动都无法改变这一点。需要处理器更新的手机，例如骁龙 845 及更新的型号就有这些指令。</string>
     <string name="profile">配置</string>
     <string name="profile_section_note">针对此游戏所做的设置</string>
     <string name="profiled_times_every_pass_on_the">会分别测量两种模式下 GPU 上每个渲染通道的耗时，并选用更快的一种。TU_DEBUG 的 sysmem / gmem 标志会覆盖此选择。</string>
@@ -1353,6 +1402,7 @@
     <string name="saves_exported">存档已导出：</string>
     <string name="saves_import_failed">导入失败：%1$s</string>
     <string name="saves_imported">存档已导入：</string>
+    <string name="saves_import_running">存档导入已在进行中</string>
     <string name="saves_memory_in_games_that_keep">为把纹理保存在自有内存池（Metal placement heap）中的游戏节省内存：这类纹理会放进游戏放置它的那个池内（与在 Mac 上一样），而不是在池外额外分配内存。在《刺客信条：影》中最多可节省约 0.5 GB。这些纹理会失去 GPU 压缩，因此游戏可能稍微变慢。如果看到杂色方块或纹理错误，请关闭此选项。日志行“Placement heap textures in heap memory”会显示节省了多少内存。</string>
     <string name="saves_none_to_export">这个游戏还没有存档</string>
     <string name="saves_not_imported">未导入：%1$s</string>
@@ -1477,12 +1527,15 @@
     <string name="steam_cloud_sync">同步存档</string>
     <string name="steam_cloud_sync_note">通过 Steam 启动前，较新的存档会从 Steam 云取回；游戏结束时，改动会写回 Steam 云。如果两边都有改动，Machlator 会询问要保留哪一份。被替换的副本会留在手机上。关闭：不改动存档。</string>
     <string name="steam_cloud_which_saves_to_keep">Steam 云：要保留哪份存档？</string>
+    <string name="steam_could_not_reach_a_server">连接不上 Steam 服务器。请检查网络后重试。</string>
     <string name="steam_did_not_answer_in_time">Steam 没有及时响应。请一分钟后再试。</string>
     <string name="steam_did_not_let_in">Steam 未允许登录：</string>
     <string name="steam_drm_free">免 Steam DRM</string>
     <string name="steam_for_games">Steam 游戏功能</string>
     <string name="steam_guard_code">Steam Guard 验证码</string>
     <string name="steam_host">Steam 主机服务：</string>
+    <string name="steam_host_running">Steam 主机服务运行中</string>
+    <string name="steam_host_running_note">Valve 的 Steam 客户端已登录，可供游戏使用。点按返回 Machlator。</string>
     <string name="steam_is_waiting">Steam 正在等待确认</string>
     <string name="steam_named_no_content_server">Steam 未指定内容服务器</string>
     <string name="steam_persona_away">离开</string>
@@ -1504,6 +1557,8 @@
     <string name="stick_mouse">摇杆：鼠标</string>
     <string name="stick_wasd">摇杆：WASD</string>
     <string name="sticks_and_d_pads">摇杆与方向键</string>
+    <string name="stop_the_game_in_the_background">在后台暂停游戏</string>
+    <string name="stop_the_game_in_the_background_note">切换到其他应用或屏幕关闭时，游戏会停住，直到你返回。在线游戏可能会断开连接，加载也会停止。关闭此项：游戏继续运行，但没有声音。</string>
     <string name="stop_the_steam_host">停止 Steam 主机服务</string>
     <string name="stopped">已停止</string>
     <string name="stopped_2">已停止：</string>
@@ -1663,6 +1718,7 @@
     <string name="the_game_starts_as_soon_as">当前的着色器和管线一完成，游戏就会启动。</string>
     <string name="the_game_starts_signed_in_to">游戏会以已登录该账号的状态启动：这需要网络，并且需要在“商店”标签页中有有效的登录。未登录时，需要网络的游戏不会让你进入。</string>
     <string name="the_game_starts_them_from_its">游戏会从自己的菜单启动它们，所以它们在游戏库中没有磁贴。</string>
+    <string name="chosen_in_what_to_start">可在“要启动哪一项”中选择，因此它们在游戏库中没有单独的磁贴。</string>
     <string name="the_game_stays_on_the_pc">游戏会保留在电脑上。它在手机上的缓存以及它在手机上写入的文件会被删除。</string>
     <string name="the_game_waits_for">游戏正在等待</string>
     <string name="the_gamepad_moves_the_cursor_and">手柄会移动光标和视角，并按下按键。</string>
@@ -1745,6 +1801,9 @@
     <string name="theme_note">游戏上方的面板始终为深色，并采用所选的颜色。手机界面的配色来自 Android 壁纸。</string>
     <string name="theme_system">跟随系统</string>
     <string name="there_is_no_mac_app_app">游戏文件中没有 Mac 应用（.app）</string>
+    <string name="store_gives_linux_files">商店提供的是此游戏的 Linux 版本。</string>
+    <string name="store_gives_no_mac_program">文件中没有 Mac 应用（.app）：游戏无法在这里启动，也不会出现在“游戏”中。</string>
+    <string name="store_program_is_32_bit">刚刚检查过：商店中的文件 %1$s 是旧的 32 位程序（%2$s）。此游戏无法在这里运行：32 位 Mac 程序在新的 Mac 上也无法运行。</string>
     <string name="thermal_guard">温控保护</string>
     <string name="these_saves_are_from_another_game">"这些存档来自另一款游戏：%1$s（%2$s）。\n\n"</string>
     <string name="this_copy_is_built_under_another">此副本以另一个应用名称构建，正式版本无法更新它。</string>

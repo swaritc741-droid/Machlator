@@ -614,12 +614,19 @@ void imp_cache_invalidate() {
         g_imp_invalidations.fetch_add(1, std::memory_order_relaxed);
     }
     if (ImpCache* s = g_super_cache.exchange(nullptr, std::memory_order_acq_rel)) g_imp_cache_retired.push_back(s);
+    x86::methods_changed();
 }
 
 // The IMP that unimplemented selectors resolve to (mlr_objc_unimplemented_sel, cached like any IMP).
-IMP unimplemented_imp() { return reinterpret_cast<IMP>(&mlr_objc_unimplemented_sel); }
+IMP unimplemented_imp() { return ::machlator::x86::host_fn(&mlr_objc_unimplemented_sel); }
 
 }  // namespace
+
+bool lookup_is_cached(const ObjcObject* self, SEL sel) {
+    const ImpCache* c = mlr_objc_imp_cache.load(std::memory_order_acquire);
+    return c && self && self->isa &&
+           imp_cache_probe(c, reinterpret_cast<uintptr_t>(self->isa), reinterpret_cast<uintptr_t>(sel)) != 0;
+}
 
 // True for a class object the runtime created itself (register_class, the NSObject roots, objc_allocateClassPair).
 // normalize_class() hands back a pointer it does not know unchanged (a raw class object of a guest image, a stale
@@ -669,6 +676,11 @@ ImpCacheStats imp_cache_stats() {
         s.capacity = c->mask + 1;
     }
     return s;
+}
+
+bool selector_known(std::string_view name) {
+    std::lock_guard lock(g_objc_mtx);
+    return g_selectors.find(name) != g_selectors.end();
 }
 
 SEL register_selector(const char* name) {
@@ -744,6 +756,26 @@ ObjcClass* register_class(const char* name, ObjcClass* superclass, size_t instan
     }
     ObjcClass* cls = create_class_pair_locked(name, superclass, instance_size);
     g_classes.emplace(cls->name, cls);
+    return cls;
+}
+
+namespace {
+std::unordered_set<const ObjcClass*> g_placeholders;  // guarded by g_objc_mtx
+
+// what a weak import of a class is bound to (SymbolResolver::resolve)
+void* class_for_weak_import(const char* name, bool metaclass) {
+    std::lock_guard lock(g_objc_mtx);
+    const auto it = g_classes.find(std::string_view(name));
+    if (it == g_classes.end() || of_program(it->second) || g_placeholders.count(it->second)) return nullptr;
+    return metaclass ? it->second->isa : it->second;
+}
+}  // namespace
+
+ObjcClass* register_placeholder_class(const char* name) {
+    if (ObjcClass* const known = lookup_class(name)) return known;
+    ObjcClass* const cls = register_class(strdup(name), g_ns_object_class);
+    std::lock_guard lock(g_objc_mtx);
+    g_placeholders.insert(cls);
     return cls;
 }
 
@@ -992,6 +1024,7 @@ std::atomic<uint32_t> g_game_mem_count{0};
 std::atomic<uint64_t> g_game_mem_mask{0};
 std::atomic<uint64_t> g_game_mem_made{0}, g_game_mem_freed{0};
 std::vector<std::string> g_game_mem_roots;  // written before any image is registered
+std::vector<std::string> g_dealloc_roots;   // the same
 
 inline uint64_t game_mem_bit(const void* isa) {
     return 1ULL << ((static_cast<uint64_t>(reinterpret_cast<uintptr_t>(isa)) * kImpHashMul) >> 58);
@@ -1027,6 +1060,16 @@ void mark_game_memory_class(ObjcClass* cls) {
     g_game_mem_classes[n] = cls;
     g_game_mem_count.store(n + 1, std::memory_order_release);
     g_game_mem_mask.fetch_or(game_mem_bit(cls), std::memory_order_release);
+}
+
+void add_dealloc_root(const char* class_name) {
+    if (class_name) g_dealloc_roots.emplace_back(class_name);
+}
+
+bool mark_dealloc_class(ObjcClass* cls) {
+    if (!cls || cls->custom_alloc || cls->custom_alloc_with_zone) return false;
+    cls->dealloc_always = true;
+    return true;
 }
 
 // --- Object life cycle of the game's classes (objc_runtime.hpp) ------------------------------------------------------
@@ -1483,7 +1526,8 @@ void release_object(ObjcObject* obj) {
         if (before == kImmortalCount) note_released_too_often(obj, hdr, __builtin_return_address(0));
         if (before == 1) {
             weak_clear_for(obj, hdr->flags);
-            if (hdr->cls && hdr->cls->lifecycle_in_chain && g_lifecycle.load(std::memory_order_relaxed)) {
+            if (hdr->cls && hdr->cls->lifecycle_in_chain &&
+                (hdr->cls->dealloc_always || g_lifecycle.load(std::memory_order_relaxed))) {
                 // The class's own -dealloc took the object over (no [super dealloc]): its memory is not ours to free.
                 if (!run_dealloc(obj, hdr)) return;
             }
@@ -3005,7 +3049,7 @@ void* rt_objc_retainAutoreleaseReturnValue(void* obj) {
 // ue4::imp_cache<id<MTL...>>::Register caches the IMP of every Metal method once per class through
 // class_getMethodImplementation and calls it directly afterwards; an unimplemented selector gets the logging IMP that
 // objc_msgSend would have used (objc4 returns _objc_msgForward there).
-IMP rt_class_getMethodImplementation(ObjcClass* cls, SEL sel) {
+IMP class_method_implementation(ObjcClass* cls, SEL sel) {
     ObjcClass* c = cls ? normalize_class(cls) : nullptr;
     if (!c || !sel) return unimplemented_imp();
     std::lock_guard lock(g_objc_mtx);
@@ -3021,6 +3065,7 @@ IMP rt_class_getMethodImplementation(ObjcClass* cls, SEL sel) {
     }
     return unimplemented_imp();
 }
+IMP rt_class_getMethodImplementation(ObjcClass* cls, SEL sel) { return x86::program_fn(class_method_implementation(cls, sel)); }
 // --- Classes made at run time (first user: Unity's Mono, Songs of Conquest 0.1.95: mono_threads_init_dead_letter
 // makes "MonoDeadLetter", a subclass of NSObject with its own -dealloc that calls [super dealloc] through
 // objc_msgSendSuper). The class is usable as soon as objc_allocateClassPair returns; objc_registerClassPair only
@@ -3061,6 +3106,7 @@ void rt_objc_registerClassPair(ObjcClass* cls) {
 bool rt_class_addMethod(ObjcClass* cls, SEL sel, IMP imp, const char* types) {
     ObjcClass* c = cls ? normalize_class(cls) : nullptr;
     if (!c || !sel || !imp) return false;
+    imp = x86::callable_method(imp, types);
     {
         std::lock_guard lock(g_objc_mtx);
         if (c->methods.find(std::string_view(sel)) != c->methods.end()) return false;
@@ -3129,7 +3175,7 @@ ObjcClass* rt_object_setClass(void* obj, ObjcClass* cls) {
 void rt_objc_copyCppObjectAtomic(void* dest, const void* src, void (*copy_helper)(void*, const void*)) {
     static std::mutex s_mtx;
     std::lock_guard lock(s_mtx);
-    if (copy_helper) copy_helper(dest, src);
+    if (copy_helper) x86::callable(copy_helper)(dest, src);
 }
 void* rt_objc_autoreleasePoolPush() { return autorelease_pool_push(); }
 void rt_objc_autoreleasePoolPop(void* token) { autorelease_pool_pop(token); }
@@ -3262,6 +3308,17 @@ void rt_objc_setProperty_atomic_copy(void* self, SEL /*cmd*/, void* new_value, p
 void rt_objc_setProperty_nonatomic_copy(void* self, SEL /*cmd*/, void* new_value, ptrdiff_t offset) {
     set_property_owned(self, offset, copy_for_property(new_value), false);
 }
+// The one function all of them were before 10.8; programs for older systems still call it. should_copy: 1 -copy, 2 -mutableCopy.
+void rt_objc_setProperty(void* self, SEL /*cmd*/, ptrdiff_t offset, void* new_value, bool atomic, signed char should_copy) {
+    if (should_copy == 2 && new_value) {
+        static const SEL s_mutable = register_selector("mutableCopy");
+        set_property_owned(self, offset, reinterpret_cast<void* (*)(void*, SEL)>(&mlr_objc_msgSend)(new_value, s_mutable), atomic);
+    } else if (should_copy) {
+        set_property_owned(self, offset, copy_for_property(new_value), atomic);
+    } else {
+        set_property_impl(self, offset, new_value, atomic);
+    }
+}
 void* rt_objc_getProtocol(const char* name) {
     if (!name) return nullptr;
     std::shared_lock lock(g_protocol_mtx);
@@ -3302,7 +3359,8 @@ void load_raw_method_list(ObjcClass* target, uint64_t base_methods_addr) {
             const auto* meth = reinterpret_cast<const RawObjcMethod*>(ptr + m * entsize);
             if (meth->name && meth->imp) {
                 register_method(target, reinterpret_cast<const char*>(meth->name),
-                                reinterpret_cast<IMP>(meth->imp));
+                                x86::callable_method(reinterpret_cast<void*>(meth->imp),
+                                                     reinterpret_cast<const char*>(meth->types)));
             }
         }
     } else if (is_small && entsize == 12) {
@@ -3312,7 +3370,9 @@ void load_raw_method_list(ObjcClass* target, uint64_t base_methods_addr) {
             const char* const* mname_ptr = reinterpret_cast<const char* const*>(base + offs[0]);
             const void* imp = reinterpret_cast<const void*>(base + 8 + offs[2]);
             if (mname_ptr && *mname_ptr && imp) {
-                register_method(target, *mname_ptr, const_cast<void*>(imp));
+                register_method(target, *mname_ptr,
+                                x86::callable_method(const_cast<void*>(imp),
+                                                     reinterpret_cast<const char*>(base + 4 + offs[1])));
             }
         }
     }
@@ -3335,12 +3395,13 @@ IMP find_raw_method(uint64_t list_addr, std::string_view name) {
     for (uint32_t m = 0; m < mlist->count; ++m) {
         if (!is_small && entsize >= sizeof(RawObjcMethod)) {
             const auto* meth = reinterpret_cast<const RawObjcMethod*>(ptr + m * entsize);
-            if (meth->name && name == reinterpret_cast<const char*>(meth->name)) return reinterpret_cast<IMP>(meth->imp);
+            if (meth->name && name == reinterpret_cast<const char*>(meth->name))
+                return x86::callable_method(reinterpret_cast<void*>(meth->imp), "v@:");
         } else if (is_small && entsize == 12) {
             const auto* offs = reinterpret_cast<const int32_t*>(ptr + m * 12);
             const auto* base = reinterpret_cast<const int8_t*>(offs);
             const char* const* sel = reinterpret_cast<const char* const*>(base + offs[0]);
-            if (*sel && name == *sel) return reinterpret_cast<IMP>(const_cast<int8_t*>(base + 8 + offs[2]));
+            if (*sel && name == *sel) return x86::callable_method(const_cast<int8_t*>(base + 8 + offs[2]), "v@:");
         }
     }
     return nullptr;
@@ -3454,7 +3515,7 @@ void note_class_traits(const PendingClass& pc, TraitCounts& n) {
     n.with_lifecycle += any ? 1 : 0;
     n.with_ctor += ctor ? 1 : 0;
     // Class methods of the game's classes in the chain (a +alloc of the runtime's classes: host_alloc, above).
-    bool alloc = false, awz = false, game_root = false;
+    bool alloc = false, awz = false, game_root = false, dealloc_root = false;
     {
         std::lock_guard lock(g_objc_mtx);
         for (const ObjcClass* c = pc.host; c && c != g_ns_object_class; c = c->superclass) {
@@ -3462,6 +3523,7 @@ void note_class_traits(const PendingClass& pc, TraitCounts& n) {
             alloc = alloc || c->isa->methods.count("alloc") != 0;
             awz = awz || c->isa->methods.count("allocWithZone:") != 0;
             for (const std::string& r : g_game_mem_roots) game_root = game_root || (c->name && r == c->name);
+            for (const std::string& r : g_dealloc_roots) dealloc_root = dealloc_root || (c->name && r == c->name);
         }
     }
     if (pc.host->raw) {
@@ -3478,6 +3540,9 @@ void note_class_traits(const PendingClass& pc, TraitCounts& n) {
     if (game_root && (alloc || awz)) {
         mark_game_memory_class(pc.host);
         n.in_game_memory += pc.host->game_memory ? 1 : 0;
+    }
+    if (dealloc_root && mark_dealloc_class(pc.host)) {
+        MLR_LOGI(kTag, "ObjC: the last release of a %s sends its -dealloc", pc.host->name ? pc.host->name : "?");
     }
 }
 }  // namespace
@@ -3912,9 +3977,10 @@ bool refl_class_respondsToSelector(ObjcClass* cls, SEL sel) {
     ObjcClass* c = cls ? normalize_class(cls) : nullptr;
     return c && sel && refl_lookup_imp(c, sel) != nullptr;
 }
-IMP refl_class_replaceMethod(ObjcClass* cls, SEL sel, IMP imp, const char*) {
+IMP refl_class_replaceMethod(ObjcClass* cls, SEL sel, IMP imp, const char* types) {
     ObjcClass* c = cls ? normalize_class(cls) : nullptr;
     if (!c || !sel || !imp) return nullptr;
+    imp = x86::callable_method(imp, types);
     SEL interned = register_selector(sel);
     IMP prev = nullptr;
     {
@@ -3923,7 +3989,7 @@ IMP refl_class_replaceMethod(ObjcClass* cls, SEL sel, IMP imp, const char*) {
         c->methods[interned] = imp;
     }
     imp_cache_invalidate();
-    return prev;
+    return x86::program_fn(prev);
 }
 void* refl_class_getInstanceMethod(ObjcClass* cls, SEL sel) {
     ObjcClass* c = cls ? normalize_class(cls) : nullptr;
@@ -3952,7 +4018,7 @@ void* refl_class_copyMethodList(ObjcClass* cls, unsigned int* out_count) {
     return list;
 }
 SEL refl_method_getName(const ReflMethod* m) { return m ? m->sel : nullptr; }
-IMP refl_method_getImplementation(const ReflMethod* m) { return m ? refl_lookup_imp(m->cls, m->sel) : nullptr; }
+IMP refl_method_getImplementation(const ReflMethod* m) { return m ? x86::program_fn(refl_lookup_imp(m->cls, m->sel)) : nullptr; }
 IMP refl_method_setImplementation(ReflMethod* m, IMP imp) {
     return (m && imp) ? refl_class_replaceMethod(m->cls, m->sel, imp, nullptr) : nullptr;
 }
@@ -4045,9 +4111,14 @@ bool refl_class_addIvar(ObjcClass* cls, const char* name, size_t size, uint8_t a
             if (s == c) return false;  // a subclass already has the old size
         }
     }
+    if (size > UINT32_MAX) return false;  // as objc4: an ivar's size and the instance size are 32-bit
     const uint8_t log2_align = std::min<uint8_t>(alignment, 20);
     const size_t align = size_t{1} << log2_align;
+    if (c->instance_size > SIZE_MAX - (align - 1)) return false;
     const size_t offset = (c->instance_size + align - 1) & ~(align - 1);
+    if (size > SIZE_MAX - offset) return false;
+    const size_t end = offset + size;
+    if (end > SIZE_MAX - (sizeof(void*) - 1)) return false;
     ObjcIvar iv;
     iv.name = strdup(name);
     iv.type = types ? strdup(types) : nullptr;
@@ -4055,7 +4126,7 @@ bool refl_class_addIvar(ObjcClass* cls, const char* name, size_t size, uint8_t a
     iv.size = size;
     iv.alignment = log2_align;
     c->ivars.push_back(iv);
-    c->instance_size = (offset + size + sizeof(void*) - 1) & ~(sizeof(void*) - 1);
+    c->instance_size = (end + sizeof(void*) - 1) & ~(sizeof(void*) - 1);
     const size_t new_size = c->instance_size;
     MLR_LOGI(kTag, "class_addIvar(%s, %s, size %zu, align 2^%u, \"%s\") -> %p offset %zu (instance size %zu), caller=%p",
              c->name ? c->name : "?", name, size, log2_align, types ? types : "", static_cast<void*>(inside), offset,
@@ -4165,6 +4236,7 @@ struct ReflMethodDescription {
 }  // namespace
 
 void register_objc_runtime(loader::SymbolResolver& resolver) {
+    resolver.set_class_finder(&class_for_weak_import);
     if (!g_ns_object_class) {
         g_ns_object_meta = new ObjcClass();
         // Swift reads the word at this place of a class it does not know as `data` and its two low bits as flags.
@@ -4187,38 +4259,38 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
             g_classes["NSObject"] = g_ns_object_class;
         }
 
-        register_class_method(g_ns_object_class, "alloc", reinterpret_cast<IMP>(&ns_alloc));
-        register_class_method(g_ns_object_class, "new", reinterpret_cast<IMP>(&ns_new));
+        register_class_method(g_ns_object_class, "alloc", ::machlator::x86::host_fn(&ns_alloc));
+        register_class_method(g_ns_object_class, "new", ::machlator::x86::host_fn(&ns_new));
         // +allocWithZone: of NSObject: frameworks_core_extra.inl replaces this one (it sends +alloc to the runtime's
         // own classes).
-        register_class_method(g_ns_object_class, "allocWithZone:", reinterpret_cast<IMP>(&ns_alloc_with_zone));
-        register_method(g_ns_object_class, "init", reinterpret_cast<IMP>(&ns_init));
-        register_method(g_ns_object_class, "retain", reinterpret_cast<IMP>(&ns_retain));
-        register_method(g_ns_object_class, "release", reinterpret_cast<IMP>(&ns_release));
-        register_method(g_ns_object_class, "autorelease", reinterpret_cast<IMP>(&ns_autorelease));
+        register_class_method(g_ns_object_class, "allocWithZone:", ::machlator::x86::host_fn(&ns_alloc_with_zone));
+        register_method(g_ns_object_class, "init", ::machlator::x86::host_fn(&ns_init));
+        register_method(g_ns_object_class, "retain", ::machlator::x86::host_fn(&ns_retain));
+        register_method(g_ns_object_class, "release", ::machlator::x86::host_fn(&ns_release));
+        register_method(g_ns_object_class, "autorelease", ::machlator::x86::host_fn(&ns_autorelease));
         // The end of a game class's [super dealloc] chain: the destructors run there and the runtime frees the memory
         // after -dealloc returned (release_object, run_dealloc).
-        register_method(g_ns_object_class, "dealloc", reinterpret_cast<IMP>(&ns_dealloc));
-        register_method(g_ns_object_class, "class", reinterpret_cast<IMP>(&ns_class));
-        register_method(g_ns_object_class, "isKindOfClass:", reinterpret_cast<IMP>(&ns_is_kind_of));
-        register_method(g_ns_object_class, "respondsToSelector:", reinterpret_cast<IMP>(&ns_responds_to));
-        register_method(g_ns_object_class, "methodSignatureForSelector:", reinterpret_cast<IMP>(&ns_method_signature));
+        register_method(g_ns_object_class, "dealloc", ::machlator::x86::host_fn(&ns_dealloc));
+        register_method(g_ns_object_class, "class", ::machlator::x86::host_fn(&ns_class));
+        register_method(g_ns_object_class, "isKindOfClass:", ::machlator::x86::host_fn(&ns_is_kind_of));
+        register_method(g_ns_object_class, "respondsToSelector:", ::machlator::x86::host_fn(&ns_responds_to));
+        register_method(g_ns_object_class, "methodSignatureForSelector:", ::machlator::x86::host_fn(&ns_method_signature));
 
         // The game's Metal backend brackets its work with NSAutoreleasePool objects (metal-cpp NS::AutoreleasePool).
         ObjcClass* pool_cls = register_class("NSAutoreleasePool", g_ns_object_class, sizeof(NSAutoreleasePoolObj));
         g_pool_class = pool_cls;
         // Own +alloc (it was NSObject's) for the per-thread free list of pool objects; on the legacy paths it
         // forwards to ns_alloc.
-        register_class_method(pool_cls, "alloc", reinterpret_cast<IMP>(&nspool_alloc));
-        register_class_method(pool_cls, "new", reinterpret_cast<IMP>(&nspool_new));
-        register_method(pool_cls, "init", reinterpret_cast<IMP>(&nspool_init));
-        register_method(pool_cls, "drain", reinterpret_cast<IMP>(&nspool_drain));
-        register_method(pool_cls, "release", reinterpret_cast<IMP>(&nspool_drain));
-        register_method(pool_cls, "addObject:", reinterpret_cast<IMP>(&nspool_add_object));
+        register_class_method(pool_cls, "alloc", ::machlator::x86::host_fn(&nspool_alloc));
+        register_class_method(pool_cls, "new", ::machlator::x86::host_fn(&nspool_new));
+        register_method(pool_cls, "init", ::machlator::x86::host_fn(&nspool_init));
+        register_method(pool_cls, "drain", ::machlator::x86::host_fn(&nspool_drain));
+        register_method(pool_cls, "release", ::machlator::x86::host_fn(&nspool_drain));
+        register_method(pool_cls, "addObject:", ::machlator::x86::host_fn(&nspool_add_object));
     }
 
     auto reg = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("libobjc.A.dylib", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("libobjc.A.dylib", name, ::machlator::x86::host_fn(ptr));
     };
 
     reg("_OBJC_CLASS_$_NSObject", g_ns_object_class);
@@ -4235,6 +4307,11 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     reg("_objc_msgSendSuper", &mlr_objc_msgSendSuper);
     reg("_objc_allocateClassPair", &rt_objc_allocateClassPair);
     reg("_objc_registerClassPair", &rt_objc_registerClassPair);
+    // The garbage collector macOS has not had since 10.12: a thread that makes itself known to it (Legion TD 2's interface)
+    for (const char* s : {"_objc_registerThreadWithCollector", "_objc_unregisterThreadWithCollector",
+                          "_objc_assertRegisteredThreadWithCollector"}) {
+        reg(s, +[]() {});
+    }
     reg("_class_addMethod", &rt_class_addMethod);
     reg("_objc_alloc", &rt_objc_alloc);
     reg("_objc_alloc_init", &rt_objc_alloc_init);
@@ -4434,6 +4511,7 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     reg("_objc_getRequiredClass", &rt_lookup_class_logged);
     reg("_objc_getProtocol", &rt_objc_getProtocol);
     reg("_objc_getProperty", &rt_objc_getProperty);
+    reg("_objc_setProperty", &rt_objc_setProperty);
     reg("_objc_setProperty_atomic", &rt_objc_setProperty_atomic);
     reg("_objc_setProperty_nonatomic", &rt_objc_setProperty_nonatomic);
     reg("_objc_setProperty_atomic_copy", &rt_objc_setProperty_atomic_copy);
@@ -4494,11 +4572,11 @@ void register_block_classes() {
         IMP retain;
         IMP release;
     };
-    const IMP self_imp = reinterpret_cast<IMP>(+[](void* self, SEL) -> void* { return self; });
-    const IMP noop_imp = reinterpret_cast<IMP>(+[](void*, SEL) {});
-    const IMP copy_imp = reinterpret_cast<IMP>(+[](void* self, SEL) -> void* { return darwin_Block_copy(self); });
-    const IMP release_imp = reinterpret_cast<IMP>(+[](void* self, SEL) { darwin_Block_release(self); });
-    const IMP autorelease_imp = reinterpret_cast<IMP>(+[](void* self, SEL) -> void* {
+    const IMP self_imp = ::machlator::x86::host_fn(+[](void* self, SEL) -> void* { return self; });
+    const IMP noop_imp = ::machlator::x86::host_fn(+[](void*, SEL) {});
+    const IMP copy_imp = ::machlator::x86::host_fn(+[](void* self, SEL) -> void* { return darwin_Block_copy(self); });
+    const IMP release_imp = ::machlator::x86::host_fn(+[](void* self, SEL) { darwin_Block_release(self); });
+    const IMP autorelease_imp = ::machlator::x86::host_fn(+[](void* self, SEL) -> void* {
         return autorelease_object(static_cast<ObjcObject*>(self));
     });
     const BlockClass block_classes[] = {

@@ -22,6 +22,7 @@ using GLsizei = int32_t;
 using GLbitfield = uint32_t;
 using GLboolean = uint8_t;
 
+constexpr EGLint EGL_BAD_ACCESS = 0x3002;
 constexpr EGLint EGL_NONE = 0x3038;
 constexpr EGLint EGL_ALPHA_SIZE = 0x3021;
 constexpr EGLint EGL_BLUE_SIZE = 0x3022;
@@ -63,6 +64,7 @@ constexpr EGLint kDrmFormatAbgr8888 = 0x34324241;  // 'AB24': R8G8B8A8 in memory
 
 constexpr GLenum GL_DONT_CARE = 0x1100;
 constexpr GLenum GL_DEBUG_OUTPUT = 0x92E0;
+constexpr GLenum GL_DEBUG_OUTPUT_SYNCHRONOUS = 0x8242;
 constexpr GLenum GL_DEBUG_TYPE_ERROR = 0x824C;
 constexpr GLenum GL_DEBUG_SOURCE_SHADER_COMPILER = 0x8248;
 constexpr GLenum GL_TEXTURE_2D = 0x0DE1;
@@ -113,6 +115,8 @@ constexpr GLenum GL_DEDICATED_MEMORY_OBJECT_EXT = 0x9581;
 constexpr GLint GL_LINEAR_TILING_EXT = 0x9585;
 constexpr GLenum GL_HANDLE_TYPE_OPAQUE_FD_EXT = 0x9586;
 
+constexpr EGLenum EGL_SYNC_NATIVE_FENCE_ANDROID = 0x3144;
+
 struct Egl {
     EGLDisplay dpy = nullptr;
     bool surfaceless = false;   // EGL_KHR_surfaceless_context: a context current without a drawable
@@ -135,6 +139,10 @@ struct Egl {
     EGLBoolean (*ReleaseThread)() = nullptr;
     EGLImage (*CreateImage)(EGLDisplay, EGLContext, EGLenum, void*, const intptr_t*) = nullptr;
     EGLBoolean (*DestroyImage)(EGLDisplay, EGLImage) = nullptr;
+    // EGL_KHR_fence_sync and EGL_ANDROID_native_fence_sync; nullptr, all three, without them.
+    void* (*CreateSync)(EGLDisplay, EGLenum, const EGLint*) = nullptr;
+    EGLBoolean (*DestroySync)(EGLDisplay, void*) = nullptr;
+    EGLint (*DupNativeFenceFD)(EGLDisplay, void*) = nullptr;
 
     // GL, through GetProcAddress (the dispatch's entry points, valid in any context).
     void (*GetIntegerv)(GLenum, GLint*) = nullptr;

@@ -11,14 +11,12 @@ import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
-import java.security.KeyStore
 import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
-import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
 /**
@@ -109,7 +107,7 @@ object HostNet {
     /** [progress]: the runtime's HostHttpProgress for this request, 0 when it wants none (see [readAll]). */
     @JvmStatic
     fun perform(method: ByteArray, url: ByteArray, names: Array<ByteArray>, values: Array<ByteArray>, body: ByteArray?, timeoutMs: Int,
-                followRedirects: Boolean, progress: Long): Result {
+                connectTimeoutMs: Int, followRedirects: Boolean, progress: Long): Result {
         val m = String(method, Charsets.UTF_8).uppercase()
         val u = String(url, Charsets.UTF_8)
         if (!u.startsWith("https://", true) && !u.startsWith("http://", true)) return fail(-1002, "not an http(s) URL")
@@ -120,7 +118,7 @@ object HostNet {
             headers += n to String(values.getOrNull(i) ?: ByteArray(0), Charsets.UTF_8)
         }
         return try {
-            request(m, u, headers, body, timeoutMs, followRedirects, progress)
+            request(m, u, headers, body, timeoutMs, connectTimeoutMs, followRedirects, progress)
         } catch (e: Throwable) {
             errorOf(e)
         }
@@ -128,13 +126,13 @@ object HostNet {
 
     /** Sends the request, and the ones its answers point to ([HttpRedirect]). */
     private fun request(method: String, url: String, headers: ArrayList<Pair<String, String>>, body: ByteArray?, timeoutMs: Int,
-                        followRedirects: Boolean, progress: Long): Result {
+                        connectTimeoutMs: Int, followRedirects: Boolean, progress: Long): Result {
         var m = method
         var u = url
         var send = body
         var hops = 0
         while (true) {
-            val conn = open(m, u, headers, send, timeoutMs)
+            val conn = open(m, u, headers, send, timeoutMs, connectTimeoutMs)
             val code = conn.responseCode
             if (code < 0) return fail(-1011, "not an HTTP response")
             val next = if (followRedirects) HttpRedirect.next(code, m, u, conn.getHeaderField("Location")) else null
@@ -155,10 +153,12 @@ object HostNet {
     @Volatile private var toldPlainHttp = false
 
     /** One request, sent. */
-    private fun open(m: String, u: String, headers: List<Pair<String, String>>, body: ByteArray?, timeoutMs: Int): HttpURLConnection {
+    private fun open(m: String, u: String, headers: List<Pair<String, String>>, body: ByteArray?, timeoutMs: Int,
+                     connectTimeoutMs: Int): HttpURLConnection {
         val conn = Https.open(u)
         val timeout = timeoutMs.coerceIn(1000, 600_000)
-        conn.connectTimeout = timeout
+        val connectTimeout = (if (connectTimeoutMs > 0) connectTimeoutMs else timeoutMs).coerceIn(1000, 600_000)
+        conn.connectTimeout = connectTimeout
         conn.readTimeout = timeout
         conn.instanceFollowRedirects = false
         conn.useCaches = false
@@ -186,20 +186,7 @@ object HostNet {
         return Result(code, conn.url.toString(), hn.toTypedArray(), hv.toTypedArray(), bytes, 0, "")
     }
 
-    private val systemTrust: X509TrustManager by lazy { trustManager(null) }
-
-    private fun trustManager(ks: KeyStore?): X509TrustManager {
-        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-        tmf.init(ks)
-        return tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
-    }
-
-    private fun anchorTrust(anchors: List<X509Certificate>): X509TrustManager {
-        val ks = KeyStore.getInstance(KeyStore.getDefaultType())
-        ks.load(null, null)
-        anchors.forEachIndexed { i, c -> ks.setCertificateEntry("anchor$i", c) }
-        return trustManager(ks)
-    }
+    private val systemTrust: X509TrustManager by lazy { TrustAnchors.trustManager(null) }
 
     /** The verified chain up to its trusted root (as far as the trust manager reports it). Throws when not trusted. */
     private fun check(tm: X509TrustManager, chain: Array<X509Certificate>, authType: String, host: String):
@@ -237,13 +224,7 @@ object HostNet {
                 }
             }
             val authType = if (certs[0].publicKey.algorithm.equals("EC", true)) "ECDHE_ECDSA" else "ECDHE_RSA"
-            val trusted = when {
-                own.isNotEmpty() && anchorsOnly -> runCatching { check(anchorTrust(own), certs, authType, h) }
-                else -> runCatching { check(systemTrust, certs, authType, h) }.recoverCatching {
-                    if (own.isEmpty()) throw it
-                    check(anchorTrust(own), certs, authType, h)
-                }
-            }
+            val trusted = TrustAnchors.verify(systemTrust, own, anchorsOnly) { tm -> check(tm, certs, authType, h) }
             trusted.exceptionOrNull()?.let { return it.message ?: it.javaClass.simpleName }
             if (h.isNotEmpty() && !TlsNames.certificateMatches(certs[0], h)) return "the certificate is not for $h"
             // Trusted: "+" and what the log shows of it (names of certificates are public, no keys).

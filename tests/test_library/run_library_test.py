@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PC test of the launcher's game detection: Info.plist (XML and binary), .icns, Mach-O architecture, engine, store.
 
-Compiles the launcher's two Android-free sources (Plist.kt, MacBundle.kt) with tests/test_library/LibraryTest.kt
+Compiles the launcher's Android-free sources (Plist.kt, MacBundle.kt, FolderGames.kt) with tests/test_library/LibraryTest.kt
 and runs them on this machine's JVM over the real game bundles. The game folders are only read; a game that is not on
 this machine is skipped with a note. None of the three games ships a binary Info.plist, so the binary form is made
 here from each real XML one (Python's plistlib) and from a synthetic dictionary with every value type.
@@ -21,7 +21,7 @@ import toolchain  # noqa: E402
 
 WORK = ROOT / "work" / "test_library"
 KT = ROOT / "android-app" / "src" / "main" / "kotlin" / "com" / "K1rAQu" / "Machlator"
-SOURCES = [KT / "Plist.kt", KT / "MacBundle.kt", KT / "LaunchScript.kt", Path(__file__).resolve().parent / "LibraryTest.kt"]
+SOURCES = [KT / "Plist.kt", KT / "MacBundle.kt", KT / "LaunchScript.kt", KT / "FolderGames.kt", Path(__file__).resolve().parent / "LibraryTest.kt"]
 # The bundles on the developer's machine (read-only). First existing path of each game is used.
 GAMES = {
     "cp2077": [Path(r"F:\CP2077\Cyberpunk2077.app")],

@@ -8,6 +8,11 @@
 
 // Variadic methods: Darwin arm64 passes the anonymous arguments on the stack, so each stub hands the impl a pointer
 // to them (the stack as the caller left it: objc_msgSend tail-calls).
+// A list of objects that ends with nil, as an Intel program has to be asked for it.
+static void nil_ended(void* (*fn)(void*, const char*, void*, ...)) {
+    namespace x86 = ::machlator::x86;
+    x86::host_varargs<void* (*)(void*, const char*, void*)>(reinterpret_cast<const void*>(fn), x86::Varargs::kNilEnded, 0);
+}
 extern "C" void* compat_fw_str_with_format(void*, const char*, void*, ...);
 extern "C" void* compat_fw_str_init_with_format(void*, const char*, void*, ...);
 extern "C" void* compat_fw_str_append_format(void*, const char*, void*, ...);
@@ -276,12 +281,12 @@ void append_utf32(std::string& out, uint32_t cp) {
 }
 
 // NSString format (printf plus %@ objects, %C unichar, %S unichar strings, %ls UTF-32 strings). `va` = the caller's
-// anonymous arguments, one 8-byte slot each (Darwin arm64).
+// anonymous arguments, one 8-byte slot each (Darwin arm64). `%2$@` names an argument by its number.
 std::string ns_format(const char* fmt, const uint64_t* va) {
     std::string out;
     if (!fmt) return out;
     size_t ai = 0;
-    auto next = [&]() -> uint64_t { return va ? va[ai++] : 0; };
+    auto arg = [&](int place) -> uint64_t { return !va ? 0 : place > 0 ? va[place - 1] : va[ai++]; };
     for (const char* p = fmt; *p; ++p) {
         if (*p != '%') {
             out += *p;
@@ -292,30 +297,15 @@ std::string ns_format(const char* fmt, const uint64_t* va) {
             out += '%';
             continue;
         }
-        std::string spec = "%";
-        while (*p && std::strchr("-+ #0'", *p)) spec += *p++;
-        if (*p == '*') {
-            spec += std::to_string(static_cast<int>(next()));
-            ++p;
-        } else {
-            while (*p >= '0' && *p <= '9') spec += *p++;
-        }
-        if (*p == '.') {
-            spec += *p++;
-            if (*p == '*') {
-                spec += std::to_string(static_cast<int>(next()));
-                ++p;
-            } else {
-                while (*p >= '0' && *p <= '9') spec += *p++;
-            }
-        }
-        std::string len;
-        while (*p && std::strchr("hlqLzjt", *p)) len += *p++;
+        FormatSpec fs;
+        const char* const from = p;
+        p = read_format_spec(p, fs, [&](int place) { return static_cast<int>(arg(place)); });
         const char conv = *p;
         if (!conv) break;
-        const bool wide = len.find('l') != std::string::npos || len.find('q') != std::string::npos ||
-                          len.find('z') != std::string::npos || len.find('j') != std::string::npos ||
-                          len.find('t') != std::string::npos;
+        auto next = [&]() -> uint64_t { return arg(fs.place); };
+        const std::string spec = fs.text();
+        const std::string& len = fs.length;
+        const bool wide = fs.wide();
         char buf[512];
         buf[0] = 0;
         switch (conv) {
@@ -385,7 +375,7 @@ std::string ns_format(const char* fmt, const uint64_t* va) {
                 next();
                 continue;
             default:
-                out += spec + len + conv;  // unknown conversion: kept as written
+                out += '%' + std::string(from, p + 1);  // unknown conversion: kept as written
                 continue;
         }
         out += buf;
@@ -1142,8 +1132,20 @@ void* argument_default(const std::string& key) {
     auto it = domain.find(key);
     return it == domain.end() ? nullptr : objc::autorelease_object(make_nsstring(it->second));
 }
+// What an engine module gave for this run (set_run_default).
+void* run_default(const std::string& key) {
+    std::string text;
+    {
+        std::lock_guard lk(g_unkept_defaults_mtx);
+        const auto it = std::find_if(g_run_defaults.begin(), g_run_defaults.end(), [&](const auto& kv) { return kv.first == key; });
+        if (it == g_run_defaults.end()) return nullptr;
+        text = it->second;
+    }
+    return objc::autorelease_object(make_nsstring(text));
+}
 void* defaults_get(const std::string& key) {
     if (void* a = argument_default(key)) return a;
+    if (void* a = run_default(key)) return a;
     void* v = nullptr;
     {
         std::lock_guard lock(g_defaults_mtx);
@@ -1475,8 +1477,8 @@ void register_text_input(loader::SymbolResolver& resolver) {
     using objc::IMP;
     using objc::ObjcClass;
     using objc::SEL;
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
     ObjcClass* nsobj = objc::lookup_class("NSObject");
     ObjcClass* c = objc::lookup_class("NSTextInputContext");
     if (!c) c = objc::register_class("NSTextInputContext", nsobj, sizeof(TextInputContextObj));
@@ -1545,8 +1547,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;
     };
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
 
     // --- NSObject ------------------------------------------------------------------------------------------------
     M(nsobj, "isEqual:", +[](ObjcObject* self, SEL, void* other) -> bool { return self == other; });
@@ -1686,6 +1688,9 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         });
     }
     M(s, "initWithFormat:", &compat_fw_str_init_with_format);
+    // A va_list of the arm64 Mac is the address of the eight-byte slots.
+    objc::register_method(s, "initWithFormat:arguments:", x86::host_varargs<void* (*)(void*, SEL, void*, const uint64_t*)>(
+        reinterpret_cast<const void*>(&compat_fw_str_init_with_format_impl), x86::Varargs::kObjectFormat, 2, true));
     M(s, "stringByAppendingFormat:", &compat_fw_str_append_format);
     M(s, "initWithString:", +[](void* self, SEL, void* o) -> void* { return str_init(self, cf_string_utf8(o)); });
     M(s, "initWithBytes:length:encoding:", +[](void* self, SEL, const uint8_t* b, uint64_t n, uint64_t enc) -> void* {
@@ -1968,6 +1973,9 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         objc::set_object_dtor(d, &cf_data_obj_dtor);
         return objc::autorelease_fresh(d);  // up to 0.6.46 with a reference that was nobody's: each stayed
     });
+    M(s, "dataUsingEncoding:allowLossyConversion:", +[](void* self, SEL, uint64_t enc, bool) -> void* {
+        return fw_msg(self, "dataUsingEncoding:", enc);
+    });
     M(s, "canBeConvertedToEncoding:", +[](void*, SEL, uint64_t) -> bool { return true; });
 
     // The methods of the containers are registered so that they also serve a program's own kinds (frameworks_foreign.inl).
@@ -2045,6 +2053,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return at_plus_0(r);
     });
     CM(a, "arrayWithObjects:", &compat_fw_arr_with_objects);
+    nil_ended(&compat_fw_arr_with_objects);
     CM(a, "arrayWithObjects:count:", +[](ObjcClass* c, SEL, void* const* objs, uint64_t cnt) -> void* {
         auto* r = new_array(c);
         for (uint64_t i = 0; objs && i < cnt; ++i) if (objs[i]) r->items.push_back(objs[i]);
@@ -2132,13 +2141,13 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
           // lower bound (first element not less than o) or upper bound (first element greater) for LastEqual.
           while (lo < hi) {
               const uint64_t mid = lo + (hi - lo) / 2;
-              const int64_t c = b->invoke(b, self->items[mid], o);  // NSOrderedAscending -1: items[mid] < o
+              const int64_t c = ::machlator::x86::callable(b->invoke)(b, self->items[mid], o);  // NSOrderedAscending -1: items[mid] < o
               if (c < 0 || (last && c == 0)) lo = mid + 1;
               else hi = mid;
           }
           if (insertion) return lo;
-          if (last) return lo > begin && b->invoke(b, self->items[lo - 1], o) == 0 ? lo - 1 : kNotFound;
-          return lo < end && b->invoke(b, self->items[lo], o) == 0 ? lo : kNotFound;
+          if (last) return lo > begin && ::machlator::x86::callable(b->invoke)(b, self->items[lo - 1], o) == 0 ? lo - 1 : kNotFound;
+          return lo < end && ::machlator::x86::callable(b->invoke)(b, self->items[lo], o) == 0 ? lo : kNotFound;
       });
     // Sorting with the caller's NSComparator (a stable sort, as NSSortStable; the result is a new immutable array).
     // Unity 2020.3 orders MTLCopyAllDevices() with it before it picks a GPU (UnityPlayer.dylib +0xd3f9e0, comparator
@@ -2147,7 +2156,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     static void (*const sort_items)(std::vector<void*>&, void*) = +[](std::vector<void*>& v, void* cmp) {
         auto* blk = static_cast<CmpBlk*>(cmp);
         if (!blk || !blk->invoke || v.size() < 2) return;
-        std::stable_sort(v.begin(), v.end(), [blk](void* x, void* y) { return blk->invoke(blk, x, y) < 0; });
+        std::stable_sort(v.begin(), v.end(), [blk](void* x, void* y) { return ::machlator::x86::callable(blk->invoke)(blk, x, y) < 0; });
     };
     // The sorted array retains its values (Foundation), like -copy above: until 2026-12-21 it kept them by plain
     // pointer, so a value the game then took out of the array it had sorted was gone in the sorted one.
@@ -2212,12 +2221,14 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return at_plus_0(r);
     });
     CM(d, "dictionaryWithObjectsAndKeys:", &compat_fw_dict_with_objects_and_keys);
+    nil_ended(&compat_fw_dict_with_objects_and_keys);
     CM(d, "dictionaryWithDictionary:", +[](ObjcClass* c, SEL, CFDictObj* o) -> void* {
         auto* r = new_dict(c);
         if (o && cf_kind_of(o) == CfKind::kDictionary) r->kv = o->kv;
         return at_plus_0(r);
     });
     M(d, "initWithObjectsAndKeys:", &compat_fw_dict_init_with_objects_and_keys);
+    nil_ended(&compat_fw_dict_init_with_objects_and_keys);
     M(d, "initWithObjects:forKeys:", +[](CFDictObj* self, SEL, CFArrayObj* vals, CFArrayObj* keys) -> void* {
         nsdict_init(self, nullptr);
         for (size_t i = 0; self && vals && keys && i < vals->items.size() && i < keys->items.size(); ++i) {
@@ -2268,8 +2279,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
 
 #undef M
 #undef CM
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
     // --- NSFileManager (through the game's own stat / mkdir: path remapping and letter case) -------------------
     ObjcClass* fm = g_cls_nsfilemanager;
     M(fm, "fileExistsAtPath:", +[](void*, SEL, void* p) -> bool {
@@ -2434,8 +2445,9 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     });
     M(pi, "isLowPowerModeEnabled", +[](void*, SEL) -> bool { return false; });
     M(pi, "thermalState", +[](void*, SEL) -> int64_t { return 0; });
-    M(pi, "isOperatingSystemAtLeastVersion:", +[](void*, SEL, const int64_t* v) -> bool {
-        return !v || v[0] < 15 || (v[0] == 15 && v[1] <= 5);
+    struct OsVersion { int64_t major, minor, patch; };
+    M(pi, "isOperatingSystemAtLeastVersion:", +[](void*, SEL, OsVersion v) -> bool {
+        return v.major < 15 || (v.major == 15 && v.minor <= 5);
     });
     M(pi, "systemUptime", +[](void*, SEL) -> double {
         timespec ts{};
@@ -2500,6 +2512,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         if (t.rfind("file://", 0) == 0) {  // kept as the path it names
             if (void* plain = fw_msg(str, "stringByRemovingPercentEncoding")) t = cf_string_utf8(plain);
             t = t.substr(7);
+            if (t.rfind("localhost/", 0) == 0) t.erase(0, 9);  // the old way to write it: file://localhost/Users/...
         }
         auto* u = static_cast<CFStringObj*>(objc::alloc_object(c ? c : g_cls_nsurl, sizeof(CFStringObj)));
         new (&u->utf8) std::string(t);
@@ -2522,6 +2535,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return make_nsstring(at == std::string::npos ? ("//" + self->utf8) : self->utf8.substr(at + 1));
     });
     M(url, "isFileURL", +[](CFStringObj* self, SEL) -> bool { return self && self->utf8.find("://") == std::string::npos; });
+    M(url, "hasDirectoryPath", +[](void* self, SEL) -> bool { return cf_string_utf8(fw_msg(self, "path")).ends_with('/'); });
 
     // File URLs made by +fileURLWithPath: (and the NSFileManager / NSBundle URL methods) are NSStrings holding the path,
     // those of +URLWithString: NSURL objects with the same layout. Both answer NSURL's path methods; the result is of
@@ -2601,6 +2615,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(g_cls_nsstring, "isFileURL", +[](void* self, SEL) -> bool {
         return self && cf_string_utf8(self).find("://") == std::string::npos;
     });
+    M(g_cls_nsstring, "hasDirectoryPath", +[](void* self, SEL) -> bool { return cf_string_utf8(self).ends_with('/'); });
     M(g_cls_nsstring, "absoluteString", +[](void* self, SEL) -> void* {
         if (!self) return nullptr;
         const std::string t = cf_string_utf8(self);
@@ -2958,6 +2973,12 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         localtime_r(&now, &tm);
         return static_cast<int64_t>(tm.tm_gmtoff);
     });
+    M(tz, "secondsFromGMTForDate:", +[](void*, SEL, void* date) -> int64_t {
+        const std::time_t at = date ? static_cast<std::time_t>(fw_msg<double>(date, "timeIntervalSince1970")) : std::time(nullptr);
+        std::tm tm{};
+        localtime_r(&at, &tm);
+        return static_cast<int64_t>(tm.tm_gmtoff);
+    });
     M(tz, "isDaylightSavingTime", +[](void*, SEL) -> bool {
         const std::time_t now = std::time(nullptr);
         std::tm tm{};
@@ -2973,6 +2994,88 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(cal, "timeZone", +[](void*, SEL) -> void* {
         return fw_msg(objc::lookup_class("NSTimeZone"), "localTimeZone");
     });
+    for (const char* sel : {"calendarWithIdentifier:", "autoupdatingCurrentCalendar"}) {
+        CM(cal, sel, +[](ObjcClass* c, SEL, void*) -> void* { return fw_msg(c, "currentCalendar"); });
+    }
+
+    // Year, month ... second of a date, in the phone's time zone. Resident Evil Village asks for them for each of its saves
+    // and got nil: the list had no dates.
+    {
+        enum : uint64_t { kEra, kYear, kMonth, kDay, kHour, kMinute, kSecond, kWeekday, kNanosecond, kParts };
+        static constexpr int64_t kUndefined = INT64_MAX;  // NSDateComponentUndefined: a part nobody asked for
+        struct DateParts : ObjcObject {
+            int64_t part[kParts];
+        };
+        static ObjcClass* const s_parts = cls_or_new("NSDateComponents", nsobj, sizeof(DateParts));
+        s_parts->instance_size = std::max<size_t>(s_parts->instance_size, sizeof(DateParts));
+        objc::set_pool_managed(s_parts, true);  // nothing here keeps one
+        static DateParts* (*const empty)() = +[]() -> DateParts* {
+            auto* d = static_cast<DateParts*>(objc::alloc_object(s_parts, sizeof(DateParts)));
+            std::fill(std::begin(d->part), std::end(d->part), kUndefined);
+            return d;
+        };
+        static bool (*const split)(void*, int64_t (&)[kParts]) = +[](void* date, int64_t (&out)[kParts]) -> bool {
+            if (!date) return false;
+            const double at = fw_msg<double>(date, "timeIntervalSince1970"), whole = std::floor(at);
+            const auto t = static_cast<std::time_t>(whole);
+            std::tm tm{};
+            if (!localtime_r(&t, &tm)) return false;
+            const int64_t all[kParts] = {1, tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
+                                         tm.tm_wday + 1, static_cast<int64_t>((at - whole) * 1e9)};
+            std::copy(std::begin(all), std::end(all), out);
+            return true;
+        };
+        // NSCalendarUnit's bit of each part.
+        static constexpr uint64_t kUnit[kParts] = {1u << 1, 1u << 2, 1u << 3, 1u << 4, 1u << 5, 1u << 6, 1u << 7, 1u << 9, 1u << 15};
+        M(cal, "components:fromDate:", +[](void*, SEL, uint64_t units, void* date) -> void* {
+            int64_t all[kParts];
+            if (!split(date, all)) return nullptr;
+            DateParts* const d = empty();
+            for (size_t i = 0; i < kParts; ++i) {
+                if ((units & kUnit[i]) != 0) d->part[i] = all[i];
+            }
+            return objc::autorelease_object(d);
+        });
+        M(cal, "component:fromDate:", +[](void*, SEL, uint64_t unit, void* date) -> int64_t {
+            int64_t all[kParts];
+            if (!split(date, all)) return kUndefined;
+            for (size_t i = 0; i < kParts; ++i) {
+                if (unit == kUnit[i]) return all[i];
+            }
+            return kUndefined;
+        });
+        M(cal, "dateFromComponents:", +[](void*, SEL, DateParts* d) -> void* {
+            if (!d) return nullptr;
+            const auto get = [&](size_t i, int64_t none) { return d->part[i] == kUndefined ? none : d->part[i]; };
+            std::tm tm{};
+            tm.tm_year = static_cast<int>(get(kYear, 1) - 1900);
+            tm.tm_mon = static_cast<int>(get(kMonth, 1) - 1);
+            tm.tm_mday = static_cast<int>(get(kDay, 1));
+            tm.tm_hour = static_cast<int>(get(kHour, 0));
+            tm.tm_min = static_cast<int>(get(kMinute, 0));
+            tm.tm_sec = static_cast<int>(get(kSecond, 0));
+            tm.tm_isdst = -1;
+            const double at = static_cast<double>(mktime(&tm)) + static_cast<double>(get(kNanosecond, 0)) / 1e9;
+            return fw_msg<void*>(objc::lookup_class("NSDate"), "dateWithTimeIntervalSince1970:", at);
+        });
+        M(s_parts, "init", +[](DateParts* d, SEL) -> void* {
+            if (d) std::fill(std::begin(d->part), std::end(d->part), kUndefined);
+            return d;
+        });
+#define MLR_DATE_PART(get, set, i)                                                                       \
+        M(s_parts, get, +[](DateParts* d, SEL) -> int64_t { return d ? d->part[i] : kUndefined; });      \
+        M(s_parts, set, +[](DateParts* d, SEL, int64_t v) { if (d) d->part[i] = v; })
+        MLR_DATE_PART("era", "setEra:", kEra);
+        MLR_DATE_PART("year", "setYear:", kYear);
+        MLR_DATE_PART("month", "setMonth:", kMonth);
+        MLR_DATE_PART("day", "setDay:", kDay);
+        MLR_DATE_PART("hour", "setHour:", kHour);
+        MLR_DATE_PART("minute", "setMinute:", kMinute);
+        MLR_DATE_PART("second", "setSecond:", kSecond);
+        MLR_DATE_PART("weekday", "setWeekday:", kWeekday);
+        MLR_DATE_PART("nanosecond", "setNanosecond:", kNanosecond);
+#undef MLR_DATE_PART
+    }
 
     {
         struct UUIDObj : ObjcObject { uint8_t bytes[16]{}; };
@@ -3024,10 +3127,12 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(df, "setDateFormat:", +[](void*, SEL, void*) {});
     M(df, "setLocale:", +[](void*, SEL, void*) {});
     M(df, "setTimeZone:", +[](void*, SEL, void*) {});
-    M(df, "stringFromDate:", +[](void*, SEL, void*) -> void* {
-        const std::time_t now = std::time(nullptr);
+    // Of the date that is given; up to 0.6.52 every date came out as the present moment.
+    M(df, "stringFromDate:", +[](void*, SEL, void* date) -> void* {
+        if (!date) return nullptr;
+        const auto at = static_cast<std::time_t>(std::floor(fw_msg<double>(date, "timeIntervalSince1970")));
         std::tm tm{};
-        localtime_r(&now, &tm);
+        localtime_r(&at, &tm);
         char buf[32];
         std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
                       tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
@@ -3855,7 +3960,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             darwin_Block_copy(copy);  // the call's own reference
             darwin_dispatch_async_f(darwin_dispatch_main_q, copy, +[](void* b) {
                 using Fn = void (*)(void*, void*, void*);
-                reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke)(b, nullptr, gk_error());
+                ::machlator::x86::callable(reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke))(b, nullptr, gk_error());
                 darwin_Block_release(b);
             });
         });
@@ -3864,7 +3969,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             void* copy = darwin_Block_copy(blk);
             darwin_dispatch_async_f(darwin_dispatch_main_q, copy, +[](void* b) {
                 using Fn = void (*)(void*, void*, void*, void*, uint64_t, void*);
-                reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke)(b, nullptr, nullptr, nullptr, 0, gk_error());
+                ::machlator::x86::callable(reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke))(b, nullptr, nullptr, nullptr, 0, gk_error());
                 darwin_Block_release(b);
             });
         });
@@ -3873,7 +3978,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             void* copy = darwin_Block_copy(blk);
             darwin_dispatch_async_f(darwin_dispatch_main_q, copy, +[](void* b) {
                 using Fn = void (*)(void*, void*, void*, void*, uint64_t, void*);
-                reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke)(b, nullptr, nullptr, nullptr, 0, gk_error());
+                ::machlator::x86::callable(reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke))(b, nullptr, nullptr, nullptr, 0, gk_error());
                 darwin_Block_release(b);
             });
         });
@@ -3942,8 +4047,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             darwin_dispatch_async_f(darwin_dispatch_main_q, c, +[](void* p) {
                 auto* call = static_cast<Call*>(p);
                 void* invoke = static_cast<GuestBlock*>(call->blk)->invoke;
-                if (call->two) reinterpret_cast<void (*)(void*, void*, void*)>(invoke)(call->blk, call->arg, nullptr);
-                else reinterpret_cast<void (*)(void*, void*)>(invoke)(call->blk, nullptr);
+                if (call->two) ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*, void*)>(invoke))(call->blk, call->arg, nullptr);
+                else ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*)>(invoke))(call->blk, nullptr);
                 darwin_Block_release(call->blk);
                 if (call->arg) objc::release_object(static_cast<ObjcObject*>(call->arg));
                 delete call;
@@ -4018,7 +4123,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 if (!blk) return;
                 void* copy = darwin_Block_copy(blk);
                 darwin_dispatch_async_f(darwin_dispatch_main_q, copy, +[](void* b) {
-                    reinterpret_cast<void (*)(void*, void*, void*)>(static_cast<GuestBlock*>(b)->invoke)(b, nullptr, gk_error());
+                    ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*, void*)>(static_cast<GuestBlock*>(b)->invoke))(b, nullptr, gk_error());
                     darwin_Block_release(b);
                 });
                 return;
@@ -4116,9 +4221,9 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 auto* call = static_cast<Call*>(p);
                 void* invoke = *reinterpret_cast<void**>(static_cast<uint8_t*>(call->blk) + 0x10);
                 if (call->with_arg) {
-                    reinterpret_cast<void (*)(void*, void*, void*)>(invoke)(call->blk, call->arg, nullptr);
+                    ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*, void*)>(invoke))(call->blk, call->arg, nullptr);
                 } else {
-                    reinterpret_cast<void (*)(void*, void*)>(invoke)(call->blk, nullptr);
+                    ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*)>(invoke))(call->blk, nullptr);
                 }
                 darwin_Block_release(call->blk);
                 delete call;
@@ -4188,6 +4293,176 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             MLR_LOGI(kTag, "GKAchievement: progress on this device reset by the game");
             complete(blk, nullptr, false);
         });
+    }
+
+    // StoreKit (the original, Objective-C API): no App Store here. A products request is answered on the main queue
+    // with no products and every identifier named as invalid, then -requestDidFinish:, as on a Mac whose store knows
+    // none of them; a receipt refresh fails (nothing was asked of a store, and a game told "done" would read the same
+    // receipt and ask again); the payment queue has no transactions, cannot make payments, and a restore ends with
+    // nothing restored. What a game reads of its receipt is not touched.
+    // Why: Resident Evil 4 (Mac App Store, free download with the game as in-app purchases) makes an SKProductsRequest
+    // on a job thread right after its logo movies and waits for the delegate. With the placeholder class
+    // -initWithProductIdentifiers: answered nil, nothing was ever called back, and the game drew a black screen at
+    // full speed for good (0.6.14 log 031016, Odin 3).
+    {
+        static auto give_back = +[](void* o) { if (o) fw_msg<void>(o, "release"); };
+        struct SKRequestObj : ObjcObject {
+            void* ids = nullptr;       // SKProductsRequest: the NSSet of product identifiers, retained
+            void* delegate = nullptr;  // weak, as in StoreKit: a game may drop its delegate with the answer on its way
+            std::atomic<bool> cancelled{false};
+            ~SKRequestObj() {
+                objc::weak_store(&delegate, nullptr);
+                give_back(ids);
+            }
+        };
+        struct SKResponseObj : ObjcObject {
+            void* products = nullptr;  // both retained
+            void* invalid = nullptr;
+            ~SKResponseObj() {
+                give_back(products);
+                give_back(invalid);
+            }
+        };
+        struct SKPaymentObj : ObjcObject {
+            void* product_id = nullptr;  // retained
+            int64_t quantity = 1;
+            ~SKPaymentObj() { give_back(product_id); }
+        };
+        static ObjcClass* s_req = cls_or_new("SKRequest", nsobj, sizeof(SKRequestObj));
+        static ObjcClass* s_preq = cls_or_new("SKProductsRequest", s_req, sizeof(SKRequestObj));
+        static ObjcClass* s_rreq = cls_or_new("SKReceiptRefreshRequest", s_req, sizeof(SKRequestObj));
+        static ObjcClass* s_resp = cls_or_new("SKProductsResponse", nsobj, sizeof(SKResponseObj));
+        for (ObjcClass* c : {s_req, s_preq, s_rreq}) objc::set_object_type<SKRequestObj>(c);
+        objc::set_object_type<SKResponseObj>(s_resp);
+
+        M(s_req, "setDelegate:", +[](SKRequestObj* r, SEL, void* d) { if (r) objc::weak_store(&r->delegate, d); });
+        M(s_req, "delegate", +[](SKRequestObj* r, SEL) -> void* {
+            void* const d = r ? objc::weak_load_retained(&r->delegate) : nullptr;
+            give_back(d);  // the game's own reference keeps it
+            return d;
+        });
+        M(s_req, "cancel", +[](SKRequestObj* r, SEL) { if (r) r->cancelled.store(true); });
+        // -start of a receipt refresh (and of a plain SKRequest): SKErrorUnknown, what a Mac says that does not reach the store.
+        M(s_req, "start", +[](SKRequestObj* r, SEL) {
+            if (!r) return;
+            MLR_LOGW(kTag, "StoreKit: %s started; no App Store here, it fails (request:didFailWithError:)",
+                     r->isa && r->isa->name ? r->isa->name : "SKRequest");
+            fw_msg(r, "retain");
+            darwin_dispatch_async_f(darwin_dispatch_main_q, r, +[](void* p) {
+                auto* r = static_cast<SKRequestObj*>(p);
+                void* const d = objc::weak_load_retained(&r->delegate);
+                if (!r->cancelled.load() && d && fw_responds(d, "request:didFailWithError:")) {
+                    static void* const s_domain = make_nsstring("SKErrorDomain");
+                    auto* info = new_dict();
+                    info->kv["NSLocalizedDescription"] = make_nsstring("Cannot connect to the App Store");
+                    fw_msg<void>(d, "request:didFailWithError:", r, make_error(s_domain, 0 /* SKErrorUnknown */, info));
+                }
+                give_back(d);
+                give_back(r);
+            });
+        });
+        M(s_rreq, "initWithReceiptProperties:", +[](SKRequestObj* r, SEL, void*) -> void* { return r; });
+
+        M(s_preq, "initWithProductIdentifiers:", +[](SKRequestObj* r, SEL, void* ids) -> void* {
+            if (r && ids) give_back(std::exchange(r->ids, fw_msg(ids, "retain")));
+            return r;
+        });
+        M(s_preq, "start", +[](SKRequestObj* r, SEL) {
+            if (!r) return;
+            fw_msg(r, "retain");
+            darwin_dispatch_async_f(darwin_dispatch_main_q, r, +[](void* p) {
+                auto* r = static_cast<SKRequestObj*>(p);
+                void* const d = objc::weak_load_retained(&r->delegate);
+                // The response's own reference: in an ARC program the array of -allObjects goes with the pool of this call,
+                // and a game may keep the response.
+                void* invalid = (r->ids && fw_responds(r->ids, "allObjects")) ? fw_msg(r->ids, "allObjects") : nullptr;
+                invalid = invalid ? fw_msg(invalid, "retain") : new_array();
+                std::string names;
+                const uint64_t n = fw_msg<uint64_t>(invalid, "count");
+                for (uint64_t i = 0; i < n && i < 32; ++i) {
+                    void* s = fw_msg(invalid, "objectAtIndex:", i);
+                    if (!names.empty()) names += ", ";
+                    names += instance_of(s, g_cls_nsstring) ? cf_string_utf8(s) : std::string("?");
+                }
+                MLR_LOGW(kTag, "StoreKit: SKProductsRequest for %llu product(s) [%s]: no App Store here, the delegate "
+                         "(%s) gets no products and all of them as invalid, then requestDidFinish:",
+                         static_cast<unsigned long long>(n), names.c_str(), d ? "set" : "none");
+                auto* resp = objc::make_object<SKResponseObj>(s_resp);
+                resp->products = new_array();
+                resp->invalid = invalid;
+                if (!r->cancelled.load() && d) {
+                    if (fw_responds(d, "productsRequest:didReceiveResponse:"))
+                        fw_msg<void>(d, "productsRequest:didReceiveResponse:", r, resp);
+                    // A game may cancel the request inside that call.
+                    if (!r->cancelled.load() && fw_responds(d, "requestDidFinish:")) fw_msg<void>(d, "requestDidFinish:", r);
+                }
+                give_back(resp);
+                give_back(d);
+                give_back(r);
+            });
+        });
+        M(s_resp, "products", +[](SKResponseObj* r, SEL) -> void* { return r ? r->products : nullptr; });
+        M(s_resp, "invalidProductIdentifiers", +[](SKResponseObj* r, SEL) -> void* { return r ? r->invalid : nullptr; });
+
+        static ObjcClass* s_q = cls_or_new("SKPaymentQueue", nsobj);
+        static std::mutex s_q_mtx;
+        static std::vector<void*> s_observers;  // not retained
+        CM(s_q, "defaultQueue", +[](ObjcClass*, SEL) -> void* {
+            static ObjcObject* s_queue = objc::alloc_object(s_q, sizeof(ObjcObject));
+            return s_queue;
+        });
+        CM(s_q, "canMakePayments", +[](ObjcClass*, SEL) -> bool { return false; });
+        M(s_q, "addTransactionObserver:", +[](void*, SEL, void* o) {
+            if (!o) return;
+            std::lock_guard l(s_q_mtx);
+            if (std::find(s_observers.begin(), s_observers.end(), o) == s_observers.end()) s_observers.push_back(o);
+        });
+        M(s_q, "removeTransactionObserver:", +[](void*, SEL, void* o) {
+            std::lock_guard l(s_q_mtx);
+            s_observers.erase(std::remove(s_observers.begin(), s_observers.end(), o), s_observers.end());
+        });
+        M(s_q, "transactions", +[](void*, SEL) -> void* {
+            static void* const s_none = new_array();
+            return s_none;
+        });
+        M(s_q, "storefront", +[](void*, SEL) -> void* { return nullptr; });
+        M(s_q, "finishTransaction:", +[](void*, SEL, void*) {});
+        M(s_q, "addPayment:", +[](void*, SEL, void*) {
+            MLR_LOGW(kTag, "StoreKit: -[SKPaymentQueue addPayment:]: no App Store here, nothing can be bought; no "
+                     "transaction is made");
+        });
+        static auto restore = +[](void* q) {
+            MLR_LOGW(kTag, "StoreKit: restoreCompletedTransactions: no App Store here, the restore ends with nothing "
+                     "restored");
+            darwin_dispatch_async_f(darwin_dispatch_main_q, q, +[](void* q) {
+                std::vector<void*> obs;
+                {
+                    std::lock_guard l(s_q_mtx);
+                    obs = s_observers;
+                }
+                for (void* o : obs)
+                    if (fw_responds(o, "paymentQueueRestoreCompletedTransactionsFinished:"))
+                        fw_msg<void>(o, "paymentQueueRestoreCompletedTransactionsFinished:", q);
+            });
+        };
+        M(s_q, "restoreCompletedTransactions", +[](void* q, SEL) { restore(q); });
+        M(s_q, "restoreCompletedTransactionsWithApplicationUsername:", +[](void* q, SEL, void*) { restore(q); });
+
+        static ObjcClass* s_pay = cls_or_new("SKPayment", nsobj, sizeof(SKPaymentObj));
+        static ObjcClass* s_mpay = cls_or_new("SKMutablePayment", s_pay, sizeof(SKPaymentObj));
+        for (ObjcClass* c : {s_pay, s_mpay}) objc::set_object_type<SKPaymentObj>(c);
+        CM(s_pay, "paymentWithProduct:", +[](ObjcClass* c, SEL, void* product) -> void* {
+            auto* p = objc::make_object<SKPaymentObj>(c);
+            void* const id = product && fw_responds(product, "productIdentifier") ? fw_msg(product, "productIdentifier") : nullptr;
+            if (id) p->product_id = fw_msg(id, "retain");
+            return objc::autorelease_made(p);
+        });
+        M(s_pay, "productIdentifier", +[](SKPaymentObj* p, SEL) -> void* { return p ? p->product_id : nullptr; });
+        M(s_pay, "quantity", +[](SKPaymentObj* p, SEL) -> int64_t { return p ? p->quantity : 0; });
+        M(s_mpay, "setProductIdentifier:", +[](SKPaymentObj* p, SEL, void* id) {
+            if (p) give_back(std::exchange(p->product_id, id ? fw_msg(id, "retain") : nullptr));
+        });
+        M(s_mpay, "setQuantity:", +[](SKPaymentObj* p, SEL, int64_t q) { if (p) p->quantity = q; });
     }
 
     // --- RE Village (RE Engine, 0.2.16 log 000404): selectors met at start ---------------------------------------------
@@ -4305,7 +4580,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 cf_data_obj_dtor(o);
                 if (!n.block) return;
                 struct Lit { void* isa; int32_t flags; int32_t reserved; void (*invoke)(void*, void*, uint64_t); void* desc; };
-                static_cast<Lit*>(n.block)->invoke(n.block, n.bytes, n.len);
+                ::machlator::x86::callable(static_cast<Lit*>(n.block)->invoke)(n.block, n.bytes, n.len);
                 darwin_Block_release(n.block);
             });
             return self;
@@ -4351,8 +4626,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     }
 #undef M
 #undef CM
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
     // -[NSUserDefaults initWithSuiteName:] (0x1081e1f38): the suite's defaults are the standard ones (one domain here,
     // not kept between runs either way). The +alloc'ed receiver is dropped; the shared object is returned retained,
     // since the caller owns what -init returns and releases it.
@@ -4422,7 +4697,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 slot = v;
             }
             note_view_controller(self, old, v);
-            if (old && old != v) objc::release_object(static_cast<ObjcObject*>(old));
+            if (old) objc::release_object(static_cast<ObjcObject*>(old));
         });
         M(vc, "isViewLoaded", +[](ObjcObject* self, SEL) -> bool {
             std::lock_guard l(s_vc_mtx);
@@ -4477,7 +4752,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 old = slot;
                 slot = vc;
             }
-            if (old && old != vc) objc::release_object(static_cast<ObjcObject*>(old));
+            if (old) objc::release_object(static_cast<ObjcObject*>(old));
             if (!vc) return;
             void* v = fw_msg(vc, "view");
             fw_msg<void>(w, "setContentView:", v);
@@ -5146,7 +5421,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             }
             bool stop = false;
             for (size_t i = 0; i < snap.size() && !stop; ++i) {
-                blk->invoke(blk, snap[i], static_cast<uint64_t>(i), &stop);
+                ::machlator::x86::callable(blk->invoke)(blk, snap[i], static_cast<uint64_t>(i), &stop);
             }
             for (void* it : snap) if (it) objc::release_object(static_cast<ObjcObject*>(it));
         });
@@ -5197,12 +5472,12 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         M(fc, "coordinateReadingItemAtURL:options:error:byAccessor:", +[](ObjcObject*, SEL, void* url, uint64_t, void** err, void* blk) {
             if (err) *err = nullptr;
             struct Blk { void* isa; int32_t flags; int32_t reserved; void (*invoke)(void*, void*); };
-            if (auto* b = static_cast<Blk*>(blk); b && b->invoke) b->invoke(b, url);
+            if (auto* b = static_cast<Blk*>(blk); b && b->invoke) ::machlator::x86::callable(b->invoke)(b, url);
         });
         M(fc, "coordinateWritingItemAtURL:options:error:byAccessor:", +[](ObjcObject*, SEL, void* url, uint64_t, void** err, void* blk) {
             if (err) *err = nullptr;
             struct Blk { void* isa; int32_t flags; int32_t reserved; void (*invoke)(void*, void*); };
-            if (auto* b = static_cast<Blk*>(blk); b && b->invoke) b->invoke(b, url);
+            if (auto* b = static_cast<Blk*>(blk); b && b->invoke) ::machlator::x86::callable(b->invoke)(b, url);
         });
     }
 
@@ -5275,7 +5550,7 @@ void register_foundation_extras(loader::SymbolResolver& resolver) {
     register_controls(resolver);
     if (objc::raw_class_identity()) register_swift_containers(resolver);
     auto reg_cf = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("CoreFoundation", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("CoreFoundation", name, ::machlator::x86::host_fn(ptr));
     };
     // The text is copied; bytes the caller hands over with a deallocator are not freed.
     // NSLocale's keys (NSString* variables; Apple: NSLocaleLanguageCode == kCFLocaleLanguageCode, the same text). Astro
@@ -5298,7 +5573,7 @@ void register_foundation_extras(loader::SymbolResolver& resolver) {
     // MultitouchSupport (private; dlopen'ed by Baldur's Gate 3 for trackpad gestures, its functions called unchecked):
     // a machine without a trackpad, the list of devices is empty.
     const auto reg_mt = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("MultitouchSupport", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("MultitouchSupport", name, ::machlator::x86::host_fn(ptr));
     };
     reg_mt("_MTDeviceCreateList", +[]() -> void* { return new_array(); });
     for (const char* n : {"_MTDeviceStart", "_MTDeviceStop", "_MTDeviceIsBuiltIn", "_MTDeviceIsRunning", "_MTDeviceCreateDefault",
@@ -5306,7 +5581,7 @@ void register_foundation_extras(loader::SymbolResolver& resolver) {
                           "_MTUnregisterContactFrameCallback"}) {
         reg_mt(n, +[]() -> uint64_t { return 0; });
     }
-    resolver.register_host_library_symbol("Security", "_SecRandomCopyBytes", reinterpret_cast<void*>(+[](void*, size_t n, void* out) -> int {
+    resolver.register_host_library_symbol("Security", "_SecRandomCopyBytes", ::machlator::x86::host_fn(+[](void*, size_t n, void* out) -> int {
         arc4random_buf(out, n);
         return 0;
     }));
@@ -5333,8 +5608,17 @@ void register_foundation_extras(loader::SymbolResolver& resolver) {
     reg_cf("_CFBooleanGetValue", &cf_boolean_get_value);
     reg_cf("_CFEqual", &cf_equal);
     reg_cf("_CFStringCreateWithFormat", &compat_fw_cf_str_with_format);
+    // CFStringAppendFormat(string, formatOptions, format, ...): the arguments lie as those of -appendFormat: do.
+    reg_cf("_CFStringAppendFormat", &compat_fw_mstr_append_format);
+    // The same with a va_list.
+    reg_cf("_CFStringCreateWithFormatAndArguments", x86::host_varargs<void* (*)(void*, void*, void*, const uint64_t*)>(
+        reinterpret_cast<const void*>(&compat_fw_cf_str_with_format_impl), x86::Varargs::kObjectFormat, 2, true));
+    reg_cf("_CFStringAppendFormatAndArguments", x86::host_varargs<void (*)(void*, void*, void*, const uint64_t*)>(
+        reinterpret_cast<const void*>(&compat_fw_mstr_append_format_impl), x86::Varargs::kObjectFormat, 2, true));
+    resolver.register_host_library_symbol("Foundation", "_NSLogv", x86::host_varargs<void (*)(void*, const uint64_t*)>(
+        reinterpret_cast<const void*>(&compat_fw_nslog_impl), x86::Varargs::kObjectFormat, 0, true));
     // NSLog that formats its arguments (the core's prints the format string only): UE4 writes its whole log through
     // NSLog(@"[UE4] %s", ...), and the engine module's observer reads the fatal-error text from those lines.
-    resolver.register_host_library_symbol("Foundation", "_NSLog", reinterpret_cast<void*>(&compat_fw_nslog));
+    resolver.register_host_library_symbol("Foundation", "_NSLog", ::machlator::x86::host_fn(&compat_fw_nslog));
 }
 

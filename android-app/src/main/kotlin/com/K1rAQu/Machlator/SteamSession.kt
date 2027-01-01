@@ -22,6 +22,8 @@ import `in`.dragonbra.javasteam.steam.handlers.steamuser.LogOnDetails
 import `in`.dragonbra.javasteam.steam.handlers.steamuser.SteamUser
 import `in`.dragonbra.javasteam.steam.handlers.steamuser.callback.LoggedOffCallback
 import `in`.dragonbra.javasteam.steam.handlers.steamuser.callback.LoggedOnCallback
+import `in`.dragonbra.javasteam.networking.steam3.ProtocolTypes
+import `in`.dragonbra.javasteam.steam.discovery.ServerRecord
 import `in`.dragonbra.javasteam.steam.steamclient.SteamClient
 import `in`.dragonbra.javasteam.steam.steamclient.callbackmgr.CallbackManager
 import `in`.dragonbra.javasteam.steam.steamclient.callbacks.ConnectedCallback
@@ -29,6 +31,7 @@ import `in`.dragonbra.javasteam.steam.steamclient.callbacks.DisconnectedCallback
 import `in`.dragonbra.javasteam.types.KeyValue
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /**
  * EXPERIMENTAL (branch experimental/steam): a session with the Steam network through the JavaSteam library, as far as
@@ -38,7 +41,8 @@ import java.util.concurrent.TimeUnit
  * calls them from a worker thread. Signing in is done by
  * scanning a code with the Steam mobile app or with a name and password the player types (passed to the library, never stored), and what is kept afterwards is the refresh token Steam issues.
  */
-class SteamSession(private val log: (String) -> Unit = {}) {
+class SteamSession(/** The server to connect to ([SteamCm]); null = the one Steam names. */ private val server: String? = null,
+                   private val log: (String) -> Unit = {}) : SteamCm.Attempt {
 
     /** A depot of an app: a set of files for some platform. */
     class Depot(val id: Int, val os: String, val arch: String, val bytes: Long, val language: String,
@@ -154,6 +158,7 @@ class SteamSession(private val log: (String) -> Unit = {}) {
     private val user = client.getHandler(SteamUser::class.java)!!
     private val apps = client.getHandler(SteamApps::class.java)!!
     @Volatile private var running = false
+    @Volatile private var closed = false
     /** True from a successful logon until the connection is lost or closed. */
     @Volatile var alive = false
         private set
@@ -178,25 +183,56 @@ class SteamSession(private val log: (String) -> Unit = {}) {
             if (it.result == EResult.OK) { logonCell = it.cellID; log("steam: logged on, Steam's download region (cell) for this connection: ${it.cellID}") }
             loggedOn.complete(it.result)
         }
-        manager.subscribe(LicenseListCallback::class.java) { licenses.complete(it.licenseList) }
+        manager.subscribe(LicenseListCallback::class.java) {
+            // Sent at the logon, and again when a licence came to the account while it lasts ([addFree]).
+            val before = if (licenses.isDone) runCatching { licenses.get() }.getOrNull() else null
+            if (before == null) licenses.complete(it.licenseList)
+            else licenses = CompletableFuture.completedFuture((it.licenseList + before).distinctBy { l -> l.packageID })
+        }
         // Why Steam ended the session (LogonSessionReplaced: another logon of the account took its place); the
         // disconnect that follows says nothing.
         manager.subscribe(LoggedOffCallback::class.java) { log("steam: logged off by Steam: ${it.result}") }
     }
 
-    /** Connects to a Steam server. False when none answered in time. */
-    fun connect(timeoutSec: Long = 30): Boolean {
+    /**
+     * Begins to connect to [server], or to the one Steam's directory names; [await] says how it went. On a thread of its own:
+     * the library asks the directory first and holds its lock until the answer, for as long as a silent network takes.
+     */
+    fun begin(): SteamSession {
         connected = CompletableFuture()
         if (!running) {
             running = true
             pump = Thread({ while (running) manager.runWaitCallbacks(500L) }, "mlr-steam").apply { isDaemon = true; start() }
         }
-        client.connect()
-        return try { connected.get(timeoutSec, TimeUnit.SECONDS) } catch (e: Exception) { log("steam: connect: $e"); false }
+        Thread({
+            try {
+                if (!closed) client.connect(server?.let(::record))
+            } catch (e: Exception) {
+                log("steam: connect: $e")
+                connected.complete(false)
+            }
+            if (closed) runCatching { client.disconnect() }
+        }, "mlr-steam-connect").apply { isDaemon = true; start() }
+        return this
     }
 
-    fun close() {
-        try { client.disconnect() } catch (_: Exception) {}
+    private fun record(server: String): ServerRecord {
+        val (host, port) = SteamCm.hostPort(server) ?: throw IllegalArgumentException("not a server: $server")
+        return if (server.startsWith(SteamCm.PLAIN)) ServerRecord.createServer(host, port, ProtocolTypes.TCP) else ServerRecord.createWebSocketServer("$host:$port")
+    }
+
+    override fun await(ms: Long): Boolean? = try { connected.get(ms, TimeUnit.MILLISECONDS) } catch (_: TimeoutException) { null }
+
+    /** Connects to a Steam server. False when none answered in time. */
+    fun connect(timeoutSec: Long = 30): Boolean = begin().await(timeoutSec * 1000) == true
+
+    override fun close() {
+        closed = true
+        alive = false
+        connected.complete(false)
+        loggedOn.complete(EResult.NoConnection)
+        // Not waited for: the library's lock may be held by an attempt that still waits for the directory.
+        Thread({ runCatching { client.disconnect() } }, "mlr-steam-close").apply { isDaemon = true; start() }
         running = false
     }
 
@@ -304,6 +340,13 @@ class SteamSession(private val log: (String) -> Unit = {}) {
         return describe(appIds.toList(), timeoutSec)
     }
 
+    /** Adds a free game to the account, as the Install button of Steam's own client does. Null when it is there now, else Steam's reason. */
+    fun addFree(appId: Int, timeoutSec: Long = 30): String? {
+        val r = apps.requestFreeLicense(appId).toFuture().get(timeoutSec, TimeUnit.SECONDS)
+        log("steam: the free game $appId: ${r.result}, games added: ${r.grantedApps}, packages: ${r.grantedPackages}")
+        return if (r.result == EResult.OK && (appId in r.grantedApps || r.grantedPackages.isNotEmpty())) null else r.result.name
+    }
+
     /** Descriptions of the given apps; one the account (or an anonymous session) may not read is left out. */
     fun describe(appIds: List<Int>, timeoutSec: Long = 120): List<Game> {
         val out = ArrayList<Game>()
@@ -326,12 +369,23 @@ class SteamSession(private val log: (String) -> Unit = {}) {
      */
     @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
     fun contentServers(timeoutSec: Long = 30, cellId: Int? = null): List<Server> {
-        val all = runBlocking { withTimeout(timeoutSec * 1000) { content.getServersForSteamPipe(cellId, null, GlobalScope).await() } }
-        val usable = all.filter { (it.type == "SteamCache" || it.type == "CDN") && !it.steamChinaOnly && it.allowedAppIds.isEmpty() }
-        log("steam: ${all.size} content servers for cell ${cellId ?: "of the logon ($logonCell)"}, ${usable.size} usable: " +
-            usable.sortedBy { it.weightedLoad }.joinToString(" ") { "${it.host}[cell ${it.cellId}, load ${it.load}]" })
-        return usable.sortedBy { it.weightedLoad }
+        fun ask(cell: Int?): List<Server> {
+            val all = runBlocking { withTimeout(timeoutSec * 1000) { content.getServersForSteamPipe(cell, null, GlobalScope).await() } }
+            val usable = all.filter { (it.type == "SteamCache" || it.type == "CDN") && !it.steamChinaOnly && it.allowedAppIds.isEmpty() }
+            log("steam: ${all.size} content servers for cell ${cell ?: "of the logon ($logonCell)"}, ${usable.size} usable: " +
+                usable.sortedBy { it.weightedLoad }.joinToString(" ") { "${it.host}[cell ${it.cellId}, load ${it.load}]" })
+            return usable
+        }
+        var list = ask(cellId)
+        if (list.isNotEmpty() && list.all { ofSteamChina(it.host) }) {
+            log("steam: only servers of Steam China, which refuse the files of ordinary games: asking for Hong Kong's")
+            runCatching { ask(HONG_KONG) }.onFailure { log("steam: Hong Kong's servers: $it") }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { list = it }
+        }
+        return list.sortedWith(compareBy({ ofSteamChina(it.host) }, { it.weightedLoad }))
     }
+
+    /** One of Steam China's partners: they answer 403 for the files of games from the ordinary Steam. */
+    private fun ofSteamChina(host: String?) = host != null && STEAM_CHINA.any { host.lowercase().endsWith(it) }
 
     /** A token some content servers want beside the request; null when Steam gives none (most servers need none). */
     @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
@@ -396,6 +450,9 @@ class SteamSession(private val log: (String) -> Unit = {}) {
         /** Results that say nothing about the account's rights. */
         private val NOT_NOW = setOf(EResult.Busy, EResult.Timeout, EResult.ServiceUnavailable, EResult.NoConnection, EResult.RateLimitExceeded,
             EResult.TryAnotherCM, EResult.NotLoggedOn, EResult.ConnectFailed, EResult.RemoteCallFailed, EResult.ServiceReadOnly)
+        private val STEAM_CHINA = listOf("clngaa.com", "pphimalayanrt.com", "eccdnx.com")
+        /** Steam's number of the download region Hong Kong. */
+        private const val HONG_KONG = 33
         const val MAC_UNKNOWN = 0
         const val MAC_INTEL = 1
         const val MAC_ARM = 2

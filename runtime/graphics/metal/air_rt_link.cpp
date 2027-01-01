@@ -819,7 +819,7 @@ struct RtDominance {
 // the struct stays a local, and a Workgroup pointer cannot be stored in one in SPIR-V. A read is replaced when the
 // last write of the field is certain: it dominates the read, and every other write of the field dominates it.
 // A pointer store no read is left for goes away.
-void forward_local_pointers(AirModule& m) {
+void forward_local_pointers_once(AirModule& m) {
     // An address in the local `root`: at off (span 0), or somewhere in [off, off + span) (an index that is not a
     // constant, into an array of the struct).
     struct Loc { uint32_t root; int64_t off, span; };
@@ -930,7 +930,7 @@ void forward_local_pointers(AirModule& m) {
                              : l.span == 0 ? Access{inst, l.off, size}
                                            : Access{inst, l.off, l.span});
     };
-    bool any = false;
+    bool any = false;  // does a pointer go in or come out?
     for (uint32_t i = 0; i < m.insts.size(); ++i) {
         const AirInst& in = m.insts[i];
         if (in.rec_code == 11 || in.rec_code == 12) continue;
@@ -949,6 +949,7 @@ void forward_local_pointers(AirModule& m) {
                 any = any || is_pointer_type(in.explicit_type);
             } else if ((in.rec_code == 44 || in.rec_code == 24) && a == 0) {
                 access(writes, i, l, is_pointer(in.args[1]) ? 8 : static_cast<int64_t>(air_type_byte_size(m, m.values[in.args[1]].type_id)));
+                any = any || loc.count(in.args[1]);  // (an address nothing reads back has to go too)
             } else if (name && (name->rfind("llvm.lifetime.", 0) == 0 || name->rfind("llvm.dbg.", 0) == 0)) {
                 // no access
             } else if (name && a < 2 && (name->rfind("llvm.memcpy.", 0) == 0 || (a == 0 && name->rfind("llvm.memset.", 0) == 0))) {
@@ -1003,7 +1004,6 @@ void forward_local_pointers(AirModule& m) {
         renamed[in.val_idx] = v;
         gone[i] = 1;
     }
-    if (renamed.empty()) return;
     auto still_read = [&](auto&& self, uint32_t root, int64_t off, int depth) -> bool {
         if (escaped.count(root) || depth > 8) return true;
         const auto rit = reads.find(root);
@@ -1021,11 +1021,12 @@ void forward_local_pointers(AirModule& m) {
         for (const Access& w : list) {
             const AirInst& in = m.insts[w.inst];
             if ((in.rec_code == 44 || in.rec_code == 24) && w.size == 8 && is_pointer(in.args[1]) &&
-                !still_read(still_read, root, w.off, 0)) {
+                (!renamed.empty() || loc.count(in.args[1])) && !still_read(still_read, root, w.off, 0)) {
                 gone[w.inst] = 1;
             }
         }
     }
+    if (std::none_of(gone.begin(), gone.end(), [](uint8_t g) { return g != 0; })) return;
     size_t n = 0;
     for (size_t i = 0; i < m.insts.size(); ++i) {
         if (gone[i]) continue;
@@ -1052,6 +1053,117 @@ void forward_local_pointers(AirModule& m) {
     }
 }
 
+// A phi whose every path brings the same pointer is that pointer: what is left of two reads of one field on two paths
+// (a function that reads its struct again after a discard). The same field's address worked out on each path (Dying
+// Light's antialiasing, a branch before a loop) is worked out once, after the phi's block begins.
+bool join_equal_pointer_phis(AirModule& m) {
+    std::unordered_map<uint32_t, uint32_t> def;  // value -> its instruction
+    bool any = false;
+    for (uint32_t i = 0; i < m.insts.size(); ++i) {
+        const AirInst& in = m.insts[i];
+        if (in.val_idx != ~0u) def[in.val_idx] = i;
+        any = any || in.rec_code == 16 /* PHI */;
+    }
+    if (!any) return false;
+    // A GEP by constants from a local, which holds everywhere.
+    auto fixed_place = [&](uint32_t v) -> const AirInst* {
+        const auto it = def.find(v);
+        if (it == def.end()) return nullptr;
+        const AirInst& g = m.insts[it->second];
+        if (g.rec_code != 43 /* GEP */ || g.args.empty()) return nullptr;
+        const auto base = def.find(g.args[0]);
+        if (base == def.end() || m.insts[base->second].rec_code != 19 /* ALLOCA */) return nullptr;
+        for (size_t k = 1; k < g.args.size(); ++k) {
+            if (g.args[k] >= m.values.size() || m.values[g.args[k]].kind != AirValue::Const) return nullptr;
+        }
+        return &g;
+    };
+    auto same_place = [&](uint32_t a, uint32_t b) {
+        const AirInst *x = fixed_place(a), *y = fixed_place(b);
+        return x && y && x->explicit_type == y->explicit_type && x->args.size() == y->args.size() &&
+               std::equal(x->args.begin(), x->args.end(), y->args.begin());
+    };
+    std::unordered_map<uint32_t, uint32_t> renamed;
+    std::vector<uint8_t> gone(m.insts.size(), 0);
+    std::unordered_map<uint32_t, std::vector<AirInst>> made;  // by the block they begin
+    for (uint32_t i = 0; i < m.insts.size(); ++i) {
+        const AirInst& in = m.insts[i];
+        if (in.rec_code != 16 || in.val_idx == ~0u || in.explicit_type >= m.types.size() ||
+            m.types[in.explicit_type].kind != AirType::Pointer) {
+            continue;
+        }
+        int64_t same = -1;
+        bool equal = true, again = false;
+        for (const auto& inc : in.phi_incoming) {
+            if (inc.first == static_cast<int64_t>(in.val_idx) || (inc.first >= 0 && inc.first == same)) continue;
+            if (inc.first >= 0 && same < 0) {
+                same = inc.first;
+            } else if (inc.first >= 0 && same_place(static_cast<uint32_t>(same), static_cast<uint32_t>(inc.first))) {
+                again = true;
+            } else {
+                equal = false;
+                break;
+            }
+        }
+        if (!equal || same < 0) continue;
+        const uint32_t v = static_cast<uint32_t>(same);
+        if (again) {
+            AirInst g = *fixed_place(v);
+            g.val_idx = in.val_idx;
+            g.bb_idx = in.bb_idx;
+            if (in.val_idx < m.values.size()) m.values[in.val_idx].type_id = m.values[v].type_id;
+            made[in.bb_idx].push_back(std::move(g));
+        } else {
+            // Two phis of a loop that name each other: neither is the other's value.
+            uint32_t end = v;
+            for (auto it = renamed.find(end); it != renamed.end() && end != in.val_idx; it = renamed.find(end)) end = it->second;
+            if (end == in.val_idx) continue;
+            renamed[in.val_idx] = v;
+        }
+        gone[i] = 1;
+    }
+    if (renamed.empty() && made.empty()) return false;
+    std::vector<AirInst> kept;
+    kept.reserve(m.insts.size());
+    for (size_t i = 0; i < m.insts.size(); ++i) {
+        if (m.insts[i].rec_code != 16) {
+            if (const auto it = made.find(m.insts[i].bb_idx); it != made.end()) {
+                for (AirInst& g : it->second) kept.push_back(std::move(g));
+                made.erase(it);
+            }
+        }
+        if (!gone[i]) kept.push_back(std::move(m.insts[i]));
+    }
+    m.insts = std::move(kept);
+    rename_values(m, renamed);
+    return true;
+}
+
+void forward_local_pointers(AirModule& m) {
+    forward_local_pointers_once(m);
+    // An address that came through such a phi may lead to further reads.
+    for (int i = 0; i < 8 && join_equal_pointer_phis(m); ++i) forward_local_pointers_once(m);
+}
+
+// Does the function keep the address of a local variable in memory?
+bool stores_local_address(const AirModule& m) {
+    std::unordered_set<uint32_t> of_local;
+    for (bool changed = true; changed;) {  // (the blocks are not in the order they run in)
+        changed = false;
+        for (const AirInst& in : m.insts) {
+            if (in.val_idx == ~0u || of_local.count(in.val_idx)) continue;
+            const bool step = in.rec_code == 43 /* GEP */ || (in.rec_code == 3 /* CAST */ && in.op_kind == 11 /* BITCAST */);
+            if (in.rec_code == 19 /* ALLOCA */ || (step && !in.args.empty() && of_local.count(in.args[0]))) {
+                of_local.insert(in.val_idx);
+                changed = changed || step;
+            }
+        }
+    }
+    return std::any_of(m.insts.begin(), m.insts.end(), [&](const AirInst& in) {
+        return (in.rec_code == 44 || in.rec_code == 24) /* STORE */ && in.args.size() > 1 && of_local.count(in.args[1]);
+    });
+}
+
 }  // namespace
 
 bool inline_module_functions(AirModule& k, const MetallibFunction& fn, std::string& err) {
@@ -1063,7 +1175,13 @@ bool inline_module_functions(AirModule& k, const MetallibFunction& fn, std::stri
         return rt_is_function(k, cv) && cv.init_id == 0 && in.callee_val_idx != k.entry_fn_val_idx &&
                cv.name != "irconverter_discard";
     };
-    if (std::none_of(k.insts.begin(), k.insts.end(), is_own_call)) return true;
+    if (std::none_of(k.insts.begin(), k.insts.end(), is_own_call)) {
+        // Inlined by Apple's compiler already. Dying Light's shaders are the methods of a struct with references for members:
+        // what is left is a local struct with the addresses of other locals, and those cannot be stored in SPIR-V (14511 of
+        // them were refused, "Mismatched local alloca OpStore type").
+        if (stores_local_address(k)) forward_local_pointers(k);
+        return true;
+    }
 
     // A module that inlines without end (a function that calls itself). A value takes about a kilobyte by the end of a
     // translation; the largest real function has 2014 instructions with its calls inlined (496 functions of six games).

@@ -269,6 +269,7 @@ void mtl_texture_dtor(objc::ObjcObject* obj) {
     heap_use::gone(t);
     stage0::resource_gone(t);
     if (t->storage) frame_probe::watch_remove(t);
+    tex_drop_heap(t);
     if ((t->own_mask & kTexOwnTbufBacking) && t->tbuf_backing) {
         // A texture buffer's reference on its backing MTLBuffer. Released before g_release_mtx is taken below: the
         // buffer's own dtor (mtl_buffer_dtor) takes it, and it defers the memory behind a RetireTicket of its own, so
@@ -287,6 +288,7 @@ void mtl_texture_dtor(objc::ObjcObject* obj) {
         t->parent = nullptr;
         objc::release_object(p);
     }
+    if (t->iosurface) objc::release_object(std::exchange(t->iosurface, nullptr));  // likewise: it holds a texture itself
     if (t->own_mask == 0) return;
     DeferredRelease d;
     d.ticket = make_retire_ticket();
@@ -973,7 +975,9 @@ bool came_zeroed(const vk::VkAllocatedBuffer& b, uint64_t len) {
 
 // `zero_from`: bytes below it are written by the caller right after creation (newBufferWithBytes:), so only the
 // rest needs zeroing.
-MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uint64_t zero_from) {
+// `for_game` false: the runtime's own (a texture's CPU copy, a texture's backing), whose GPU writes it follows itself: its CPU
+// address stays the memory the GPU writes to.
+MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uint64_t zero_from, bool for_game = true) {
     auto* buf = static_cast<MlrMTLBuffer*>(objc::alloc_object(g_cls_buffer, sizeof(MlrMTLBuffer)));
     buf->device = dev;
     buf->options = opts;
@@ -1066,7 +1070,7 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
             }
         }
         // The game's CPU works in the default cache mode's buffers; those of heaps and of its own memory stay where they are.
-        if (storage <= 1 && wc == 0 && !share && !heapmem::t_heap) mirrors::attach(buf->vk_buf, zero_from);
+        if (for_game && storage <= 1 && wc == 0 && !share && !heapmem::t_heap) mirrors::attach(buf->vk_buf, zero_from);
         std::string label = "MTLBuffer(len=" + std::to_string(len) + ")";
         // One in a heap takes no memory of its own, and a game may make it anew every frame (Unity: 25 000 lines in 14 minutes of
         // Sniper Elite 4): only the first ones are told.
@@ -1149,7 +1153,7 @@ void no_copy_gone(const void* buf) {
         g_no_copy.erase(it);
     }
     struct Block { void* isa; int flags, reserved; void* invoke; };
-    reinterpret_cast<void (*)(void*, void*, uint64_t)>(static_cast<Block*>(s.block)->invoke)(s.block, s.bytes, s.len);
+    ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*, uint64_t)>(static_cast<Block*>(s.block)->invoke))(s.block, s.bytes, s.len);
     darwin_Block_release(s.block);
 }
 // --- GPU copies the CPU reads back: wait for them before reading (0.2.15) -------------------------------------------
@@ -1358,7 +1362,7 @@ T* alloc_with_defaults(objc::ObjcClass* cls) {
 // `init` for host-implemented descriptor classes: Metal defaults == our struct defaults.
 template <typename T>
 objc::IMP default_init_imp() {
-    return reinterpret_cast<objc::IMP>(+[](T* self, objc::SEL) -> void* { return construct_defaults(self); });
+    return ::machlator::x86::host_fn(+[](T* self, objc::SEL) -> void* { return construct_defaults(self); });
 }
 
 // MTLColorWriteMask (R=8, G=4, B=2, A=1) -> VkColorComponentFlags (R=1, G=2, B=4, A=8).
@@ -1899,8 +1903,7 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
         MlrMTLBuffer* backing = t_tbuf_backing;
         uint64_t off = t_tbuf_backing_off;
         if (!backing) {
-            backing = static_cast<MlrMTLBuffer*>(dev_new_buffer_len(dev, nullptr, std::max<uint64_t>(16, tex->width * bpp),
-                                                                    desc->resource_options));
+            backing = new_mtl_buffer(dev, std::max<uint64_t>(16, tex->width * bpp), desc->resource_options, 0, /*for_game=*/false);
             off = 0;
         } else {
             objc::retain_object(backing);
@@ -2446,7 +2449,7 @@ MlrMTLBuffer* tex_cpu_shadow(MlrMTLTexture* t) {
     if (t->cpu_shadow) return t->cpu_shadow;
     const uint64_t bytes = static_cast<uint64_t>(t->vk_img.width) * t->vk_img.height * bb;
     if (bytes == 0 || bytes > (64ull << 20)) return nullptr;
-    auto* b = static_cast<MlrMTLBuffer*>(dev_new_buffer_len(t->device ? t->device : g_default_device, nullptr, bytes, 0));
+    auto* b = new_mtl_buffer(t->device ? t->device : g_default_device, bytes, 0, 0, /*for_game=*/false);
     if (!b || !b->vk_buf.mapped || b->vk_buf.buffer == VK_NULL_HANDLE) {
         if (b) objc::release_object(b);
         return nullptr;
@@ -2513,7 +2516,7 @@ bool tex_read_back(MlrMTLTexture* t, void* out, uint64_t bpr, const MTLRegion& r
     static std::mutex s_mtx;  // one queue for all of them
     std::lock_guard lock(s_mtx);
     static void* s_queue = dev_new_command_queue(t->device ? t->device : g_default_device, nullptr);
-    auto* b = static_cast<MlrMTLBuffer*>(dev_new_buffer_len(t->device ? t->device : g_default_device, nullptr, bytes, 0));
+    auto* b = new_mtl_buffer(t->device ? t->device : g_default_device, bytes, 0, 0, /*for_game=*/false);
     if (!s_queue || !b || !b->vk_buf.mapped) {
         if (b) objc::release_object(b);
         return false;
@@ -2626,12 +2629,14 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
     if (fmt) audit_format_use(fmt, 8u | 1u, "newTextureView");
     if (t) {
         *v = *t;
+        tex_hold_heap(v);
         v->mtl_pixel_format = fmt ? fmt : t->mtl_pixel_format;
         v->texture_type = type ? type : t->texture_type;
         v->pending_acquire_sem = VK_NULL_HANDLE;  // owned by the parent swapchain texture
         v->own_mask = 0;  // copied from the parent: ownership is recomputed below
         v->listed_heap = nullptr;
         v->heap_twin = false;
+        v->iosurface = nullptr;  // the parent's
         v->cpu_shadow = nullptr;  // the parent's
         v->cpu_shadow_bpp = 0;
         // Up to 0.5.63 a view had no parent. A program that keeps what it knows of a texture (written, in use, its
@@ -2836,6 +2841,7 @@ MlrMTLTexture* heap_twin_of(MlrMTLTexture* live, const MlrMTLTextureDescriptor* 
     } else {
         t = static_cast<MlrMTLTexture*>(objc::alloc_object(g_cls_texture, sizeof(MlrMTLTexture)));
         *t = *live;
+        tex_hold_heap(t);
         t->own_mask = 0;
         t->cpu_shadow = nullptr;  // that one's
         t->cpu_shadow_bpp = 0;

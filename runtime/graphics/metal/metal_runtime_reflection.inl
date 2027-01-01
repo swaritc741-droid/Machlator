@@ -327,9 +327,9 @@ void register_classes(objc::ObjcClass* nsobj) {
     g_cls_compute_refl = objc::register_class("MlrMTLComputePipelineReflection", nsobj, sizeof(ReflObj));
 
     // MTLType and its kinds.
-    objc::register_method(g_cls_type, "dataType", reinterpret_cast<IMP>(+[](TypeObj* t, SEL) -> uint64_t { return t ? t->data_type : 0; }));
-    objc::register_method(g_cls_type, "members", reinterpret_cast<IMP>(+[](TypeObj* t, SEL) -> void* { return t ? t->members : nullptr; }));
-    objc::register_method(g_cls_type, "memberByName:", reinterpret_cast<IMP>(+[](TypeObj* t, SEL, void* name) -> void* {
+    objc::register_method(g_cls_type, "dataType", ::machlator::x86::host_fn(+[](TypeObj* t, SEL) -> uint64_t { return t ? t->data_type : 0; }));
+    objc::register_method(g_cls_type, "members", ::machlator::x86::host_fn(+[](TypeObj* t, SEL) -> void* { return t ? t->members : nullptr; }));
+    objc::register_method(g_cls_type, "memberByName:", ::machlator::x86::host_fn(+[](TypeObj* t, SEL, void* name) -> void* {
         if (!t || !t->members || !name) return nullptr;
         const std::string want = frameworks::cf_string_utf8(name);
         const auto n = reinterpret_cast<uint64_t>(objc::mlr_objc_msgSend(t->members, objc::register_selector("count")));
@@ -339,86 +339,86 @@ void register_classes(objc::ObjcClass* nsobj) {
         }
         return nullptr;
     }));
-    objc::register_method(g_cls_type, "elementType", reinterpret_cast<IMP>(+[](TypeObj* t, SEL) -> uint64_t { return t ? t->element_type : 0; }));
-    objc::register_method(g_cls_type, "arrayLength", reinterpret_cast<IMP>(+[](TypeObj* t, SEL) -> uint64_t { return t ? t->length : 0; }));
-    objc::register_method(g_cls_type, "stride", reinterpret_cast<IMP>(+[](TypeObj* t, SEL) -> uint64_t { return t ? t->stride : 0; }));
-    objc::register_method(g_cls_type, "argumentIndexStride", reinterpret_cast<IMP>(+[](TypeObj* t, SEL) -> uint64_t {
+    objc::register_method(g_cls_type, "elementType", ::machlator::x86::host_fn(+[](TypeObj* t, SEL) -> uint64_t { return t ? t->element_type : 0; }));
+    objc::register_method(g_cls_type, "arrayLength", ::machlator::x86::host_fn(+[](TypeObj* t, SEL) -> uint64_t { return t ? t->length : 0; }));
+    objc::register_method(g_cls_type, "stride", ::machlator::x86::host_fn(+[](TypeObj* t, SEL) -> uint64_t { return t ? t->stride : 0; }));
+    objc::register_method(g_cls_type, "argumentIndexStride", ::machlator::x86::host_fn(+[](TypeObj* t, SEL) -> uint64_t {
         return t && (t->element_type == kDtTexture || t->element_type == kDtSampler || t->element_type == kDtPointer) ? 1 : 0;
     }));
-    objc::register_method(g_cls_type, "elementStructType", reinterpret_cast<IMP>(+[](TypeObj* t, SEL) -> void* {
+    objc::register_method(g_cls_type, "elementStructType", ::machlator::x86::host_fn(+[](TypeObj* t, SEL) -> void* {
         return t && t->element && t->element->data_type == kDtStruct ? t->element : nullptr;
     }));
-    objc::register_method(g_cls_type, "elementArrayType", reinterpret_cast<IMP>(+[](TypeObj* t, SEL) -> void* {
+    objc::register_method(g_cls_type, "elementArrayType", ::machlator::x86::host_fn(+[](TypeObj* t, SEL) -> void* {
         return t && t->element && t->element->data_type == kDtArray ? t->element : nullptr;
     }));
-    objc::register_method(g_cls_type, "elementTextureReferenceType", reinterpret_cast<IMP>(+[](TypeObj* t, SEL) -> void* {
+    objc::register_method(g_cls_type, "elementTextureReferenceType", ::machlator::x86::host_fn(+[](TypeObj* t, SEL) -> void* {
         return t && t->element && t->element->data_type == kDtTexture ? t->element : nullptr;
     }));
-    objc::register_method(g_cls_type, "elementPointerType", reinterpret_cast<IMP>(+[](TypeObj* t, SEL) -> void* {
+    objc::register_method(g_cls_type, "elementPointerType", ::machlator::x86::host_fn(+[](TypeObj* t, SEL) -> void* {
         return t && t->element && t->element->data_type == kDtPointer ? t->element : nullptr;
     }));
-    objc::register_method(g_cls_type, "access", reinterpret_cast<IMP>(+[](TypeObj* t, SEL) -> uint64_t { return t ? t->access : 0; }));
-    objc::register_method(g_cls_type, "alignment", reinterpret_cast<IMP>(+[](TypeObj* t, SEL) -> uint64_t { return t ? t->alignment : 0; }));
-    objc::register_method(g_cls_type, "dataSize", reinterpret_cast<IMP>(+[](TypeObj* t, SEL) -> uint64_t { return t ? t->data_size : 0; }));
-    objc::register_method(g_cls_type, "elementIsArgumentBuffer", reinterpret_cast<IMP>(+[](TypeObj* t, SEL) -> bool { return t && t->arg_buffer; }));
-    objc::register_method(g_cls_type, "textureType", reinterpret_cast<IMP>(+[](TypeObj* t, SEL) -> uint64_t { return t ? t->texture_type : 2; }));
-    objc::register_method(g_cls_type, "textureDataType", reinterpret_cast<IMP>(+[](TypeObj* t, SEL) -> uint64_t { return t ? t->texture_data_type : kDtFloat; }));
-    objc::register_method(g_cls_type, "isDepthTexture", reinterpret_cast<IMP>(+[](TypeObj* t, SEL) -> bool { return t && t->depth; }));
+    objc::register_method(g_cls_type, "access", ::machlator::x86::host_fn(+[](TypeObj* t, SEL) -> uint64_t { return t ? t->access : 0; }));
+    objc::register_method(g_cls_type, "alignment", ::machlator::x86::host_fn(+[](TypeObj* t, SEL) -> uint64_t { return t ? t->alignment : 0; }));
+    objc::register_method(g_cls_type, "dataSize", ::machlator::x86::host_fn(+[](TypeObj* t, SEL) -> uint64_t { return t ? t->data_size : 0; }));
+    objc::register_method(g_cls_type, "elementIsArgumentBuffer", ::machlator::x86::host_fn(+[](TypeObj* t, SEL) -> bool { return t && t->arg_buffer; }));
+    objc::register_method(g_cls_type, "textureType", ::machlator::x86::host_fn(+[](TypeObj* t, SEL) -> uint64_t { return t ? t->texture_type : 2; }));
+    objc::register_method(g_cls_type, "textureDataType", ::machlator::x86::host_fn(+[](TypeObj* t, SEL) -> uint64_t { return t ? t->texture_data_type : kDtFloat; }));
+    objc::register_method(g_cls_type, "isDepthTexture", ::machlator::x86::host_fn(+[](TypeObj* t, SEL) -> bool { return t && t->depth; }));
 
     // MTLStructMember.
-    objc::register_method(g_cls_member, "name", reinterpret_cast<IMP>(+[](MemberObj* m, SEL) -> void* { return m ? m->name : nullptr; }));
-    objc::register_method(g_cls_member, "offset", reinterpret_cast<IMP>(+[](MemberObj* m, SEL) -> uint64_t { return m ? m->offset : 0; }));
-    objc::register_method(g_cls_member, "dataType", reinterpret_cast<IMP>(+[](MemberObj* m, SEL) -> uint64_t { return m ? m->data_type : 0; }));
-    objc::register_method(g_cls_member, "argumentIndex", reinterpret_cast<IMP>(+[](MemberObj* m, SEL) -> uint64_t { return m ? m->argument_index : 0; }));
-    objc::register_method(g_cls_member, "structType", reinterpret_cast<IMP>(+[](MemberObj* m, SEL) -> void* {
+    objc::register_method(g_cls_member, "name", ::machlator::x86::host_fn(+[](MemberObj* m, SEL) -> void* { return m ? m->name : nullptr; }));
+    objc::register_method(g_cls_member, "offset", ::machlator::x86::host_fn(+[](MemberObj* m, SEL) -> uint64_t { return m ? m->offset : 0; }));
+    objc::register_method(g_cls_member, "dataType", ::machlator::x86::host_fn(+[](MemberObj* m, SEL) -> uint64_t { return m ? m->data_type : 0; }));
+    objc::register_method(g_cls_member, "argumentIndex", ::machlator::x86::host_fn(+[](MemberObj* m, SEL) -> uint64_t { return m ? m->argument_index : 0; }));
+    objc::register_method(g_cls_member, "structType", ::machlator::x86::host_fn(+[](MemberObj* m, SEL) -> void* {
         return m && m->data_type == kDtStruct ? m->type : nullptr;
     }));
-    objc::register_method(g_cls_member, "arrayType", reinterpret_cast<IMP>(+[](MemberObj* m, SEL) -> void* {
+    objc::register_method(g_cls_member, "arrayType", ::machlator::x86::host_fn(+[](MemberObj* m, SEL) -> void* {
         return m && m->data_type == kDtArray ? m->type : nullptr;
     }));
-    objc::register_method(g_cls_member, "pointerType", reinterpret_cast<IMP>(+[](MemberObj* m, SEL) -> void* {
+    objc::register_method(g_cls_member, "pointerType", ::machlator::x86::host_fn(+[](MemberObj* m, SEL) -> void* {
         return m && m->data_type == kDtPointer ? m->type : nullptr;
     }));
-    objc::register_method(g_cls_member, "textureReferenceType", reinterpret_cast<IMP>(+[](MemberObj* m, SEL) -> void* {
+    objc::register_method(g_cls_member, "textureReferenceType", ::machlator::x86::host_fn(+[](MemberObj* m, SEL) -> void* {
         return m && m->data_type == kDtTexture ? m->type : nullptr;
     }));
 
     // MTLArgument and MTLBinding (MTLBufferBinding, MTLTextureBinding: the same values).
-    objc::register_method(g_cls_arg, "name", reinterpret_cast<IMP>(+[](ArgObj* a, SEL) -> void* { return a ? a->name : nullptr; }));
-    objc::register_method(g_cls_arg, "type", reinterpret_cast<IMP>(+[](ArgObj* a, SEL) -> uint64_t { return a ? a->type : 0; }));
-    objc::register_method(g_cls_arg, "access", reinterpret_cast<IMP>(+[](ArgObj* a, SEL) -> uint64_t { return a ? a->access : 0; }));
-    objc::register_method(g_cls_arg, "index", reinterpret_cast<IMP>(+[](ArgObj* a, SEL) -> uint64_t { return a ? a->index : 0; }));
-    objc::register_method(g_cls_arg, "arrayLength", reinterpret_cast<IMP>(+[](ArgObj* a, SEL) -> uint64_t { return a ? a->array_length : 1; }));
+    objc::register_method(g_cls_arg, "name", ::machlator::x86::host_fn(+[](ArgObj* a, SEL) -> void* { return a ? a->name : nullptr; }));
+    objc::register_method(g_cls_arg, "type", ::machlator::x86::host_fn(+[](ArgObj* a, SEL) -> uint64_t { return a ? a->type : 0; }));
+    objc::register_method(g_cls_arg, "access", ::machlator::x86::host_fn(+[](ArgObj* a, SEL) -> uint64_t { return a ? a->access : 0; }));
+    objc::register_method(g_cls_arg, "index", ::machlator::x86::host_fn(+[](ArgObj* a, SEL) -> uint64_t { return a ? a->index : 0; }));
+    objc::register_method(g_cls_arg, "arrayLength", ::machlator::x86::host_fn(+[](ArgObj* a, SEL) -> uint64_t { return a ? a->array_length : 1; }));
     for (const char* sel : {"isActive", "isUsed"}) {
-        objc::register_method(g_cls_arg, sel, reinterpret_cast<IMP>(+[](ArgObj* a, SEL) -> bool { return a && a->active; }));
+        objc::register_method(g_cls_arg, sel, ::machlator::x86::host_fn(+[](ArgObj* a, SEL) -> bool { return a && a->active; }));
     }
-    objc::register_method(g_cls_arg, "isArgument", reinterpret_cast<IMP>(+[](ArgObj*, SEL) -> bool { return false; }));
-    objc::register_method(g_cls_arg, "bufferAlignment", reinterpret_cast<IMP>(+[](ArgObj* a, SEL) -> uint64_t { return a ? a->buffer_alignment : 0; }));
-    objc::register_method(g_cls_arg, "bufferDataSize", reinterpret_cast<IMP>(+[](ArgObj* a, SEL) -> uint64_t { return a ? a->buffer_size : 0; }));
-    objc::register_method(g_cls_arg, "bufferDataType", reinterpret_cast<IMP>(+[](ArgObj* a, SEL) -> uint64_t { return a ? a->buffer_data_type : 0; }));
-    objc::register_method(g_cls_arg, "bufferStructType", reinterpret_cast<IMP>(+[](ArgObj* a, SEL) -> void* { return a ? a->buffer_struct : nullptr; }));
-    objc::register_method(g_cls_arg, "bufferPointerType", reinterpret_cast<IMP>(+[](ArgObj* a, SEL) -> void* { return a ? a->buffer_pointer : nullptr; }));
-    objc::register_method(g_cls_arg, "textureType", reinterpret_cast<IMP>(+[](ArgObj* a, SEL) -> uint64_t { return a ? a->texture_type : 2; }));
-    objc::register_method(g_cls_arg, "textureDataType", reinterpret_cast<IMP>(+[](ArgObj* a, SEL) -> uint64_t { return a ? a->texture_data_type : kDtFloat; }));
+    objc::register_method(g_cls_arg, "isArgument", ::machlator::x86::host_fn(+[](ArgObj*, SEL) -> bool { return false; }));
+    objc::register_method(g_cls_arg, "bufferAlignment", ::machlator::x86::host_fn(+[](ArgObj* a, SEL) -> uint64_t { return a ? a->buffer_alignment : 0; }));
+    objc::register_method(g_cls_arg, "bufferDataSize", ::machlator::x86::host_fn(+[](ArgObj* a, SEL) -> uint64_t { return a ? a->buffer_size : 0; }));
+    objc::register_method(g_cls_arg, "bufferDataType", ::machlator::x86::host_fn(+[](ArgObj* a, SEL) -> uint64_t { return a ? a->buffer_data_type : 0; }));
+    objc::register_method(g_cls_arg, "bufferStructType", ::machlator::x86::host_fn(+[](ArgObj* a, SEL) -> void* { return a ? a->buffer_struct : nullptr; }));
+    objc::register_method(g_cls_arg, "bufferPointerType", ::machlator::x86::host_fn(+[](ArgObj* a, SEL) -> void* { return a ? a->buffer_pointer : nullptr; }));
+    objc::register_method(g_cls_arg, "textureType", ::machlator::x86::host_fn(+[](ArgObj* a, SEL) -> uint64_t { return a ? a->texture_type : 2; }));
+    objc::register_method(g_cls_arg, "textureDataType", ::machlator::x86::host_fn(+[](ArgObj* a, SEL) -> uint64_t { return a ? a->texture_data_type : kDtFloat; }));
     for (const char* sel : {"isDepthTexture", "depth"}) {
-        objc::register_method(g_cls_arg, sel, reinterpret_cast<IMP>(+[](ArgObj* a, SEL) -> bool { return a && a->depth; }));
+        objc::register_method(g_cls_arg, sel, ::machlator::x86::host_fn(+[](ArgObj* a, SEL) -> bool { return a && a->depth; }));
     }
     for (const char* sel : {"threadgroupMemoryAlignment", "threadgroupMemoryDataSize"}) {
-        objc::register_method(g_cls_arg, sel, reinterpret_cast<IMP>(+[](ArgObj*, SEL) -> uint64_t { return 0; }));
+        objc::register_method(g_cls_arg, sel, ::machlator::x86::host_fn(+[](ArgObj*, SEL) -> uint64_t { return 0; }));
     }
 
     // The reflection objects.
     for (const char* sel : {"vertexArguments", "vertexBindings"}) {
-        objc::register_method(g_cls_render_refl, sel, reinterpret_cast<IMP>(+[](ReflObj* r, SEL) -> void* { return r ? arguments_of(r->fns[0]) : nullptr; }));
+        objc::register_method(g_cls_render_refl, sel, ::machlator::x86::host_fn(+[](ReflObj* r, SEL) -> void* { return r ? arguments_of(r->fns[0]) : nullptr; }));
     }
     for (const char* sel : {"fragmentArguments", "fragmentBindings"}) {
-        objc::register_method(g_cls_render_refl, sel, reinterpret_cast<IMP>(+[](ReflObj* r, SEL) -> void* { return r ? arguments_of(r->fns[1]) : nullptr; }));
+        objc::register_method(g_cls_render_refl, sel, ::machlator::x86::host_fn(+[](ReflObj* r, SEL) -> void* { return r ? arguments_of(r->fns[1]) : nullptr; }));
     }
     for (const char* sel : {"tileArguments", "tileBindings", "objectBindings", "meshBindings"}) {
-        objc::register_method(g_cls_render_refl, sel, reinterpret_cast<IMP>(+[](ReflObj*, SEL) -> void* { return nullptr; }));
+        objc::register_method(g_cls_render_refl, sel, ::machlator::x86::host_fn(+[](ReflObj*, SEL) -> void* { return nullptr; }));
     }
     for (const char* sel : {"arguments", "bindings"}) {
-        objc::register_method(g_cls_compute_refl, sel, reinterpret_cast<IMP>(+[](ReflObj* r, SEL) -> void* { return r ? arguments_of(r->fns[0]) : nullptr; }));
+        objc::register_method(g_cls_compute_refl, sel, ::machlator::x86::host_fn(+[](ReflObj* r, SEL) -> void* { return r ? arguments_of(r->fns[0]) : nullptr; }));
     }
 }
 

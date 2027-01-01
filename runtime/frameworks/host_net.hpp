@@ -34,8 +34,11 @@ struct HostHttpRequest {
     std::string url;
     HttpHeaders headers;
     std::vector<uint8_t> body;
-    int timeout_ms = 60000;
+    int timeout_ms = 60000;       // the whole request, and its connection when connect_timeout_ms is 0
+    int connect_timeout_ms = 0;   // only making the connection; 0: the same as timeout_ms
     bool follow_redirects = true;  // Foundation does; libcurl is told by its caller (curl_shims.cpp follows them itself)
+    int body_error = 0;            // a client-side failure of the request's body stream; the host is not called
+    std::string body_error_message;
     std::shared_ptr<HostHttpProgress> progress;  // optional: filled while the body is read
 };
 
@@ -49,7 +52,8 @@ struct HostHttpResponse {
 };
 
 // Certificates of a chain (DER, the server's first), the host name to check it for ("" = any), the game's own
-// anchors (empty = the system's) and whether only those anchors count. true = trusted; `why` says why not.
+// anchors and whether only those anchors count. With anchors_only the list is the whole list, also when it is empty
+// (then nothing is trusted); without it the system's roots count too. true = trusted; `why` says why not.
 struct HostTrustQuery {
     std::vector<std::vector<uint8_t>> chain;
     std::string host;
@@ -96,6 +100,9 @@ using HostTrustFn = bool (*)(const HostTrustQuery& q, std::string& why);
 
 // One request on the calling thread, logged under MLR_NET (method, host and path only).
 void host_http_request(const HostHttpRequest& req, HostHttpResponse& resp);
+
+// Whether a host HTTP provider (Android's stack) is installed.
+bool host_http_available();
 
 // Set by the launcher before the game starts (nullptr = no provider).
 void set_host_net(HostHttpFn http, HostTrustFn trust);

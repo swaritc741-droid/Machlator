@@ -248,12 +248,18 @@ fun tlsNameTests() {
 }
 
 fun storeListingTests() {
-    fun state(result: Int?, wrapper: String = "", reason: String = "", declared: Boolean = false, failed: Boolean = false) =
-        StoreListing.state(result, wrapper, reason, declared, failed)
+    fun state(result: Int?, wrapper: String = "", reason: String = "", declared: Boolean = false, failed: Boolean = false, intel: Boolean = false) =
+        StoreListing.state(result, wrapper, reason, declared, failed, intel)
     // What the files said.
     eq("arm64", state(StoreListing.ARM64), State.ARM)
     eq("Intel only", state(StoreListing.INTEL_ONLY), State.INTEL)
     eq("Intel only though sold as Apple silicon", state(StoreListing.INTEL_ONLY, declared = true), State.CONFLICT)
+    eq("Intel games on", state(StoreListing.INTEL_ONLY, intel = true), State.TRANSLATED)
+    eq("Intel games on, a 32-bit one", state(StoreListing.INTEL_ONLY, reason = StoreListing.REASON_32_BIT, intel = true), State.INTEL)
+    eq("Intel games on, an arm64 one", state(StoreListing.ARM64, intel = true), State.ARM)
+    eq("Intel games on, a wrapper", state(StoreListing.INTEL_ONLY, wrapper = "Wine", intel = true), State.WRAPPER)
+    check("a translated one is listed after those that run", StoreListing.shown(State.TRANSLATED, false, false) && !StoreListing.runs(State.TRANSLATED) &&
+        !StoreListing.hopeless(State.TRANSLATED) && StoreListing.rank(State.TRANSLATED) == 1)
     eq("a wrapper with an arm64 program", state(StoreListing.ARM64, wrapper = "eON"), State.WRAPPER)
     val eonFiles = listOf("Game.app/Contents/Resources/eonJitIntel64.cache", "Game.app/Contents/Resources/eonJitArm64.cache", "game.vpfs",
         "Game.app/Contents/Frameworks/libxed.dylib")
@@ -268,6 +274,10 @@ fun storeListingTests() {
     eq("not owned", state(StoreListing.NOTHING, reason = "no .app among the files; 2694493: Steam gave no key (not owned)"), State.NOT_OWNED)
     eq("no depot", state(StoreListing.NOTHING, reason = "no macOS depot to download for X"), State.NO_FILES)
     eq("no .app", state(StoreListing.NOTHING, reason = StoreListing.REASON_NO_APP), State.NO_APP)
+    check("a Linux version", StoreListing.forLinux(listOf("SaintsRow3.i386", "libsteam_api.so", "libSDL2-2.0.so.0", "packfiles/data.vpp_pc")))
+    check("... not by its data", !StoreListing.forLinux(listOf("Bin/Sam3", "Content/All_01.gro", "readme.sof")))
+    check("... not a Mac's folder with a few such files", !StoreListing.forLinux(listOf("Bin/game", "Bin/libsteam_api.dylib", "linux/libsteam_api.so")) &&
+        !StoreListing.forLinux(listOf("G.app/Contents/MacOS/G", "tools/x.x86_64")))
     eq("a program that cannot be judged", state(StoreListing.NOTHING, reason = "X.app/Contents/MacOS/X is not a program for the Mac"), State.UNCLEAR)
     // What is known without them.
     eq("not looked at", state(null), State.CHECKING)
@@ -277,7 +287,7 @@ fun storeListingTests() {
 
     // The short list: everything but what is known not to run. The long one: everything.
     val short = State.entries.filter { StoreListing.shown(it, all = false, declaredArm = false) }
-    eq("the short list", short, listOf(State.ARM, State.EON, State.DECLARED, State.CONFLICT, State.UNREAD, State.UNCLEAR))
+    eq("the short list", short.toSet(), setOf(State.ARM, State.EON, State.TRANSLATED, State.DECLARED, State.CONFLICT, State.UNREAD, State.UNCLEAR))
     eq("the order of the long list", State.entries.sortedBy { StoreListing.rank(it) }.take(3), listOf(State.ARM, State.DECLARED, State.EON))
     check("the long list holds every game", State.entries.all { StoreListing.shown(it, all = true, declaredArm = false) })
     check("a game sold as Apple silicon is never left out without a word",

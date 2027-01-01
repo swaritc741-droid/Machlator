@@ -701,6 +701,28 @@ void ui_window_shown(const void* w) {
     }
     ui_dirty();
 }
+// A window that comes to the screen has its views drawn, which begins with -lockFocus. Programs that draw with OpenGL
+// into a view of their own attach their context there (Apple's sample did, and Divinity: Original Sin does); nothing else
+// is drawn by AppKit here, so only views whose class has a -lockFocus of its own are called.
+void ui_draw_locking_views(void* w) {
+    std::vector<void*> views;
+    {
+        std::lock_guard lock(g_ui_mtx);
+        if (const auto it = g_ui_windows.find(w); it != g_ui_windows.end() && it->second.content) views.push_back(it->second.content);
+    }
+    for (size_t i = 0; i < views.size() && i < 256; ++i) {
+        void* const v = views[i];
+        UiState s;
+        if (ui_snapshot(v, &s)) {
+            if (s.hidden) continue;
+            views.insert(views.end(), s.children.begin(), s.children.end());
+        }
+        if (!overrides(v, g_cls_nsview, "lockFocus")) continue;
+        fw_msg<void>(v, "lockFocus");
+        if (overrides(v, g_cls_nsview, "drawRect:")) fw_msg<void>(v, "drawRect:", fw_msg<NSRect>(v, "bounds"));
+        fw_msg<void>(v, "unlockFocus");
+    }
+}
 void ui_window_hidden(const void* w) {
     {
         std::lock_guard lock(g_ui_mtx);
@@ -1702,6 +1724,51 @@ std::mutex g_task_mtx;
 std::condition_variable g_task_cv;
 std::unordered_map<const void*, TaskRun> g_task_runs;
 
+// The menu bar every Mac program begins with, for one whose Info.plist names a main nib; nullptr for any other.
+void* menu_of_the_main_nib() {
+    static void* s_menu = nullptr;
+    static std::once_flag s_once;
+    std::call_once(s_once, [] {
+        void* const bundle = fw_msg(objc::lookup_class("NSBundle"), "mainBundle");
+        void* const nib = fw_msg(bundle, "objectForInfoDictionaryKey:", new_text("NSMainNibFile"));
+        if (!nib || !cf_is_string(nib) || cf_string_utf8(nib).empty()) return;
+        void* const given = fw_msg(bundle, "objectForInfoDictionaryKey:", new_text("CFBundleName"));
+        const std::string name = given && cf_is_string(given) ? cf_string_utf8(given) : std::string("Program");
+        struct Item {
+            std::string title;  // empty = a line between the items
+            const char* action;
+            const char* key;
+        };
+        const auto new_menu = [](const std::string& title) {
+            return fw_msg(fw_msg(objc::lookup_class("NSMenu"), "alloc"), "initWithTitle:", new_text(title));
+        };
+        void* const bar = new_menu("MainMenu");
+        const auto add = [&](const std::string& title, const std::vector<Item>& items) -> void* {
+            void* const menu = new_menu(title);
+            for (const Item& i : items) {
+                if (i.title.empty()) fw_msg<void>(menu, "addItem:", fw_msg(objc::lookup_class("NSMenuItem"), "separatorItem"));
+                else fw_msg(menu, "addItemWithTitle:action:keyEquivalent:", new_text(i.title), i.action ? objc::register_selector(i.action) : nullptr, new_text(i.key));
+            }
+            void* const item = fw_msg(bar, "addItemWithTitle:action:keyEquivalent:", new_text(title), static_cast<const void*>(nullptr), new_text(""));
+            fw_msg<void>(item, "setSubmenu:", menu);
+            objc::release_object(static_cast<objc::ObjcObject*>(menu));  // the item keeps it
+            return menu;
+        };
+        add(name, {{"About " + name, "orderFrontStandardAboutPanel:", ""}, {"", nullptr, ""}, {"Hide " + name, "hide:", "h"},
+                   {"Hide Others", "hideOtherApplications:", "h"}, {"Show All", "unhideAllApplications:", ""}, {"", nullptr, ""},
+                   {"Quit " + name, "terminate:", "q"}});
+        void* const window = add("Window", {{"Minimize", "performMiniaturize:", "m"}, {"Zoom", "performZoom:", ""}, {"", nullptr, ""},
+                                            {"Bring All to Front", "arrangeInFront:", ""}});
+        void* const help = add("Help", {{name + " Help", "showHelp:", "?"}});
+        void* const app = fw_msg(objc::lookup_class("NSApplication"), "sharedApplication");
+        fw_msg<void>(app, "setWindowsMenu:", window);
+        fw_msg<void>(app, "setHelpMenu:", help);
+        MLR_LOGI(kTag, "The main menu of the nib '%s': the usual one is given", cf_string_utf8(nib).c_str());
+        s_menu = bar;
+    });
+    return s_menu;
+}
+
 // "file:///a%20b/" -> "/a b"; a plain path stays as it is.
 std::string file_path_of(std::string s) {
     if (s.rfind("file://", 0) == 0) {
@@ -1889,6 +1956,25 @@ bool ui_window_asked_size(const void* w, double* width, double* height) {
     return true;
 }
 
+// On Android the window keeps the screen's size. A Godot game that asks for another size while it runs (NSWindow
+// setFrame:display:) is told on the next run loop tick that the window was resized, as AppKit would, so it reads the
+// screen's size back instead of keeping the size it asked for. Godot 3 takes its viewport and input size only from
+// windowDidResize: and otherwise stays at its project's test size (Luck be a Landlord: 600x600 in a 1920x1080 frame).
+// Only a request made after the window has its game content view counts: a saved size passed when the window is made
+// is still left without a notification (Unreal, Unity, Civ VI games).
+bool ui_window_frame_asked(const void* w, double width, double height) {
+    if (!w || width <= 0.0 || height <= 0.0) return false;
+    std::lock_guard lock(g_ui_mtx);
+    const auto it = g_ui_windows.find(w);
+    if (it == g_ui_windows.end() || !shown_at_screen_size_locked(it->second)) return false;
+    if (std::abs(width - view_w()) <= 0.5 && std::abs(height - view_h()) <= 0.5) return false;
+    UiWindow& ws = it->second;
+    ws.content_rect = NSRect{0.0, 0.0, width, height};
+    ws.has_rect = true;
+    ws.resize_told = false;
+    return true;
+}
+
 std::vector<void*> ui_views_at(void* view, double x, double y) {
     std::vector<void*> way, passed;
     if (!view) return way;
@@ -2054,10 +2140,10 @@ void register_controls(loader::SymbolResolver& resolver) {
         c->superclass = super;
         if (c->isa && super->isa) c->isa->superclass = super->isa;
     };
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define AM(cls, sel, ...) add_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define ACM(cls, sel, ...) add_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define AM(cls, sel, ...) add_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define ACM(cls, sel, ...) add_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
 
     ObjcClass* view = g_cls_nsview;
     ObjcClass* win = g_cls_nswindow;
@@ -2066,6 +2152,13 @@ void register_controls(loader::SymbolResolver& resolver) {
     cls_or_new("NSWindow", nsobj);
     cls_or_new("NSViewController", nsobj);
     g_cls_ui_watch = objc::register_class("MLRUiWatch", nsobj, sizeof(UiWatchObj));
+    // WebKit's old view. A page is not shown here, but the view is one: a program that writes into its own subclass of it
+    // (Feral's options window) wrote into nothing.
+    M(cls_or_new("WebView", view), "initWithFrame:frameName:groupName:", +[](ObjcObject* self, SEL, NSRect frame, void*, void*) -> void* {
+        static std::atomic<bool> s_told{false};
+        if (!s_told.exchange(true)) MLR_LOGW(kTag, "WebView: web pages inside the game's own windows are not shown here: the view stays empty");
+        return fw_msg(self, "initWithFrame:", frame);
+    });
 
     // --- Classes ------------------------------------------------------------------------------------------------------
     g_cls_nscontrol = cls_or_new("NSControl", view);
@@ -2157,6 +2250,46 @@ void register_controls(loader::SymbolResolver& resolver) {
         ui_add_subview(self, v, place, rel);
     });
     M(view, "removeFromSuperview", +[](ObjcObject* self, SEL) { ui_remove_from_parent(self); });
+    M(view, "removeFromSuperviewWithoutNeedingDisplay", +[](ObjcObject* self, SEL) { ui_remove_from_parent(self); });
+    // The view goes into a window of its own, as large as the screen, and hears the keys there. On the way back the window
+    // goes; the view returns to where it was only if it had been in a window (LWJGL 2's never was).
+    static std::unordered_map<void*, void*> s_full_windows;  // view -> its window (retained); under g_ui_mtx
+    M(view, "enterFullScreenMode:withOptions:", +[](ObjcObject* self, SEL, void* screen, void*) -> bool {
+        if (!self) return false;
+        {
+            std::lock_guard lock(g_ui_mtx);
+            if (s_full_windows.count(self)) return true;
+        }
+        if (!screen) screen = fw_msg(objc::lookup_class("NSScreen"), "mainScreen");
+        void* const w = fw_msg(fw_msg(objc::lookup_class("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:",
+                               fw_msg<NSRect>(screen, "frame"), uint64_t{0}, uint64_t{2}, false);
+        if (!w) return false;
+        {
+            std::lock_guard lock(g_ui_mtx);
+            s_full_windows[self] = w;
+        }
+        fw_msg<void>(w, "setContentView:", static_cast<void*>(self));
+        fw_msg<void>(w, "makeFirstResponder:", static_cast<void*>(self));
+        fw_msg<void>(w, "makeKeyAndOrderFront:", static_cast<void*>(nullptr));
+        return true;
+    });
+    M(view, "exitFullScreenModeWithOptions:", +[](ObjcObject* self, SEL, void*) {
+        void* w = nullptr;
+        {
+            std::lock_guard lock(g_ui_mtx);
+            const auto it = s_full_windows.find(self);
+            if (it == s_full_windows.end()) return;
+            w = it->second;
+            s_full_windows.erase(it);
+        }
+        fw_msg<void>(w, "orderOut:", static_cast<void*>(nullptr));
+        fw_msg<void>(w, "setContentView:", static_cast<void*>(nullptr));
+        release_any(w);
+    });
+    M(view, "isInFullScreenMode", +[](ObjcObject* self, SEL) -> bool {
+        std::lock_guard lock(g_ui_mtx);
+        return s_full_windows.count(self) != 0;
+    });
     M(view, "subviews", +[](ObjcObject* self, SEL) -> void* {
         auto* a = new_owning_array();
         {
@@ -2212,7 +2345,7 @@ void register_controls(loader::SymbolResolver& resolver) {
     for (const char* sel : {"layout", "layoutSubtreeIfNeeded", "viewDidChangeBackingProperties", "viewDidMoveToWindow",
                             "viewDidMoveToSuperview", "updateConstraints", "updateLayer", "setNeedsDisplay", "display",
                             "displayIfNeeded", "removeAllToolTips", "invalidateIntrinsicContentSize", "viewWillDraw",
-                            "updateTrackingAreas", "removeConstraints"}) {
+                            "updateTrackingAreas", "removeConstraints", "lockFocus", "unlockFocus"}) {
         AM(view, sel, +[](ObjcObject*, SEL) {});
     }
     M(view, "addTrackingArea:", +[](ObjcObject* self, SEL, TrackingAreaObj* a) {
@@ -2350,6 +2483,15 @@ void register_controls(loader::SymbolResolver& resolver) {
         s_note_rect(out, r);
         return out;
     });
+    // A window made small and then given its size (Divinity: Original Sin makes it 100x100): that is the size it asked for.
+    // Intel programs only: the arm64 games keep what they were tested with.
+    if (x86::active()) {
+        static void* const s_old = find_imp(win, objc::register_selector("setFrame:display:"));
+        M(win, "setFrame:display:", +[](ObjcObject* w, SEL, NSRect r, bool display) {
+            if (s_old) call_imp(s_old, w, "setFrame:display:", r, display);
+            if (r.w > 0.0 && r.h > 0.0) s_note_rect(w, r);
+        });
+    }
     M(win, "setContentView:", +[](ObjcObject* w, SEL, void* v) {
         if (!w) return;
         if (g_old_win_set_content_view) call_imp(g_old_win_set_content_view, w, "setContentView:", v);
@@ -2411,7 +2553,10 @@ void register_controls(loader::SymbolResolver& resolver) {
         ui_dirty();
         return nv;
     });
-    static void (*const s_shown)(void*) = +[](void* w) { ui_window_shown(w); };
+    static void (*const s_shown)(void*) = +[](void* w) {
+        ui_window_shown(w);
+        ui_draw_locking_views(w);
+    };
     M(win, "makeKeyAndOrderFront:", +[](ObjcObject* w, SEL, void* sender) {
         if (g_old_win_make_key_front) call_imp(g_old_win_make_key_front, w, "makeKeyAndOrderFront:", sender);
         s_shown(w);
@@ -2437,6 +2582,10 @@ void register_controls(loader::SymbolResolver& resolver) {
     M(win, "orderOut:", +[](ObjcObject* w, SEL, void* sender) {
         if (g_old_win_order_out) call_imp(g_old_win_order_out, w, "orderOut:", sender);
         ui_window_hidden(w);
+    });
+    // NSWindowOut is 0, above and below are 1 and -1: there is one screen and no order among windows to keep.
+    M(win, "orderWindow:relativeTo:", +[](ObjcObject* w, SEL, int64_t place, int64_t) {
+        fw_msg<void>(w, place == 0 ? "orderOut:" : "orderFront:", static_cast<void*>(nullptr));
     });
     M(win, "performClose:", +[](ObjcObject* w, SEL, void*) {
         void* delegate = fw_msg(w, "delegate");
@@ -3591,6 +3740,59 @@ void register_controls(loader::SymbolResolver& resolver) {
         });
     }
 
+    // --- The Dock: there is none, its tile takes everything and shows nothing -----------------------------------------
+    static ObjcClass* const s_dock_tile = cls_or_new("NSDockTile", nsobj, sizeof(ObjcObject));
+    for (const char* sel : {"setBadgeLabel:", "setContentView:", "setOwner:"}) M(s_dock_tile, sel, +[](ObjcObject*, SEL, void*) {});
+    for (const char* sel : {"badgeLabel", "contentView", "owner"}) M(s_dock_tile, sel, +[](ObjcObject*, SEL) -> void* { return nullptr; });
+    M(s_dock_tile, "display", +[](ObjcObject*, SEL) {});
+    M(s_dock_tile, "setShowsApplicationBadge:", +[](ObjcObject*, SEL, bool) {});
+    M(s_dock_tile, "showsApplicationBadge", +[](ObjcObject*, SEL) -> bool { return false; });
+    if (ObjcClass* app = objc::lookup_class("NSApplication")) {
+        M(app, "dockTile", +[](ObjcObject*, SEL) -> void* {
+            static ObjcObject* const s_tile = objc::alloc_object(s_dock_tile, sizeof(ObjcObject));
+            return s_tile;
+        });
+    }
+
+    // --- Notifications between programs: this is the only one, so what comes in is what it sends itself ---------------
+    ObjcClass* const dist = cls_or_new("NSDistributedNotificationCenter", objc::lookup_class("NSNotificationCenter"), sizeof(ObjcObject));
+    static void* (*const s_dist_center)(ObjcClass*, SEL) = +[](ObjcClass* c, SEL) -> void* {
+        static ObjcObject* const s_center = objc::alloc_object(c, sizeof(ObjcObject));
+        return s_center;
+    };
+    CM(dist, "defaultCenter", s_dist_center);
+    CM(dist, "notificationCenterForType:", +[](ObjcClass* c, SEL sel, void*) -> void* { return s_dist_center(c, sel); });
+    // Without a name it would hear this program's own notifications, which are no business of this center.
+    static void (*const s_dist_add)(ObjcObject*, SEL, void*, SEL, void*, void*) = +[](ObjcObject*, SEL, void* who, SEL what, void* name, void* object) {
+        if (name) fw_msg<void>(fw_msg(objc::lookup_class("NSNotificationCenter"), "defaultCenter"), "addObserver:selector:name:object:", who, what, name, object);
+    };
+    M(dist, "addObserver:selector:name:object:", s_dist_add);
+    M(dist, "addObserver:selector:name:object:suspensionBehavior:", +[](ObjcObject* self, SEL sel, void* who, SEL what, void* name, void* object, uint64_t) {
+        s_dist_add(self, sel, who, what, name, object);
+    });
+    static void (*const s_dist_post)(void*, void*, void*) = +[](void* name, void* object, void* info) {
+        fw_msg<void>(fw_msg(objc::lookup_class("NSNotificationCenter"), "defaultCenter"), "postNotificationName:object:userInfo:", name, object, info);
+    };
+    M(dist, "postNotificationName:object:", +[](ObjcObject*, SEL, void* name, void* object) { s_dist_post(name, object, nullptr); });
+    M(dist, "postNotificationName:object:userInfo:", +[](ObjcObject*, SEL, void* name, void* object, void* info) { s_dist_post(name, object, info); });
+    M(dist, "postNotificationName:object:userInfo:deliverImmediately:", +[](ObjcObject*, SEL, void* name, void* object, void* info, bool) {
+        s_dist_post(name, object, info);
+    });
+    M(dist, "postNotificationName:object:userInfo:options:", +[](ObjcObject*, SEL, void* name, void* object, void* info, uint64_t) {
+        s_dist_post(name, object, info);
+    });
+    M(dist, "setSuspended:", +[](ObjcObject*, SEL, bool) {});
+    M(dist, "suspended", +[](ObjcObject*, SEL) -> bool { return false; });
+
+    // The folder programs of one maker share: macOS names it whether or not the program has the right to it.
+    if (ObjcClass* files = objc::lookup_class("NSFileManager")) {
+        M(files, "containerURLForSecurityApplicationGroupIdentifier:", +[](ObjcObject*, SEL, void* group) -> void* {
+            const char* home = std::getenv("HOME");
+            if (!group || !home) return nullptr;
+            return fw_msg(g_cls_nsurl, "fileURLWithPath:", new_text(std::string(home) + "/Library/Group Containers/" + cf_string_utf8(group)));
+        });
+    }
+
     // --- NSWorkspace: another app, started by the launcher once this one has ended ------------------------------------
     g_cls_running_app = cls_or_new("NSRunningApplication", nsobj, sizeof(RunningAppObj));
     CM(g_cls_running_app, "currentApplication", +[](ObjcClass* c, SEL) -> void* {
@@ -3609,7 +3811,21 @@ void register_controls(loader::SymbolResolver& resolver) {
     M(g_cls_running_app, "executableURL", +[](RunningAppObj* r, SEL) -> void* {
         return r ? fw_msg(g_cls_nsurl, "fileURLWithPath:", new_text(r->path)) : nullptr;
     });
-    M(g_cls_running_app, "bundleIdentifier", +[](RunningAppObj*, SEL) -> void* { return nullptr; });
+    M(g_cls_running_app, "bundleIdentifier", +[](RunningAppObj* r, SEL) -> void* {
+        if (!r || r->pid != static_cast<int>(::getpid())) return nullptr;
+        return fw_msg(fw_msg(objc::lookup_class("NSBundle"), "mainBundle"), "bundleIdentifier");
+    });
+    // The programs that run with this name: the asking one itself, no other (that is how a second start is noticed).
+    CM(g_cls_running_app, "runningApplicationsWithBundleIdentifier:", +[](ObjcClass* c, SEL, void* id) -> void* {
+        auto* a = new_owning_array();
+        void* const own = fw_msg(fw_msg(objc::lookup_class("NSBundle"), "mainBundle"), "bundleIdentifier");
+        if (id && own && cf_string_utf8(id) == cf_string_utf8(own)) {
+            void* const self = fw_msg(c, "currentApplication");
+            objc::retain_object(static_cast<ObjcObject*>(self));
+            a->items.push_back(self);
+        }
+        return objc::autorelease_object(a);
+    });
     M(g_cls_running_app, "localizedName", +[](RunningAppObj* r, SEL) -> void* {
         std::string n = r ? r->path.substr(r->path.rfind('/') + 1) : std::string();
         if (n.size() > 4 && n.compare(n.size() - 4, 4, ".app") == 0) n.resize(n.size() - 4);
@@ -3736,12 +3952,12 @@ void register_controls(loader::SymbolResolver& resolver) {
         cls_or_new("AVCaptureSession", nsobj);
         cls_or_new("AVCaptureVideoDataOutput", nsobj);
     }
-    resolver.register_host_library_symbol("CoreGraphics", "_CGBitmapContextCreateImage", reinterpret_cast<void*>(+[](void*) -> void* { return nullptr; }));
-    resolver.register_host_library_symbol("CoreGraphics", "_CGImageRelease", reinterpret_cast<void*>(+[](void*) {}));
-    resolver.register_host_library_symbol("ImageIO", "_CGImageDestinationCreateWithURL", reinterpret_cast<void*>(+[](void*, void*, size_t, void*) -> void* { return nullptr; }));
-    resolver.register_host_library_symbol("ImageIO", "_CGImageDestinationAddImage", reinterpret_cast<void*>(+[](void*, void*, void*) {}));
-    resolver.register_host_library_symbol("ImageIO", "_CGImageDestinationFinalize", reinterpret_cast<void*>(+[](void*) -> bool { return false; }));
-    resolver.register_host_library_symbol("CoreVideo", "_CVPixelBufferPoolCreatePixelBuffer", reinterpret_cast<void*>(+[](void*, void*, void** out) -> int32_t {
+    resolver.register_host_library_symbol("CoreGraphics", "_CGBitmapContextCreateImage", ::machlator::x86::host_fn(+[](void*) -> void* { return nullptr; }));
+    resolver.register_host_library_symbol("CoreGraphics", "_CGImageRelease", ::machlator::x86::host_fn(+[](void*) {}));
+    resolver.register_host_library_symbol("ImageIO", "_CGImageDestinationCreateWithURL", ::machlator::x86::host_fn(+[](void*, void*, size_t, void*) -> void* { return nullptr; }));
+    resolver.register_host_library_symbol("ImageIO", "_CGImageDestinationAddImage", ::machlator::x86::host_fn(+[](void*, void*, void*) {}));
+    resolver.register_host_library_symbol("ImageIO", "_CGImageDestinationFinalize", ::machlator::x86::host_fn(+[](void*) -> bool { return false; }));
+    resolver.register_host_library_symbol("CoreVideo", "_CVPixelBufferPoolCreatePixelBuffer", ::machlator::x86::host_fn(+[](void*, void*, void** out) -> int32_t {
         if (out) *out = nullptr;
         return -6660;  // kCVReturnError
     }));
@@ -3773,10 +3989,10 @@ void register_controls(loader::SymbolResolver& resolver) {
             return objc::autorelease_object(t);
         });
     }
-    resolver.register_host_library_symbol("libSystem.B.dylib", "_strcasestr", reinterpret_cast<void*>(+[](const char* hay, const char* needle) -> char* {
+    resolver.register_host_library_symbol("libSystem.B.dylib", "_strcasestr", ::machlator::x86::host_fn(+[](const char* hay, const char* needle) -> char* {
         return const_cast<char*>(::strcasestr(hay, needle));
     }));
-    resolver.register_host_library_symbol("libSystem.B.dylib", "_backtrace_symbols_fd", reinterpret_cast<void*>(&mlr_backtrace_symbols_fd));
+    resolver.register_host_library_symbol("libSystem.B.dylib", "_backtrace_symbols_fd", ::machlator::x86::host_fn(&mlr_backtrace_symbols_fd));
 
 #undef M
 #undef CM

@@ -54,12 +54,12 @@ object ControlStore {
         val tmp = File(target.parentFile, target.name + ".tmp")
         try {
             tmp.writeText(profiles.serialize())
-            if (!tmp.renameTo(target)) {
-                target.delete()
-                tmp.renameTo(target)
+            if (tmp.renameTo(target)) {
+                profiles.loadedVersion = ControlProfiles.VERSION
+                seen = target.lastModified()
+            } else {
+                tmp.delete()
             }
-            profiles.loadedVersion = ControlProfiles.VERSION
-            seen = target.lastModified()
         } catch (_: Exception) {
             tmp.delete()
         }

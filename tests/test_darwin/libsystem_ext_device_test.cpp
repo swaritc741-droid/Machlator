@@ -1,7 +1,7 @@
 // GoogleTest tests of the Darwin calls added for Control that need the phone (arm64 assembly, futexes, signals), run
 // against the runtime itself (libmachlator.so of the last build_apk.py run, linked by run_libsystem_ext_test.py
 // --device):
-//   get / make / setcontext with the Darwin ucontext layout; named semaphores; Mach thread suspend / get_state /
+//   get / make / set / swapcontext with the Darwin ucontext layout; named semaphores; Mach thread suspend / get_state /
 //   resume; libobjc's weak references; the os_log message formatter.
 
 #include <gtest/gtest.h>
@@ -89,6 +89,51 @@ TEST(DarwinContext, GetcontextSavesCalleeSavedState) {
     if (resumed++ == 0) mlr_darwin_setcontext(&c);
     EXPECT_EQ(resumed, 2);
     EXPECT_EQ(d, 2.5);
+}
+
+using SwapcontextFn = int (*)(void*, const void*);
+SwapcontextFn g_swapcontext = nullptr;
+Ctx g_swap_main, g_swap_co[2];
+int g_swap_started[2] = {}, g_swap_returned[2] = {}, g_swap_bad[2] = {};
+
+void swap_co_body(int which) {
+    for (int i = 0; i < 4; ++i) {
+        ++g_swap_started[which];
+        const int rc = g_swapcontext(&g_swap_co[which], &g_swap_main);
+        if (rc == 0) {
+            ++g_swap_returned[which];
+        } else {
+            ++g_swap_bad[which];
+        }
+    }
+    g_swapcontext(&g_swap_co[which], &g_swap_main);  // the last measured switch is checked; this one leaves the coroutine
+}
+
+TEST(DarwinContext, SwapcontextSwitchesBetweenCoroutinesAndMain) {
+    void* const resolved = resolver().resolve(kSys, "_swapcontext", false);
+    ASSERT_NE(resolved, nullptr) << "_swapcontext is not registered";
+    g_swapcontext = reinterpret_cast<SwapcontextFn>(resolved);
+    static uint8_t stacks[2][256 * 1024] __attribute__((aligned(16)));
+    for (int i = 0; i < 2; ++i) {
+        g_swap_started[i] = g_swap_returned[i] = g_swap_bad[i] = 0;
+        ASSERT_EQ(mlr_darwin_getcontext(&g_swap_co[i]), 0);
+        *reinterpret_cast<void**>(g_swap_co[i].bytes + 8) = stacks[i];
+        *reinterpret_cast<size_t*>(g_swap_co[i].bytes + 16) = sizeof(stacks[i]);
+        const uint64_t args[1] = {static_cast<uint64_t>(i)};
+        mlr_makecontext_args(&g_swap_co[i], reinterpret_cast<void (*)()>(&swap_co_body), 1, args);
+    }
+    for (int round = 0; round < 4; ++round) {
+        EXPECT_EQ(g_swapcontext(&g_swap_main, &g_swap_co[0]), 0);
+        EXPECT_EQ(g_swapcontext(&g_swap_main, &g_swap_co[1]), 0);
+    }
+    EXPECT_EQ(g_swapcontext(&g_swap_main, &g_swap_co[0]), 0);  // lets the last measured switch return, then the cleanup
+    EXPECT_EQ(g_swapcontext(&g_swap_main, &g_swap_co[1]), 0);
+    EXPECT_EQ(g_swap_started[0], 4);
+    EXPECT_EQ(g_swap_started[1], 4);
+    EXPECT_EQ(g_swap_returned[0], 4);
+    EXPECT_EQ(g_swap_returned[1], 4);
+    EXPECT_EQ(g_swap_bad[0], 0);
+    EXPECT_EQ(g_swap_bad[1], 0);
 }
 
 // --- named semaphores -------------------------------------------------------------------------------------------------

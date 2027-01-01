@@ -52,13 +52,19 @@ EngineModule* find_engine_for(const std::string& app_bundle_dir);
 // What an engine family needs done to one of its own images, whatever the bundle looks like (Unity's player library,
 // eON's program): called for the executable and for every dylib and bundle of the game once it is mapped and bound,
 // before its initializers. The hook recognises its image by itself. Registered like a module, so the core builds
-// without any.
+// without any. A hook reads or changes arm64 code unless it says kAnyProcessor: only those run for an Intel program.
 using ImageHook = void (*)(loader::LoadedImage& img, const RunnerConfig& cfg);
-void register_image_hook(ImageHook hook);
+enum class HookFor { kArm64, kAnyProcessor };
+void register_image_hook(ImageHook hook, HookFor what = HookFor::kArm64);
 void run_image_hooks(loader::LoadedImage& img, const RunnerConfig& cfg);
 
+// The names the runtime provides, for a hook that adds a system library only some games ask for (JavaNativeFoundation
+// once a Java machine is mapped). Set before the first image is; null in a test without the runner.
+loader::SymbolResolver* host_symbols();
+void set_host_symbols(loader::SymbolResolver* resolver);
+
 struct ImageHookRegistration {
-    explicit ImageHookRegistration(ImageHook hook) { register_image_hook(hook); }
+    explicit ImageHookRegistration(ImageHook hook, HookFor what = HookFor::kArm64) { register_image_hook(hook, what); }
 };
 
 // What a library a game brings along needs done to its ObjC classes (a method whose own code cannot run here answered

@@ -208,6 +208,7 @@ void tool_used(MlrMTLCommandBuffer* rec) {
     rec->pc_known = 0;
     rec->cur_prim_topology = -1;
     rec->cur_prim_restart = -1;
+    rec->fetch_order.draw(false, false);  // it stands between two draws and writes no colour
 }
 
 // The MTLBuffer holding GPU address `addr`: its Vulkan buffer, start and size. False when no live buffer holds it. Of
@@ -268,7 +269,7 @@ BatchTable table_at(uint64_t addr) {
 // encoding draw, a vertex a batch.
 void check_batches(MlrMTLRenderCommandEncoder* enc, uint64_t heads, uint64_t args, const MlrMTLBuffer* count, uint64_t count_at) {
     if (!heads || !args || !count || count->vk_buf.buffer == VK_NULL_HANDLE) return;
-    const VkPipeline pipe = tool_pipeline(g_check, enc->active_sig);
+    const VkPipeline pipe = tool_pipeline(g_check, enc->plain_sig);
     if (pipe == VK_NULL_HANDLE) return;
     const CheckPush push{heads, args, kMostBatchDraws, 0};
     RecGuard rg(enc->rec);
@@ -524,7 +525,7 @@ void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf,
     }
     // The encoder's pipeline must be there now: these draws are never put off (point list class: order 0).
     if (!draw_pipeline(enc, {.kind = DrawCall::kDirect, .prim = 0})) return;
-    const VkPipeline unpack = tool_pipeline(g_unpack, enc->active_sig);
+    const VkPipeline unpack = tool_pipeline(g_unpack, enc->plain_sig);
     if (unpack == VK_NULL_HANDLE) return;
     const bool ready = ensure_bindless_infra();
     PushConstantsData pc{};
@@ -740,8 +741,8 @@ struct Prop;
 template <typename T, typename V, V T::*Field>
 struct Prop<Field> {
     static void add(objc::ObjcClass* c, const char* getter, const char* setter) {
-        objc::register_method(c, getter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL) -> V { return d ? d->*Field : V{}; }));
-        objc::register_method(c, setter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL, V v) { if (d) d->*Field = v; }));
+        objc::register_method(c, getter, ::machlator::x86::host_fn(+[](T* d, objc::SEL) -> V { return d ? d->*Field : V{}; }));
+        objc::register_method(c, setter, ::machlator::x86::host_fn(+[](T* d, objc::SEL, V v) { if (d) d->*Field = v; }));
     }
 };
 
@@ -765,7 +766,7 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
     Prop<&Desc::support_rt>::add(g_cls_desc, "supportRayTracing", "setSupportRayTracing:");
     Prop<&Desc::support_dynamic_attr_stride>::add(g_cls_desc, "supportDynamicAttributeStride",
                                                   "setSupportDynamicAttributeStride:");
-    objc::register_method(g_cls_desc, "copyWithZone:", reinterpret_cast<IMP>(+[](Desc* d, SEL, void*) -> void* {
+    objc::register_method(g_cls_desc, "copyWithZone:", ::machlator::x86::host_fn(+[](Desc* d, SEL, void*) -> void* {
         if (!d) return nullptr;
         auto* c = alloc_with_defaults<Desc>(g_cls_desc);
         const objc::ObjcObject hdr = *static_cast<objc::ObjcObject*>(c);
@@ -775,36 +776,36 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
     }));
 
     g_cls = objc::register_class("MlrMTLIndirectCommandBuffer", nsobj, sizeof(Icb));
-    objc::register_method(g_cls, "size", reinterpret_cast<IMP>(+[](Icb* i, SEL) -> uint64_t { return i ? i->max : 0; }));
-    objc::register_method(g_cls, "gpuResourceID", reinterpret_cast<IMP>(+[](Icb* i, SEL) -> uint64_t {
+    objc::register_method(g_cls, "size", ::machlator::x86::host_fn(+[](Icb* i, SEL) -> uint64_t { return i ? i->max : 0; }));
+    objc::register_method(g_cls, "gpuResourceID", ::machlator::x86::host_fn(+[](Icb* i, SEL) -> uint64_t {
         return i && i->buf.device_address ? i->buf.device_address + i->rec_off : 0;
     }));
-    objc::register_method(g_cls, "device", reinterpret_cast<IMP>(+[](Icb* i, SEL) -> void* { return i ? i->device : nullptr; }));
-    objc::register_method(g_cls, "label", reinterpret_cast<IMP>(+[](Icb* i, SEL) -> void* { return i ? i->label : nullptr; }));
-    objc::register_method(g_cls, "setLabel:", reinterpret_cast<IMP>(+[](Icb* i, SEL, void* l) {
+    objc::register_method(g_cls, "device", ::machlator::x86::host_fn(+[](Icb* i, SEL) -> void* { return i ? i->device : nullptr; }));
+    objc::register_method(g_cls, "label", ::machlator::x86::host_fn(+[](Icb* i, SEL) -> void* { return i ? i->label : nullptr; }));
+    objc::register_method(g_cls, "setLabel:", ::machlator::x86::host_fn(+[](Icb* i, SEL, void* l) {
         if (!i) return;
         if (l) objc::retain_object(static_cast<objc::ObjcObject*>(l));
         if (i->label) objc::release_object(static_cast<objc::ObjcObject*>(i->label));
         i->label = l;
     }));
-    objc::register_method(g_cls, "resourceOptions", reinterpret_cast<IMP>(+[](Icb* i, SEL) -> uint64_t { return i ? i->options : 0; }));
-    objc::register_method(g_cls, "storageMode", reinterpret_cast<IMP>(+[](Icb* i, SEL) -> uint64_t { return i ? (i->options >> 4) & 0xF : 0; }));
-    objc::register_method(g_cls, "cpuCacheMode", reinterpret_cast<IMP>(+[](Icb* i, SEL) -> uint64_t { return i ? i->options & 0xF : 0; }));
-    objc::register_method(g_cls, "hazardTrackingMode", reinterpret_cast<IMP>(+[](Icb* i, SEL) -> uint64_t { return i ? (i->options >> 8) & 0x3 : 0; }));
-    objc::register_method(g_cls, "allocatedSize", reinterpret_cast<IMP>(+[](Icb* i, SEL) -> uint64_t { return i ? i->buf.size : 0; }));
-    objc::register_method(g_cls, "heap", reinterpret_cast<IMP>(+[](Icb*, SEL) -> void* { return nullptr; }));
-    objc::register_method(g_cls, "heapOffset", reinterpret_cast<IMP>(+[](Icb*, SEL) -> uint64_t { return 0; }));
-    objc::register_method(g_cls, "isAliasable", reinterpret_cast<IMP>(+[](Icb*, SEL) -> bool { return false; }));
-    objc::register_method(g_cls, "makeAliasable", reinterpret_cast<IMP>(+[](Icb*, SEL) {}));
-    objc::register_method(g_cls, "setPurgeableState:", reinterpret_cast<IMP>(+[](Icb*, SEL, uint64_t) -> uint64_t { return 2; }));
+    objc::register_method(g_cls, "resourceOptions", ::machlator::x86::host_fn(+[](Icb* i, SEL) -> uint64_t { return i ? i->options : 0; }));
+    objc::register_method(g_cls, "storageMode", ::machlator::x86::host_fn(+[](Icb* i, SEL) -> uint64_t { return i ? (i->options >> 4) & 0xF : 0; }));
+    objc::register_method(g_cls, "cpuCacheMode", ::machlator::x86::host_fn(+[](Icb* i, SEL) -> uint64_t { return i ? i->options & 0xF : 0; }));
+    objc::register_method(g_cls, "hazardTrackingMode", ::machlator::x86::host_fn(+[](Icb* i, SEL) -> uint64_t { return i ? (i->options >> 8) & 0x3 : 0; }));
+    objc::register_method(g_cls, "allocatedSize", ::machlator::x86::host_fn(+[](Icb* i, SEL) -> uint64_t { return i ? i->buf.size : 0; }));
+    objc::register_method(g_cls, "heap", ::machlator::x86::host_fn(+[](Icb*, SEL) -> void* { return nullptr; }));
+    objc::register_method(g_cls, "heapOffset", ::machlator::x86::host_fn(+[](Icb*, SEL) -> uint64_t { return 0; }));
+    objc::register_method(g_cls, "isAliasable", ::machlator::x86::host_fn(+[](Icb*, SEL) -> bool { return false; }));
+    objc::register_method(g_cls, "makeAliasable", ::machlator::x86::host_fn(+[](Icb*, SEL) {}));
+    objc::register_method(g_cls, "setPurgeableState:", ::machlator::x86::host_fn(+[](Icb*, SEL, uint64_t) -> uint64_t { return 2; }));
     // -resetWithRange: the commands become empty (kind 0): executions draw nothing for them.
-    objc::register_method(g_cls, "resetWithRange:", reinterpret_cast<IMP>(+[](Icb* i, SEL, NSRange r) {
+    objc::register_method(g_cls, "resetWithRange:", ::machlator::x86::host_fn(+[](Icb* i, SEL, NSRange r) {
         if (!i || !i->buf.mapped || r.location >= i->max) return;
         const uint64_t n = std::min<uint64_t>(r.length, i->max - r.location);
         std::memset(static_cast<uint8_t*>(i->buf.mapped) + i->rec_off + r.location * kRecordBytes, 0, n * kRecordBytes);
     }));
     for (const char* sel : {"indirectRenderCommandAtIndex:", "indirectComputeCommandAtIndex:"}) {
-        objc::register_method(g_cls, sel, reinterpret_cast<IMP>(+[](Icb* i, SEL s, uint64_t idx) -> void* {
+        objc::register_method(g_cls, sel, ::machlator::x86::host_fn(+[](Icb* i, SEL s, uint64_t idx) -> void* {
             static std::atomic<uint32_t> n{0};
             if (n.fetch_add(1, std::memory_order_relaxed) < 8) {
                 MLR_LOGW(kTag, "-[MTLIndirectCommandBuffer %s%llu] (ICB %p): commands encoded by the CPU are not done "
@@ -815,7 +816,7 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
     }
 
     objc::register_method(g_cls_device, "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:",
-                          reinterpret_cast<IMP>(&new_icb));
+                          ::machlator::x86::host_fn(&new_icb));
 
     objc::register_method(g_cls_render_enc, "executeCommandsInBuffer:withRange:",
         MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, SEL, Icb* icb, NSRange r) {

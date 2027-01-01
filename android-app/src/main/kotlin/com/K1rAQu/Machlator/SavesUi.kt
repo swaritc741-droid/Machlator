@@ -39,6 +39,7 @@ class SavesUi(
     private val home get() = GameLibrary.savesDir(activity, game.id)
     private val staging get() = File(GameLibrary.dataDir(activity, game.id), "saves_import")
     private lateinit var info: TextView
+    private var importDialog: AlertDialog? = null
 
     private fun archiveInfo(): SaveArchive.Info {
         val app = runCatching { activity.packageManager.getPackageInfo(activity.packageName, 0).versionName }.getOrNull() ?: "?"
@@ -105,7 +106,11 @@ class SavesUi(
     fun onResult(requestCode: Int, uri: Uri): Boolean {
         when (requestCode) {
             REQ_EXPORT_SAVES -> Thread({ export(uri) }, "mlr-saves-export").start()
-            REQ_IMPORT_SAVES -> Thread({ unpackThenAsk(uri) }, "mlr-saves-import").start()
+            REQ_IMPORT_SAVES -> {
+                val guard = SaveImportGuard.begin(game.id)
+                if (guard == null) toast(str(R.string.saves_import_running))
+                else Thread({ unpackThenAsk(uri, guard) }, "mlr-saves-import").start()
+            }
             else -> return false
         }
         return true
@@ -122,19 +127,27 @@ class SavesUi(
         r.onFailure { e -> toast(str(R.string.saves_export_failed, e.message)) }
     }
 
-    private fun unpackThenAsk(uri: Uri) {
+    private fun dropStaged(guard: SaveImportGuard) {
+        try {
+            SaveArchive.deleteTree(staging)
+        } finally {
+            guard.release()
+        }
+    }
+
+    private fun unpackThenAsk(uri: Uri, guard: SaveImportGuard) {
         val r = runCatching {
             activity.contentResolver.openInputStream(uri)?.use { SaveArchive.unpack(it, staging) } ?: error("cannot open the file")
         }
         val m = r.getOrElse { e ->
-            SaveArchive.deleteTree(staging)
+            dropStaged(guard)
             toast(str(R.string.saves_not_imported, e.message))
             return
         }
         activity.runOnUiThread {
             // The screen may be gone by now (a large archive takes a while): no window to ask in, nothing is imported.
             if (activity.isFinishing || activity.isDestroyed) {
-                Thread({ SaveArchive.deleteTree(staging) }, "mlr-saves-drop").start()
+                Thread({ dropStaged(guard) }, "mlr-saves-drop").start()
                 return@runOnUiThread
             }
             val other = m.bundleId != game.bundleId
@@ -143,32 +156,51 @@ class SavesUi(
                 msg.append(str(R.string.these_saves_are_from_another_game, m.gameTitle, m.bundleId))
             }
             msg.append(filesText(m.files.size) + str(R.string.archive_of_game_they_replace_this, m.created.replace('T', ' '), m.gameVersion))
-            AlertDialog.Builder(activity)
+            var applying = false
+            val dialog = AlertDialog.Builder(activity)
                 .setTitle(str(R.string.import_saves_2))
                 .setMessage(msg.toString())
                 .setPositiveButton(if (other) str(R.string.import_anyway) else str(R.string.import_text)) { _, _ ->
-                    Thread({ applyStaged() }, "mlr-saves-apply").start()
+                    applying = true
+                    Thread({ applyStaged(guard) }, "mlr-saves-apply").start()
                 }
-                .setNegativeButton(str(R.string.cancel)) { _, _ -> SaveArchive.deleteTree(staging) }
-                .setOnCancelListener { SaveArchive.deleteTree(staging) }
-                .show()
+                .setNegativeButton(str(R.string.cancel), null)
+                .create()
+            dialog.setOnDismissListener {  // also after a cancel
+                if (importDialog === dialog) importDialog = null
+                if (!applying) dropStaged(guard)
+            }
+            importDialog = dialog
+            if (runCatching { dialog.show() }.isFailure) {
+                if (importDialog === dialog) importDialog = null
+                dropStaged(guard)
+            }
         }
     }
 
+    /** The screen is going away with the question unanswered: the staged files are not imported. */
+    fun onDestroyed() {
+        importDialog?.dismiss()
+    }
+
     /** Backs the current saves up, then moves the staged files in. */
-    private fun applyStaged() {
-        if (gameRunning(activity)) {
-            SaveArchive.deleteTree(staging)
-            toast(str(R.string.saves_not_imported_game_running))
-            return
+    private fun applyStaged(guard: SaveImportGuard) {
+        try {
+            if (gameRunning(activity)) {
+                SaveArchive.deleteTree(staging)
+                toast(str(R.string.saves_not_imported_game_running))
+                return
+            }
+            val r = runCatching {
+                SaveArchive.backup(home, backupDir(activity, game.id), archiveInfo())
+                SaveArchive.replaceSaves(home, staging)
+            }
+            r.onSuccess { n -> toast(str(R.string.saves_imported) + filesText(n)) }
+            r.onFailure { e -> toast(str(R.string.saves_import_failed, e.message)) }
+            SavesDocumentsProvider.notifyRoots(activity)  // the free space under "Machlator" in the Files app
+            activity.runOnUiThread { if (!activity.isFinishing && !activity.isDestroyed) refresh() }
+        } finally {
+            guard.release()
         }
-        val r = runCatching {
-            SaveArchive.backup(home, backupDir(activity, game.id), archiveInfo())
-            SaveArchive.replaceSaves(home, staging)
-        }
-        r.onSuccess { n -> toast(str(R.string.saves_imported) + filesText(n)) }
-        r.onFailure { e -> toast(str(R.string.saves_import_failed, e.message)) }
-        SavesDocumentsProvider.notifyRoots(activity)  // the free space under "Machlator" in the Files app
-        activity.runOnUiThread { if (!activity.isFinishing && !activity.isDestroyed) refresh() }
     }
 }

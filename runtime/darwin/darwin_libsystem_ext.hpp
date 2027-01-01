@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -14,7 +15,7 @@ namespace machlator::darwin {
 // log 174258; who imports what: docs/control_unresolved_imports.txt). Registered by register_darwin_compat_shims after
 // its own set, so these replace the fallbacks there of the same name:
 //   named semaphores over a futex; Mach thread suspend / resume / get_state / info by a signal that parks the thread
-//   and keeps its registers; get/make/setcontext with the Darwin ucontext layout (libplatform's arm64 code);
+//   and keeps its registers; get/make/set/swapcontext with the Darwin ucontext layout (libplatform's arm64 code);
 //   pthread *_np queries; mach_vm_remap, host_page_size, mlock; POSIX calls whose structures or constants differ
 //   (utimes, futimens, setitimer, termios, getifaddrs with sa_len, sendmsg / recvmsg control messages, uname, confstr,
 //   struct passwd); regex; clonefile / copyfile; exec of another macOS program (set_exec_handler), posix_spawn as the error macOS
@@ -78,7 +79,16 @@ void set_thread_stack_override(void* lo, size_t size);
 // gets, or 0: then `commit` is called with nothing of ours left on the stack to destroy, and does not return.
 using ExecPrepareFn = int (*)(const std::string& path, std::vector<std::string> argv, std::vector<std::string> envp,
                               bool has_env);
-void set_exec_handler(ExecPrepareFn prepare, void (*commit)());
+// `possible`: whether `prepare` would take that program.
+void set_exec_handler(ExecPrepareFn prepare, void (*commit)(), bool (*possible)(const std::string& path) = nullptr);
+
+// A small program in front of the game that starts it beside itself and then only waits for it, or ends: Slay the Spire's
+// is one in Rust that starts Contents/Resources/jre/bin/java (issue 275). There is no second process, so the program
+// started takes the first one's place, as with exec, once the first has nothing left to do but wait: in wait() for it, in
+// exit(), or when main() returns. Only for a program that links nothing to show a window with; any other goes on without
+// its helper, which posix_spawn answers with an error as before.
+// Called where the program has come to its end: does not return when there is such a program (the exec handler's commit).
+void start_waiting_program();
 
 // posix_spawn and the like, and `open <app>`: another macOS program started beside the calling one. Android cannot run
 // a second Mac program in this process while the first one runs, so the runner takes it as "start this program when the
@@ -90,7 +100,12 @@ void set_spawn_handler(SpawnFn spawn);
 // The one place every way of starting a program beside this one ends in (posix_spawn, posix_spawnp, system("open ...")):
 // `path` as the game gave it (a Mac path, or a bare name to look up in PATH when `search` is set). Answers a Darwin errno
 // or 0, with *pid set to a number of its own then.
-int spawn_program(pid_t* pid, const char* path, char* const* argv, bool search, const void* caller);
+// `envp`: its environment, nullptr = this one's. `fds`: what its descriptors 0 - 2 are, -1 = the caller's.
+int spawn_program(pid_t* pid, const char* path, char* const* argv, bool search, const void* caller,
+                  char* const* envp = nullptr, const int* fds = nullptr);
+// What `uname`, `sw_vers` or `arch` of a Mac prints for these arguments (args[0] is the program's own name); none for
+// any other program or option.
+std::optional<std::string> mac_tool_output(const std::string& path, const std::vector<std::string>& args);
 
 // fork(): the child's part of the calling code runs first, in the same thread, up to its exec (taken as spawn_program)
 // or _exit; then fork returns again in the parent (fork_in_place.hpp), with -1 when no program was started.
@@ -109,4 +124,5 @@ void end_fork_child_on_exit(const char* what, int code);
 // arguments in an array, callable from host code.
 extern "C" int mlr_darwin_getcontext(void* ucp);
 extern "C" int mlr_darwin_setcontext(const void* ucp);
+extern "C" int mlr_darwin_swapcontext(void* oucp, const void* ucp);
 extern "C" void mlr_makecontext_args(void* ucp, void (*func)(), int argc, const uint64_t* args);

@@ -3,6 +3,7 @@
 
 #include <cstdio>
 
+#include "graphics/metal/metal_runtime_vis_join.hpp"
 #include "graphics/metal/vis_slots.hpp"
 
 namespace {
@@ -57,6 +58,13 @@ int main() {
     not_with([](VisDraw& d) { d.depth_written = true; }, "a draw that writes the depth");
     not_with([](VisDraw& d) { d.samples = 4; }, "several samples a pixel are counted one by one");
     not_with([](VisDraw& d) { d.pixels_a_fragment = 4; }, "a fragment for several pixels");
+    // One render pass for two encoders (MACHLATOR_JOIN_PASSES). Unreal gives nearly every pass the buffer and asks in few.
+    check(vis_may_stay_open(0, false), "a pass that asked nothing may stay open");
+    check(!vis_may_stay_open(3, true), "a pass that asked copies its answers behind its end");
+    check(!vis_may_stay_open(1, false) && !vis_may_stay_open(0, true), "asked, or a slot to write: the pass ends");
+    check(vis_may_go_on(false, true), "without a buffer nothing is asked, whatever passes like it did");
+    check(vis_may_go_on(true, false), "a buffer, and passes like it ask nothing");
+    check(!vis_may_go_on(true, true), "passes like it ask: its queries are reset in front of a pass of its own");
     std::printf("vis_slots: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

@@ -156,15 +156,46 @@ struct Mount {
         return false;
     }
 
-    void add_whiteout(const std::string& rel) {
+    // 0 when the line is in whiteouts.txt and in memory, an errno otherwise. The memory is changed only after the
+    // write: a delete or rename that cannot be recorded must not make the PC's file come back at the next start.
+    int add_whiteout(const std::string& rel) {
         std::lock_guard lk(wo_mu);
-        if (!whiteouts.insert(rel).second) return;
-        wo_count = whiteouts.size();
-        if (FILE* f = std::fopen(whiteout_file.c_str(), "a")) {
-            std::fprintf(f, "%s\n", rel.c_str());
-            std::fclose(f);
+        if (whiteouts.count(rel)) return 0;
+        const std::string line = rel + "\n";
+        const int fd = ::open(whiteout_file.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (fd < 0) return errno;
+        struct stat st {};
+        if (::fstat(fd, &st) != 0) {
+            const int error = errno;
+            ::close(fd);
+            return error;
         }
+        size_t at = 0;
+        int error = 0;
+        while (at < line.size()) {
+            const ssize_t n = ::write(fd, line.data() + at, line.size() - at);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) {
+                error = errno;
+                break;
+            }
+            if (n == 0) {
+                error = EIO;
+                break;
+            }
+            at += static_cast<size_t>(n);
+        }
+        if (!error && ::fsync(fd) != 0) error = errno;
+        if (error && ::ftruncate(fd, st.st_size) != 0) {
+            MLR_LOGW(kTag, "Overlay: a partial whiteout of '%s' could not be rolled back (%s)", rel.c_str(),
+                     std::strerror(errno));
+        }
+        ::close(fd);
+        if (error) return error;
+        whiteouts.insert(rel);
+        wo_count = whiteouts.size();
         MLR_LOGI(kTag, "Overlay: '%s' deleted by the game (hidden; the PC's file is not touched)", rel.c_str());
+        return 0;
     }
 
     void load_whiteouts() {
@@ -577,7 +608,18 @@ bool remove_path(const std::string& mapped, bool dir, int& err) {
     const std::string ov = m->ov(rel), sk = m->skel(rel);
     struct stat ost {}, sst {};
     const bool in_ov = ::lstat(ov.c_str(), &ost) == 0;
-    const bool in_skel = !m->whited(rel) && ::lstat(sk.c_str(), &sst) == 0;
+    const int ov_err = in_ov ? 0 : errno;
+    const bool whited = m->whited(rel);
+    const bool in_skel = !whited && ::lstat(sk.c_str(), &sst) == 0;
+    const int skel_err = whited || in_skel ? 0 : errno;
+    if (ov_err && ov_err != ENOENT) {
+        err = ov_err;
+        return true;
+    }
+    if (skel_err && skel_err != ENOENT) {
+        err = skel_err;
+        return true;
+    }
     if (!in_ov && !in_skel) {
         err = ENOENT;
         return true;
@@ -593,15 +635,24 @@ bool remove_path(const std::string& mapped, bool dir, int& err) {
         }
         if (dir) {
             bool empty = true;
-            if (DIR* d = ::opendir(sk.c_str())) {
-                while (dirent* e = ::readdir(d)) {
-                    if (std::strcmp(e->d_name, ".") == 0 || std::strcmp(e->d_name, "..") == 0) continue;
-                    if (!m->whited(rel + "/" + e->d_name)) {
-                        empty = false;
-                        break;
-                    }
+            DIR* d = ::opendir(sk.c_str());
+            if (!d) {
+                err = errno;
+                return true;
+            }
+            errno = 0;
+            while (dirent* e = ::readdir(d)) {
+                if (std::strcmp(e->d_name, ".") == 0 || std::strcmp(e->d_name, "..") == 0) continue;
+                if (!m->whited(rel + "/" + e->d_name)) {
+                    empty = false;
+                    break;
                 }
-                ::closedir(d);
+            }
+            const int read_err = errno;
+            ::closedir(d);
+            if (read_err) {
+                err = read_err;
+                return true;
             }
             if (!empty) {
                 err = ENOTEMPTY;
@@ -609,11 +660,14 @@ bool remove_path(const std::string& mapped, bool dir, int& err) {
             }
         }
     }
+    if (in_skel) {
+        err = m->add_whiteout(rel);
+        if (err) return true;
+    }
     if (in_ov && (dir ? ::rmdir(ov.c_str()) : ::unlink(ov.c_str())) != 0) {
         err = errno;
         return true;
     }
-    if (in_skel) m->add_whiteout(rel);
     err = 0;
     return true;
 }
@@ -632,14 +686,15 @@ bool rename_paths(const std::string& from, const std::string& to, int& err) {
         const std::string ov = m->ov(ra), sk = m->skel(ra);
         struct stat st {};
         src_in_skel = !m->whited(ra) && ::lstat(sk.c_str(), &st) == 0;
+        // Also when the overlay has the folder: only its part would move, and the PC's files would be hidden with the rest.
+        if (src_in_skel && S_ISDIR(st.st_mode)) {
+            MLR_LOGW(kTag, "rename of the PC's folder '%s' refused (EXDEV): folders of the PC are not copied", ra.c_str());
+            err = EXDEV;
+            return true;
+        }
         if (::lstat(ov.c_str(), &st) == 0) {
             src = ov;
         } else if (src_in_skel) {
-            if (S_ISDIR(st.st_mode)) {
-                MLR_LOGW(kTag, "rename of the PC's folder '%s' refused (EXDEV): folders of the PC are not copied", ra.c_str());
-                err = EXDEV;
-                return true;
-            }
             src = m->copy_up(ra, false);
             if (src.empty()) {
                 err = EIO;
@@ -655,11 +710,14 @@ bool rename_paths(const std::string& from, const std::string& to, int& err) {
         dst = m->ov(rb);
         mkdir_parent(dst);
     }
+    if (src_in_skel) {
+        err = m->add_whiteout(ra);
+        if (err) return true;
+    }
     if (::rename(src.c_str(), dst.c_str()) != 0) {
         err = errno;
         return true;
     }
-    if (src_in_skel) m->add_whiteout(ra);
     err = 0;
     return true;
 }

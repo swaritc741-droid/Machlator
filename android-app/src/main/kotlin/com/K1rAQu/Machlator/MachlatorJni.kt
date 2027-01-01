@@ -8,6 +8,10 @@ object MachlatorJni {
         System.loadLibrary("machlator")
     }
 
+    /** The speed test of the page of Intel games (runtime/x86/speed_test.hpp). Only in its own process ([SpeedTestService]). */
+    @JvmStatic
+    external fun nativeSpeedTest(program: String, order: Int): String
+
     // --- The game's controller rumble (runtime/frameworks/core_haptics.cpp -> Rumble.kt) ---
 
     /** Called by the runtime's haptics mixer thread: each handle's motor 0..255 for durationMs, both 0 = stop. */
@@ -433,6 +437,17 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetAppFocused(focused: Boolean)
 
+    /** For [nativeSetScreenHidden]: the game's screen is shown; or hidden, its sound silent, and the game goes on, */
+    const val HIDDEN_NO = 0
+    const val HIDDEN_SILENT = 1
+    /** stands still until the screen is back, */
+    const val HIDDEN_STILL = 2
+    /** or has been asked to end. */
+    const val HIDDEN_ENDING = 3
+
+    @JvmStatic
+    external fun nativeSetScreenHidden(how: Int)
+
     // Activity.onTrimMemory(level): the runtime gives back GPU memory it holds without using (returns at once).
     @JvmStatic
     external fun nativeTrimMemory(level: Int)
@@ -485,6 +500,10 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetSwiftLibraries(dir: String)
 
+    /** The folder with the system's libraries that only games for Intel Macs use ([IntelGames.libraries]). Before the game starts. */
+    @JvmStatic
+    external fun nativeSetIntelLibraries(dir: String)
+
     // FSR 4 Lite: out (3): [0] MtlfxUpscaler.LITE_*, [1] / [2] its GPU / NPU time in µs (0 = not measured yet). Returns why it
     // cannot run, or what the NPU does.
     @JvmStatic
@@ -516,9 +535,10 @@ object MachlatorJni {
     external fun nativeSetDiscordStub(on: Boolean)
 
     // Game setting "Steam DRM-free": true = the offline Steam API shim pretends SteamAPI_Init succeeded, so games that
-    // refuse to start without Steam can run offline. Before nativeRunGame.
+    // refuse to start without Steam can run offline. The shim answers with this Steam ID (0 = the runtime's own) and
+    // Steam's name of this language ("" = english): SteamOffline. Before nativeRunGame.
     @JvmStatic
-    external fun nativeSetSteamDrmFree(on: Boolean)
+    external fun nativeSetSteamDrmFree(on: Boolean, steamId: Long, language: String)
 
     // Game setting "HDR output" (off by default): true = an HDR10 window when the game asks for HDR and the phone can
     // show it; false = the game is told the screen is SDR, its PQ frames are tone-mapped to SDR. Before nativeRunGame.

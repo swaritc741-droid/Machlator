@@ -1071,7 +1071,7 @@ void table_set(FunctionTable* t, uint64_t index, uint32_t id) {
 
 template <typename T>
 objc::IMP make_descriptor_imp() {  // +descriptor: a +0 convenience constructor
-    return reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+    return ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
         return objc::autorelease_object(alloc_with_defaults<T>(c));
     });
 }
@@ -1081,8 +1081,8 @@ void prim_desc_dtor(objc::ObjcObject* obj) {
 }
 
 #define MLR_RT_PROP(cls, T, setter, getter, type, field)                                                          \
-    objc::register_method(cls, setter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL, type v) { if (d) d->field = v; })); \
-    objc::register_method(cls, getter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL) -> type { return d ? d->field : decltype(d->field){}; }));
+    objc::register_method(cls, setter, ::machlator::x86::host_fn(+[](T* d, objc::SEL, type v) { if (d) d->field = v; })); \
+    objc::register_method(cls, getter, ::machlator::x86::host_fn(+[](T* d, objc::SEL) -> type { return d ? d->field : decltype(d->field){}; }));
 
 // `heap_cls`: MTLHeap, which creates acceleration structures as the device does.
 void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
@@ -1102,7 +1102,7 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
     MLR_RT_PROP(g_cls_tri_geo, TriangleGeometryDesc, "setTransformationMatrixBufferOffset:", "transformationMatrixBufferOffset", uint64_t, transform_offset)
     MLR_RT_PROP(g_cls_tri_geo, TriangleGeometryDesc, "setTransformationMatrixLayout:", "transformationMatrixLayout", uint64_t, transform_layout)
     MLR_RT_PROP(g_cls_tri_geo, TriangleGeometryDesc, "setIntersectionFunctionTableOffset:", "intersectionFunctionTableOffset", uint64_t, table_offset)
-    objc::register_method(g_cls_tri_geo, "setLabel:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
+    objc::register_method(g_cls_tri_geo, "setLabel:", ::machlator::x86::host_fn(&objc::unkept_arg_method));
 
     g_cls_bbox_geo = objc::register_class("MTLAccelerationStructureBoundingBoxGeometryDescriptor", nsobj, sizeof(BoundingBoxGeometryDesc));
     objc::register_method(g_cls_bbox_geo, "init", default_init_imp<BoundingBoxGeometryDesc>());
@@ -1113,36 +1113,36 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
     MLR_RT_PROP(g_cls_bbox_geo, BoundingBoxGeometryDesc, "setBoundingBoxCount:", "boundingBoxCount", uint64_t, box_count)
     MLR_RT_PROP(g_cls_bbox_geo, BoundingBoxGeometryDesc, "setOpaque:", "opaque", bool, opaque)
     MLR_RT_PROP(g_cls_bbox_geo, BoundingBoxGeometryDesc, "setIntersectionFunctionTableOffset:", "intersectionFunctionTableOffset", uint64_t, table_offset)
-    objc::register_method(g_cls_bbox_geo, "setLabel:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
+    objc::register_method(g_cls_bbox_geo, "setLabel:", ::machlator::x86::host_fn(&objc::unkept_arg_method));
     // MTLAccelerationStructureGeometryDescriptor.allowDuplicateIntersectionFunctionInvocation (Control, 0.1.86 log:
     // unimplemented selector). Only intersection functions could see a duplicate; ray queries, which this runtime
     // lowers every intersection to, do not: the value is accepted and Metal's default (YES) reported.
     for (objc::ObjcClass* c : {g_cls_tri_geo, g_cls_bbox_geo}) {
         objc::register_method(c, "setAllowDuplicateIntersectionFunctionInvocation:",
-                              reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, bool) {}));
+                              ::machlator::x86::host_fn(+[](void*, objc::SEL, bool) {}));
         objc::register_method(c, "allowDuplicateIntersectionFunctionInvocation",
-                              reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
+                              ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return true; }));
     }
 
     g_cls_prim_desc = objc::register_class("MTLPrimitiveAccelerationStructureDescriptor", nsobj, sizeof(PrimitiveDesc));
-    objc::register_method(g_cls_prim_desc, "init", reinterpret_cast<objc::IMP>(+[](PrimitiveDesc* d, objc::SEL) -> void* {
+    objc::register_method(g_cls_prim_desc, "init", ::machlator::x86::host_fn(+[](PrimitiveDesc* d, objc::SEL) -> void* {
         construct_defaults(d);
         if (d) objc::set_object_dtor(d, &prim_desc_dtor);
         return d;
     }));
-    objc::register_class_method(g_cls_prim_desc, "descriptor", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+    objc::register_class_method(g_cls_prim_desc, "descriptor", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
         auto* d = alloc_with_defaults<PrimitiveDesc>(c);
         objc::set_object_dtor(d, &prim_desc_dtor);
         return objc::autorelease_object(d);
     }));
     MLR_RT_PROP(g_cls_prim_desc, PrimitiveDesc, "setUsage:", "usage", uint64_t, usage)
-    objc::register_method(g_cls_prim_desc, "setGeometryDescriptors:", reinterpret_cast<objc::IMP>(+[](PrimitiveDesc* d, objc::SEL, objc::ObjcObject* arr) {
+    objc::register_method(g_cls_prim_desc, "setGeometryDescriptors:", ::machlator::x86::host_fn(+[](PrimitiveDesc* d, objc::SEL, objc::ObjcObject* arr) {
         if (!d || d->geometries == arr) return;
         if (arr) objc::retain_object(arr);
         if (d->geometries) objc::release_object(d->geometries);
         d->geometries = arr;
     }));
-    objc::register_method(g_cls_prim_desc, "geometryDescriptors", reinterpret_cast<objc::IMP>(+[](PrimitiveDesc* d, objc::SEL) -> void* {
+    objc::register_method(g_cls_prim_desc, "geometryDescriptors", ::machlator::x86::host_fn(+[](PrimitiveDesc* d, objc::SEL) -> void* {
         return d ? d->geometries : nullptr;
     }));
 
@@ -1158,50 +1158,50 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
     MLR_RT_PROP(g_cls_inst_desc, InstanceDesc, "setInstanceTransformationMatrixLayout:", "instanceTransformationMatrixLayout", uint64_t, matrix_layout)
 
     g_cls_accel = objc::register_class("MlrMTLAccelerationStructure", nsobj, sizeof(AccelStruct));
-    objc::register_method(g_cls_accel, "device", reinterpret_cast<objc::IMP>(+[](AccelStruct*, objc::SEL) -> void* { return g_default_device; }));
-    objc::register_method(g_cls_accel, "size", reinterpret_cast<objc::IMP>(+[](AccelStruct* a, objc::SEL) -> uint64_t { return a ? a->size : 0; }));
-    objc::register_method(g_cls_accel, "allocatedSize", reinterpret_cast<objc::IMP>(+[](AccelStruct* a, objc::SEL) -> uint64_t { return a ? a->size : 0; }));
-    objc::register_method(g_cls_accel, "gpuResourceID", reinterpret_cast<objc::IMP>(+[](AccelStruct* a, objc::SEL) -> uint64_t { return a ? a->gpu_id : 0; }));
-    objc::register_method(g_cls_accel, "setLabel:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
-    objc::register_method(g_cls_accel, "label", reinterpret_cast<objc::IMP>(+[](AccelStruct*, objc::SEL) -> void* { return nullptr; }));
-    objc::register_method(g_cls_accel, "setPurgeableState:", reinterpret_cast<objc::IMP>(+[](AccelStruct*, objc::SEL, uint64_t) -> uint64_t { return 2; }));
+    objc::register_method(g_cls_accel, "device", ::machlator::x86::host_fn(+[](AccelStruct*, objc::SEL) -> void* { return g_default_device; }));
+    objc::register_method(g_cls_accel, "size", ::machlator::x86::host_fn(+[](AccelStruct* a, objc::SEL) -> uint64_t { return a ? a->size : 0; }));
+    objc::register_method(g_cls_accel, "allocatedSize", ::machlator::x86::host_fn(+[](AccelStruct* a, objc::SEL) -> uint64_t { return a ? a->size : 0; }));
+    objc::register_method(g_cls_accel, "gpuResourceID", ::machlator::x86::host_fn(+[](AccelStruct* a, objc::SEL) -> uint64_t { return a ? a->gpu_id : 0; }));
+    objc::register_method(g_cls_accel, "setLabel:", ::machlator::x86::host_fn(&objc::unkept_arg_method));
+    objc::register_method(g_cls_accel, "label", ::machlator::x86::host_fn(+[](AccelStruct*, objc::SEL) -> void* { return nullptr; }));
+    objc::register_method(g_cls_accel, "setPurgeableState:", ::machlator::x86::host_fn(+[](AccelStruct*, objc::SEL, uint64_t) -> uint64_t { return 2; }));
 
     g_cls_accel_enc = objc::register_class("MlrMTLAccelerationStructureCommandEncoder", nsobj, sizeof(AccelEncoder));
-    objc::register_method(g_cls_accel_enc, "device", reinterpret_cast<objc::IMP>(+[](AccelEncoder*, objc::SEL) -> void* { return g_default_device; }));
-    objc::register_method(g_cls_accel_enc, "buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:", reinterpret_cast<objc::IMP>(&enc_build));
-    objc::register_method(g_cls_accel_enc, "refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:", reinterpret_cast<objc::IMP>(&enc_refit));
+    objc::register_method(g_cls_accel_enc, "device", ::machlator::x86::host_fn(+[](AccelEncoder*, objc::SEL) -> void* { return g_default_device; }));
+    objc::register_method(g_cls_accel_enc, "buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:", ::machlator::x86::host_fn(&enc_build));
+    objc::register_method(g_cls_accel_enc, "refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:", ::machlator::x86::host_fn(&enc_refit));
     // MTLAccelerationStructureRefitOptions (vertex data / per-primitive data) only say which inputs changed; the refit
     // rebuilds from all of them either way (Control's d3d.dylib calls this form, 0x38c60).
     objc::register_method(g_cls_accel_enc, "refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:options:",
-        reinterpret_cast<objc::IMP>(+[](AccelEncoder* e, objc::SEL s, AccelStruct* src, objc::ObjcObject* desc, AccelStruct* dst,
+        ::machlator::x86::host_fn(+[](AccelEncoder* e, objc::SEL s, AccelStruct* src, objc::ObjcObject* desc, AccelStruct* dst,
                                         MlrMTLBuffer* scratch, uint64_t off, uint64_t) { enc_refit(e, s, src, desc, dst, scratch, off); }));
-    objc::register_method(g_cls_accel_enc, "writeCompactedAccelerationStructureSize:toBuffer:offset:sizeDataType:",reinterpret_cast<objc::IMP>(&enc_write_compacted));
-    objc::register_method(g_cls_accel_enc, "copyAndCompactAccelerationStructure:toAccelerationStructure:", reinterpret_cast<objc::IMP>(+[](AccelEncoder* e, objc::SEL, AccelStruct* s, AccelStruct* d) { enc_copy(e, s, d, true); }));
-    objc::register_method(g_cls_accel_enc, "copyAccelerationStructure:toAccelerationStructure:", reinterpret_cast<objc::IMP>(+[](AccelEncoder* e, objc::SEL, AccelStruct* s, AccelStruct* d) { enc_copy(e, s, d, false); }));
-    objc::register_method(g_cls_accel_enc, "endEncoding", reinterpret_cast<objc::IMP>(+[](AccelEncoder*, objc::SEL) {}));
-    objc::register_method(g_cls_accel_enc, "setLabel:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
-    objc::register_method(g_cls_accel_enc, "useResource:usage:", reinterpret_cast<objc::IMP>(+[](AccelEncoder*, objc::SEL, void*, uint64_t) {}));
-    objc::register_method(g_cls_accel_enc, "useResources:count:usage:", reinterpret_cast<objc::IMP>(+[](AccelEncoder*, objc::SEL, void*, uint64_t, uint64_t) {}));
-    objc::register_method(g_cls_accel_enc, "useHeap:", reinterpret_cast<objc::IMP>(+[](AccelEncoder*, objc::SEL, void*) {}));
+    objc::register_method(g_cls_accel_enc, "writeCompactedAccelerationStructureSize:toBuffer:offset:sizeDataType:",::machlator::x86::host_fn(&enc_write_compacted));
+    objc::register_method(g_cls_accel_enc, "copyAndCompactAccelerationStructure:toAccelerationStructure:", ::machlator::x86::host_fn(+[](AccelEncoder* e, objc::SEL, AccelStruct* s, AccelStruct* d) { enc_copy(e, s, d, true); }));
+    objc::register_method(g_cls_accel_enc, "copyAccelerationStructure:toAccelerationStructure:", ::machlator::x86::host_fn(+[](AccelEncoder* e, objc::SEL, AccelStruct* s, AccelStruct* d) { enc_copy(e, s, d, false); }));
+    objc::register_method(g_cls_accel_enc, "endEncoding", ::machlator::x86::host_fn(+[](AccelEncoder*, objc::SEL) {}));
+    objc::register_method(g_cls_accel_enc, "setLabel:", ::machlator::x86::host_fn(&objc::unkept_arg_method));
+    objc::register_method(g_cls_accel_enc, "useResource:usage:", ::machlator::x86::host_fn(+[](AccelEncoder*, objc::SEL, void*, uint64_t) {}));
+    objc::register_method(g_cls_accel_enc, "useResources:count:usage:", ::machlator::x86::host_fn(+[](AccelEncoder*, objc::SEL, void*, uint64_t, uint64_t) {}));
+    objc::register_method(g_cls_accel_enc, "useHeap:", ::machlator::x86::host_fn(+[](AccelEncoder*, objc::SEL, void*) {}));
 
-    objc::register_method(g_cls_device, "accelerationStructureSizesWithDescriptor:", reinterpret_cast<objc::IMP>(&dev_accel_sizes));
-    objc::register_method(g_cls_device, "newAccelerationStructureWithSize:", reinterpret_cast<objc::IMP>(&dev_new_accel));
+    objc::register_method(g_cls_device, "accelerationStructureSizesWithDescriptor:", ::machlator::x86::host_fn(&dev_accel_sizes));
+    objc::register_method(g_cls_device, "newAccelerationStructureWithSize:", ::machlator::x86::host_fn(&dev_new_accel));
     // The size and alignment an acceleration structure of `size` bytes takes in a heap.
     objc::register_method(g_cls_device, "heapAccelerationStructureSizeAndAlignWithSize:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLDevice*, objc::SEL, uint64_t size) -> MTLSizeAndAlign {
+        ::machlator::x86::host_fn(+[](MlrMTLDevice*, objc::SEL, uint64_t size) -> MTLSizeAndAlign {
             return {(size + 255) & ~255ULL, 256};
         }));
     if (heap_cls) {
         objc::register_method(heap_cls, "newAccelerationStructureWithSize:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL s, uint64_t size) -> void* {
+            ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL s, uint64_t size) -> void* {
                 return dev_new_accel(g_default_device, s, size);
             }));
         objc::register_method(heap_cls, "newAccelerationStructureWithSize:offset:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL s, uint64_t size, uint64_t) -> void* {
+            ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL s, uint64_t size, uint64_t) -> void* {
                 return dev_new_accel(g_default_device, s, size);
             }));
     }
-    objc::register_method(g_cls_cmd_buf, "accelerationStructureCommandEncoder", reinterpret_cast<objc::IMP>(&cb_accel_encoder));
+    objc::register_method(g_cls_cmd_buf, "accelerationStructureCommandEncoder", ::machlator::x86::host_fn(&cb_accel_encoder));
 
     // Functions by descriptor or with constant values: the values specialise the function
     // (lib_new_function_with_constants, 0.1.105; before, only the name was used -- Cyberpunk's caches declare no
@@ -1213,98 +1213,98 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
         set_retained(d->specialized_name, nullptr);
         set_retained(d->constant_values, nullptr);
     };
-    objc::register_method(g_cls_fn_desc, "init", reinterpret_cast<objc::IMP>(+[](FunctionDesc* d, objc::SEL) -> void* {
+    objc::register_method(g_cls_fn_desc, "init", ::machlator::x86::host_fn(+[](FunctionDesc* d, objc::SEL) -> void* {
         construct_defaults(d);
         if (d) objc::set_object_dtor(d, fn_desc_dtor);
         return d;
     }));
-    objc::register_class_method(g_cls_fn_desc, "functionDescriptor", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+    objc::register_class_method(g_cls_fn_desc, "functionDescriptor", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
         auto* d = alloc_with_defaults<FunctionDesc>(c);
         objc::set_object_dtor(d, fn_desc_dtor);
         return objc::autorelease_object(d);
     }));
-    objc::register_method(g_cls_fn_desc, "setName:", reinterpret_cast<objc::IMP>(+[](FunctionDesc* d, objc::SEL, objc::ObjcObject* v) { if (d) set_retained(d->name, v); }));
-    objc::register_method(g_cls_fn_desc, "name", reinterpret_cast<objc::IMP>(+[](FunctionDesc* d, objc::SEL) -> void* { return d ? d->name : nullptr; }));
-    objc::register_method(g_cls_fn_desc, "setSpecializedName:", reinterpret_cast<objc::IMP>(+[](FunctionDesc* d, objc::SEL, objc::ObjcObject* v) { if (d) set_retained(d->specialized_name, v); }));
-    objc::register_method(g_cls_fn_desc, "specializedName", reinterpret_cast<objc::IMP>(+[](FunctionDesc* d, objc::SEL) -> void* { return d ? d->specialized_name : nullptr; }));
-    objc::register_method(g_cls_fn_desc, "setConstantValues:", reinterpret_cast<objc::IMP>(+[](FunctionDesc* d, objc::SEL, objc::ObjcObject* v) { if (d) set_retained(d->constant_values, v); }));
-    objc::register_method(g_cls_fn_desc, "constantValues", reinterpret_cast<objc::IMP>(+[](FunctionDesc* d, objc::SEL) -> void* { return d ? d->constant_values : nullptr; }));
+    objc::register_method(g_cls_fn_desc, "setName:", ::machlator::x86::host_fn(+[](FunctionDesc* d, objc::SEL, objc::ObjcObject* v) { if (d) set_retained(d->name, v); }));
+    objc::register_method(g_cls_fn_desc, "name", ::machlator::x86::host_fn(+[](FunctionDesc* d, objc::SEL) -> void* { return d ? d->name : nullptr; }));
+    objc::register_method(g_cls_fn_desc, "setSpecializedName:", ::machlator::x86::host_fn(+[](FunctionDesc* d, objc::SEL, objc::ObjcObject* v) { if (d) set_retained(d->specialized_name, v); }));
+    objc::register_method(g_cls_fn_desc, "specializedName", ::machlator::x86::host_fn(+[](FunctionDesc* d, objc::SEL) -> void* { return d ? d->specialized_name : nullptr; }));
+    objc::register_method(g_cls_fn_desc, "setConstantValues:", ::machlator::x86::host_fn(+[](FunctionDesc* d, objc::SEL, objc::ObjcObject* v) { if (d) set_retained(d->constant_values, v); }));
+    objc::register_method(g_cls_fn_desc, "constantValues", ::machlator::x86::host_fn(+[](FunctionDesc* d, objc::SEL) -> void* { return d ? d->constant_values : nullptr; }));
     MLR_RT_PROP(g_cls_fn_desc, FunctionDesc, "setOptions:", "options", uint64_t, options)
     objc::register_method(g_cls_library, "newFunctionWithDescriptor:error:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLLibrary* lib, objc::SEL s, FunctionDesc* d, void** err) -> void* {
+        ::machlator::x86::host_fn(+[](MlrMTLLibrary* lib, objc::SEL s, FunctionDesc* d, void** err) -> void* {
             if (err) *err = nullptr;
             if (!d || !d->name) return nullptr;
             return lib_new_function_with_constants(lib, s, d->name, d->constant_values);
         }));
     objc::register_method(g_cls_library, "newFunctionWithName:constantValues:error:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLLibrary* lib, objc::SEL s, void* name, void* values, void** err) -> void* {
+        ::machlator::x86::host_fn(+[](MlrMTLLibrary* lib, objc::SEL s, void* name, void* values, void** err) -> void* {
             if (err) *err = nullptr;
             return lib_new_function_with_constants(lib, s, name, values);
         }));
     // The asynchronous form (Frostpunk 2, 0.1.104: unimplemented selector): the function is made here and the handler
     // ^(function, error) runs before the call returns; the function is the handler's to retain, as with Metal.
     objc::register_method(g_cls_library, "newFunctionWithName:constantValues:completionHandler:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLLibrary* lib, objc::SEL s, void* name, void* values, void* block) {
+        ::machlator::x86::host_fn(+[](MlrMTLLibrary* lib, objc::SEL s, void* name, void* values, void* block) {
             struct Block {
                 void* isa;
                 int32_t flags, reserved;
                 void (*invoke)(void*, void*, void*);
             };
             void* fn = lib_new_function_with_constants(lib, s, name, values);
-            if (auto* b = static_cast<Block*>(block); b && b->invoke) b->invoke(b, fn, nullptr);
+            if (auto* b = static_cast<Block*>(block); b && b->invoke) ::machlator::x86::callable(b->invoke)(b, fn, nullptr);
             if (fn) objc::release_object(static_cast<objc::ObjcObject*>(fn));
         }));
     objc::register_method(g_cls_library, "newFunctionWithDescriptor:completionHandler:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLLibrary* lib, objc::SEL s, FunctionDesc* d, void* block) {
+        ::machlator::x86::host_fn(+[](MlrMTLLibrary* lib, objc::SEL s, FunctionDesc* d, void* block) {
             struct Block {
                 void* isa;
                 int32_t flags, reserved;
                 void (*invoke)(void*, void*, void*);
             };
             void* fn = d && d->name ? lib_new_function_with_constants(lib, s, d->name, d->constant_values) : nullptr;
-            if (auto* b = static_cast<Block*>(block); b && b->invoke) b->invoke(b, fn, nullptr);
+            if (auto* b = static_cast<Block*>(block); b && b->invoke) ::machlator::x86::callable(b->invoke)(b, fn, nullptr);
             if (fn) objc::release_object(static_cast<objc::ObjcObject*>(fn));
         }));
     // The asynchronous form the game's ray tracing pipeline code also uses: the pipeline is built right here and the
     // handler ^(pipelineState, reflection, error) runs before the call returns. The state is the handler's to
     // retain, as with Metal.
     objc::register_method(g_cls_device, "newComputePipelineStateWithFunction:options:completionHandler:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLDevice* dev, objc::SEL s, MlrMTLFunction* fn, uint64_t, void* block) {
+        ::machlator::x86::host_fn(+[](MlrMTLDevice* dev, objc::SEL s, MlrMTLFunction* fn, uint64_t, void* block) {
             struct Block {
                 void* isa;
                 int32_t flags, reserved;
                 void (*invoke)(void*, void*, void*, void*);
             };
             void* pso = dev_new_compute_pso(dev, s, fn, nullptr);
-            if (auto* b = static_cast<Block*>(block); b && b->invoke) b->invoke(b, pso, nullptr, nullptr);
+            if (auto* b = static_cast<Block*>(block); b && b->invoke) ::machlator::x86::callable(b->invoke)(b, pso, nullptr, nullptr);
             if (pso) objc::release_object(static_cast<objc::ObjcObject*>(pso));
         }));
 
     g_cls_linked = objc::register_class("MTLLinkedFunctions", nsobj, sizeof(LinkedFunctions));
     static const auto linked_dtor = +[](objc::ObjcObject* o) { set_retained(static_cast<LinkedFunctions*>(o)->functions, nullptr); };
-    objc::register_method(g_cls_linked, "init", reinterpret_cast<objc::IMP>(+[](LinkedFunctions* l, objc::SEL) -> void* {
+    objc::register_method(g_cls_linked, "init", ::machlator::x86::host_fn(+[](LinkedFunctions* l, objc::SEL) -> void* {
         construct_defaults(l);
         if (l) objc::set_object_dtor(l, linked_dtor);
         return l;
     }));
-    objc::register_class_method(g_cls_linked, "linkedFunctions", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+    objc::register_class_method(g_cls_linked, "linkedFunctions", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
         auto* l = alloc_with_defaults<LinkedFunctions>(c);
         objc::set_object_dtor(l, linked_dtor);
         return objc::autorelease_object(l);
     }));
-    objc::register_method(g_cls_linked, "setFunctions:", reinterpret_cast<objc::IMP>(+[](LinkedFunctions* l, objc::SEL, objc::ObjcObject* v) { if (l) set_retained(l->functions, v); }));
-    objc::register_method(g_cls_linked, "functions", reinterpret_cast<objc::IMP>(+[](LinkedFunctions* l, objc::SEL) -> void* { return l ? l->functions : nullptr; }));
+    objc::register_method(g_cls_linked, "setFunctions:", ::machlator::x86::host_fn(+[](LinkedFunctions* l, objc::SEL, objc::ObjcObject* v) { if (l) set_retained(l->functions, v); }));
+    objc::register_method(g_cls_linked, "functions", ::machlator::x86::host_fn(+[](LinkedFunctions* l, objc::SEL) -> void* { return l ? l->functions : nullptr; }));
     // groups (call site label -> functions it may call) only narrows Metal's indirect calls; air_rt_link.cpp turns every
     // indirect call into a switch over all linked functions, so the hint is accepted and dropped (Control's d3d.dylib).
-    objc::register_method(g_cls_linked, "setGroups:", reinterpret_cast<objc::IMP>(+[](LinkedFunctions*, objc::SEL, objc::ObjcObject* v) {
+    objc::register_method(g_cls_linked, "setGroups:", ::machlator::x86::host_fn(+[](LinkedFunctions*, objc::SEL, objc::ObjcObject* v) {
         if (v && log_first_time("MTLLinkedFunctions.setGroups")) {
             MLR_LOGI(kTag, "MTLLinkedFunctions setGroups: accepted and ignored (indirect calls switch over all linked functions)");
         }
     }));
-    objc::register_method(g_cls_linked, "groups", reinterpret_cast<objc::IMP>(+[](LinkedFunctions*, objc::SEL) -> void* { return nullptr; }));
+    objc::register_method(g_cls_linked, "groups", ::machlator::x86::host_fn(+[](LinkedFunctions*, objc::SEL) -> void* { return nullptr; }));
 
     g_cls_fn_handle = objc::register_class("MlrMTLFunctionHandle", nsobj, sizeof(FunctionHandle));
-    objc::register_method(g_cls_fn_handle, "device", reinterpret_cast<objc::IMP>(+[](FunctionHandle*, objc::SEL) -> void* { return g_default_device; }));
+    objc::register_method(g_cls_fn_handle, "device", ::machlator::x86::host_fn(+[](FunctionHandle*, objc::SEL) -> void* { return g_default_device; }));
     for (auto [cls, name, ctor] : {std::tuple{&g_cls_vft_desc, "MTLVisibleFunctionTableDescriptor", "visibleFunctionTableDescriptor"},
                                    std::tuple{&g_cls_ift_desc, "MTLIntersectionFunctionTableDescriptor", "intersectionFunctionTableDescriptor"}}) {
         *cls = objc::register_class(name, nsobj, sizeof(FunctionTableDesc));
@@ -1313,24 +1313,24 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
         MLR_RT_PROP(*cls, FunctionTableDesc, "setFunctionCount:", "functionCount", uint64_t, function_count)
     }
     g_cls_fn_table = objc::register_class("MlrMTLFunctionTable", nsobj, sizeof(FunctionTable));
-    objc::register_method(g_cls_fn_table, "device", reinterpret_cast<objc::IMP>(+[](FunctionTable*, objc::SEL) -> void* { return g_default_device; }));
+    objc::register_method(g_cls_fn_table, "device", ::machlator::x86::host_fn(+[](FunctionTable*, objc::SEL) -> void* { return g_default_device; }));
     objc::add_protocols(g_cls_fn_table, {"MTLVisibleFunctionTable", "MTLIntersectionFunctionTable", "MTLResource", "MTLAllocation"});
-    objc::register_method(g_cls_fn_table, "setFunction:atIndex:", reinterpret_cast<objc::IMP>(+[](FunctionTable* t, objc::SEL, FunctionHandle* h, uint64_t i) {
+    objc::register_method(g_cls_fn_table, "setFunction:atIndex:", ::machlator::x86::host_fn(+[](FunctionTable* t, objc::SEL, FunctionHandle* h, uint64_t i) {
         table_set(t, i, h && h->isa == g_cls_fn_handle ? h->id : 0);
     }));
     // An entry served by Metal's own triangle test: no function, the candidate is a hit.
     objc::register_method(g_cls_fn_table, "setOpaqueTriangleIntersectionFunctionWithSignature:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](FunctionTable* t, objc::SEL, uint64_t, uint64_t i) { table_set(t, i, 0); }));
+        ::machlator::x86::host_fn(+[](FunctionTable* t, objc::SEL, uint64_t, uint64_t i) { table_set(t, i, 0); }));
     // Buffers bound to the table's functions: the game's intersection functions take everything from the payload.
-    objc::register_method(g_cls_fn_table, "setBuffer:offset:atIndex:", reinterpret_cast<objc::IMP>(+[](FunctionTable*, objc::SEL, void* b, uint64_t, uint64_t i) {
+    objc::register_method(g_cls_fn_table, "setBuffer:offset:atIndex:", ::machlator::x86::host_fn(+[](FunctionTable*, objc::SEL, void* b, uint64_t, uint64_t i) {
         if (b) refuse("a buffer bound to an intersection function table (ignored), index", i);
     }));
-    objc::register_method(g_cls_fn_table, "gpuResourceID", reinterpret_cast<objc::IMP>(+[](FunctionTable* t, objc::SEL) -> uint64_t { return t ? t->buf.device_address : 0; }));
-    objc::register_method(g_cls_fn_table, "setLabel:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
+    objc::register_method(g_cls_fn_table, "gpuResourceID", ::machlator::x86::host_fn(+[](FunctionTable* t, objc::SEL) -> uint64_t { return t ? t->buf.device_address : 0; }));
+    objc::register_method(g_cls_fn_table, "setLabel:", ::machlator::x86::host_fn(&objc::unkept_arg_method));
 
-    objc::register_method(g_cls_compute_pso, "functionHandleWithFunction:", reinterpret_cast<objc::IMP>(&pso_function_handle));
-    objc::register_method(g_cls_compute_pso, "newVisibleFunctionTableWithDescriptor:", reinterpret_cast<objc::IMP>(&pso_new_table));
-    objc::register_method(g_cls_compute_pso, "newIntersectionFunctionTableWithDescriptor:", reinterpret_cast<objc::IMP>(&pso_new_table));
+    objc::register_method(g_cls_compute_pso, "functionHandleWithFunction:", ::machlator::x86::host_fn(&pso_function_handle));
+    objc::register_method(g_cls_compute_pso, "newVisibleFunctionTableWithDescriptor:", ::machlator::x86::host_fn(&pso_new_table));
+    objc::register_method(g_cls_compute_pso, "newIntersectionFunctionTableWithDescriptor:", ::machlator::x86::host_fn(&pso_new_table));
     // The kernel reads its tables and its top-level structure through the ids the game writes into memory; binding
     // them at a buffer index adds nothing here.
     for (const char* sel : {"setIntersectionFunctionTable:atBufferIndex:", "setVisibleFunctionTable:atBufferIndex:",

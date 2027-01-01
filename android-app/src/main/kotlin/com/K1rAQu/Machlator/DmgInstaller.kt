@@ -206,8 +206,8 @@ class DmgInstaller(
         val consumeRoom: Long = -1,
         val imageBytes: Long = 0,
         /**
-         * The processors the bundle's programs are for ("x86_64"), when none of them is for arm64: such a game does not
-         * run here. Null when one is, or when that could not be found out.
+         * The processors the bundle's programs are for ("x86_64"), when none of them is for one that runs here
+         * ([MachO.Info.runs]). Null when one is, or when that could not be found out.
          */
         val foreignCpu: String? = null,
         /** The bundle's version and identifier, by the rules of [MacBundles.inspect]; "" for a version it does not state. */
@@ -280,7 +280,7 @@ class DmgInstaller(
             }
             cpus += MachO.probe(head, head.size).cpuTypes
         }
-        return if (cpus.isEmpty() || MachO.CPU_ARM64 in cpus) null else cpus.joinToString(" + ") { MachO.cpuName(it) }
+        return if (cpus.isEmpty() || MachO.Info(cpus.toList(), true).runs != null) null else cpus.joinToString(" + ") { MachO.cpuName(it) }
     }
 
     /** The files of a bundle as an installation needs them: where each file's data is, the folders, the links. */
@@ -1025,7 +1025,8 @@ class DmgInstaller(
         if (acceptSealMismatch) leftOutEmpty = removeEmptyButSigned(plan)
         // Links of the bundle, as copies of what they point at. Made anew on every pass through here, so a run that was
         // stopped in the middle leaves nothing half-copied.
-        linksNotMade = BundleLinks.materialize(plan.into, plan.links)
+        val why = HashMap<String, String>()
+        linksNotMade = BundleLinks.materialize(plan.into, plan.links, why).map { p -> why[p]?.let { "$p ($it)" } ?: p }
         state.finished = true
         writeState(state)
         return finish(plan, progress, stop)

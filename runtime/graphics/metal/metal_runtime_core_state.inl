@@ -390,6 +390,7 @@ struct InflightPipeline {
     const uint8_t* air[2];  // the AIR bitcode it was translated from (offline repro: air_corpus)
     size_t air_bytes[2];
     char spv_tag[2][32];
+    size_t words[2];  // of the shaders, also of one no longer in memory
     // Where the SPIR-V / AIR can be read when the function no longer holds them in memory (drop_fn_sources).
     char spv_file[2][224];
     char air_file[2][224];
@@ -411,6 +412,7 @@ void inflight_set_stage(InflightPipeline* s, int i, MlrMTLFunction* f) {
     f = valid_fn(f);
     s->spv[i] = (f && !f->spirv.empty()) ? f->spirv.data() : nullptr;
     s->spv_words[i] = f ? f->spirv.size() : 0;
+    s->words[i] = f ? f->spirv_words : 0;
     s->air[i] = (f && !f->meta.bitcode.empty()) ? f->meta.bitcode.data() : nullptr;
     s->air_bytes[i] = f ? f->meta.bitcode.size() : 0;
     s->spv_file[i][0] = '\0';
@@ -440,6 +442,22 @@ void note_link_crashed(int crash_tid, void (*emit)(const char*)) {
         (void)!::write(fd, s.desc, strnlen(s.desc, sizeof(s.desc)));
         ::close(fd);
         emit("  The driver crashed while it linked a pipeline from its parts: from the next start on this game's pipelines are compiled whole\n");
+        return;
+    }
+}
+// A crash inside a compile: the shader gets a strike, the longer one of two (metal_runtime_compiler_crash.hpp). From the crash handler too.
+void note_shader_crashed(int crash_tid, void (*emit)(const char*)) {
+    for (auto& s : g_inflight) {
+        if (s.tid.load(std::memory_order_acquire) != crash_tid || std::strncmp(s.desc, kLinkInFlight, sizeof(kLinkInFlight) - 1) == 0) continue;
+        const int longer = s.words[1] > s.words[0] ? 1 : 0;
+        char entry[15 + sizeof(compiler_crash::g_rest)];
+        const size_t n = s.words[longer] != 0 ? compiler_crash::entry(s.spv_tag[longer], entry) : 0;
+        const int fd = n != 0 ? ::open(compiler_crash::g_file, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644) : -1;
+        if (fd < 0) return;
+        const bool written = ::write(fd, entry, n) == static_cast<ssize_t>(n);
+        ::close(fd);
+        if (!written) return;
+        emit("  The driver's compiler crashed on a shader: from the next start on it is compiled without optimisations, and left out if that crashes too\n");
         return;
     }
 }
@@ -1262,6 +1280,18 @@ std::atomic<bool> g_fb_fetch_on{false};
 // earlier fragments of the same pixel wrote, in primitive order, like Metal. Without it a by-region barrier separates
 // draws of fetch pipelines (fetch_barrier_locked).
 bool g_fetch_raster_order = false;
+// Only the pipelines that read the attachments are made for that order, the others as in a pass without fetch (Turnip,
+// MACHLATOR_FETCH_READERS=0: all of them, as up to 0.6.51); FetchOrder says where barriers stand between the two kinds.
+// Turnip draws every pipeline of a subpass with input attachments in the mode that flushes the colour cache wherever two
+// triangles overlap, whether its shader reads or not: Sniper Elite 4 drew 300 draws of its scene pass that way for the 25
+// that read (13.6-14.5 ns a vertex against 1.2-3.5 in its other passes, log 0.6.51 202905).
+// Vulkan does not call such a pipeline compatible with the pass (the input attachments differ). Turnip takes only the
+// formats, the samples and this mode from the pass a pipeline is made with (tu_pipeline.cc), hence for Turnip alone.
+bool g_fetch_readers = false;
+bool fetch_readers_wanted() {
+    const char* const v = std::getenv("MACHLATOR_FETCH_READERS");
+    return !(v && v[0] == '0');
+}
 std::mutex g_fetch_pool_mtx;
 std::vector<VkDescriptorPool> g_fetch_pools MLR_GUARDED_BY(g_fetch_pool_mtx);
 // Framebuffer -> its input attachment set (allocated with the framebuffer, freed when it is destroyed).

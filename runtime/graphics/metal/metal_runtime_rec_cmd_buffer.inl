@@ -297,7 +297,7 @@ PsoVariant* add_pso_variant(MlrMTLRenderPipelineState* pso, const RtSignature& s
 // Null as gfx_slot_pipeline.
 VkPipeline resolve_pso_variant(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso, bool debug_vs,
                                bool clamp, VkPrimitiveTopology topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
-    const RtSignature& sig = (enc->active_render_pass != VK_NULL_HANDLE) ? enc->active_sig : pso->sig;
+    const RtSignature& sig = (enc->active_render_pass != VK_NULL_HANDLE) ? enc->sig_for(pso) : pso->sig;
     const DrawWait waits = debug_vs ? DrawWait::kDebugVs : draw_waits_because(enc, pso);
     PsoVariant* v = find_pso_variant(pso, sig, debug_vs, clamp, topo, DrawVariant::kOwn);
     if (!v) {
@@ -313,8 +313,9 @@ VkPipeline draw_variant(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineSta
     if (enc->active_render_pass == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     const bool clamp = g_static_depth_clamp && enc->raster.depth_clip_mode == 1 && g_depth_clamp_allowed.load(std::memory_order_relaxed);
     constexpr VkPrimitiveTopology topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    PsoVariant* v = find_pso_variant(pso, enc->active_sig, false, clamp, topo, variant);
-    if (!v) v = add_pso_variant(pso, enc->active_sig, false, clamp, topo, /*background=*/true, variant);
+    const RtSignature& sig = enc->sig_for(pso);
+    PsoVariant* v = find_pso_variant(pso, sig, false, clamp, topo, variant);
+    if (!v) v = add_pso_variant(pso, sig, false, clamp, topo, /*background=*/true, variant);
     return v->slot.pending() ? VK_NULL_HANDLE : v->slot.value;
 }
 
@@ -350,7 +351,7 @@ VkPipeline resolve_pso_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPip
         }
     }
     if (clamp) return resolve_pso_variant(enc, pso, false, true);
-    if (enc->active_render_pass == VK_NULL_HANDLE || enc->active_sig == pso->sig) {
+    if (enc->active_render_pass == VK_NULL_HANDLE || enc->sig_for(pso) == pso->sig) {
         return render_pso_main_pipeline(enc, pso, draw_waits_because(enc, pso));
     }
     return resolve_pso_variant(enc, pso, false, false);
@@ -383,7 +384,7 @@ VkPipeline draw_fallback_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderP
     }
     if (pso->fetch || pso->mesh) return VK_NULL_HANDLE;
     // Made for other attachment formats than this pass has: not valid in it.
-    if (enc->active_render_pass != VK_NULL_HANDLE && !(enc->active_sig == pso->sig)) return VK_NULL_HANDLE;
+    if (enc->active_render_pass != VK_NULL_HANDLE && !(enc->sig_for(pso) == pso->sig)) return VK_NULL_HANDLE;
     const VkPipeline p = render_pso_main_pipeline(enc, pso, DrawWait::kNoVariant);
     if (p != VK_NULL_HANDLE) {
         enc->bound_pipeline = p;

@@ -11,6 +11,7 @@
 #include "../core/logger.hpp"
 #include "../loader/dyld_compat.hpp"
 #include "../loader/symbol_resolver.hpp"
+#include "../x86/guest.hpp"
 #include "darwin_tsd.hpp"
 #include "swift_ticks.hpp"
 
@@ -88,7 +89,7 @@ void register_swift_support(loader::SymbolResolver& resolver, loader::DyldRuntim
     s_name = program_name;
     s_progname = s_name.c_str();
     auto reg = [&](const char* name, auto fn) {
-        resolver.register_host_library_symbol("libSystem.B.dylib", name, reinterpret_cast<void*>(fn));
+        resolver.register_host_library_symbol("libSystem.B.dylib", name, ::machlator::x86::host_fn(fn));
     };
     reg("__NSGetMachExecuteHeader", &machexec_header);
     reg("___progname", &s_progname);

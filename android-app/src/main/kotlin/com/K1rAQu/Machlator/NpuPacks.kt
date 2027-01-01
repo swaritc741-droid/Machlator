@@ -264,7 +264,7 @@ object NpuPacks {
     }
 
     /** Calls [each] with every file of the archive; what it is, the first bytes tell, not the name. */
-    private fun entries(raw: InputStream, each: (String, InputStream) -> Unit) {
+    fun entries(raw: InputStream, each: (String, InputStream) -> Unit) {
         val input = BufferedInputStream(raw, 1 shl 16)
         input.mark(16)
         val h = ByteArray(6)

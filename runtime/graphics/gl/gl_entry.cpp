@@ -1,6 +1,6 @@
 // The host's EGL, and the gl* functions a game imports or looks up: bound to the host GL's own entry points, so no
 // runtime code runs per call, except for the few functions whose Apple and Linux calling conventions differ (thunks,
-// tools/gen_gl_entries.py).
+// tools/gen_gl_entries.py) and for draws, clears and copies (gl_frame_shot.hpp: one test of a flag).
 
 #include <dlfcn.h>
 
@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -16,12 +17,21 @@
 #include <vector>
 
 #include "../../core/logger.hpp"
+#include "../../x86/guest.hpp"
 #ifdef __ANDROID__
+#include <fcntl.h>
+#include <pthread.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <cstdlib>
+#include <thread>
 
 #include "../vulkan/vk_context.hpp"
 #endif
 #include "gl_api.hpp"
+#include "gl_frame_shot.hpp"
+#include "gl_surface_texture.hpp"
 #include "gl_host.hpp"
 #include "gl_shader_source.hpp"
 
@@ -50,6 +60,7 @@ extern "C" __attribute__((visibility("hidden"))) void* g_gl_thunk_targets[];
 
 namespace machlator::gfx::gl {
 #include "gl_entries.inc"
+#include "gl_signatures.inc"
 }  // namespace machlator::gfx::gl
 
 extern "C" {
@@ -131,6 +142,41 @@ void hand_vulkan_to_zink() {
 }
 #endif
 
+#ifdef __ANDROID__
+// Mesa tells what goes wrong below OpenGL (a shader the Vulkan driver refuses: such draws are left out, and OpenGL knows
+// of no error) to the phone's system log alone. It takes a file besides: the end of a pipe, whose lines come into the
+// game's log. A message that repeats with every draw is cut off after kMost.
+void hear_mesa() {
+    int ends[2];
+    if (std::getenv("MESA_LOG_FILE") || pipe2(ends, O_CLOEXEC) != 0) return;
+    char path[40];
+    std::snprintf(path, sizeof(path), "/proc/self/fd/%d", ends[1]);  // stays open: Mesa opens it at its first message
+    setenv("MESA_LOG_FILE", path, 1);
+    std::thread([from = ends[0]] {
+        pthread_setname_np(pthread_self(), "MLR-MesaLog");
+        constexpr int kMost = 200;
+        int said = 0;
+        std::string line;
+        char part[512];
+        for (;;) {
+            const ssize_t n = read(from, part, sizeof(part));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return;
+            for (ssize_t i = 0; i < n; ++i) {
+                if (part[i] != '\n') {
+                    if (line.size() < 900) line += part[i];
+                    continue;
+                }
+                if (!line.empty() && said < kMost) {
+                    MLR_LOGW(kTag, "Mesa: %s%s", line.c_str(), ++said == kMost ? " (the last one written down)" : "");
+                }
+                line.clear();
+            }
+        }
+    }).detach();
+}
+#endif
+
 bool has_ext(const char* list, const char* name) {
     if (!list) return false;
     const size_t n = std::strlen(name);
@@ -171,7 +217,10 @@ void init_egl() {
     }
 #ifdef __ANDROID__
     hand_vulkan_to_zink();
+    hear_mesa();
 #endif
+    // Apple's GLSL compiler takes an #extension line after the first declaration, Mesa only with this option of its own.
+    setenv("allow_glsl_extension_directive_midshader", "true", 0);
     e.dpy = e.GetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, nullptr, nullptr);
     EGLint major = 0, minor = 0;
     if (!e.dpy || !e.Initialize(e.dpy, &major, &minor)) {
@@ -182,6 +231,10 @@ void init_egl() {
     e.surfaceless = has_ext(exts, "EGL_KHR_surfaceless_context");
     e.colorspace = has_ext(exts, "EGL_KHR_gl_colorspace");
     e.dma_buf = has_ext(exts, "EGL_EXT_image_dma_buf_import") && has_ext(exts, "EGL_EXT_image_dma_buf_import_modifiers");
+    if (!has_ext(exts, "EGL_KHR_fence_sync") || !has_ext(exts, "EGL_ANDROID_native_fence_sync") || !load_gl(e.CreateSync, "eglCreateSyncKHR") ||
+        !load_gl(e.DestroySync, "eglDestroySyncKHR") || !load_gl(e.DupNativeFenceFD, "eglDupNativeFenceFDANDROID")) {
+        e.CreateSync = nullptr, e.DestroySync = nullptr, e.DupNativeFenceFD = nullptr;
+    }
     ok = load_gl(e.GetIntegerv, "glGetIntegerv") && load_gl(e.IsEnabled, "glIsEnabled") &&
          load_gl(e.Enable, "glEnable") && load_gl(e.Disable, "glDisable") && load_gl(e.GenTextures, "glGenTextures") &&
          load_gl(e.DeleteTextures, "glDeleteTextures") && load_gl(e.BindTexture, "glBindTexture") &&
@@ -214,9 +267,9 @@ void init_egl() {
         MLR_LOGE(kTag, "EGL: the host GL lacks a function the runtime calls: no OpenGL");
         return;
     }
-    MLR_LOGI(kTag, "EGL %d.%d (%s, %s): surfaceless contexts %s, sRGB pbuffers %s, dma-buf import %s", major, minor,
+    MLR_LOGI(kTag, "EGL %d.%d (%s, %s): surfaceless contexts %s, sRGB pbuffers %s, dma-buf import %s, fences for the GPU %s", major, minor,
              e.QueryString(e.dpy, EGL_VENDOR), e.QueryString(e.dpy, EGL_VERSION), e.surfaceless ? "yes" : "no",
-             e.colorspace ? "yes" : "no", e.dma_buf ? "yes" : "no");
+             e.colorspace ? "yes" : "no", e.dma_buf ? "yes" : "no", e.CreateSync ? "yes" : "no");
     g_egl_ok = true;
 }
 
@@ -372,6 +425,41 @@ void mac_glShaderSource(GLuint shader, GLsizei count, const char* const* strings
     host(shader, 1, &text, nullptr);
 }
 
+// What a shader's or a program's state is asked with. One that failed is logged with its compiler's words: the host reports
+// none of them by itself when a program does not link. The game asks here, so nothing is waited for on its account.
+constexpr GLenum GL_COMPILE_STATUS = 0x8B81, GL_LINK_STATUS = 0x8B82;
+enum class Asked { kShader, kProgram, kEither };  // kEither: ARB_shader_objects
+template <Asked kWhat>
+void mac_glGetStatus(GLuint object, GLenum name, GLint* data) {
+    static const auto host = reinterpret_cast<void (*)(GLuint, GLenum, GLint*)>(
+        gl_proc(kWhat == Asked::kShader ? "glGetShaderiv" : kWhat == Asked::kProgram ? "glGetProgramiv" : "glGetObjectParameterivARB"));
+    static const auto words = reinterpret_cast<void (*)(GLuint, GLsizei, GLsizei*, char*)>(
+        gl_proc(kWhat == Asked::kShader ? "glGetShaderInfoLog" : kWhat == Asked::kProgram ? "glGetProgramInfoLog" : "glGetInfoLogARB"));
+    if (!data || !words || (name != GL_COMPILE_STATUS && name != GL_LINK_STATUS)) return host(object, name, data);
+    GLint state = -1;  // stays so when the host refuses the question
+    host(object, name, &state);
+    if (state != -1) *data = state;
+    if (state != 0) return;
+    static std::atomic<uint32_t> s_logged{0};
+    if (s_logged.fetch_add(1, std::memory_order_relaxed) >= 24) return;
+    char text[1200] = {};
+    words(object, sizeof(text), nullptr, text);
+    MLR_LOGW(kTag, "OpenGL: %s %u %s: %s", name == GL_LINK_STATUS ? "program" : "shader", object,
+             name == GL_LINK_STATUS ? "does not link" : "does not compile", text[0] ? text : "(no reason given)");
+}
+
+enum class Made { kCompiled, kLinked, kCompiledArb, kLinkedArb };
+template <Made kWhat>
+void mac_glMake(GLuint object) {
+    static const auto host = reinterpret_cast<void (*)(GLuint)>(
+        gl_proc(kWhat == Made::kCompiled      ? "glCompileShader"
+                : kWhat == Made::kLinked      ? "glLinkProgram"
+                : kWhat == Made::kCompiledArb ? "glCompileShaderARB"
+                                              : "glLinkProgramARB"));
+    host(object);
+    settle();
+}
+
 GLuint mac_glCreateShaderProgramv(GLenum type, GLsizei count, const char* const* strings) {
     static const auto host =
         reinterpret_cast<GLuint (*)(GLenum, GLsizei, const char* const*)>(gl_proc("glCreateShaderProgramv"));
@@ -459,11 +547,114 @@ void* gl_proc(const char* name) {
 }
 }  // namespace
 
-void* resolve_gl_import(const std::string& lib_base, const std::string& sym) {
-    if (!(lib_base.empty() || lib_base == "OpenGL" || lib_base == "libGL.dylib")) return nullptr;
-    if (sym.size() < 4 || sym[0] != '_' || sym[1] != 'g' || sym[2] != 'l') return nullptr;
-    const GlEntry* entry = find_entry(std::string_view(sym).substr(1));
-    if (!entry) return nullptr;  // macOS does not export it
+namespace {
+// GL_APPLE_vertex_array_object, _fence, _flush_buffer_range, _vertex_array_range and _texture_range are in every legacy
+// context of a Mac, and a game made for one may call them without asking. Vertex arrays and fences are done by the host's
+// own; what only saves a copy there does nothing.
+template <typename Fn>
+Fn host_gl(const char* name) {
+    return reinterpret_cast<Fn>(gl_proc(name));
+}
+
+struct AppleFences {
+    std::mutex mtx;
+    std::map<GLuint, void*> made;  // GLsync; null: named, not set yet
+    GLuint next = 1;
+};
+AppleFences& apple_fences() {
+    static auto* f = new AppleFences();
+    return *f;
+}
+void apple_gen_fences(GLsizei n, GLuint* names) {
+    AppleFences& f = apple_fences();
+    std::lock_guard lock(f.mtx);
+    for (GLsizei i = 0; names && i < n; ++i) {
+        names[i] = f.next++;
+        f.made[names[i]] = nullptr;
+    }
+}
+void drop_sync(void* sync) {
+    static const auto drop = host_gl<void (*)(void*)>("glDeleteSync");
+    if (sync && drop) drop(sync);
+}
+void apple_delete_fences(GLsizei n, const GLuint* names) {
+    AppleFences& f = apple_fences();
+    std::lock_guard lock(f.mtx);
+    for (GLsizei i = 0; names && i < n; ++i) {
+        auto it = f.made.find(names[i]);
+        if (it == f.made.end()) continue;
+        drop_sync(it->second);
+        f.made.erase(it);
+    }
+}
+void apple_set_fence(GLuint name) {
+    static const auto make = host_gl<void* (*)(uint32_t, uint32_t)>("glFenceSync");
+    AppleFences& f = apple_fences();
+    std::lock_guard lock(f.mtx);
+    void*& at = f.made[name];
+    drop_sync(at);
+    at = make ? make(0x9117 /* GL_SYNC_GPU_COMMANDS_COMPLETE */, 0) : nullptr;
+}
+unsigned char apple_is_fence(GLuint name) {
+    AppleFences& f = apple_fences();
+    std::lock_guard lock(f.mtx);
+    return f.made.count(name) ? 1 : 0;
+}
+bool apple_wait(GLuint name, uint64_t ns) {
+    static const auto wait = host_gl<uint32_t (*)(void*, uint32_t, uint64_t)>("glClientWaitSync");
+    AppleFences& f = apple_fences();
+    std::lock_guard lock(f.mtx);  // a fence deleted by another thread meanwhile would be waited for after its end
+    auto it = f.made.find(name);
+    if (it == f.made.end() || !it->second || !wait) return true;
+    const uint32_t r = wait(it->second, 1 /* GL_SYNC_FLUSH_COMMANDS_BIT */, ns);
+    return r != 0x911B /* GL_TIMEOUT_EXPIRED */;
+}
+unsigned char apple_test_fence(GLuint name) { return apple_wait(name, 0) ? 1 : 0; }
+void apple_finish_fence(GLuint name) { apple_wait(name, 1'000'000'000); }
+constexpr GLenum kFenceApple = 0x8A0B;
+unsigned char apple_test_object(GLenum kind, GLuint name) { return kind == kFenceApple ? apple_test_fence(name) : 1; }
+void apple_finish_object(GLenum kind, GLint name) {
+    if (kind == kFenceApple) return apple_finish_fence(static_cast<GLuint>(name));
+    static const auto finish = host_gl<void (*)()>("glFinish");
+    if (finish) finish();
+}
+
+// As the program calls it (host_fn), or null: not one of these.
+void* apple_function(std::string_view name) {
+    struct Same {
+        const char *apple, *host;
+    };
+    static constexpr Same kSame[] = {{"glBindVertexArrayAPPLE", "glBindVertexArray"},
+                                     {"glDeleteVertexArraysAPPLE", "glDeleteVertexArrays"},
+                                     {"glGenVertexArraysAPPLE", "glGenVertexArrays"},
+                                     {"glIsVertexArrayAPPLE", "glIsVertexArray"},
+                                     {"glFlushRenderAPPLE", "glFlush"},
+                                     {"glFinishRenderAPPLE", "glFinish"}};
+    for (const Same& s : kSame) {
+        if (name != s.apple) continue;
+        const GlEntry* e = find_entry(s.host);
+        void* fn = gl_proc(s.host);
+        if (!e || !fn) return nullptr;
+        return x86::active() ? x86::host_fn_noted(fn, kGlSignatures[e - kGlEntries].notation) : fn;
+    }
+    const auto as = [](auto* fn) { return reinterpret_cast<void*>(x86::host_fn(fn)); };
+    if (name == "glGenFencesAPPLE") return as(&apple_gen_fences);
+    if (name == "glDeleteFencesAPPLE") return as(&apple_delete_fences);
+    if (name == "glSetFenceAPPLE") return as(&apple_set_fence);
+    if (name == "glIsFenceAPPLE") return as(&apple_is_fence);
+    if (name == "glTestFenceAPPLE") return as(&apple_test_fence);
+    if (name == "glFinishFenceAPPLE") return as(&apple_finish_fence);
+    if (name == "glTestObjectAPPLE") return as(&apple_test_object);
+    if (name == "glFinishObjectAPPLE") return as(&apple_finish_object);
+    if (name == "glBufferParameteriAPPLE") return as(+[](GLenum, GLenum, GLint) {});
+    if (name == "glFlushMappedBufferRangeAPPLE") return as(+[](GLenum, intptr_t, intptr_t) {});
+    if (name == "glVertexArrayParameteriAPPLE") return as(+[](GLenum, GLint) {});
+    if (name == "glVertexArrayRangeAPPLE" || name == "glFlushVertexArrayRangeAPPLE") return as(+[](GLsizei, void*) {});
+    if (name == "glTextureRangeAPPLE") return as(+[](GLenum, GLsizei, const void*) {});
+    return nullptr;
+}
+
+void* resolve_for_arm64(const GlEntry* entry, const std::string& lib_base) {
     if (entry->bind == GlBind::kNone) {
         MLR_LOGW(kTag, "%s: not implemented (%s)", entry->name, lib_base.empty() ? "dlsym" : "import");
         return nullptr;
@@ -480,11 +671,36 @@ void* resolve_gl_import(const std::string& lib_base, const std::string& sym) {
     if (name == "glShaderSource") return reinterpret_cast<void*>(&mac_glShaderSource<false>);
     if (name == "glShaderSourceARB") return reinterpret_cast<void*>(&mac_glShaderSource<true>);
     if (name == "glCreateShaderProgramv") return reinterpret_cast<void*>(&mac_glCreateShaderProgramv);
+    if (name == "glCompileShader") return reinterpret_cast<void*>(&mac_glMake<Made::kCompiled>);
+    if (name == "glLinkProgram") return reinterpret_cast<void*>(&mac_glMake<Made::kLinked>);
+    if (name == "glCompileShaderARB") return reinterpret_cast<void*>(&mac_glMake<Made::kCompiledArb>);
+    if (name == "glLinkProgramARB") return reinterpret_cast<void*>(&mac_glMake<Made::kLinkedArb>);
+    if (name == "glGetShaderiv") return reinterpret_cast<void*>(&mac_glGetStatus<Asked::kShader>);
+    if (name == "glGetProgramiv") return reinterpret_cast<void*>(&mac_glGetStatus<Asked::kProgram>);
+    if (name == "glGetObjectParameterivARB") return reinterpret_cast<void*>(&mac_glGetStatus<Asked::kEither>);
+    if (name == "glDeleteTextures") return surface_texture_delete_entry(host);
+    host = frame_shot_entry(name, host);  // draws, clears and copies: one function more on their way
     if (entry->bind == GlBind::kDirect) return host;
     std::lock_guard lock(g_resolve_mtx);
     if (!g_gl_thunk_targets[entry->index]) MLR_LOGI(kTag, "%s: bound through a calling-convention thunk", entry->name);
     g_gl_thunk_targets[entry->index] = host;
     return kGlThunks[entry->index];
+}
+}  // namespace
+
+void* resolve_gl_import(const std::string& lib_base, const std::string& sym) {
+    // "<...>": a library linked with -undefined dynamic_lookup names none (macho_mapper.cpp)
+    if (!(lib_base.empty() || lib_base[0] == '<' || lib_base == "OpenGL" || lib_base == "libGL.dylib")) return nullptr;
+    if (sym.size() < 4 || sym[0] != '_' || sym[1] != 'g' || sym[2] != 'l') return nullptr;
+    const GlEntry* entry = find_entry(std::string_view(sym).substr(1));
+    if (!entry) return nullptr;  // macOS does not export it
+    if (entry->bind == GlBind::kNone) {
+        if (void* own = apple_function(entry->name)) return own;
+    }
+    void* fn = resolve_for_arm64(entry, lib_base);
+    if (!fn || !x86::active()) return fn;
+    const GlSignature& how = kGlSignatures[entry - kGlEntries];
+    return x86::host_fn_noted(how.host ? frame_shot_entry(entry->name, gl_proc(entry->name)) : fn, how.notation);
 }
 
 }  // namespace machlator::gfx::gl

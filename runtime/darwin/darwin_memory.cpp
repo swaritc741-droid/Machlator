@@ -3,6 +3,7 @@
 #include "freed_memory.hpp"
 #include "map_packer.hpp"
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -20,10 +21,14 @@
 #include <string>
 #include <vector>
 
+#include "../core/heap_census.hpp"
 #include "../core/logger.hpp"
+#include "../x86/guest.hpp"
 #include "../core/memory_fault_hook.hpp"
 #include "../loader/lazy_code.hpp"
+#include "../objc/objc_runtime.hpp"
 #include "../vfs/net_vfs.hpp"
+#include "no_stop.hpp"
 #include "memory_names.hpp"
 
 #ifndef PR_SET_VMA
@@ -226,10 +231,140 @@ int madvise_zero(void* addr, size_t len) {
 // Java heap and the boot image of this very process (ART). 0.1.59: Stray's second start (log 151412, 0.1.58) died in
 // ART's GC on a corrupted heap reference ("GC tried to mark invalid reference 0xa912ffd0"); a fixed mapping, unmapping
 // or protection change from the game in that range would do exactly that, so they are refused and logged.
+constexpr uintptr_t kLowEnd = uintptr_t{1} << 32;
+
+// An Intel program may be linked with a __PAGEZERO of a few pages (-pagezero_size 10000) and then owns the low addresses as
+// well. LuaJIT for x86-64 cannot do without: it names its objects by 32-bit numbers and tries low addresses until mmap
+// gives one. Deponia got none, had no Lua state and went on with a null one (0.6.63). Such a program gets what is free
+// there: found in the kernel's list of mappings, taken with MAP_FIXED_NOREPLACE, so that nothing of the phone's own
+// (Java's heap and boot image) is ever replaced; and it may change and give back only what it got this way.
+namespace low_memory {
+static std::atomic<uintptr_t> g_from{0};  // the first address the program may have; 0 = none
+static std::mutex g_mtx;                  // leaf, taken under a NoStop
+static std::map<uintptr_t, uintptr_t> g_owned;  // [begin, end), apart from each other
+
+static uintptr_t page_up(uintptr_t a) {
+    const auto ps = static_cast<uintptr_t>(getpagesize());
+    return (a + ps - 1) & ~(ps - 1);
+}
+static uintptr_t from() { return g_from.load(std::memory_order_acquire); }
+
+static bool owns(uintptr_t lo, uintptr_t hi) {
+    if (!from()) return false;
+    std::lock_guard lock(g_mtx);
+    auto it = g_owned.upper_bound(lo);
+    if (it == g_owned.begin()) return false;
+    --it;
+    return lo >= it->first && page_up(hi) <= it->second;
+}
+static void add(uintptr_t lo, uintptr_t hi) {
+    std::lock_guard lock(g_mtx);
+    auto after = g_owned.lower_bound(lo);
+    if (after != g_owned.end() && after->first == hi) {
+        hi = after->second;
+        after = g_owned.erase(after);
+    }
+    if (after != g_owned.begin()) {
+        if (auto before = std::prev(after); before->second == lo) {
+            before->second = hi;
+            return;
+        }
+    }
+    g_owned.emplace_hint(after, lo, hi);
+}
+static void remove(uintptr_t lo, uintptr_t hi) {  // inside one range: owns() said so
+    std::lock_guard lock(g_mtx);
+    auto it = g_owned.upper_bound(lo);
+    if (it == g_owned.begin()) return;
+    --it;
+    const uintptr_t end = it->second;
+    if (it->first == lo) g_owned.erase(it);
+    else it->second = lo;
+    if (hi < end) g_owned.emplace(hi, end);
+}
+
+// The first `len` free bytes at or above `at`, below 4 GiB; 0 = none. Allocates nothing.
+static uintptr_t find_free(uintptr_t at, size_t len) {
+    const int fd = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    uintptr_t candidate = page_up(at), number = 0, begin = 0, found = 0;
+    int field = 0;  // 0: the begin of a mapping, 1: its end, 2: the rest of the line
+    bool done = false;
+    char buf[4096];
+    while (!done) {
+        const ssize_t r = ::read(fd, buf, sizeof(buf));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        for (ssize_t i = 0; i < r && !done; ++i) {
+            const char c = buf[i];
+            if (c == '\n') {
+                field = 0;
+                number = 0;
+            } else if (field == 2) {
+                continue;
+            } else if (field == 0 && c == '-') {
+                begin = number;
+                number = 0;
+                field = 1;
+                if (begin >= candidate && begin - candidate >= len) {
+                    found = candidate;
+                    done = true;
+                } else if (begin >= kLowEnd) {
+                    done = true;
+                }
+            } else if (field == 1 && c == ' ') {
+                candidate = std::max(candidate, page_up(number));
+                field = 2;
+            } else {
+                number = number * 16 + static_cast<uintptr_t>(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
+            }
+        }
+    }
+    ::close(fd);
+    return found && found + len <= kLowEnd ? found : 0;
+}
+
+// `fixed`: there or nowhere. Otherwise from the wished address upwards, as on a Mac.
+static void* map(void* wish, size_t len, int prot, int lflags, int fd, off_t offset, bool fixed) {
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+    const uintptr_t first = from();
+    if (!first || len == 0 || len > kLowEnd) return MAP_FAILED;
+    lflags = (lflags & ~MAP_FIXED) | MAP_FIXED_NOREPLACE;
+    const auto wished = reinterpret_cast<uintptr_t>(wish);
+    if (fixed && (wished < first || wished + len > kLowEnd)) return MAP_FAILED;
+    uintptr_t at = fixed ? wished : page_up(std::max(wished, first));
+    for (int tries = 0; tries < 16; ++tries) {
+        if (!fixed && (at = find_free(at, len)) == 0) return MAP_FAILED;
+        void* p = ::mmap(reinterpret_cast<void*>(at), len, prot, lflags, fd, offset);
+        if (p == reinterpret_cast<void*>(at)) {
+            add(at, page_up(at + len));
+            static std::atomic<uint32_t> s_n{0};
+            if (const uint32_t n = s_n.fetch_add(1, std::memory_order_relaxed); n < 4) {
+                MLR_LOGI(kTag, "mmap(addr=%p, len=%zu) below 4 GiB for the program: %p", wish, len, p);
+            }
+            return p;
+        }
+        if (p != MAP_FAILED) ::munmap(p, len);  // a kernel older than 4.17 takes the address for a wish
+        if (fixed || (p == MAP_FAILED && errno != EEXIST && errno != EPERM)) return MAP_FAILED;
+        at += static_cast<uintptr_t>(getpagesize());  // taken by another thread in the meantime, or not for programs
+    }
+    return MAP_FAILED;
+}
+}  // namespace low_memory
+
+void allow_low_memory(uint64_t page_zero) {
+    if (page_zero >= kLowEnd) return;
+    low_memory::g_from.store(std::max<uintptr_t>(static_cast<uintptr_t>(page_zero), 0x10000), std::memory_order_release);
+    MLR_LOGI(kTag, "The program's __PAGEZERO is 0x%llx bytes: it may have memory below 4 GiB",
+             static_cast<unsigned long long>(page_zero));
+}
+
+// Whether a call of the program's is about addresses there that are not its own.
 static bool in_art_low_range(const void* addr, size_t len) {
-    constexpr uintptr_t kLow = uintptr_t{1} << 32;
     const auto a = reinterpret_cast<uintptr_t>(addr);
-    return a < kLow && len > 0;
+    return a < kLowEnd && len > 0 && !low_memory::owns(a, a + len);
 }
 
 // The caller of the refused call, one frame up: the runtime is built with frame pointers (-fno-omit-frame-pointer), which
@@ -401,6 +536,8 @@ extern "C" bool darwin_is_jit_address(uintptr_t addr) {
 
 // pthread_jit_write_protect_np(enabled): 0 = this thread writes MAP_JIT memory, non-zero = it executes it.
 extern "C" void darwin_pthread_jit_write_protect_np(int enabled) {
+    const NoStop whole;
+    if (x86::active()) return;  // Intel Macs have no such protection
     const bool protect = enabled != 0;
     const uint64_t n = g_jit_switches.fetch_add(1, std::memory_order_relaxed);
     if (n < 4) {
@@ -494,14 +631,18 @@ static void log_mapping_count(uint32_t n) {
 }
 
 extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
-    if ((flags & kDarwinMapFixed) && in_art_low_range(addr, len)) {
+    const NoStop whole;
+    const bool low = low_memory::from() != 0 && ((addr && in_art_low_range(addr, len)) || (!addr && (flags & kDarwinMap32Bit)));
+    if (!low && (flags & kDarwinMapFixed) && in_art_low_range(addr, len)) {
         log_low_range_refused("mmap MAP_FIXED", addr, len);
         *darwin_errno_ptr() = kDarwinEINVAL;
         return MAP_FAILED;
     }
     // A non-fixed hint into that range is dropped: the kernel could honour it, and the guards below would then refuse
     // the game's own munmap / mprotect of that memory.
+    void* const wish = addr;
     if (!(flags & kDarwinMapFixed) && addr && in_art_low_range(addr, len)) addr = nullptr;
+    if (low) flags &= ~kDarwinMap32Bit;
     // macOS on Apple silicon enforces W^X for every native arm64 process: a writable and executable mapping without
     // MAP_JIT is refused by the kernel (xnu vm_map_enter: "curprot cannot be write+execute. failing",
     // KERN_PROTECTION_FAILURE -> mmap fails with EACCES). Android lets an app map RWX, so without this check a game
@@ -510,7 +651,7 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
     // DefaultMemoryAllocator::VirtualAllocate); on a Mac that fails, WTF::OSAllocator::reserveUncommitted returns null
     // for an executable reservation and JavaScriptCore runs without its JIT. Here it succeeded, the JIT was switched
     // on, and the first jump into JIT code (vmEntryToJavaScript, libCoherentGTJS + 0x432bfc) died with SIGILL.
-    if ((prot & PROT_WRITE) && (prot & PROT_EXEC) && !(flags & kDarwinMapJit)) {
+    if ((prot & PROT_WRITE) && (prot & PROT_EXEC) && !(flags & kDarwinMapJit) && !x86::active()) {
         static std::atomic<uint32_t> s_wx_logged{0};
         if (s_wx_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
             MLR_LOGW(kTag, "mmap(addr=%p, len=%zu [0x%zx], prot=0x%x RWX, flags=0x%x without MAP_JIT) refused with "
@@ -522,6 +663,12 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
     }
     int lflags = mmap_flags_darwin_to_linux(flags, addr, len);
     int effective_prot = prot;
+    // An Intel program's code is memory to read here; the translator is told below where it is.
+    const bool intel = x86::active();
+    if (intel) {
+        if (prot & PROT_EXEC) effective_prot = (prot & ~PROT_EXEC) | PROT_READ;
+        flags &= ~kDarwinMapJit;
+    }
     const bool jit_rwx = (flags & kDarwinMapJit) && (prot & PROT_EXEC) && (prot & PROT_WRITE);
     if (jit_rwx) return jit_mmap(addr, len, prot, lflags, fd, offset, __builtin_return_address(0));
     // A file of a network game (runtime/vfs): the mapped range is fetched from the PC first, and the file stays in
@@ -538,9 +685,14 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
     if (lflags & MAP_FIXED) core::before_unmap(addr, len);
     cold::Change change(addr, lflags & MAP_FIXED ? len : 0);
     const bool anywhere = !addr && (lflags & MAP_ANONYMOUS) && !(lflags & MAP_FIXED);
-    void* p = anywhere && effective_prot == PROT_NONE && !(flags & kDarwinMapJit) ? mmap_with_code_room(len, lflags)
-                                                                                  : MAP_FAILED;
-    if (anywhere && effective_prot == (PROT_READ | PROT_WRITE) && (lflags & MAP_PRIVATE) && !(flags & kDarwinMapJit) &&
+    void* p = low ? low_memory::map(wish, len, effective_prot, lflags, fd, offset, (lflags & MAP_FIXED) != 0) : MAP_FAILED;
+    if (low && p == MAP_FAILED && (lflags & MAP_FIXED)) {
+        log_low_range_refused("mmap MAP_FIXED", addr, len);
+        *darwin_errno_ptr() = kDarwinEINVAL;
+        return MAP_FAILED;
+    }
+    if (p == MAP_FAILED && anywhere && effective_prot == PROT_NONE && !(flags & kDarwinMapJit)) p = mmap_with_code_room(len, lflags);
+    if (p == MAP_FAILED && anywhere && effective_prot == (PROT_READ | PROT_WRITE) && (lflags & MAP_PRIVATE) && !(flags & kDarwinMapJit) &&
         packs_maps()) {
         p = map_packer().map(len, effective_prot, lflags);
     }
@@ -550,8 +702,8 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
     }
     if (p == MAP_FAILED) {
         sync_darwin_errno_from_host();
-        MLR_LOGW(kTag, "mmap FAILED(addr=%p, len=%zu [0x%zx], prot=0x%x, flags=0x%x, fd=%d) errno=%d",
-                 addr, len, len, prot, flags, fd, errno);
+        MLR_LOGW(kTag, "mmap FAILED(addr=%p, len=%zu [0x%zx], prot=0x%x, flags=0x%x, fd=%d, offset=%lld) errno=%d",
+                 addr, len, len, prot, flags, fd, static_cast<long long>(offset), errno);
         if (const int err = errno; err == ENOMEM) {
             static std::atomic<uint32_t> s_no_memory{0};
             log_mapping_count(s_no_memory.fetch_add(1, std::memory_order_relaxed) + 1);
@@ -559,6 +711,9 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
         }
     } else {
         change.unmapped();
+        if (intel && ((prot & PROT_EXEC) || (lflags & MAP_FIXED))) {
+            x86::set_code(reinterpret_cast<uintptr_t>(p), reinterpret_cast<uintptr_t>(p) + len, prot);
+        }
         // A name for the memory statistics only; a kernel without anonymous VMA names refuses it and nothing changes.
         const bool jit = (flags & kDarwinMapJit) != 0;
         if (lflags & MAP_ANONYMOUS) ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, p, len, jit ? "mlr_jit" : kGuestVmaName);
@@ -586,6 +741,7 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
 }
 
 extern "C" int darwin_munmap(void* addr, size_t len) {
+    const NoStop whole;
     if (in_art_low_range(addr, len)) {
         log_low_range_refused("munmap", addr, len);
         *darwin_errno_ptr() = kDarwinEINVAL;
@@ -598,9 +754,14 @@ extern "C" int darwin_munmap(void* addr, size_t len) {
     if (len != 0 && (reinterpret_cast<uintptr_t>(addr) & (static_cast<uintptr_t>(getpagesize()) - 1)) == 0) {
         jit_region_remove(reinterpret_cast<uintptr_t>(addr), len);
     }
+    if (x86::active()) x86::code_gone(reinterpret_cast<uintptr_t>(addr), reinterpret_cast<uintptr_t>(addr) + len);
+    // Before the munmap too: another thread may be given the place at once
+    const auto low = reinterpret_cast<uintptr_t>(addr);
+    if (low < kLowEnd && len > 0) low_memory::remove(low, low_memory::page_up(low + len));
     int r = ::munmap(addr, len);
     if (r < 0) {
         sync_darwin_errno_from_host();
+        if (low < kLowEnd && len > 0) low_memory::add(low, low_memory::page_up(low + len));
     } else {
         change.unmapped();
         note_guest_unmap(addr, len);
@@ -611,14 +772,20 @@ extern "C" int darwin_munmap(void* addr, size_t len) {
 // Memory the game got or gave back through Mach calls (mach_vm_allocate, mach_vm_deallocate): counted and named as its
 // own mappings, like mmap's.
 extern "C" void darwin_note_vm_allocate(void* p, size_t len, const void* caller) {
+    const NoStop whole;
     ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, p, len, kGuestVmaName);
     MapCaller by;
     by.pc[0] = reinterpret_cast<uintptr_t>(caller);
     note_guest_map(p, len, true, by);
 }
-extern "C" void darwin_note_vm_deallocate(void* p, size_t len) { note_guest_unmap(p, len); }
+extern "C" void darwin_note_vm_deallocate(void* p, size_t len) {
+    const NoStop whole;
+    if (x86::active()) x86::code_gone(reinterpret_cast<uintptr_t>(p), reinterpret_cast<uintptr_t>(p) + len);
+    note_guest_unmap(p, len);
+}
 
 extern "C" int darwin_mprotect(void* addr, size_t len, int prot) {
+    const NoStop whole;
     if (in_art_low_range(addr, len)) {
         log_low_range_refused("mprotect", addr, len);
         *darwin_errno_ptr() = kDarwinEINVAL;
@@ -626,15 +793,16 @@ extern "C" int darwin_mprotect(void* addr, size_t len, int prot) {
     }
     // macOS arm64 refuses write+execute here too unless the memory was mapped with MAP_JIT (xnu vm_map_protect).
     // Not enforced yet: logged (outside MAP_JIT memory), so a game that relies on it shows up.
-    if ((prot & PROT_WRITE) && (prot & PROT_EXEC) && !darwin_is_jit_address(reinterpret_cast<uintptr_t>(addr))) {
+    const bool intel = x86::active();
+    if (!intel && (prot & PROT_WRITE) && (prot & PROT_EXEC) && !darwin_is_jit_address(reinterpret_cast<uintptr_t>(addr))) {
         static std::atomic<uint32_t> s_wx_logged{0};
         if (s_wx_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
             MLR_LOGW(kTag, "mprotect(%p, len=0x%zx, prot=0x%x RWX) by caller=%p: macOS arm64 allows this only on "
                      "MAP_JIT memory; passed through", addr, len, prot, __builtin_return_address(0));
         }
     }
-    int eff_prot = prot;
-    const bool rwx = (prot & PROT_WRITE) && (prot & PROT_EXEC);
+    int eff_prot = intel && (prot & PROT_EXEC) ? (prot & ~PROT_EXEC) | PROT_READ : prot;
+    const bool rwx = !intel && (prot & PROT_WRITE) && (prot & PROT_EXEC);
     if (rwx && g_jit_toggle_mode.load(std::memory_order_relaxed) &&
         darwin_is_jit_address(reinterpret_cast<uintptr_t>(addr))) {
         eff_prot = t_jit_write_protected ? (PROT_READ | PROT_EXEC) : (PROT_READ | PROT_WRITE);
@@ -653,6 +821,7 @@ extern "C" int darwin_mprotect(void* addr, size_t len, int prot) {
         r = ::mprotect(addr, len, eff_prot);
     }
     if (r < 0) sync_darwin_errno_from_host();
+    if (r == 0 && intel) x86::set_code(reinterpret_cast<uintptr_t>(addr), reinterpret_cast<uintptr_t>(addr) + len, prot);
     if (r == 0 && rwx && darwin_is_jit_address(reinterpret_cast<uintptr_t>(addr))) {
         // Track committed sub-range as active for toggle mode without unguarding surrounding PROT_NONE pages.
         jit_region_commit(reinterpret_cast<uintptr_t>(addr), len);
@@ -808,11 +977,52 @@ void start_cold_memory(const std::string& dir) {
     cold::start(std::move(o));
 }
 
+// "Heap census" lines (core/heap_census.hpp): the calls whose blocks of the malloc heap hold most. Addresses of the game as its
+// binary has them, those of the runtime and the system as <library>+<offset>.
+static void log_heap_holders() {
+    namespace hc = core::heap_census;
+    if (!hc::on()) return;
+    static hc::Holder top[12];  // one thread reports at a time (darwin_log_memory_owners)
+    const size_t n = hc::holders(top, std::size(top));
+    const hc::Total t = hc::total();
+    MLR_LOGI(kTag, "Heap census: %.1f MiB in %lld blocks from the runtime's and the game's calls of malloc, %lld of them of %zu KiB "
+             "and more (smaller ones by a sample of 1 in %u)%s; those that hold most:", static_cast<double>(t.bytes) / 1048576.0,
+             static_cast<long long>(t.blocks), static_cast<long long>(t.large_blocks), hc::kLargeBytes >> 10, hc::kSmallPart,
+             t.missed ? ", more than could be written down" : "");
+    for (size_t i = 0; i < n; ++i) {
+        std::string by;
+        for (uint32_t k = 0; k < top[i].calls; ++k) {
+            const auto* const pc = reinterpret_cast<const void*>(top[i].pc[k] - 4);
+            char one[96];
+            Dl_info info{};
+            if (const uint64_t vm = objc::game_vm_address(pc)) {
+                std::snprintf(one, sizeof(one), "0x%llx", static_cast<unsigned long long>(vm));
+            } else if (dladdr(pc, &info) != 0 && info.dli_fname) {
+                const char* const slash = std::strrchr(info.dli_fname, '/');
+                std::snprintf(one, sizeof(one), "%.40s+0x%zx", slash ? slash + 1 : info.dli_fname,
+                              static_cast<size_t>(reinterpret_cast<uintptr_t>(pc) - reinterpret_cast<uintptr_t>(info.dli_fbase)));
+            } else {
+                std::snprintf(one, sizeof(one), "0x%llx", static_cast<unsigned long long>(top[i].pc[k]));
+            }
+            if (k) by += " < ";
+            by += one;
+        }
+        MLR_LOGI(kTag, "Heap census #%zu: %.1f MiB (%+.1f since the last time) in %lld blocks of %.1f KiB on average, made at %s", i + 1,
+                 static_cast<double>(top[i].bytes) / 1048576.0, static_cast<double>(top[i].grown) / 1048576.0,
+                 static_cast<long long>(top[i].blocks),
+                 top[i].blocks > 0 ? static_cast<double>(top[i].bytes) / 1024.0 / static_cast<double>(top[i].blocks) : 0.0,
+                 by.empty() ? "?" : by.c_str());
+    }
+}
+
 // One line with the process's memory by owner: resident and swapped megabytes of every kind of mapping in
 // /proc/self/smaps. Reading that file takes tens of milliseconds in a process this size, so the caller runs this on
 // a thread of its own, about once a minute.
 extern "C" void darwin_log_memory_owners() {
+    static std::mutex s_one;
+    const std::lock_guard one(s_one);
     log_guest_maps();
+    log_heap_holders();
     FILE* f = std::fopen("/proc/self/smaps", "re");
     if (!f) {
         MLR_LOGW(kTag, "Memory by owner: /proc/self/smaps is not readable (errno %d)", errno);
@@ -946,6 +1156,7 @@ extern "C" void* darwin_sbrk(int incr) {
     static std::mutex s_mtx;
     static char* s_base = nullptr;
     static size_t s_used = 0;
+    const NoStop whole;
     std::lock_guard lock(s_mtx);
     if (!s_base) {
         void* p = ::mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

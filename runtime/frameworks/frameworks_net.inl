@@ -52,6 +52,8 @@ const char* url_error_text(int code) {
         case -1004: return "cannot connect to the host";
         case -1005: return "connection lost";
         case -1009: return "not connected to the internet";
+        case -1021: return "request body stream error";
+        case -1103: return "data length exceeds maximum";
         case -1200: return "secure connection failed";
         case -1202: return "server certificate not trusted";
         case -999: return "cancelled";
@@ -81,16 +83,34 @@ HostHttpRequest snapshot_request(void* req) {
         if (p && n) r.body.assign(p, p + n);
     } else if (void* stream = fw_msg(req, "HTTPBodyStream")) {
         // libHttpClient / PlayFabMultiplayer pass request bodies via an NSInputStream subclass.
-        constexpr size_t kMaxStreamBody = 64u << 20;
+        constexpr uint64_t kMaxStreamBody = 64ull << 20;
         fw_msg<void>(stream, "open");
-        uint8_t chunk[16384];
-        while (r.body.size() < kMaxStreamBody) {
-            const int64_t got = fw_msg<int64_t>(stream, "read:maxLength:", chunk, static_cast<uint64_t>(sizeof(chunk)));
-            if (got <= 0) break;
-            const size_t take = std::min<size_t>(static_cast<size_t>(got), sizeof(chunk));
-            r.body.insert(r.body.end(), chunk, chunk + take);
+        if (fw_msg<int64_t>(stream, "streamStatus") == 7) {  // NSStreamStatusError
+            r.body_error = -1021;  // NSURLErrorRequestBodyStreamExhausted
+            r.body_error_message = "the request body stream could not be opened";
+        } else {
+            uint8_t chunk[16384];
+            while (r.body_error == 0) {
+                const uint64_t room = kMaxStreamBody + 1 - r.body.size();
+                const uint64_t want = std::min<uint64_t>(sizeof(chunk), room);
+                const int64_t got = fw_msg<int64_t>(stream, "read:maxLength:", chunk, want);
+                if (got == 0) break;
+                if (got < 0) {
+                    r.body_error = -1021;
+                    r.body_error_message = "the request body stream could not be read";
+                } else if (static_cast<uint64_t>(got) > want) {
+                    r.body_error = -1021;
+                    r.body_error_message = "the request body stream returned more bytes than asked for";
+                } else if (r.body.size() + static_cast<uint64_t>(got) > kMaxStreamBody) {
+                    r.body_error = -1103;  // NSURLErrorDataLengthExceedsMaximum
+                    r.body_error_message = "the request body is longer than 64 MiB";
+                } else {
+                    r.body.insert(r.body.end(), chunk, chunk + got);
+                }
+            }
         }
         fw_msg<void>(stream, "close");
+        if (r.body_error != 0) r.body.clear();
     }
     return r;
 }
@@ -152,7 +172,10 @@ void* make_url_error(int code, const std::string& message, const std::string& ur
 
 void perform_host_request(const HostHttpRequest& req, HostHttpResponse& resp) {
     HostHttpFn fn = g_host_http.load(std::memory_order_acquire);
-    if (!fn) {
+    if (req.body_error != 0) {
+        resp.error = req.body_error;
+        resp.message = req.body_error_message;
+    } else if (!fn) {
         resp.error = -1009;
         resp.message = "the launcher gave this runtime no network";
     } else {
@@ -439,7 +462,8 @@ int32_t sec_trust_set_anchors(void* trust, const void* anchors) {
         objc::retain_object(c);
         t->anchors.push_back(c);
     }
-    t->anchors_only = !list.empty();  // as on macOS: setting anchors trusts only them until told otherwise
+    // As on macOS: setting anchors trusts only them until told otherwise; an empty array is a list too.
+    t->anchors_only = net::sec_trust_anchors_only_after_set(net::sec_trust_anchor_set(anchors, list.size()));
     t->result = 0;
     return 0;
 }
@@ -1126,6 +1150,8 @@ int32_t sec_keychain_item_free_content(void*, void* data) {
 
 void host_http_request(const HostHttpRequest& req, HostHttpResponse& resp) { perform_host_request(req, resp); }
 
+bool host_http_available() { return g_host_http.load(std::memory_order_acquire) != nullptr; }
+
 void set_host_net(HostHttpFn http, HostTrustFn trust) {
     g_host_http.store(http, std::memory_order_release);
     g_host_trust.store(trust, std::memory_order_release);
@@ -1150,8 +1176,8 @@ void register_host_net_shims(loader::SymbolResolver& resolver) {
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;
     };
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
 
     // --- NSHTTPURLResponse ---
     g_cls_http_response = cls_or_new("NSHTTPURLResponse", nsobj);
@@ -1256,7 +1282,7 @@ void register_host_net_shims(loader::SymbolResolver& resolver) {
     g_cls_keychain = objc::register_class("MlrSecKeychain", nsobj);
     g_cls_kc_search = objc::register_class("MlrSecKeychainSearch", nsobj);
     auto reg = [&](const char* name, auto fn) {
-        resolver.register_host_library_symbol("Security", name, reinterpret_cast<void*>(fn));
+        resolver.register_host_library_symbol("Security", name, ::machlator::x86::host_fn(fn));
     };
     reg("_SecCertificateCreateWithData", &sec_certificate_create_with_data);
     reg("_SecCertificateCopyData", &sec_certificate_copy_data);
@@ -1303,12 +1329,24 @@ void register_host_net_shims(loader::SymbolResolver& resolver) {
         if (out) *out = nullptr;
         return -4;
     });
-    for (const char* name : {"_SecIdentityCopyPrivateKey", "_SecKeychainItemCopyKeychain", "_SecIdentityCopyCertificate"}) {
+    for (const char* name : {"_SecIdentityCopyPrivateKey", "_SecIdentityCopyCertificate"}) {
         reg(name, +[](const void*, void** out) -> int32_t {
             if (out) *out = nullptr;
             return -25300;  // errSecItemNotFound
         });
     }
+    // A certificate or identity handle is released through SafeKeychainItemHandle, whose finalizer asks which keychain
+    // the item belongs to. There is no keychain here, but saying "not found" throws out of the finalizer and ends the
+    // process (.NET's X509Certificate2 on macOS does this for every certificate it lets go of). Answer with a keychain
+    // object that belongs to no file; the caller only releases it again.
+    reg("_SecKeychainItemCopyKeychain", +[](const void* item, void** out) -> int32_t {
+        if (out) *out = nullptr;
+        if (!item || !out) return -50;  // errSecParam
+        auto* k = objc::make_object<KeychainFileObj>(g_cls_keychain);
+        k->roots = false;
+        *out = k;
+        return 0;
+    });
     reg("_SecItemImport", +[](const void*, const void*, uint32_t*, uint32_t*, uint32_t, const void*, void*, void** items) -> int32_t {
         if (items) *items = nullptr;
         return -4;

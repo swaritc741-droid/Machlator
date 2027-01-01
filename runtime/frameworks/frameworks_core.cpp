@@ -50,8 +50,10 @@
 #include "../core/device_info.hpp"
 #include "../core/logger.hpp"
 #include "../core/thread_annotations.hpp"
+#include "../darwin/cold_memory.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
+#include "../darwin/darwin_sync.hpp"
 #include "../darwin/freed_memory.hpp"
 #include "../darwin/shell_open.hpp"
 #include "../darwin/thread_policy.hpp"
@@ -59,12 +61,15 @@
 #include "../vfs/net_vfs.hpp"
 #include "av_media.hpp"
 #include "av_objects.hpp"
+#include "format_spec.hpp"
 #include "host_net.hpp"
 #include "host_net_util.hpp"
+#include "local_event_monitors.hpp"
 #include "newest_input.hpp"
 #include "pad_tap_logic.hpp"
 #include "responder_logic.hpp"
 #include "secure_transport.hpp"
+#include "url_session_task.hpp"
 #include "vsync_pacer.hpp"
 #include "zip_extract.hpp"
 
@@ -290,6 +295,7 @@ std::atomic<int64_t> g_frame_hold_ns{0};
 std::atomic<int> g_unassigned_pad_player{-1};  // set_unassigned_pad_player
 std::mutex g_unkept_defaults_mtx;
 std::vector<std::string> g_unkept_defaults;  // g_unkept_defaults_mtx: add_unkept_defaults_prefix (frameworks_core_extra.inl)
+std::vector<std::pair<std::string, std::string>> g_run_defaults;  // under it too: set_run_default
 std::mutex g_frame_timer_sel_mtx;
 std::vector<std::string> g_frame_timer_sels;  // g_frame_timer_sel_mtx
 bool is_frame_timer(objc::SEL sel, bool repeats) {
@@ -429,6 +435,8 @@ void wait_main_run_loop_ns(int64_t wait_ns) {
             if (t && t->valid) wait_ns = std::min(wait_ns, t->next_fire_ns - now);
         }
     }
+    if (wait_ns > 0) darwin::before_sleep();
+    darwin::WaitNote note(darwin::WaitFor::kRunLoop);
     std::unique_lock lock(g_wake_mtx);
     if (wait_ns > 0 && !g_wake_flag) {
         g_run_loop_waits.fetch_add(1, std::memory_order_relaxed);
@@ -860,11 +868,37 @@ void* key_string(uint32_t ch) {
     return s;
 }
 
+// Events the program puts into the queue itself (-[NSApplication postEvent:atStart:]), each with a reference of the queue's.
+// Guarded by g_input_mtx; the count is read without it, for the pumps of the many games that never post one.
+constexpr uint64_t kEvApplicationDefined = 15;
+std::vector<NSEventObj*> g_posted_events;
+std::atomic<uint32_t> g_posted_count{0};
+
+// The first of them that `mask` takes. They come before the player's input, also those posted for the end of the queue.
+void* posted_event(uint64_t mask, bool dequeue) {
+    if (g_posted_count.load(std::memory_order_acquire) == 0) return nullptr;
+    NSEventObj* found = nullptr;
+    {
+        std::lock_guard lock(g_input_mtx);
+        for (auto it = g_posted_events.begin(); it != g_posted_events.end(); ++it) {
+            if ((*it)->type < 64 && !(mask & (1ull << (*it)->type))) continue;
+            found = *it;
+            if (dequeue) {
+                g_posted_events.erase(it);
+                g_posted_count.fetch_sub(1, std::memory_order_release);
+            }
+            break;
+        }
+    }
+    return found && dequeue ? objc::autorelease_object(found) : found;
+}
+
 // Next queued event as an NSEvent, nullptr when none matches `mask`. Objects come from a ring that is never freed:
 // the game handles each event inside -sendEvent: (UE4: copies it into its deferred-event queue from the local monitor
 // and reads it again on the game thread within a frame), so a slot is free again long before it comes round.
 void* input_next_event(uint64_t mask, bool dequeue) {
     if (!g_cls_nsevent) return nullptr;
+    if (void* posted = posted_event(mask, dequeue)) return posted;
     PendingInputEvent e;
     {
         std::lock_guard lock(g_input_mtx);
@@ -947,57 +981,33 @@ void* input_next_event(uint64_t mask, bool dequeue) {
 // handler returns the event to dispatch (possibly another one) or nil to swallow it. UE4's FMacApplication installs
 // one for NSEventMaskAny (HandleNSEvent: copies the event into its deferred queue, swallows key events) and reads
 // no other input path: up to 0.1.35 the handler was dropped and touch / keyboard input never reached Lies of P.
-struct LocalEventMonitor {
-    uint64_t mask;
-    void* block;   // Block_copy'd NSEvent* (^)(NSEvent*)
-    void* handle;  // the opaque object returned to the caller (for -removeMonitor:)
-};
-std::mutex g_monitor_mtx;
-std::vector<LocalEventMonitor> g_local_monitors;
+// Never destroyed: a static destruction would release blocks whose guest dispose helpers may no longer be runnable.
+LocalEventMonitorList& g_local_monitors = *new LocalEventMonitorList;
 
 void* add_local_event_monitor(uint64_t mask, void* handler) {
     if (!handler) return nullptr;
     static objc::ObjcClass* const s_cls = objc::lookup_class("NSObject");
-    LocalEventMonitor m{mask, darwin_Block_copy(handler), objc::alloc_object(s_cls, sizeof(objc::ObjcObject))};
-    {
-        std::lock_guard lock(g_monitor_mtx);
-        g_local_monitors.push_back(m);
-    }
+    void* block = darwin_Block_copy(handler);
+    void* handle = objc::alloc_object(s_cls, sizeof(objc::ObjcObject));
+    g_local_monitors.add(mask, block, handle, darwin_Block_release);
     MLR_LOGI(kTag, "NSEvent local monitor added: mask 0x%llx handler %p -> %p", static_cast<unsigned long long>(mask),
-             handler, m.handle);
-    return m.handle;
+             handler, handle);
+    return handle;
 }
 
 void remove_event_monitor(void* handle) {
-    void* blk = nullptr;
-    {
-        std::lock_guard lock(g_monitor_mtx);
-        for (auto it = g_local_monitors.begin(); it != g_local_monitors.end(); ++it) {
-            if (it->handle == handle) {
-                blk = it->block;
-                g_local_monitors.erase(it);
-                break;
-            }
-        }
-    }
-    if (blk) darwin_Block_release(blk);
-    MLR_LOGI(kTag, "NSEvent monitor %p removed%s", handle, blk ? "" : " (not a local monitor)");
+    const bool removed = g_local_monitors.remove(handle);
+    MLR_LOGI(kTag, "NSEvent monitor %p removed%s", handle, removed ? "" : " (not a local monitor)");
 }
 
 // Runs the local monitors over `ev`; nullptr when one swallowed it. Main thread (the event pump).
 void* apply_local_monitors(void* ev) {
-    std::vector<LocalEventMonitor> mons;
-    {
-        std::lock_guard lock(g_monitor_mtx);
-        if (g_local_monitors.empty()) return ev;
-        mons = g_local_monitors;
-    }
-    for (const LocalEventMonitor& m : mons) {
-        if (!ev) return nullptr;
+    g_local_monitors.for_each_active([&](const LocalEventMonitorList::Entry& m) {
+        if (!ev) return false;
         uint64_t type = 0;
         if (static_cast<objc::ObjcObject*>(ev)->isa == g_cls_nsevent) {
             type = static_cast<NSEventObj*>(ev)->type;
-            if (type < 64 && !(m.mask & (1ull << type))) continue;
+            if (type < 64 && !(m.mask & (1ull << type))) return true;
         }
         auto fn = reinterpret_cast<void* (*)(void*, void*)>(
             *reinterpret_cast<void**>(static_cast<uint8_t*>(m.block) + 0x10));
@@ -1009,7 +1019,8 @@ void* apply_local_monitors(void* ev) {
             MLR_LOGI(kInputTag, "Input path: %s taken by the game's local event monitor (handler %p)",
                      event_selector(type), m.block);
         }
-    }
+        return ev != nullptr;
+    });
     return ev;
 }
 
@@ -1185,7 +1196,7 @@ size_t post_notification(NSNotificationObj* n, uint64_t up_to = UINT64_MAX) {
             objc::mlr_objc_msgSend(e.observer, e.sel, n);
         } else if (e.block) {
             auto fn = *reinterpret_cast<void (**)(void*, void*)>(static_cast<uint8_t*>(e.block) + 0x10);
-            if (fn) fn(e.block, n);
+            if (fn) ::machlator::x86::callable(fn)(e.block, n);
             darwin_Block_release(e.block);
         }
     }
@@ -1232,7 +1243,7 @@ void deliver_late_connects() {
             objc::mlr_objc_msgSend(e.observer, e.sel, n);
         } else if (e.block) {
             auto fn = *reinterpret_cast<void (**)(void*, void*)>(static_cast<uint8_t*>(e.block) + 0x10);
-            if (fn) fn(e.block, n);
+            if (fn) ::machlator::x86::callable(fn)(e.block, n);
             darwin_Block_release(e.block);
         }
         if (n) objc::release_object(n);
@@ -1325,6 +1336,22 @@ void send_window_event(void* w, const char* delegate_sel, const char* note_name)
 std::atomic<uint64_t> g_display_resize_pending{0};
 
 std::atomic<bool> g_shown_resize_pending{false};
+
+// SDL keeps a copy of its window's size: what it asked for with -setFrame:display:, unless AppKit tells it another one inside
+// that call. It keeps the mouse within that size and turns the mouse's y over with it. The window stays the screen here and
+// nobody said so: Terraria and tModLoader asked for 800 x 600, drew that stretched over the screen, and their own cursor was
+// somewhere else than the pointer. A game that asks again each time it is told gets eight answers in ten seconds, no more.
+// Other windows (Unreal, Unity, Civ VI) read -frame and are told nothing, as before.
+void tell_sdl_window_size(objc::ObjcObject* w, const NSRect& asked) {
+    if (!w || std::strncmp(objc_class_name(w), "SDL", 3) != 0) return;
+    if (asked.w == static_cast<double>(g_display.width) && asked.h == static_cast<double>(g_display.height)) return;
+    static std::atomic<int64_t> s_window{0};  // the ten seconds, and the answers given in them
+    static std::atomic<int> s_told{0};
+    const auto now = static_cast<int64_t>(event_timestamp() / 10.0);
+    if (s_window.exchange(now, std::memory_order_relaxed) != now) s_told.store(0, std::memory_order_relaxed);
+    if (s_told.fetch_add(1, std::memory_order_relaxed) >= 8) return;
+    send_window_event(w, "windowDidResize:", "NSWindowDidResizeNotification");
+}
 
 // A game that does not follow keeps drawing the old shape, which the screen then shows with its edges cut off or stretched
 // (gfx::metal::set_screen_fill). It also goes on counting the pointer in the old size, so with the new one the cursor ran
@@ -2451,6 +2478,24 @@ void nsapp_replyToShouldTerminate(objc::ObjcObject*, objc::SEL, bool yes) {
     if (yes) finish_quit_on_main();
 }
 
+// An event on its way out of the queue. One of the program's own kind (type 15) is shown to the monitors by -sendEvent:.
+void* past_monitors(void* ev) {
+    return static_cast<NSEventObj*>(ev)->type == kEvApplicationDefined ? ev : apply_local_monitors(ev);
+}
+
+// Any thread. A program ends a wait of its main thread this way: Rise of the Tomb Raider waits in
+// -nextEventMatchingMask:... without a time limit until its own event is there.
+void nsapp_postEvent(objc::ObjcObject*, objc::SEL, objc::ObjcObject* ev, bool at_start) {
+    if (!ev || !g_cls_nsevent || ev->isa != g_cls_nsevent) return;
+    objc::retain_object(ev);
+    {
+        std::lock_guard lock(g_input_mtx);
+        g_posted_events.insert(at_start ? g_posted_events.begin() : g_posted_events.end(), static_cast<NSEventObj*>(ev));
+        g_posted_count.fetch_add(1, std::memory_order_release);
+    }
+    wake_main_run_loop();
+}
+
 void nsapp_run(objc::ObjcObject* self, objc::SEL sel) {
     MLR_LOGI(kTag, "nsapp_run entered");
     g_in_nsapp_run = true;
@@ -2472,7 +2517,7 @@ void nsapp_run(objc::ObjcObject* self, objc::SEL sel) {
         for (int n = 0; n < 256; ++n) {
             void* ev = input_next_event(~0ull, true);
             if (!ev) break;
-            ev = apply_local_monitors(ev);
+            ev = past_monitors(ev);
             // As a message: the game's application class may have its own.
             if (ev) objc::mlr_objc_msgSend(self, s_send_event, ev);
         }
@@ -2760,7 +2805,7 @@ int ns_application_main(int argc, const char** argv) {
 void* next_event_past_monitors(uint64_t mask, bool dequeue) {
     void* ev = input_next_event(mask, dequeue);
     while (ev && dequeue) {
-        if (void* kept = apply_local_monitors(ev)) return kept;
+        if (void* kept = past_monitors(ev)) return kept;
         ev = input_next_event(mask, dequeue);
     }
     return ev;
@@ -3194,12 +3239,14 @@ bool is_key_slot(int slot) { return slot >= kKeySlotBase && slot < kKeySlotBase 
 // How often the game read each button while it was down: in the log with the button's release. A press the game never
 // read was lost on our side; one it read and did nothing with was not.
 std::atomic<uint32_t> g_gp_reads[kSlotPadBase];
+std::atomic<float> g_gp_told[kSlotCount];  // the value of each slot the last time anything read it
 
 float gp_slot_value(int slot) {
     if (is_key_slot(slot)) return g_kb_values[slot - kKeySlotBase].load(std::memory_order_relaxed);
     if (is_mouse_slot(slot)) return g_ms_values[slot - kMouseSlotBase].load(std::memory_order_relaxed);
     if (slot < 0 || slot >= kSlotCount) return 0.0f;
     const float v = g_gp_values[slot].load(std::memory_order_relaxed);
+    g_gp_told[slot].store(v, std::memory_order_relaxed);
     if (v != 0.0f && slot < kSlotPadBase) g_gp_reads[slot].fetch_add(1, std::memory_order_relaxed);
     return v;
 }
@@ -3213,10 +3260,19 @@ float elem_value(const GCElementObj* e) {
 }
 
 // -[GCController capture] snapshots (UE4 keeps the previous one to find presses: it compares two captures, so they
-// must be distinct objects). A ring, reused round-robin: the caller holds at most the last two.
+// must be distinct objects). A ring, reused round-robin: the caller holds at most the last two. One that the game holds
+// for longer (Oceanhorn 2 takes one and tells it a new state at every frame) is passed over.
 constexpr size_t kGcSnapshots = 8;
 GCControllerObj* g_gc_snapshots[kGcSnapshots] = {};
 std::atomic<uint32_t> g_gc_snapshot_next{0};
+GCControllerObj* gc_free_snapshot() {
+    GCControllerObj* s = nullptr;
+    for (size_t k = 0; k < kGcSnapshots; ++k) {
+        s = g_gc_snapshots[g_gc_snapshot_next.fetch_add(1, std::memory_order_relaxed) % kGcSnapshots];
+        if (s && objc::retain_count(s) <= 1 && objc::retain_count(s->gamepad) <= 1) return s;
+    }
+    return s;  // all are held, or counted so by a program whose releases do not arrive: round-robin
+}
 
 void gp_compute(const VirtualGamepadState& s, float out[kSlotCount]) {
     auto bit = [&](uint32_t b) { return ((s.buttons >> b) & 1u) ? 1.0f : 0.0f; };
@@ -3802,76 +3858,76 @@ void register_virtual_game_controller() {
 
     using objc::IMP;
     // GCControllerElement / ButtonInput / AxisInput
-    objc::register_method(cls_elem, "localizedName", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* {
+    objc::register_method(cls_elem, "localizedName", ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL) -> void* {
         return make_nsstring(e && e->name ? e->name : "");
     }));
-    objc::register_method(cls_elem, "unmappedLocalizedName", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* {
+    objc::register_method(cls_elem, "unmappedLocalizedName", ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL) -> void* {
         return make_nsstring(e && e->name ? e->name : "");
     }));
-    objc::register_method(cls_elem, "sfSymbolsName", reinterpret_cast<IMP>(+[](GCElementObj*, objc::SEL) -> void* { return nullptr; }));
+    objc::register_method(cls_elem, "sfSymbolsName", ::machlator::x86::host_fn(+[](GCElementObj*, objc::SEL) -> void* { return nullptr; }));
     // Asked of buttons, direction pads and axes by Rewired (issue 29): no symbol, as sfSymbolsName.
     objc::register_method(cls_elem, "unmappedSfSymbolsName",
-                          reinterpret_cast<IMP>(+[](GCElementObj*, objc::SEL) -> void* { return nullptr; }));
-    objc::register_method(cls_elem, "collection", reinterpret_cast<IMP>(+[](GCElementObj*, objc::SEL) -> void* { return nullptr; }));
-    objc::register_method(cls_elem, "isBoundToSystemGesture", reinterpret_cast<IMP>(+[](GCElementObj*, objc::SEL) -> bool { return false; }));
+                          ::machlator::x86::host_fn(+[](GCElementObj*, objc::SEL) -> void* { return nullptr; }));
+    objc::register_method(cls_elem, "collection", ::machlator::x86::host_fn(+[](GCElementObj*, objc::SEL) -> void* { return nullptr; }));
+    objc::register_method(cls_elem, "isBoundToSystemGesture", ::machlator::x86::host_fn(+[](GCElementObj*, objc::SEL) -> bool { return false; }));
     // Whether the system takes a press for a gesture of its own (a screenshot, the home button): it takes none here.
-    objc::register_method(cls_elem, "setPreferredSystemGestureState:", reinterpret_cast<IMP>(+[](GCElementObj*, objc::SEL, int64_t) {}));
-    objc::register_method(cls_elem, "preferredSystemGestureState", reinterpret_cast<IMP>(+[](GCElementObj*, objc::SEL) -> int64_t { return 2; }));  // Disabled
-    objc::register_method(cls_elem, "isAnalog", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> bool {
+    objc::register_method(cls_elem, "setPreferredSystemGestureState:", ::machlator::x86::host_fn(+[](GCElementObj*, objc::SEL, int64_t) {}));
+    objc::register_method(cls_elem, "preferredSystemGestureState", ::machlator::x86::host_fn(+[](GCElementObj*, objc::SEL) -> int64_t { return 2; }));  // Disabled
+    objc::register_method(cls_elem, "isAnalog", ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL) -> bool {
         if (!e) return false;
         if (is_key_slot(e->slot)) return false;
         if (is_mouse_slot(e->slot)) return e->slot >= kMouseSlotBase + kMsScrollBase;  // wheel axes; buttons are not
         if (e->kind == kGcButton) return e->slot == kSlotLT || e->slot == kSlotRT || e->slot >= kSlotPadBase + 6;
         return e->kind == kGcAxis ? e->slot >= kSlotPadBase + 6 : e->slot > 0;
     }));
-    objc::register_method(cls_btn, "value", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> float {
+    objc::register_method(cls_btn, "value", ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL) -> float {
         return elem_value(e);
     }));
-    objc::register_method(cls_btn, "isPressed", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> bool {
+    objc::register_method(cls_btn, "isPressed", ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL) -> bool {
         return elem_value(e) > kAnalogPressedThreshold;
     }));
-    objc::register_method(cls_btn, "isTouched", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> bool {
+    objc::register_method(cls_btn, "isTouched", ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL) -> bool {
         return elem_value(e) > 0.0f;
     }));
-    objc::register_method(cls_btn, "setValueChangedHandler:", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL, void* blk) {
+    objc::register_method(cls_btn, "setValueChangedHandler:", ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL, void* blk) {
         if (e) gc_set_handler(&e->value_handler, blk, "valueChangedHandler", e->name, gc_handler_on(e->slot));
     }));
-    objc::register_method(cls_btn, "valueChangedHandler", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* {
+    objc::register_method(cls_btn, "valueChangedHandler", ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL) -> void* {
         return e ? __atomic_load_n(&e->value_handler, __ATOMIC_ACQUIRE) : nullptr;
     }));
     // A handler on the home button says nothing about players: a program may watch it for a menu of its own and read the
     // rest of the pad in another way, naming a player at the first press (nxnative's front ends).
-    objc::register_method(cls_btn, "setPressedChangedHandler:", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL, void* blk) {
+    objc::register_method(cls_btn, "setPressedChangedHandler:", ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL, void* blk) {
         if (e) gc_set_handler(&e->pressed_handler, blk, "pressedChangedHandler", e->name,
                               gc_handler_on(e->slot, e->slot == kSlotHome));
     }));
-    objc::register_method(cls_btn, "pressedChangedHandler", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* {
+    objc::register_method(cls_btn, "pressedChangedHandler", ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL) -> void* {
         return e ? __atomic_load_n(&e->pressed_handler, __ATOMIC_ACQUIRE) : nullptr;
     }));
-    objc::register_method(cls_axis, "value", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> float {
+    objc::register_method(cls_axis, "value", ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL) -> float {
         return elem_value(e);
     }));
-    objc::register_method(cls_axis, "setValueChangedHandler:", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL, void* blk) {
+    objc::register_method(cls_axis, "setValueChangedHandler:", ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL, void* blk) {
         if (e) gc_set_handler(&e->value_handler, blk, "valueChangedHandler", e->name, gc_handler_on(e->slot));
     }));
-    objc::register_method(cls_axis, "valueChangedHandler", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* {
+    objc::register_method(cls_axis, "valueChangedHandler", ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL) -> void* {
         return e ? __atomic_load_n(&e->value_handler, __ATOMIC_ACQUIRE) : nullptr;
     }));
     // GCControllerDirectionPad
     static const char* kPartSels[6] = {"up", "down", "left", "right", "xAxis", "yAxis"};
     static const IMP kPartImps[6] = {
-        reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* { return e ? e->parts[0] : nullptr; }),
-        reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* { return e ? e->parts[1] : nullptr; }),
-        reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* { return e ? e->parts[2] : nullptr; }),
-        reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* { return e ? e->parts[3] : nullptr; }),
-        reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* { return e ? e->parts[4] : nullptr; }),
-        reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* { return e ? e->parts[5] : nullptr; }),
+        ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL) -> void* { return e ? e->parts[0] : nullptr; }),
+        ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL) -> void* { return e ? e->parts[1] : nullptr; }),
+        ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL) -> void* { return e ? e->parts[2] : nullptr; }),
+        ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL) -> void* { return e ? e->parts[3] : nullptr; }),
+        ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL) -> void* { return e ? e->parts[4] : nullptr; }),
+        ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL) -> void* { return e ? e->parts[5] : nullptr; }),
     };
     for (int k = 0; k < 6; ++k) objc::register_method(cls_pad, kPartSels[k], kPartImps[k]);
-    objc::register_method(cls_pad, "setValueChangedHandler:", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL, void* blk) {
+    objc::register_method(cls_pad, "setValueChangedHandler:", ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL, void* blk) {
         if (e) gc_set_handler(&e->value_handler, blk, "valueChangedHandler", e->name, gc_handler_on(e->slot));
     }));
-    objc::register_method(cls_pad, "valueChangedHandler", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* {
+    objc::register_method(cls_pad, "valueChangedHandler", ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL) -> void* {
         return e ? __atomic_load_n(&e->value_handler, __ATOMIC_ACQUIRE) : nullptr;
     }));
 
@@ -3881,42 +3937,42 @@ void register_virtual_game_controller() {
         "buttonA", "buttonB", "buttonX", "buttonY", "leftShoulder", "rightShoulder",
         "leftThumbstickButton", "rightThumbstickButton", "buttonMenu", "buttonOptions", "buttonHome",
         "leftTrigger", "rightTrigger"};
-#define MLR_GP_BTN(i) reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->buttons[i] : nullptr; })
+#define MLR_GP_BTN(i) ::machlator::x86::host_fn(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->buttons[i] : nullptr; })
     static const IMP kGpImps[kSlotPadBase] = {
         MLR_GP_BTN(0), MLR_GP_BTN(1), MLR_GP_BTN(2), MLR_GP_BTN(3), MLR_GP_BTN(4), MLR_GP_BTN(5), MLR_GP_BTN(6),
         MLR_GP_BTN(7), MLR_GP_BTN(8), MLR_GP_BTN(9), MLR_GP_BTN(10), MLR_GP_BTN(11), MLR_GP_BTN(12)};
 #undef MLR_GP_BTN
     for (int s = 0; s < kSlotPadBase; ++s) objc::register_method(cls_gp, kGpSels[s], kGpImps[s]);
-    objc::register_method(cls_gp, "dpad", reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->pads[0] : nullptr; }));
-    objc::register_method(cls_gp, "leftThumbstick", reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->pads[1] : nullptr; }));
-    objc::register_method(cls_gp, "rightThumbstick", reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->pads[2] : nullptr; }));
-    objc::register_method(cls_gp, "controller", reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->controller : nullptr; }));
-    objc::register_method(cls_gp, "device", reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->controller : nullptr; }));
-    objc::register_method(cls_gp, "setValueChangedHandler:", reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL, void* blk) {
+    objc::register_method(cls_gp, "dpad", ::machlator::x86::host_fn(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->pads[0] : nullptr; }));
+    objc::register_method(cls_gp, "leftThumbstick", ::machlator::x86::host_fn(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->pads[1] : nullptr; }));
+    objc::register_method(cls_gp, "rightThumbstick", ::machlator::x86::host_fn(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->pads[2] : nullptr; }));
+    objc::register_method(cls_gp, "controller", ::machlator::x86::host_fn(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->controller : nullptr; }));
+    objc::register_method(cls_gp, "device", ::machlator::x86::host_fn(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->controller : nullptr; }));
+    objc::register_method(cls_gp, "setValueChangedHandler:", ::machlator::x86::host_fn(+[](GCGamepadObj* g, objc::SEL, void* blk) {
         if (g) gc_set_handler(&g->value_handler, blk, "valueChangedHandler", "extendedGamepad", kOnWholePad);
     }));
-    objc::register_method(cls_gp, "valueChangedHandler", reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* {
+    objc::register_method(cls_gp, "valueChangedHandler", ::machlator::x86::host_fn(+[](GCGamepadObj* g, objc::SEL) -> void* {
         return g ? __atomic_load_n(&g->value_handler, __ATOMIC_ACQUIRE) : nullptr;
     }));
-    objc::register_method(cls_gp, "lastEventTimestamp", reinterpret_cast<IMP>(+[](GCGamepadObj*, objc::SEL) -> double {
+    objc::register_method(cls_gp, "lastEventTimestamp", ::machlator::x86::host_fn(+[](GCGamepadObj*, objc::SEL) -> double {
         return gc_last_event(kGcDevPad);
     }));
     static const char* kProfileSels[4] = {"elements", "buttons", "axes", "dpads"};
     static const IMP kProfileImps[4] = {
-        reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->profile[0] : nullptr; }),
-        reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->profile[1] : nullptr; }),
-        reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->profile[2] : nullptr; }),
-        reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->profile[3] : nullptr; }),
+        ::machlator::x86::host_fn(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->profile[0] : nullptr; }),
+        ::machlator::x86::host_fn(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->profile[1] : nullptr; }),
+        ::machlator::x86::host_fn(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->profile[2] : nullptr; }),
+        ::machlator::x86::host_fn(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->profile[3] : nullptr; }),
     };
     for (int d = 0; d < 4; ++d) objc::register_method(cls_gp, kProfileSels[d], kProfileImps[d]);
-    objc::register_method(cls_gp, "objectForKeyedSubscript:", reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL, void* key) -> void* {
+    objc::register_method(cls_gp, "objectForKeyedSubscript:", ::machlator::x86::host_fn(+[](GCGamepadObj* g, objc::SEL, void* key) -> void* {
         const void* e = nullptr;
         return g && cf_dict_get_value_if_present(g->profile[0], key, &e) ? const_cast<void*>(e) : nullptr;
     }));
-    objc::register_method(cls_gp, "hasRemappedElements", reinterpret_cast<IMP>(+[](GCGamepadObj*, objc::SEL) -> bool { return false; }));
+    objc::register_method(cls_gp, "hasRemappedElements", ::machlator::x86::host_fn(+[](GCGamepadObj*, objc::SEL) -> bool { return false; }));
     // GCXboxGamepad: the Elite paddles and the Series share button are nil on an Xbox One controller.
     for (const char* nil_sel : {"paddleButton1", "paddleButton2", "paddleButton3", "paddleButton4", "buttonShare"}) {
-        objc::register_method(cls_xbox, nil_sel, reinterpret_cast<IMP>(+[](GCGamepadObj*, objc::SEL) -> void* { return nullptr; }));
+        objc::register_method(cls_xbox, nil_sel, ::machlator::x86::host_fn(+[](GCGamepadObj*, objc::SEL) -> void* { return nullptr; }));
     }
 
     // GCMouse / GCMouseInput / GCDeviceCursor (the wheel)
@@ -3938,47 +3994,47 @@ void register_virtual_game_controller() {
         in->mouse = mouse;
         g_vmouse = mouse;
 
-        objc::register_method(cls_min, "leftButton", reinterpret_cast<IMP>(+[](GCMouseInputObj* m, objc::SEL) -> void* { return m ? m->buttons[0] : nullptr; }));
-        objc::register_method(cls_min, "rightButton", reinterpret_cast<IMP>(+[](GCMouseInputObj* m, objc::SEL) -> void* { return m ? m->buttons[1] : nullptr; }));
-        objc::register_method(cls_min, "middleButton", reinterpret_cast<IMP>(+[](GCMouseInputObj* m, objc::SEL) -> void* { return m ? m->buttons[2] : nullptr; }));
-        objc::register_method(cls_min, "auxiliaryButtons", reinterpret_cast<IMP>(+[](GCMouseInputObj*, objc::SEL) -> void* { return nullptr; }));
-        objc::register_method(cls_min, "scroll", reinterpret_cast<IMP>(+[](GCMouseInputObj* m, objc::SEL) -> void* { return m ? m->scroll : nullptr; }));
-        objc::register_method(cls_min, "device", reinterpret_cast<IMP>(+[](GCMouseInputObj* m, objc::SEL) -> void* { return m ? m->mouse : nullptr; }));
-        objc::register_method(cls_min, "setMouseMovedHandler:", reinterpret_cast<IMP>(+[](GCMouseInputObj* m, objc::SEL, void* blk) {
+        objc::register_method(cls_min, "leftButton", ::machlator::x86::host_fn(+[](GCMouseInputObj* m, objc::SEL) -> void* { return m ? m->buttons[0] : nullptr; }));
+        objc::register_method(cls_min, "rightButton", ::machlator::x86::host_fn(+[](GCMouseInputObj* m, objc::SEL) -> void* { return m ? m->buttons[1] : nullptr; }));
+        objc::register_method(cls_min, "middleButton", ::machlator::x86::host_fn(+[](GCMouseInputObj* m, objc::SEL) -> void* { return m ? m->buttons[2] : nullptr; }));
+        objc::register_method(cls_min, "auxiliaryButtons", ::machlator::x86::host_fn(+[](GCMouseInputObj*, objc::SEL) -> void* { return nullptr; }));
+        objc::register_method(cls_min, "scroll", ::machlator::x86::host_fn(+[](GCMouseInputObj* m, objc::SEL) -> void* { return m ? m->scroll : nullptr; }));
+        objc::register_method(cls_min, "device", ::machlator::x86::host_fn(+[](GCMouseInputObj* m, objc::SEL) -> void* { return m ? m->mouse : nullptr; }));
+        objc::register_method(cls_min, "setMouseMovedHandler:", ::machlator::x86::host_fn(+[](GCMouseInputObj* m, objc::SEL, void* blk) {
             if (m) gc_set_handler(&m->moved_handler, blk, "mouseMovedHandler", "mouseInput", kOnOtherDevice);
         }));
-        objc::register_method(cls_min, "mouseMovedHandler", reinterpret_cast<IMP>(+[](GCMouseInputObj* m, objc::SEL) -> void* {
+        objc::register_method(cls_min, "mouseMovedHandler", ::machlator::x86::host_fn(+[](GCMouseInputObj* m, objc::SEL) -> void* {
             return m ? __atomic_load_n(&m->moved_handler, __ATOMIC_ACQUIRE) : nullptr;
         }));
-        objc::register_method(cls_min, "lastEventTimestamp", reinterpret_cast<IMP>(+[](GCMouseInputObj*, objc::SEL) -> double {
+        objc::register_method(cls_min, "lastEventTimestamp", ::machlator::x86::host_fn(+[](GCMouseInputObj*, objc::SEL) -> double {
             return gc_last_event(kGcDevMouse);
         }));
-        objc::register_method(cls_min, "hasRemappedElements", reinterpret_cast<IMP>(+[](GCMouseInputObj*, objc::SEL) -> bool { return false; }));
-        objc::register_class_method(cls_mouse, "mice", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> void* {
+        objc::register_method(cls_min, "hasRemappedElements", ::machlator::x86::host_fn(+[](GCMouseInputObj*, objc::SEL) -> bool { return false; }));
+        objc::register_class_method(cls_mouse, "mice", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL) -> void* {
             static void* const s_all = cf_array_create(nullptr, const_cast<const void**>(reinterpret_cast<void**>(&g_vmouse)), 1, nullptr);
             note_device_listed(kMouseDevice);
             return s_all;  // one array for good: see +controllers
         }));
-        objc::register_class_method(cls_mouse, "current", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> void* { return g_vmouse; }));
-        objc::register_method(cls_mouse, "mouseInput", reinterpret_cast<IMP>(+[](GCMouseObj* m, objc::SEL) -> void* { return m ? m->input : nullptr; }));
-        objc::register_method(cls_mouse, "physicalInputProfile", reinterpret_cast<IMP>(+[](GCMouseObj* m, objc::SEL) -> void* { return m ? m->input : nullptr; }));
-        objc::register_method(cls_mouse, "vendorName", reinterpret_cast<IMP>(+[](GCMouseObj*, objc::SEL) -> void* {
+        objc::register_class_method(cls_mouse, "current", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL) -> void* { return g_vmouse; }));
+        objc::register_method(cls_mouse, "mouseInput", ::machlator::x86::host_fn(+[](GCMouseObj* m, objc::SEL) -> void* { return m ? m->input : nullptr; }));
+        objc::register_method(cls_mouse, "physicalInputProfile", ::machlator::x86::host_fn(+[](GCMouseObj* m, objc::SEL) -> void* { return m ? m->input : nullptr; }));
+        objc::register_method(cls_mouse, "vendorName", ::machlator::x86::host_fn(+[](GCMouseObj*, objc::SEL) -> void* {
             static void* s_name = make_nsstring("Machlator Virtual Mouse");
             return s_name;
         }));
-        objc::register_method(cls_mouse, "productCategory", reinterpret_cast<IMP>(+[](GCMouseObj*, objc::SEL) -> void* {
+        objc::register_method(cls_mouse, "productCategory", ::machlator::x86::host_fn(+[](GCMouseObj*, objc::SEL) -> void* {
             static void* const s_fallback = make_nsstring("Mouse");
             void* cat = gc_category_constant("Mouse");
             return cat ? cat : s_fallback;  // the framework constant (== GCProductCategoryMouse)
         }));
-        objc::register_method(cls_mouse, "handlerQueue", reinterpret_cast<IMP>(+[](GCMouseObj* m, objc::SEL) -> void* { return m ? m->handler_queue : nullptr; }));
-        objc::register_method(cls_mouse, "setHandlerQueue:", reinterpret_cast<IMP>(+[](GCMouseObj* m, objc::SEL, void* q) {
+        objc::register_method(cls_mouse, "handlerQueue", ::machlator::x86::host_fn(+[](GCMouseObj* m, objc::SEL) -> void* { return m ? m->handler_queue : nullptr; }));
+        objc::register_method(cls_mouse, "setHandlerQueue:", ::machlator::x86::host_fn(+[](GCMouseObj* m, objc::SEL, void* q) {
             if (m) m->handler_queue = q;
             if (q) MLR_LOGW(kTag, "GameController: GCMouse handlerQueue %p ignored, handlers run on the main run loop", q);
         }));
-        objc::register_method(cls_mouse, "isSnapshot", reinterpret_cast<IMP>(+[](GCMouseObj*, objc::SEL) -> bool { return false; }));
+        objc::register_method(cls_mouse, "isSnapshot", ::machlator::x86::host_fn(+[](GCMouseObj*, objc::SEL) -> bool { return false; }));
         for (const char* nil_sel : {"haptics", "light", "motion", "battery"}) {
-            objc::register_method(cls_mouse, nil_sel, reinterpret_cast<IMP>(+[](GCMouseObj*, objc::SEL) -> void* { return nullptr; }));
+            objc::register_method(cls_mouse, nil_sel, ::machlator::x86::host_fn(+[](GCMouseObj*, objc::SEL) -> void* { return nullptr; }));
         }
         MLR_LOGI(kTag, "GameController: virtual mouse %p (mouseInput %p) registered", mouse, in);
     }
@@ -3998,49 +4054,49 @@ void register_virtual_game_controller() {
         in->keyboard = kb;
         g_vkeyboard = kb;
 
-        objc::register_method(cls_kin, "setKeyChangedHandler:", reinterpret_cast<IMP>(+[](GCKeyboardInputObj* k, objc::SEL, void* blk) {
+        objc::register_method(cls_kin, "setKeyChangedHandler:", ::machlator::x86::host_fn(+[](GCKeyboardInputObj* k, objc::SEL, void* blk) {
             if (k) gc_set_handler(&k->key_handler, blk, "keyChangedHandler", "keyboardInput", kOnOtherDevice);
         }));
-        objc::register_method(cls_kin, "keyChangedHandler", reinterpret_cast<IMP>(+[](GCKeyboardInputObj* k, objc::SEL) -> void* {
+        objc::register_method(cls_kin, "keyChangedHandler", ::machlator::x86::host_fn(+[](GCKeyboardInputObj* k, objc::SEL) -> void* {
             return k ? __atomic_load_n(&k->key_handler, __ATOMIC_ACQUIRE) : nullptr;
         }));
-        objc::register_method(cls_kin, "buttonForKeyCode:", reinterpret_cast<IMP>(+[](GCKeyboardInputObj* k, objc::SEL, int64_t code) -> void* {
+        objc::register_method(cls_kin, "buttonForKeyCode:", ::machlator::x86::host_fn(+[](GCKeyboardInputObj* k, objc::SEL, int64_t code) -> void* {
             return (k && code >= 0 && code < kKeyCount) ? k->keys[code] : nullptr;
         }));
-        objc::register_method(cls_kin, "isAnyKeyPressed", reinterpret_cast<IMP>(+[](GCKeyboardInputObj*, objc::SEL) -> bool {
+        objc::register_method(cls_kin, "isAnyKeyPressed", ::machlator::x86::host_fn(+[](GCKeyboardInputObj*, objc::SEL) -> bool {
             for (const auto& v : g_kb_values) {
                 if (v.load(std::memory_order_relaxed) > 0.0f) return true;
             }
             return false;
         }));
-        objc::register_method(cls_kin, "device", reinterpret_cast<IMP>(+[](GCKeyboardInputObj* k, objc::SEL) -> void* { return k ? k->keyboard : nullptr; }));
-        objc::register_method(cls_kin, "lastEventTimestamp", reinterpret_cast<IMP>(+[](GCKeyboardInputObj*, objc::SEL) -> double {
+        objc::register_method(cls_kin, "device", ::machlator::x86::host_fn(+[](GCKeyboardInputObj* k, objc::SEL) -> void* { return k ? k->keyboard : nullptr; }));
+        objc::register_method(cls_kin, "lastEventTimestamp", ::machlator::x86::host_fn(+[](GCKeyboardInputObj*, objc::SEL) -> double {
             return gc_last_event(kGcDevKeyboard);
         }));
-        objc::register_method(cls_kin, "hasRemappedElements", reinterpret_cast<IMP>(+[](GCKeyboardInputObj*, objc::SEL) -> bool { return false; }));
-        objc::register_class_method(cls_kb, "coalescedKeyboard", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> void* {
+        objc::register_method(cls_kin, "hasRemappedElements", ::machlator::x86::host_fn(+[](GCKeyboardInputObj*, objc::SEL) -> bool { return false; }));
+        objc::register_class_method(cls_kb, "coalescedKeyboard", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL) -> void* {
             note_device_listed(kKeyboardDevice);
             return g_vkeyboard;
         }));
-        objc::register_method(cls_kb, "keyboardInput", reinterpret_cast<IMP>(+[](GCKeyboardObj* k, objc::SEL) -> void* { return k ? k->input : nullptr; }));
-        objc::register_method(cls_kb, "physicalInputProfile", reinterpret_cast<IMP>(+[](GCKeyboardObj* k, objc::SEL) -> void* { return k ? k->input : nullptr; }));
-        objc::register_method(cls_kb, "vendorName", reinterpret_cast<IMP>(+[](GCKeyboardObj*, objc::SEL) -> void* {
+        objc::register_method(cls_kb, "keyboardInput", ::machlator::x86::host_fn(+[](GCKeyboardObj* k, objc::SEL) -> void* { return k ? k->input : nullptr; }));
+        objc::register_method(cls_kb, "physicalInputProfile", ::machlator::x86::host_fn(+[](GCKeyboardObj* k, objc::SEL) -> void* { return k ? k->input : nullptr; }));
+        objc::register_method(cls_kb, "vendorName", ::machlator::x86::host_fn(+[](GCKeyboardObj*, objc::SEL) -> void* {
             static void* s_name = make_nsstring("Machlator Virtual Keyboard");
             return s_name;
         }));
-        objc::register_method(cls_kb, "productCategory", reinterpret_cast<IMP>(+[](GCKeyboardObj*, objc::SEL) -> void* {
+        objc::register_method(cls_kb, "productCategory", ::machlator::x86::host_fn(+[](GCKeyboardObj*, objc::SEL) -> void* {
             static void* const s_fallback = make_nsstring("Keyboard");
             void* cat = gc_category_constant("Keyboard");
             return cat ? cat : s_fallback;  // the framework constant (== GCProductCategoryKeyboard)
         }));
-        objc::register_method(cls_kb, "handlerQueue", reinterpret_cast<IMP>(+[](GCKeyboardObj* k, objc::SEL) -> void* { return k ? k->handler_queue : nullptr; }));
-        objc::register_method(cls_kb, "setHandlerQueue:", reinterpret_cast<IMP>(+[](GCKeyboardObj* k, objc::SEL, void* q) {
+        objc::register_method(cls_kb, "handlerQueue", ::machlator::x86::host_fn(+[](GCKeyboardObj* k, objc::SEL) -> void* { return k ? k->handler_queue : nullptr; }));
+        objc::register_method(cls_kb, "setHandlerQueue:", ::machlator::x86::host_fn(+[](GCKeyboardObj* k, objc::SEL, void* q) {
             if (k) k->handler_queue = q;
             if (q) MLR_LOGW(kTag, "GameController: GCKeyboard handlerQueue %p ignored, handlers run on the main run loop", q);
         }));
-        objc::register_method(cls_kb, "isSnapshot", reinterpret_cast<IMP>(+[](GCKeyboardObj*, objc::SEL) -> bool { return false; }));
+        objc::register_method(cls_kb, "isSnapshot", ::machlator::x86::host_fn(+[](GCKeyboardObj*, objc::SEL) -> bool { return false; }));
         for (const char* nil_sel : {"haptics", "light", "motion", "battery"}) {
-            objc::register_method(cls_kb, nil_sel, reinterpret_cast<IMP>(+[](GCKeyboardObj*, objc::SEL) -> void* { return nullptr; }));
+            objc::register_method(cls_kb, nil_sel, ::machlator::x86::host_fn(+[](GCKeyboardObj*, objc::SEL) -> void* { return nullptr; }));
         }
         MLR_LOGI(kTag, "GameController: virtual keyboard %p (keyboardInput %p) registered", kb, in);
     }
@@ -4052,7 +4108,7 @@ void register_virtual_game_controller() {
         float blue;
     };
     if (objc::ObjcClass* cls_color = objc::register_class("GCColor", nsobj, sizeof(GCColorObj))) {
-        objc::register_method(cls_color, "initWithRed:green:blue:", reinterpret_cast<IMP>(
+        objc::register_method(cls_color, "initWithRed:green:blue:", ::machlator::x86::host_fn(
             +[](GCColorObj* self, objc::SEL, float r, float g, float b) -> void* {
                 if (self) {
                     self->red = r;
@@ -4061,10 +4117,10 @@ void register_virtual_game_controller() {
                 }
                 return self;
             }));
-        objc::register_method(cls_color, "red", reinterpret_cast<IMP>(+[](GCColorObj* self, objc::SEL) -> float { return self ? self->red : 0.0f; }));
-        objc::register_method(cls_color, "green", reinterpret_cast<IMP>(+[](GCColorObj* self, objc::SEL) -> float { return self ? self->green : 0.0f; }));
-        objc::register_method(cls_color, "blue", reinterpret_cast<IMP>(+[](GCColorObj* self, objc::SEL) -> float { return self ? self->blue : 0.0f; }));
-        objc::register_method(cls_color, "copyWithZone:", reinterpret_cast<IMP>(+[](GCColorObj* self, objc::SEL, void*) -> void* {
+        objc::register_method(cls_color, "red", ::machlator::x86::host_fn(+[](GCColorObj* self, objc::SEL) -> float { return self ? self->red : 0.0f; }));
+        objc::register_method(cls_color, "green", ::machlator::x86::host_fn(+[](GCColorObj* self, objc::SEL) -> float { return self ? self->green : 0.0f; }));
+        objc::register_method(cls_color, "blue", ::machlator::x86::host_fn(+[](GCColorObj* self, objc::SEL) -> float { return self ? self->blue : 0.0f; }));
+        objc::register_method(cls_color, "copyWithZone:", ::machlator::x86::host_fn(+[](GCColorObj* self, objc::SEL, void*) -> void* {
             if (!self) return nullptr;
             auto* copy = static_cast<GCColorObj*>(objc::alloc_object(self->isa, sizeof(GCColorObj)));
             if (copy) {
@@ -4077,7 +4133,7 @@ void register_virtual_game_controller() {
     }
 
     // GCController
-    objc::register_class_method(cls_ctrl, "controllers", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> void* {
+    objc::register_class_method(cls_ctrl, "controllers", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL) -> void* {
         // The one pad, in one array for good: a game may ask several times a frame, and each answer used to stay (Control,
         // log 2026-12-14: 14 a frame, 880 thousand arrays after 35 minutes).
         static void* const s_all = cf_array_create(nullptr, const_cast<const void**>(reinterpret_cast<void**>(&g_vctrl)), 1, nullptr);
@@ -4085,19 +4141,19 @@ void register_virtual_game_controller() {
         if (!s_noted.exchange(true, std::memory_order_relaxed)) note_device_listed(kPadDevice);
         return s_all;
     }));
-    objc::register_class_method(cls_ctrl, "current", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> void* { return g_vctrl; }));
-    objc::register_class_method(cls_ctrl, "shouldMonitorBackgroundEvents", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> bool { return true; }));
-    objc::register_class_method(cls_ctrl, "setShouldMonitorBackgroundEvents:", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL, bool) {}));
+    objc::register_class_method(cls_ctrl, "current", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL) -> void* { return g_vctrl; }));
+    objc::register_class_method(cls_ctrl, "shouldMonitorBackgroundEvents", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL) -> bool { return true; }));
+    objc::register_class_method(cls_ctrl, "setShouldMonitorBackgroundEvents:", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, bool) {}));
     // Resident Evil Village's -startWirelessGamePadSearch. Nothing to discover: the one pad is already there; the
     // completion handler runs when discovery ends, i.e. at -stopWirelessControllerDiscovery.
     static void* s_discovery_done = nullptr;
     objc::register_class_method(cls_ctrl, "startWirelessControllerDiscoveryWithCompletionHandler:",
-                                reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL, void* blk) {
+                                ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, void* blk) {
         void* old = __atomic_exchange_n(&s_discovery_done, blk ? darwin_Block_copy(blk) : nullptr, __ATOMIC_ACQ_REL);
         if (old) darwin_Block_release(old);
         MLR_LOGI(kTag, "GameController: wireless controller discovery started (the virtual pad is the only one)");
     }));
-    objc::register_class_method(cls_ctrl, "stopWirelessControllerDiscovery", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) {
+    objc::register_class_method(cls_ctrl, "stopWirelessControllerDiscovery", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL) {
         void* blk = __atomic_exchange_n(&s_discovery_done, nullptr, __ATOMIC_ACQ_REL);
         using DoneFn = void (*)(void*);
         if (auto fn = reinterpret_cast<DoneFn>(gc_block_invoke(blk))) fn(blk);
@@ -4105,16 +4161,16 @@ void register_virtual_game_controller() {
     }));
     // Asking for the profile is how a game reads the pad through GameController: the HID pad (iokit_hid.cpp) then
     // stays hidden, or the game would get every press twice.
-    objc::register_method(cls_ctrl, "extendedGamepad", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL) -> void* {
+    objc::register_method(cls_ctrl, "extendedGamepad", ::machlator::x86::host_fn(+[](GCControllerObj* c, objc::SEL) -> void* {
         g_gc_pad_read.store(true, std::memory_order_release);
         return c ? c->gamepad : nullptr;
     }));
-    objc::register_method(cls_ctrl, "physicalInputProfile", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL) -> void* {
+    objc::register_method(cls_ctrl, "physicalInputProfile", ::machlator::x86::host_fn(+[](GCControllerObj* c, objc::SEL) -> void* {
         g_gc_pad_read.store(true, std::memory_order_release);
         return c ? c->gamepad : nullptr;
     }));
-    objc::register_method(cls_ctrl, "microGamepad", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* { return nullptr; }));
-    objc::register_method(cls_ctrl, "productCategory", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* {
+    objc::register_method(cls_ctrl, "microGamepad", ::machlator::x86::host_fn(+[](GCControllerObj*, objc::SEL) -> void* { return nullptr; }));
+    objc::register_method(cls_ctrl, "productCategory", ::machlator::x86::host_fn(+[](GCControllerObj*, objc::SEL) -> void* {
         // The framework's own constant object, not a fresh string: a game may compare the category by pointer
         // (gc_category_constant; register_framework_shims binds _GCProductCategoryXboxOne to it). A string is answered
         // only if this is asked before those shims have run.
@@ -4126,30 +4182,30 @@ void register_virtual_game_controller() {
         }
         return cat ? cat : s_fallback;
     }));
-    objc::register_method(cls_ctrl, "vendorName", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* {
+    objc::register_method(cls_ctrl, "vendorName", ::machlator::x86::host_fn(+[](GCControllerObj*, objc::SEL) -> void* {
         static void* s_name = make_nsstring("Machlator Virtual Controller");
         return s_name;
     }));
-    objc::register_method(cls_ctrl, "playerIndex", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL) -> int64_t {
+    objc::register_method(cls_ctrl, "playerIndex", ::machlator::x86::host_fn(+[](GCControllerObj* c, objc::SEL) -> int64_t {
         return c ? c->player_index : -1;
     }));
-    objc::register_method(cls_ctrl, "setPlayerIndex:", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL, int64_t idx) {
+    objc::register_method(cls_ctrl, "setPlayerIndex:", ::machlator::x86::host_fn(+[](GCControllerObj* c, objc::SEL, int64_t idx) {
         if (c) c->player_index = idx;
         MLR_LOGI(kTag, "GameController: setPlayerIndex:%lld", static_cast<long long>(idx));
     }));
-    objc::register_method(cls_ctrl, "isAttachedToDevice", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> bool { return true; }));
-    objc::register_method(cls_ctrl, "isSnapshot", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL) -> bool {
+    objc::register_method(cls_ctrl, "isAttachedToDevice", ::machlator::x86::host_fn(+[](GCControllerObj*, objc::SEL) -> bool { return true; }));
+    objc::register_method(cls_ctrl, "isSnapshot", ::machlator::x86::host_fn(+[](GCControllerObj* c, objc::SEL) -> bool {
         return c && c->gamepad && c->gamepad->is_snap;
     }));
     // UE4 (Lies of P, FAppleControllerInterface) polls every frame: [[controller capture] extendedGamepad], reads the
     // elements' -value / -isPressed and compares them with the previous capture it kept: a press is a difference
     // between two snapshots. Unimplemented up to 0.1.35 (nil: no input); 0.1.36 returned the live controller, so the
     // previous and the current capture were one object and never differed. Now: a frozen copy from a ring.
-    objc::register_method(cls_ctrl, "capture", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL) -> void* {
+    objc::register_method(cls_ctrl, "capture", ::machlator::x86::host_fn(+[](GCControllerObj* c, objc::SEL) -> void* {
         g_gc_pad_read.store(true, std::memory_order_release);
         if (!c || !c->gamepad) return nullptr;
         if (c->gamepad->is_snap) return c;  // a snapshot's capture is itself (frozen anyway)
-        GCControllerObj* s = g_gc_snapshots[g_gc_snapshot_next.fetch_add(1, std::memory_order_relaxed) % kGcSnapshots];
+        GCControllerObj* s = gc_free_snapshot();
         if (!s) return c;
         for (int i = 0; i < kSlotCount; ++i) s->gamepad->snap[i] = gp_slot_value(i);
         s->player_index = c->player_index;
@@ -4170,21 +4226,38 @@ void register_virtual_game_controller() {
         }
         return s;
     }));
-    objc::register_method(cls_ctrl, "handlerQueue", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL) -> void* { return c ? c->handler_queue : nullptr; }));
-    objc::register_method(cls_ctrl, "setHandlerQueue:", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL, void* q) {
+    // An empty pad of the game's own, to be told states.
+    for (const char* sel : {"controllerWithExtendedGamepad", "controllerWithMicroGamepad"}) {
+        objc::register_class_method(cls_ctrl, sel, ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL) -> void* {
+            return g_gc_build_controller ? g_gc_build_controller(true) : nullptr;
+        }));
+    }
+    // UE4 as Oceanhorn 2 has it (issue 251): it takes one -capture when the pad appears, reads the live elements at every
+    // frame, compares them with that capture and then tells the capture what they were. Without this the capture stayed at
+    // zero for good: a stick let go was no change, so its end never reached the game and the hero walked on.
+    objc::register_method(cls_gp, "setStateFromExtendedGamepad:", ::machlator::x86::host_fn(+[](GCGamepadObj* g, objc::SEL, GCGamepadObj* from) {
+        if (!g || !from || !g->is_snap) return;  // the state of a real pad is its own, as on a Mac
+        // Of the live pad what the game has read, not what came in since: that is the next frame's change.
+        for (int i = 0; i < kSlotCount; ++i) {
+            g->snap[i] = from->is_snap ? from->snap[i] : g_gp_told[i].load(std::memory_order_relaxed);
+        }
+        if (log_first_time("gc-set-state-from")) MLR_LOGI(kTag, "GameController: the game keeps the pad's last state itself (-setStateFromExtendedGamepad:)");
+    }));
+    objc::register_method(cls_ctrl, "handlerQueue", ::machlator::x86::host_fn(+[](GCControllerObj* c, objc::SEL) -> void* { return c ? c->handler_queue : nullptr; }));
+    objc::register_method(cls_ctrl, "setHandlerQueue:", ::machlator::x86::host_fn(+[](GCControllerObj* c, objc::SEL, void* q) {
         if (c) c->handler_queue = q;
         if (q) MLR_LOGW(kTag, "GameController: custom handlerQueue %p ignored, handlers run on the main run loop", q);
     }));
     // macOS 10.9's way to hear of the pause button, still called on a press of the menu button (pump_virtual_gamepad),
     // as well as the button's own handlers. Up to 0.5.44 the block was dropped: Baldur's Gate 3's Start did nothing.
-    objc::register_method(cls_ctrl, "setControllerPausedHandler:", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL, void* blk) {
+    objc::register_method(cls_ctrl, "setControllerPausedHandler:", ::machlator::x86::host_fn(+[](GCControllerObj* c, objc::SEL, void* blk) {
         if (c) gc_set_handler(&c->paused_handler, blk, "controllerPausedHandler", "controller", kOnWholePad);
     }));
-    objc::register_method(cls_ctrl, "controllerPausedHandler", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL) -> void* {
+    objc::register_method(cls_ctrl, "controllerPausedHandler", ::machlator::x86::host_fn(+[](GCControllerObj* c, objc::SEL) -> void* {
         return c ? __atomic_load_n(&c->paused_handler, __ATOMIC_ACQUIRE) : nullptr;
     }));
     for (const char* nil_sel : {"haptics", "light", "motion", "battery"}) {
-        objc::register_method(cls_ctrl, nil_sel, reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* { return nullptr; }));
+        objc::register_method(cls_ctrl, nil_sel, ::machlator::x86::host_fn(+[](GCControllerObj*, objc::SEL) -> void* { return nullptr; }));
     }
     register_gc_live_input(cls_ctrl, cls_elem, cls_btn, cls_axis, cls_pad);
     MLR_LOGI(kTag, "GameController: virtual controller %p (extendedGamepad %p) registered", ctrl, gp);
@@ -4674,6 +4747,12 @@ void add_frame_timer_selector(const char* selector) {
     MLR_LOGI(kTag, "NSTimer: a repeating timer of -%s starts the game's frames", selector);
 }
 
+void set_run_default(const char* key, const char* value) {
+    if (!key || !value) return;
+    std::lock_guard lk(g_unkept_defaults_mtx);
+    g_run_defaults.emplace_back(key, value);
+}
+
 void add_unkept_defaults_prefix(const char* prefix) {
     if (!prefix || !*prefix) return;
     std::lock_guard lk(g_unkept_defaults_mtx);
@@ -5013,6 +5092,17 @@ objc::ObjcObject* make_char_set(objc::ObjcClass* cls, bool alnum, const char* ex
 #include "frameworks_net.inl"
 #include "frameworks_tls.inl"
 #include "frameworks_app_extra.inl"
+objc::ObjcObject** io_surface_texture(void* surface, uint64_t plane) { return io_surface_place(surface, plane); }
+std::shared_ptr<void>* io_surface_picture(void* surface, uint64_t plane) {
+    return io_surface_place(surface, plane) ? &static_cast<IoSurface*>(surface)->pictures[plane] : nullptr;
+}
+bool io_surface_bytes(void* surface, uint64_t plane, SurfaceBytes& out) {
+    if (!io_surface_place(surface, plane)) return false;
+    const auto* s = static_cast<const IoSurface*>(surface);
+    const SurfacePlane& p = s->planes.empty() ? s->whole : s->planes[plane];
+    out = {s->memory.data() + p.offset, p.width, p.height, p.bytes_per_row, p.bytes_per_element};
+    return true;
+}
 #include "frameworks_cloudkit.inl"
 #include "frameworks_plist.inl"
 #include "frameworks_foundation_more.inl"
@@ -5041,34 +5131,34 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::set_owed_on_autorelease(g_cls_nsstring, true);  // a string the game autoreleases: objc::autorelease_owed
     // The classes a program may have its own kinds of, and what such a kind answers itself (frameworks_foreign.inl).
     objc::set_storage_class(g_cls_nsstring, {"length", "characterAtIndex:"});
-    objc::register_class_method(g_cls_nsstring, "stringWithUTF8String:", reinterpret_cast<objc::IMP>(&nsstr_stringWithUTF8String));
-    objc::register_class_method(g_cls_nsstring, "stringWithCString:encoding:", reinterpret_cast<objc::IMP>(&nsstr_stringWithCStringEncoding));
-    objc::register_method(g_cls_nsstring, "initWithUTF8String:", reinterpret_cast<objc::IMP>(&nsstr_initWithUTF8String));
-    objc::register_method(g_cls_nsstring, "initWithCString:encoding:", reinterpret_cast<objc::IMP>(&nsstr_initWithCStringEncoding));
-    objc::register_method(g_cls_nsstring, "UTF8String", reinterpret_cast<objc::IMP>(&nsstr_UTF8String));
+    objc::register_class_method(g_cls_nsstring, "stringWithUTF8String:", ::machlator::x86::host_fn(&nsstr_stringWithUTF8String));
+    objc::register_class_method(g_cls_nsstring, "stringWithCString:encoding:", ::machlator::x86::host_fn(&nsstr_stringWithCStringEncoding));
+    objc::register_method(g_cls_nsstring, "initWithUTF8String:", ::machlator::x86::host_fn(&nsstr_initWithUTF8String));
+    objc::register_method(g_cls_nsstring, "initWithCString:encoding:", ::machlator::x86::host_fn(&nsstr_initWithCStringEncoding));
+    objc::register_method(g_cls_nsstring, "UTF8String", ::machlator::x86::host_fn(&nsstr_UTF8String));
     // -cString (deprecated in 10.4, still asked for): The Forge's crash handler calls it on every string it reports,
     // and an unimplemented one answers nil into the middle of that report (No Man's Sky 4.70, recon/03-boot-log.md).
-    objc::register_method(g_cls_nsstring, "cString", reinterpret_cast<objc::IMP>(&nsstr_UTF8String));
-    objc::register_method(g_cls_nsstring, "fileSystemRepresentation", reinterpret_cast<objc::IMP>(&nsstr_UTF8String));
-    objc::register_method(g_cls_nsstring, "cStringUsingEncoding:", reinterpret_cast<objc::IMP>(&nsstr_UTF8String));
-    objc::register_method(g_cls_nsstring, "getFileSystemRepresentation:maxLength:", reinterpret_cast<objc::IMP>(&nsstr_getFileSystemRepresentation));
-    objc::register_method(g_cls_nsstring, "length", reinterpret_cast<objc::IMP>(&nsstr_length));
-    objc::register_method(g_cls_nsstring, "lengthOfBytesUsingEncoding:", reinterpret_cast<objc::IMP>(&nsstr_lengthOfBytesUsingEncoding));
-    objc::register_method(g_cls_nsstring, "isEqualToString:", reinterpret_cast<objc::IMP>(&nsstr_isEqualToString));
-    objc::register_method(g_cls_nsstring, "hasPrefix:", reinterpret_cast<objc::IMP>(&nsstr_hasPrefix));
-    objc::register_method(g_cls_nsstring, "hasSuffix:", reinterpret_cast<objc::IMP>(&nsstr_hasSuffix));
-    objc::register_method(g_cls_nsstring, "stringByAppendingString:", reinterpret_cast<objc::IMP>(&nsstr_stringByAppendingString));
-    objc::register_method(g_cls_nsstring, "stringByAppendingPathComponent:", reinterpret_cast<objc::IMP>(&nsstr_stringByAppendingPathComponent));
-    objc::register_method(g_cls_nsstring, "stringByDeletingLastPathComponent", reinterpret_cast<objc::IMP>(&nsstr_stringByDeletingLastPathComponent));
-    objc::register_method(g_cls_nsstring, "lastPathComponent", reinterpret_cast<objc::IMP>(&nsstr_lastPathComponent));
-    objc::register_method(g_cls_nsstring, "pathExtension", reinterpret_cast<objc::IMP>(&nsstr_pathExtension));
-    objc::register_method(g_cls_nsstring, "stringByDeletingPathExtension", reinterpret_cast<objc::IMP>(&nsstr_stringByDeletingPathExtension));
-    objc::register_method(g_cls_nsstring, "substringWithRange:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, uint64_t loc, uint64_t len) -> void* {
+    objc::register_method(g_cls_nsstring, "cString", ::machlator::x86::host_fn(&nsstr_UTF8String));
+    objc::register_method(g_cls_nsstring, "fileSystemRepresentation", ::machlator::x86::host_fn(&nsstr_UTF8String));
+    objc::register_method(g_cls_nsstring, "cStringUsingEncoding:", ::machlator::x86::host_fn(&nsstr_UTF8String));
+    objc::register_method(g_cls_nsstring, "getFileSystemRepresentation:maxLength:", ::machlator::x86::host_fn(&nsstr_getFileSystemRepresentation));
+    objc::register_method(g_cls_nsstring, "length", ::machlator::x86::host_fn(&nsstr_length));
+    objc::register_method(g_cls_nsstring, "lengthOfBytesUsingEncoding:", ::machlator::x86::host_fn(&nsstr_lengthOfBytesUsingEncoding));
+    objc::register_method(g_cls_nsstring, "isEqualToString:", ::machlator::x86::host_fn(&nsstr_isEqualToString));
+    objc::register_method(g_cls_nsstring, "hasPrefix:", ::machlator::x86::host_fn(&nsstr_hasPrefix));
+    objc::register_method(g_cls_nsstring, "hasSuffix:", ::machlator::x86::host_fn(&nsstr_hasSuffix));
+    objc::register_method(g_cls_nsstring, "stringByAppendingString:", ::machlator::x86::host_fn(&nsstr_stringByAppendingString));
+    objc::register_method(g_cls_nsstring, "stringByAppendingPathComponent:", ::machlator::x86::host_fn(&nsstr_stringByAppendingPathComponent));
+    objc::register_method(g_cls_nsstring, "stringByDeletingLastPathComponent", ::machlator::x86::host_fn(&nsstr_stringByDeletingLastPathComponent));
+    objc::register_method(g_cls_nsstring, "lastPathComponent", ::machlator::x86::host_fn(&nsstr_lastPathComponent));
+    objc::register_method(g_cls_nsstring, "pathExtension", ::machlator::x86::host_fn(&nsstr_pathExtension));
+    objc::register_method(g_cls_nsstring, "stringByDeletingPathExtension", ::machlator::x86::host_fn(&nsstr_stringByDeletingPathExtension));
+    objc::register_method(g_cls_nsstring, "substringWithRange:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, uint64_t loc, uint64_t len) -> void* {
         const std::u16string s = cf_string_utf16(self);
         if (loc >= s.size()) return made_string("");
         return made_string(utf16_to_utf8(s.data() + loc, std::min<size_t>(static_cast<size_t>(len), s.size() - loc)));
     }));
-    objc::register_method(g_cls_nsstring, "stringByTrimmingCharactersInSet:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void*) -> void* {
+    objc::register_method(g_cls_nsstring, "stringByTrimmingCharactersInSet:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, void*) -> void* {
         std::string s = extract_cfstring(self);
         const char* ws = " \t\n\r\f\v";
         auto first = s.find_first_not_of(ws);
@@ -5082,15 +5172,15 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     // of them were there when the menu came (log 0.6.46 230936).
     objc::set_owed_on_autorelease(g_cls_nsdata, true);
     objc::set_storage_class(g_cls_nsdata, {"length", "bytes"});
-    objc::register_class_method(g_cls_nsdata, "dataWithBytes:length:", reinterpret_cast<objc::IMP>(&nsdata_dataWithBytes));
+    objc::register_class_method(g_cls_nsdata, "dataWithBytes:length:", ::machlator::x86::host_fn(&nsdata_dataWithBytes));
     // Palworld (0.1.62 log 162337, HTTP request bodies): the bytes are copied. A buffer handed over to be freed is
     // left alone: it may come from the game's own allocator (UE's FMemory), which free() must not see; a leak of a
     // request body at worst.
-    objc::register_class_method(g_cls_nsdata, "dataWithBytesNoCopy:length:freeWhenDone:", reinterpret_cast<objc::IMP>(
+    objc::register_class_method(g_cls_nsdata, "dataWithBytesNoCopy:length:freeWhenDone:", ::machlator::x86::host_fn(
         +[](objc::ObjcClass* c, objc::SEL s, void* bytes, size_t len, bool) -> void* {
             return nsdata_dataWithBytes(c, s, bytes, len);
         }));
-    objc::register_class_method(g_cls_nsdata, "dataWithBytesNoCopy:length:", reinterpret_cast<objc::IMP>(
+    objc::register_class_method(g_cls_nsdata, "dataWithBytesNoCopy:length:", ::machlator::x86::host_fn(
         +[](objc::ObjcClass* c, objc::SEL s, void* bytes, size_t len) -> void* {
             return nsdata_dataWithBytes(c, s, bytes, len);
         }));
@@ -5107,7 +5197,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
 
     g_cls_nsarray = objc::register_class("NSArray", nsobj, sizeof(CFArrayObj));
     objc::set_storage_class(g_cls_nsarray, {"count", "objectAtIndex:"});
-    objc::register_class_method(g_cls_nsarray, "array", reinterpret_cast<objc::IMP>(&nsarr_cls_array));
+    objc::register_class_method(g_cls_nsarray, "array", ::machlator::x86::host_fn(&nsarr_cls_array));
     MLR_CONTAINER_METHOD(g_cls_nsarray, "init", &nsarr_init);
     MLR_CONTAINER_METHOD(g_cls_nsarray, "count", &nsarr_count);
     MLR_CONTAINER_METHOD(g_cls_nsarray, "objectAtIndex:", &nsarr_objectAtIndex);
@@ -5146,11 +5236,11 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         size_t idx = 0;
     };
     static objc::ObjcClass* cls_nsenum = objc::register_class("NSEnumerator", nsobj, sizeof(CFEnumeratorObj));
-    objc::register_method(cls_nsenum, "nextObject", reinterpret_cast<objc::IMP>(+[](CFEnumeratorObj* e, objc::SEL) -> void* {
+    objc::register_method(cls_nsenum, "nextObject", ::machlator::x86::host_fn(+[](CFEnumeratorObj* e, objc::SEL) -> void* {
         if (!e || !e->arr || e->idx >= e->arr->items.size()) return nullptr;
         return e->arr->items[e->idx++];
     }));
-    objc::register_method(cls_nsenum, "allObjects", reinterpret_cast<objc::IMP>(+[](CFEnumeratorObj* e, objc::SEL) -> void* {
+    objc::register_method(cls_nsenum, "allObjects", ::machlator::x86::host_fn(+[](CFEnumeratorObj* e, objc::SEL) -> void* {
         auto* out = static_cast<CFArrayObj*>(objc::alloc_object(g_cls_nsarray, sizeof(CFArrayObj)));
         new (&out->items) std::vector<void*>();
         objc::set_object_dtor(out, &cf_array_obj_dtor);
@@ -5167,8 +5257,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         return e;
     });
     g_cls_nsmutable_array = objc::register_class("NSMutableArray", g_cls_nsarray, sizeof(CFArrayObj));
-    objc::register_class_method(g_cls_nsmutable_array, "array", reinterpret_cast<objc::IMP>(&nsmarr_cls_array));
-    objc::register_class_method(g_cls_nsmutable_array, "arrayWithCapacity:", reinterpret_cast<objc::IMP>(&nsmarr_cls_array));
+    objc::register_class_method(g_cls_nsmutable_array, "array", ::machlator::x86::host_fn(&nsmarr_cls_array));
+    objc::register_class_method(g_cls_nsmutable_array, "arrayWithCapacity:", ::machlator::x86::host_fn(&nsmarr_cls_array));
     MLR_CONTAINER_METHOD(g_cls_nsmutable_array, "init", &nsmarr_init);
     MLR_CONTAINER_METHOD(g_cls_nsmutable_array, "initWithCapacity:", &nsmarr_init);
     MLR_CONTAINER_METHOD(g_cls_nsmutable_array, "addObject:", &nsarr_addObject);
@@ -5195,9 +5285,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::set_storage_class(g_cls_nsdict, {"count", "objectForKey:", "keyEnumerator"});
     // Released with its pool only after CoreHaptics read it (core_haptics.cpp, the one place that vouches for one).
     objc::set_owed_on_autorelease(g_cls_nsdict, true);
-    objc::register_class_method(g_cls_nsdict, "dictionary", reinterpret_cast<objc::IMP>(&nsdict_cls_dict));
+    objc::register_class_method(g_cls_nsdict, "dictionary", ::machlator::x86::host_fn(&nsdict_cls_dict));
     objc::register_class_method(g_cls_nsdict, "dictionaryWithObjects:forKeys:count:",
-        reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* cls, objc::SEL, void* const* vals, void* const* keys, uint64_t count) -> void* {
+        ::machlator::x86::host_fn(+[](objc::ObjcClass* cls, objc::SEL, void* const* vals, void* const* keys, uint64_t count) -> void* {
             auto* d = static_cast<CFDictObj*>(nsdict_cls_dict(cls, nullptr));
             for (uint64_t i = 0; i < count; ++i) {
                 if (keys && vals && keys[i] && vals[i]) dict_fill(d, keys[i], vals[i]);
@@ -5238,22 +5328,22 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         }
     });
     g_cls_nsmutable_dict = objc::register_class("NSMutableDictionary", g_cls_nsdict, sizeof(CFDictObj));
-    objc::register_class_method(g_cls_nsmutable_dict, "dictionary", reinterpret_cast<objc::IMP>(&nsmdict_cls_dict));
-    objc::register_class_method(g_cls_nsmutable_dict, "dictionaryWithCapacity:", reinterpret_cast<objc::IMP>(&nsmdict_cls_dict));
+    objc::register_class_method(g_cls_nsmutable_dict, "dictionary", ::machlator::x86::host_fn(&nsmdict_cls_dict));
+    objc::register_class_method(g_cls_nsmutable_dict, "dictionaryWithCapacity:", ::machlator::x86::host_fn(&nsmdict_cls_dict));
     MLR_CONTAINER_METHOD(g_cls_nsmutable_dict, "init", &nsmdict_init);
     MLR_CONTAINER_METHOD(g_cls_nsmutable_dict, "initWithCapacity:", &nsmdict_init);
     MLR_CONTAINER_METHOD(g_cls_nsmutable_dict, "setObject:forKey:", &nsdict_setObjectForKey);
     g_cls_nsnumber = objc::register_class("NSNumber", nsobj, sizeof(CFNumberObj));
     objc::set_storage_class(g_cls_nsnumber, {"objCType", "getValue:"});
-    objc::register_class_method(g_cls_nsnumber, "numberWithInt:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, int v) -> void* {
+    objc::register_class_method(g_cls_nsnumber, "numberWithInt:", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, int v) -> void* {
         auto* n = static_cast<CFNumberObj*>(objc::alloc_object(c ? c : g_cls_nsnumber, sizeof(CFNumberObj)));
         n->i64 = v; n->f64 = static_cast<double>(v); n->is_float = false; return n;
     }));
-    objc::register_class_method(g_cls_nsnumber, "numberWithUnsignedInt:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, uint32_t v) -> void* {
+    objc::register_class_method(g_cls_nsnumber, "numberWithUnsignedInt:", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, uint32_t v) -> void* {
         auto* n = static_cast<CFNumberObj*>(objc::alloc_object(c ? c : g_cls_nsnumber, sizeof(CFNumberObj)));
         n->i64 = static_cast<int64_t>(v); n->f64 = static_cast<double>(v); n->is_float = false; return n;
     }));
-    objc::register_class_method(g_cls_nsnumber, "numberWithInteger:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, int64_t v) -> void* {
+    objc::register_class_method(g_cls_nsnumber, "numberWithInteger:", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, int64_t v) -> void* {
         auto* n = static_cast<CFNumberObj*>(objc::alloc_object(c ? c : g_cls_nsnumber, sizeof(CFNumberObj)));
         n->i64 = v; n->f64 = static_cast<double>(v); n->is_float = false; return n;
     }));
@@ -5273,7 +5363,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     g_cls_const_double_number = objc::register_class("NSConstantDoubleNumber", g_cls_nsnumber);
     g_cls_const_float_number = objc::register_class("NSConstantFloatNumber", g_cls_nsnumber);
     for (objc::ObjcClass* c : {g_cls_const_integer_number, g_cls_const_double_number, g_cls_const_float_number}) {
-        auto integer = [c](const char* sel, auto fn) { objc::register_method(c, sel, reinterpret_cast<objc::IMP>(fn)); };
+        auto integer = [c](const char* sel, auto fn) { objc::register_method(c, sel, ::machlator::x86::host_fn(fn)); };
         integer("charValue", +[](void* n, objc::SEL) -> int8_t { return static_cast<int8_t>(number_as_int(n)); });
         integer("unsignedCharValue", +[](void* n, objc::SEL) -> uint8_t { return static_cast<uint8_t>(number_as_int(n)); });
         integer("shortValue", +[](void* n, objc::SEL) -> int16_t { return static_cast<int16_t>(number_as_int(n)); });
@@ -5303,68 +5393,83 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         (b ? g_cf_boolean_true_ptr : g_cf_boolean_false_ptr) = obj;
     }
     g_cls_nsurl = objc::register_class("NSURL", nsobj, sizeof(CFStringObj));
-    objc::register_class_method(g_cls_nsurl, "fileURLWithPath:", reinterpret_cast<objc::IMP>(&nsurl_fileURLWithPath));
-    objc::register_method(g_cls_nsurl, "path", reinterpret_cast<objc::IMP>(&nsurl_path));
+    objc::register_class_method(g_cls_nsurl, "fileURLWithPath:", ::machlator::x86::host_fn(&nsurl_fileURLWithPath));
+    objc::register_method(g_cls_nsurl, "path", ::machlator::x86::host_fn(&nsurl_path));
 
     g_cls_nserror = objc::register_class("NSError", nsobj);
     g_cls_nsprocessinfo = objc::register_class("NSProcessInfo", nsobj);
-    objc::register_class_method(g_cls_nsprocessinfo, "processInfo", reinterpret_cast<objc::IMP>(&nspi_processInfo));
-    objc::register_method(g_cls_nsprocessinfo, "physicalMemory", reinterpret_cast<objc::IMP>(&nspi_physicalMemory));
-    objc::register_method(g_cls_nsprocessinfo, "processorCount", reinterpret_cast<objc::IMP>(&nspi_processorCount));
-    objc::register_method(g_cls_nsprocessinfo, "activeProcessorCount", reinterpret_cast<objc::IMP>(&nspi_processorCount));
-    objc::register_method(g_cls_nsprocessinfo, "operatingSystemVersion", reinterpret_cast<objc::IMP>(&nspi_operatingSystemVersion));
-    objc::register_method(g_cls_nsprocessinfo, "operatingSystemVersionString", reinterpret_cast<objc::IMP>(&nspi_operatingSystemVersionString));
+    objc::register_class_method(g_cls_nsprocessinfo, "processInfo", ::machlator::x86::host_fn(&nspi_processInfo));
+    objc::register_method(g_cls_nsprocessinfo, "physicalMemory", ::machlator::x86::host_fn(&nspi_physicalMemory));
+    objc::register_method(g_cls_nsprocessinfo, "processorCount", ::machlator::x86::host_fn(&nspi_processorCount));
+    objc::register_method(g_cls_nsprocessinfo, "activeProcessorCount", ::machlator::x86::host_fn(&nspi_processorCount));
+    objc::register_method(g_cls_nsprocessinfo, "operatingSystemVersion", ::machlator::x86::host_fn(&nspi_operatingSystemVersion));
+    objc::register_method(g_cls_nsprocessinfo, "operatingSystemVersionString", ::machlator::x86::host_fn(&nspi_operatingSystemVersionString));
 
     // NSHost (see nshost_currentHost): the class No Man's Sky asks for while it builds its device identity.
     objc::ObjcClass* g_cls_nshost = objc::register_class("NSHost", nsobj);
-    objc::register_class_method(g_cls_nshost, "currentHost", reinterpret_cast<objc::IMP>(&nshost_currentHost));
-    objc::register_class_method(g_cls_nshost, "hostWithName:", reinterpret_cast<objc::IMP>(&nshost_cls_hostWithName));
-    objc::register_class_method(g_cls_nshost, "hostWithAddress:", reinterpret_cast<objc::IMP>(&nshost_cls_hostWithName));
-    objc::register_method(g_cls_nshost, "name", reinterpret_cast<objc::IMP>(&nshost_name));
-    objc::register_method(g_cls_nshost, "localizedName", reinterpret_cast<objc::IMP>(&nshost_localizedName));
-    objc::register_method(g_cls_nshost, "address", reinterpret_cast<objc::IMP>(&nshost_address));
-    objc::register_method(g_cls_nshost, "addresses", reinterpret_cast<objc::IMP>(&nshost_addresses));
-    objc::register_method(g_cls_nshost, "isEqualToHost:", reinterpret_cast<objc::IMP>(&nshost_isEqualToHost));
-    objc::register_method(g_cls_nshost, "description", reinterpret_cast<objc::IMP>(&nshost_description));
+    objc::register_class_method(g_cls_nshost, "currentHost", ::machlator::x86::host_fn(&nshost_currentHost));
+    objc::register_class_method(g_cls_nshost, "hostWithName:", ::machlator::x86::host_fn(&nshost_cls_hostWithName));
+    objc::register_class_method(g_cls_nshost, "hostWithAddress:", ::machlator::x86::host_fn(&nshost_cls_hostWithName));
+    objc::register_method(g_cls_nshost, "name", ::machlator::x86::host_fn(&nshost_name));
+    objc::register_method(g_cls_nshost, "localizedName", ::machlator::x86::host_fn(&nshost_localizedName));
+    objc::register_method(g_cls_nshost, "address", ::machlator::x86::host_fn(&nshost_address));
+    objc::register_method(g_cls_nshost, "addresses", ::machlator::x86::host_fn(&nshost_addresses));
+    objc::register_method(g_cls_nshost, "isEqualToHost:", ::machlator::x86::host_fn(&nshost_isEqualToHost));
+    objc::register_method(g_cls_nshost, "description", ::machlator::x86::host_fn(&nshost_description));
 
     g_cls_nsfilemanager = objc::register_class("NSFileManager", nsobj);
-    objc::register_class_method(g_cls_nsfilemanager, "defaultManager", reinterpret_cast<objc::IMP>(&nsfm_defaultManager));
+    objc::register_class_method(g_cls_nsfilemanager, "defaultManager", ::machlator::x86::host_fn(&nsfm_defaultManager));
 
     g_cls_nsnotification_center = objc::register_class("NSNotificationCenter", nsobj);
-    objc::register_class_method(g_cls_nsnotification_center, "defaultCenter", reinterpret_cast<objc::IMP>(&nsnc_defaultCenter));
-    objc::register_method(g_cls_nsnotification_center, "addObserver:selector:name:object:", reinterpret_cast<objc::IMP>(&nsnc_addObserver));
-    objc::register_method(g_cls_nsnotification_center, "addObserverForName:object:queue:usingBlock:", reinterpret_cast<objc::IMP>(&nsnc_addObserverForName));
-    objc::register_method(g_cls_nsnotification_center, "removeObserver:", reinterpret_cast<objc::IMP>(&nsnc_removeObserver));
-    objc::register_method(g_cls_nsnotification_center, "removeObserver:name:object:", reinterpret_cast<objc::IMP>(&nsnc_removeObserverNamed));
+    objc::register_class_method(g_cls_nsnotification_center, "defaultCenter", ::machlator::x86::host_fn(&nsnc_defaultCenter));
+    objc::register_method(g_cls_nsnotification_center, "addObserver:selector:name:object:", ::machlator::x86::host_fn(&nsnc_addObserver));
+    objc::register_method(g_cls_nsnotification_center, "addObserverForName:object:queue:usingBlock:", ::machlator::x86::host_fn(&nsnc_addObserverForName));
+    objc::register_method(g_cls_nsnotification_center, "removeObserver:", ::machlator::x86::host_fn(&nsnc_removeObserver));
+    objc::register_method(g_cls_nsnotification_center, "removeObserver:name:object:", ::machlator::x86::host_fn(&nsnc_removeObserverNamed));
 
     g_cls_nsapp = objc::register_class("NSApplication", nsobj);
-    objc::register_class_method(g_cls_nsapp, "sharedApplication", reinterpret_cast<objc::IMP>(&nsapp_sharedApplication));
-    objc::register_method(g_cls_nsapp, "setDelegate:", reinterpret_cast<objc::IMP>(&nsapp_setDelegate));
-    objc::register_method(g_cls_nsapp, "delegate", reinterpret_cast<objc::IMP>(&nsapp_delegate));
-    objc::register_method(g_cls_nsapp, "setActivationPolicy:", reinterpret_cast<objc::IMP>(&nsapp_setActivationPolicy));
-    objc::register_method(g_cls_nsapp, "activateIgnoringOtherApps:", reinterpret_cast<objc::IMP>(&nsapp_activateIgnoringOtherApps));
-    objc::register_method(g_cls_nsapp, "finishLaunching", reinterpret_cast<objc::IMP>(&nsapp_finishLaunching));
-    objc::register_method(g_cls_nsapp, "run", reinterpret_cast<objc::IMP>(&nsapp_run));
-    objc::register_method(g_cls_nsapp, "terminate:", reinterpret_cast<objc::IMP>(&nsapp_terminate));
-    objc::register_method(g_cls_nsapp, "stop:", reinterpret_cast<objc::IMP>(&nsapp_terminate));
-    objc::register_method(g_cls_nsapp, "replyToApplicationShouldTerminate:", reinterpret_cast<objc::IMP>(&nsapp_replyToShouldTerminate));
-    objc::register_method(g_cls_nsapp, "nextEventMatchingMask:untilDate:inMode:dequeue:", reinterpret_cast<objc::IMP>(&nsapp_nextEventMatchingMask));
+    objc::register_class_method(g_cls_nsapp, "sharedApplication", ::machlator::x86::host_fn(&nsapp_sharedApplication));
+    objc::register_method(g_cls_nsapp, "setDelegate:", ::machlator::x86::host_fn(&nsapp_setDelegate));
+    objc::register_method(g_cls_nsapp, "delegate", ::machlator::x86::host_fn(&nsapp_delegate));
+    objc::register_method(g_cls_nsapp, "setActivationPolicy:", ::machlator::x86::host_fn(&nsapp_setActivationPolicy));
+    objc::register_method(g_cls_nsapp, "activateIgnoringOtherApps:", ::machlator::x86::host_fn(&nsapp_activateIgnoringOtherApps));
+    // The game is the only, frontmost application on the phone.
+    objc::register_method(g_cls_nsapp, "isActive", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return true; }));
+    objc::register_method(g_cls_nsapp, "isRunning", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return g_in_nsapp_run; }));
+    objc::register_method(g_cls_nsapp, "finishLaunching", ::machlator::x86::host_fn(&nsapp_finishLaunching));
+    objc::register_method(g_cls_nsapp, "run", ::machlator::x86::host_fn(&nsapp_run));
+    objc::register_method(g_cls_nsapp, "terminate:", ::machlator::x86::host_fn(&nsapp_terminate));
+    objc::register_method(g_cls_nsapp, "stop:", ::machlator::x86::host_fn(&nsapp_terminate));
+    objc::register_method(g_cls_nsapp, "replyToApplicationShouldTerminate:", ::machlator::x86::host_fn(&nsapp_replyToShouldTerminate));
+    objc::register_method(g_cls_nsapp, "nextEventMatchingMask:untilDate:inMode:dequeue:", ::machlator::x86::host_fn(&nsapp_nextEventMatchingMask));
+    objc::register_method(g_cls_nsapp, "postEvent:atStart:", ::machlator::x86::host_fn(&nsapp_postEvent));
+    objc::register_method(g_cls_nsapp, "updateWindows", ::machlator::x86::host_fn(+[](void*, objc::SEL) {}));
+    // A modal session: the window comes to the front, and the session goes on until the program ends it.
+    objc::register_method(g_cls_nsapp, "beginModalSessionForWindow:", ::machlator::x86::host_fn(+[](void*, objc::SEL, void* w) -> void* {
+        static char s_session[64];
+        if (w) objc::mlr_objc_msgSend(w, objc::register_selector("makeKeyAndOrderFront:"), static_cast<void*>(nullptr));
+        return s_session;
+    }));
+    objc::register_method(g_cls_nsapp, "runModalSession:", ::machlator::x86::host_fn(+[](void*, objc::SEL, void*) -> int64_t {
+        return -1002;  // NSModalResponseContinue
+    }));
+    objc::register_method(g_cls_nsapp, "endModalSession:", ::machlator::x86::host_fn(+[](void*, objc::SEL, void*) {}));
     {
         static uint64_t s_pres_opts = 0;
-        objc::register_method(g_cls_nsapp, "presentationOptions", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> uint64_t { return s_pres_opts; }));
-        objc::register_method(g_cls_nsapp, "setPresentationOptions:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, uint64_t opts) { s_pres_opts = opts; }));
+        objc::register_method(g_cls_nsapp, "presentationOptions", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> uint64_t { return s_pres_opts; }));
+        objc::register_method(g_cls_nsapp, "setPresentationOptions:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, uint64_t opts) { s_pres_opts = opts; }));
         // UE's FMacApplication::DeferEvent gives a key-down to [[[NSApp mainWindow] openGLView] imkKeyDown:] (its
         // NSTextInputClient) before the engine sees it: nil here meant no IME path at all (0.1.78).
-        objc::register_method(g_cls_nsapp, "mainWindow", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
+        objc::register_method(g_cls_nsapp, "mainWindow", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* {
             return g_main_window.load(std::memory_order_acquire);
         }));
-        objc::register_method(g_cls_nsapp, "keyWindow", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
+        objc::register_method(g_cls_nsapp, "keyWindow", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* {
             if (void* w = g_key_window.load(std::memory_order_acquire)) return w;
             return g_key_window_pending.load(std::memory_order_acquire);
         }));
         // The windows on screen, the frontmost first: a program that looks for its own top-level windows goes over them
         // (eON, the wrapper of The Witcher: Enhanced Edition).
-        objc::register_method(g_cls_nsapp, "orderedWindows", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
+        objc::register_method(g_cls_nsapp, "orderedWindows", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* {
             std::vector<void*> shown;
             {
                 std::lock_guard lock(g_shown_windows_mtx);
@@ -5378,49 +5483,57 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         // The menu bar does not exist on Android: the menu is kept and handed back, never shown (Palworld, UE5).
         static void* s_main_menu = nullptr;
         static void* s_windows_menu = nullptr;
-        objc::register_method(g_cls_nsapp, "setMainMenu:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void* m) { s_main_menu = m; }));
-        objc::register_method(g_cls_nsapp, "mainMenu", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return s_main_menu; }));
-        objc::register_method(g_cls_nsapp, "setWindowsMenu:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void* m) { s_windows_menu = m; }));
-        objc::register_method(g_cls_nsapp, "windowsMenu", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return s_windows_menu; }));
+        static void* s_help_menu = nullptr;
+        objc::register_method(g_cls_nsapp, "setMainMenu:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void* m) { s_main_menu = m; }));
+        // A program with a main nib has its menu from there. The nib's own menu is not read: it is the one Xcode puts into
+        // every new program, as far as the first items go (Rise of the Tomb Raider walks through it as it starts).
+        objc::register_method(g_cls_nsapp, "mainMenu", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* {
+            if (!s_main_menu) s_main_menu = menu_of_the_main_nib();
+            return s_main_menu;
+        }));
+        objc::register_method(g_cls_nsapp, "setWindowsMenu:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void* m) { s_windows_menu = m; }));
+        objc::register_method(g_cls_nsapp, "windowsMenu", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* { return s_windows_menu; }));
+        objc::register_method(g_cls_nsapp, "setHelpMenu:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void* m) { s_help_menu = m; }));
+        objc::register_method(g_cls_nsapp, "helpMenu", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* { return s_help_menu; }));
         // There is no Dock whose picture of the program could change.
-        objc::register_method(g_cls_nsapp, "setApplicationIconImage:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
+        objc::register_method(g_cls_nsapp, "setApplicationIconImage:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*) {}));
         // Palworld (UE5, 0.1.58 log 150915): the Window menu entries and the Services menu have no menu bar to live in.
-        objc::register_method(g_cls_nsapp, "addWindowsItem:title:filename:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*, bool) {}));
-        objc::register_method(g_cls_nsapp, "changeWindowsItem:title:filename:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*, bool) {}));
-        objc::register_method(g_cls_nsapp, "setServicesMenu:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
+        objc::register_method(g_cls_nsapp, "addWindowsItem:title:filename:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*, void*, bool) {}));
+        objc::register_method(g_cls_nsapp, "changeWindowsItem:title:filename:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*, void*, bool) {}));
+        objc::register_method(g_cls_nsapp, "setServicesMenu:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*) {}));
         // The game is the only thing on screen: never hidden.
-        objc::register_method(g_cls_nsapp, "isHidden", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> bool { return false; }));
-        objc::register_method(g_cls_nsapp, "sendEvent:", reinterpret_cast<objc::IMP>(&nsapp_sendEvent));
+        objc::register_method(g_cls_nsapp, "isHidden", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> bool { return false; }));
+        objc::register_method(g_cls_nsapp, "sendEvent:", ::machlator::x86::host_fn(&nsapp_sendEvent));
     }
     g_shared_app = objc::alloc_object(g_cls_nsapp, sizeof(objc::ObjcObject));
 
     g_cls_nsscreen = objc::register_class("NSScreen", nsobj);
-    objc::register_class_method(g_cls_nsscreen, "mainScreen", reinterpret_cast<objc::IMP>(&nsscreen_mainScreen));
-    objc::register_class_method(g_cls_nsscreen, "screens", reinterpret_cast<objc::IMP>(&nsscreen_screens));
-    objc::register_method(g_cls_nsscreen, "frame", reinterpret_cast<objc::IMP>(&nsscreen_frame));
-    objc::register_method(g_cls_nsscreen, "visibleFrame", reinterpret_cast<objc::IMP>(&nsscreen_frame));
+    objc::register_class_method(g_cls_nsscreen, "mainScreen", ::machlator::x86::host_fn(&nsscreen_mainScreen));
+    objc::register_class_method(g_cls_nsscreen, "screens", ::machlator::x86::host_fn(&nsscreen_screens));
+    objc::register_method(g_cls_nsscreen, "frame", ::machlator::x86::host_fn(&nsscreen_frame));
+    objc::register_method(g_cls_nsscreen, "visibleFrame", ::machlator::x86::host_fn(&nsscreen_frame));
     // UIScreen's word for it; Sniper Elite 4 asks an NSScreen for the shape of its picture with it.
-    objc::register_method(g_cls_nsscreen, "bounds", reinterpret_cast<objc::IMP>(&nsscreen_frame));
-    objc::register_method(g_cls_nsscreen, "backingScaleFactor", reinterpret_cast<objc::IMP>(&nsscreen_backingScaleFactor));
-    objc::register_method(g_cls_nsscreen, "convertRectToBacking:", reinterpret_cast<objc::IMP>(&nsrect_to_backing));
-    objc::register_method(g_cls_nsscreen, "convertRectFromBacking:", reinterpret_cast<objc::IMP>(&nsrect_from_backing));
-    objc::register_method(g_cls_nsscreen, "maximumFramesPerSecond", reinterpret_cast<objc::IMP>(&nsscreen_maximumFramesPerSecond));
+    objc::register_method(g_cls_nsscreen, "bounds", ::machlator::x86::host_fn(&nsscreen_frame));
+    objc::register_method(g_cls_nsscreen, "backingScaleFactor", ::machlator::x86::host_fn(&nsscreen_backingScaleFactor));
+    objc::register_method(g_cls_nsscreen, "convertRectToBacking:", ::machlator::x86::host_fn(&nsrect_to_backing));
+    objc::register_method(g_cls_nsscreen, "convertRectFromBacking:", ::machlator::x86::host_fn(&nsrect_from_backing));
+    objc::register_method(g_cls_nsscreen, "maximumFramesPerSecond", ::machlator::x86::host_fn(&nsscreen_maximumFramesPerSecond));
     objc::register_method(g_cls_nsscreen, "maximumExtendedDynamicRangeColorComponentValue",
-        reinterpret_cast<objc::IMP>(&nsscreen_edr));
+        ::machlator::x86::host_fn(&nsscreen_edr));
     objc::register_method(g_cls_nsscreen, "maximumPotentialExtendedDynamicRangeColorComponentValue",
-        reinterpret_cast<objc::IMP>(&nsscreen_edr));
+        ::machlator::x86::host_fn(&nsscreen_edr));
     objc::register_method(g_cls_nsscreen, "maximumReferenceExtendedDynamicRangeColorComponentValue",
-        reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> double { return 0.0; }));
+        ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> double { return 0.0; }));
     objc::register_method(g_cls_nsscreen, "canRepresentDisplayGamut:",
-        reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, int64_t) -> bool { return true; }));
+        ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, int64_t) -> bool { return true; }));
     objc::register_method(g_cls_nsscreen, "minimumRefreshInterval",
-        reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> double { return 1.0 / g_display.refresh_hz; }));
+        ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> double { return 1.0 / g_display.refresh_hz; }));
     objc::register_method(g_cls_nsscreen, "maximumRefreshInterval",
-        reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> double { return 1.0 / g_display.refresh_hz; }));
+        ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> double { return 1.0 / g_display.refresh_hz; }));
     objc::register_method(g_cls_nsscreen, "displayUpdateGranularity",
-        reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> double { return 1.0 / g_display.refresh_hz; }));
+        ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> double { return 1.0 / g_display.refresh_hz; }));
     objc::register_method(g_cls_nsscreen, "deviceDescription",
-        reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
+        ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* {
             static void* const s_desc = [] {
                 auto* d = static_cast<CFDictObj*>(nsdict_cls_dict(g_cls_nsdict, nullptr));
                 auto* num = static_cast<CFNumberObj*>(objc::alloc_object(g_cls_nsnumber, sizeof(CFNumberObj)));
@@ -5458,7 +5571,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     // (GameWindow / GameView) never collide with host fields at +8/+16/+24.
     g_cls_nswindow = objc::register_class("NSWindow", nsobj, sizeof(objc::ObjcObject));
     objc::register_method(g_cls_nswindow, "initWithContentRect:styleMask:backing:defer:",
-        reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, NSRect, uint64_t style, uint64_t, bool) -> void* {
+        ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL, NSRect, uint64_t style, uint64_t, bool) -> void* {
             if (w) {
                 std::lock_guard lock(AppKitState::mtx());
                 AppKitState::windows()[w].style_mask = style;
@@ -5468,7 +5581,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             return w;
         }));
     objc::register_method(g_cls_nswindow, "initWithContentRect:styleMask:backing:defer:screen:",
-        reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, NSRect, uint64_t style, uint64_t, bool, void*) -> void* {
+        ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL, NSRect, uint64_t style, uint64_t, bool, void*) -> void* {
             if (w) {
                 std::lock_guard lock(AppKitState::mtx());
                 AppKitState::windows()[w].style_mask = style;
@@ -5477,18 +5590,18 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             }
             return w;
         }));
-    objc::register_method(g_cls_nswindow, "setTitle:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
-    objc::register_method(g_cls_nswindow, "setDelegate:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, void* d) {
+    objc::register_method(g_cls_nswindow, "setTitle:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*) {}));
+    objc::register_method(g_cls_nswindow, "setDelegate:", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL, void* d) {
         if (!w) return;
         std::lock_guard lock(AppKitState::mtx());
         AppKitState::windows()[w].delegate = d;
     }));
-    objc::register_method(g_cls_nswindow, "delegate", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> void* {
+    objc::register_method(g_cls_nswindow, "delegate", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL) -> void* {
         if (!w) return nullptr;
         std::lock_guard lock(AppKitState::mtx());
         return AppKitState::windows()[w].delegate;
     }));
-    objc::register_method(g_cls_nswindow, "setContentView:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, void* v) {
+    objc::register_method(g_cls_nswindow, "setContentView:", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL, void* v) {
         if (!w) return;
         // The window owns its content view (AppKit retains it). Until 0.1.78 it did not: Control releases its own
         // reference after -setContentView:, the view was freed, and -contentView later returned whatever object took
@@ -5508,7 +5621,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         }
         if (old && old != v) objc::release_object(static_cast<objc::ObjcObject*>(old));
     }));
-    objc::register_method(g_cls_nswindow, "contentView", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> void* {
+    objc::register_method(g_cls_nswindow, "contentView", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL) -> void* {
         if (!w) return nullptr;
         std::lock_guard lock(AppKitState::mtx());
         return AppKitState::windows()[w].content_view;
@@ -5517,37 +5630,37 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     // On Android a window keeps answering the screen's size, and no windowDidResize: follows (note_shown_resize):
     // every game there runs at the launcher's resolution, and its Unreal, Unity and Civ VI windows asked for a saved
     // size are not told a resize they never had.
-    objc::register_method(g_cls_nswindow, "frame", reinterpret_cast<objc::IMP>(&nsscreen_frame));
-    objc::register_method(g_cls_nswindow, "contentLayoutRect", reinterpret_cast<objc::IMP>(&nsscreen_frame));
+    objc::register_method(g_cls_nswindow, "frame", ::machlator::x86::host_fn(&nsscreen_frame));
+    objc::register_method(g_cls_nswindow, "contentLayoutRect", ::machlator::x86::host_fn(&nsscreen_frame));
 #else
-    objc::register_method(g_cls_nswindow, "frame", reinterpret_cast<objc::IMP>(&nswindow_frame));
-    objc::register_method(g_cls_nswindow, "contentLayoutRect", reinterpret_cast<objc::IMP>(&nswindow_frame));
+    objc::register_method(g_cls_nswindow, "frame", ::machlator::x86::host_fn(&nswindow_frame));
+    objc::register_method(g_cls_nswindow, "contentLayoutRect", ::machlator::x86::host_fn(&nswindow_frame));
 #endif
-    objc::register_method(g_cls_nswindow, "convertRectToBacking:", reinterpret_cast<objc::IMP>(&nsrect_to_backing));
-    objc::register_method(g_cls_nswindow, "convertRectFromBacking:", reinterpret_cast<objc::IMP>(&nsrect_from_backing));
-    objc::register_method(g_cls_nswindow, "convertPointFromScreen:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint pt) -> NSPoint { return pt; }));
-    objc::register_method(g_cls_nswindow, "convertPointToScreen:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint pt) -> NSPoint { return pt; }));
-    objc::register_method(g_cls_nswindow, "backingScaleFactor", reinterpret_cast<objc::IMP>(&nsscreen_backingScaleFactor));
-    objc::register_method(g_cls_nswindow, "screen", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return nsscreen_mainScreen(nullptr, nullptr); }));
-    objc::register_method(g_cls_nswindow, "styleMask", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> uint64_t {
+    objc::register_method(g_cls_nswindow, "convertRectToBacking:", ::machlator::x86::host_fn(&nsrect_to_backing));
+    objc::register_method(g_cls_nswindow, "convertRectFromBacking:", ::machlator::x86::host_fn(&nsrect_from_backing));
+    objc::register_method(g_cls_nswindow, "convertPointFromScreen:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSPoint pt) -> NSPoint { return pt; }));
+    objc::register_method(g_cls_nswindow, "convertPointToScreen:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSPoint pt) -> NSPoint { return pt; }));
+    objc::register_method(g_cls_nswindow, "backingScaleFactor", ::machlator::x86::host_fn(&nsscreen_backingScaleFactor));
+    objc::register_method(g_cls_nswindow, "screen", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* { return nsscreen_mainScreen(nullptr, nullptr); }));
+    objc::register_method(g_cls_nswindow, "styleMask", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL) -> uint64_t {
         if (!w) return 0;
         std::lock_guard lock(AppKitState::mtx());
         return AppKitState::windows()[w].style_mask;
     }));
-    objc::register_method(g_cls_nswindow, "setStyleMask:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, uint64_t s) {
+    objc::register_method(g_cls_nswindow, "setStyleMask:", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL, uint64_t s) {
         if (!w) return;
         std::lock_guard lock(AppKitState::mtx());
         AppKitState::windows()[w].style_mask = s;
     }));
-    objc::register_method(g_cls_nswindow, "isKeyWindow", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> bool {
+    objc::register_method(g_cls_nswindow, "isKeyWindow", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL) -> bool {
         return w && (w == g_key_window.load(std::memory_order_acquire) || w == g_key_window_pending.load(std::memory_order_acquire)) &&
                !g_window_occluded.load(std::memory_order_relaxed);
     }));
-    objc::register_method(g_cls_nswindow, "isMainWindow", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> bool { return true; }));
-    objc::register_method(g_cls_nswindow, "inLiveResize", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> bool { return false; }));
-    objc::register_method(g_cls_nswindow, "windowNumber", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> int64_t { return 1; }));
+    objc::register_method(g_cls_nswindow, "isMainWindow", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> bool { return true; }));
+    objc::register_method(g_cls_nswindow, "inLiveResize", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> bool { return false; }));
+    objc::register_method(g_cls_nswindow, "windowNumber", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> int64_t { return 1; }));
     // makeKeyAndOrderFront: makes the window key; the didBecomeKey/occlusion callbacks follow from the run loop.
-    objc::register_method(g_cls_nswindow, "makeKeyAndOrderFront:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, void*) {
+    objc::register_method(g_cls_nswindow, "makeKeyAndOrderFront:", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL, void*) {
         if (!w) return;
         AppKitState::main_window() = w;
         // AppKit makes it main too (state only: no windowDidBecomeMain:, as before 0.1.79 for the games that use this).
@@ -5559,10 +5672,10 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         window_hold_reference(w);
     }));
     // NSWindowOcclusionStateVisible = 1 << 1.
-    objc::register_method(g_cls_nswindow, "occlusionState", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> uint64_t {
+    objc::register_method(g_cls_nswindow, "occlusionState", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> uint64_t {
         return g_window_occluded.load(std::memory_order_relaxed) ? 0 : 2;
     }));
-    objc::register_method(g_cls_nswindow, "makeMainWindow", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) {
+    objc::register_method(g_cls_nswindow, "makeMainWindow", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL) {
         if (!w) return;
         AppKitState::main_window() = w;
         if (g_main_window.exchange(w, std::memory_order_acq_rel) == w) return;
@@ -5573,28 +5686,28 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     // -makeKeyWindow: key events (-[NSEvent window], +[NSApp keyWindow]) belong to it from the next run loop tick,
     // with windowDidBecomeKey: as for -makeKeyAndOrderFront:. Was a no-op until 0.1.79 (UE5 makes its window key only
     // this way).
-    objc::register_method(g_cls_nswindow, "makeKeyWindow", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) {
+    objc::register_method(g_cls_nswindow, "makeKeyWindow", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL) {
         if (!w || g_key_window.load(std::memory_order_acquire) == w) return;
         g_key_window_pending.store(w, std::memory_order_release);
         wake_main_run_loop();
         MLR_LOGI(kTag, "NSWindow makeKeyWindow: window=%p (becomes key on next run loop tick)", w);
     }));
-    objc::register_method(g_cls_nswindow, "orderFront:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, void*) {
+    objc::register_method(g_cls_nswindow, "orderFront:", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL, void*) {
         g_window_closed_ms.store(0, std::memory_order_release);
         window_shown(w);
         window_hold_reference(w);
     }));
-    objc::register_method(g_cls_nswindow, "orderFrontRegardless", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) {
+    objc::register_method(g_cls_nswindow, "orderFrontRegardless", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL) {
         g_window_closed_ms.store(0, std::memory_order_release);
         window_shown(w);
         window_hold_reference(w);
     }));
-    objc::register_method(g_cls_nswindow, "orderOut:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, void*) {
+    objc::register_method(g_cls_nswindow, "orderOut:", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL, void*) {
         window_drop_reference(w);
     }));
     // A closed window is no longer key or main (a splash window closed and released must not stay the window of the
     // key events).
-    objc::register_method(g_cls_nswindow, "close", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) {
+    objc::register_method(g_cls_nswindow, "close", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL) {
         if (!w) return;
         window_drop_reference(w);
         void* expected = w;
@@ -5612,7 +5725,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             if (AppKitState::main_window() == w) AppKitState::main_window() = nullptr;
         }
     }));
-    objc::register_method(g_cls_nswindow, "setIsVisible:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, bool v) {
+    objc::register_method(g_cls_nswindow, "setIsVisible:", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL, bool v) {
         if (!w) return;
         if (v) {
             g_window_closed_ms.store(0, std::memory_order_release);
@@ -5622,47 +5735,71 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             window_drop_reference(w);
         }
     }));
-    objc::register_method(g_cls_nswindow, "isVisible", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> bool {
+    objc::register_method(g_cls_nswindow, "isVisible", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL) -> bool {
         return window_is_shown(w);
     }));
-    objc::register_method(g_cls_nswindow, "makeFirstResponder:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, void* r) -> bool {
+    objc::register_method(g_cls_nswindow, "makeFirstResponder:", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL, void* r) -> bool {
         if (w) { std::lock_guard lock(AppKitState::mtx()); AppKitState::windows()[w].first_responder = r; }
         g_first_responder.store(r, std::memory_order_release);
         return true;
     }));
-    objc::register_method(g_cls_nswindow, "firstResponder", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> void* {
+    objc::register_method(g_cls_nswindow, "firstResponder", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL) -> void* {
         if (!w) return nullptr;
         std::lock_guard lock(AppKitState::mtx());
         auto& ws = AppKitState::windows()[w];
         return ws.first_responder ? ws.first_responder : ws.content_view;
     }));
-    objc::register_method(g_cls_nswindow, "setAcceptsMouseMovedEvents:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, bool) {}));
-    objc::register_method(g_cls_nswindow, "setCollectionBehavior:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, uint64_t b) {
+    objc::register_method(g_cls_nswindow, "setAcceptsMouseMovedEvents:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, bool) {}));
+    objc::register_method(g_cls_nswindow, "setCollectionBehavior:", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL, uint64_t b) {
         if (!w) return;
         std::lock_guard lock(AppKitState::mtx());
         AppKitState::windows()[w].collection_behavior = b;
     }));
-    objc::register_method(g_cls_nswindow, "collectionBehavior", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> uint64_t {
+    objc::register_method(g_cls_nswindow, "collectionBehavior", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL) -> uint64_t {
         if (!w) return 0;
         std::lock_guard lock(AppKitState::mtx());
         return AppKitState::windows()[w].collection_behavior;
     }));
     // A Mac moves the frame so that the title bar stays below the menu bar. There is neither here.
-    objc::register_method(g_cls_nswindow, "constrainFrameRect:toScreen:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSRect r, void*) -> NSRect {
+    objc::register_method(g_cls_nswindow, "constrainFrameRect:toScreen:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSRect r, void*) -> NSRect {
         return r;
     }));
     // NSNotification (delegate callbacks receive one; -object is the window).
     g_cls_notification = objc::register_class("NSNotification", nsobj, sizeof(NSNotificationObj));
-    objc::register_method(g_cls_notification, "name", reinterpret_cast<objc::IMP>(+[](NSNotificationObj* n, objc::SEL) -> void* { return n ? n->name : nullptr; }));
-    objc::register_method(g_cls_notification, "object", reinterpret_cast<objc::IMP>(+[](NSNotificationObj* n, objc::SEL) -> void* { return n ? n->object : nullptr; }));
-    objc::register_method(g_cls_notification, "userInfo", reinterpret_cast<objc::IMP>(+[](NSNotificationObj* n, objc::SEL) -> void* { return n ? n->user_info : nullptr; }));
-    objc::register_method(g_cls_nsnotification_center, "postNotification:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSNotificationObj* n) {
+    objc::register_method(g_cls_notification, "name", ::machlator::x86::host_fn(+[](NSNotificationObj* n, objc::SEL) -> void* { return n ? n->name : nullptr; }));
+    objc::register_method(g_cls_notification, "object", ::machlator::x86::host_fn(+[](NSNotificationObj* n, objc::SEL) -> void* { return n ? n->object : nullptr; }));
+    objc::register_method(g_cls_notification, "userInfo", ::machlator::x86::host_fn(+[](NSNotificationObj* n, objc::SEL) -> void* { return n ? n->user_info : nullptr; }));
+    // One the game makes itself and posts later (Lies of P). It holds what it was given.
+    static void* (*const made_by_game)(void*, void*, void*) = +[](void* name, void* object, void* info) -> void* {
+        if (!name) return nullptr;
+        for (void* o : {name, object, info}) {
+            if (o) objc::retain_object(static_cast<objc::ObjcObject*>(o));
+        }
+        NSNotificationObj* const n = make_notification(name, object, info);
+        objc::set_object_dtor(n, +[](objc::ObjcObject* o) {
+            const auto* const gone = static_cast<NSNotificationObj*>(o);
+            for (void* held : {gone->name, gone->object, gone->user_info}) {
+                if (held) objc::release_object(static_cast<objc::ObjcObject*>(held));
+            }
+        });
+        // Released with its pool, as on a Mac: nothing here keeps a notification by plain pointer.
+        objc::autorelease_owed(n);
+        objc::vouch_unkept(n);
+        return n;
+    };
+    objc::register_class_method(g_cls_notification, "notificationWithName:object:", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, void* name, void* object) -> void* {
+        return made_by_game(name, object, nullptr);
+    }));
+    objc::register_class_method(g_cls_notification, "notificationWithName:object:userInfo:", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, void* name, void* object, void* info) -> void* {
+        return made_by_game(name, object, info);
+    }));
+    objc::register_method(g_cls_nsnotification_center, "postNotification:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSNotificationObj* n) {
         post_notification(n);
     }));
-    objc::register_method(g_cls_nsnotification_center, "postNotificationName:object:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void* name, void* obj) {
+    objc::register_method(g_cls_nsnotification_center, "postNotificationName:object:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void* name, void* obj) {
         post_new_notification(make_notification(name, obj, nullptr));
     }));
-    objc::register_method(g_cls_nsnotification_center, "postNotificationName:object:userInfo:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void* name, void* obj, void* info) {
+    objc::register_method(g_cls_nsnotification_center, "postNotificationName:object:userInfo:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void* name, void* obj, void* info) {
         post_new_notification(make_notification(name, obj, info));
     }));
 
@@ -5671,7 +5808,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     // its delegate's windowDidEnter/ExitFullScreen: handler updates m_isFullscreenMode. A no-op here cost a
     // 5 s stall per switch (the intro ran at 0.2 fps). The Android surface is always fullscreen, so the
     // transition completes at once: flip NSWindowStyleMaskFullScreen and send will/did to the delegate.
-    objc::register_method(g_cls_nswindow, "toggleFullScreen:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, void*) {
+    objc::register_method(g_cls_nswindow, "toggleFullScreen:", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL, void*) {
         if (!w) return;
         constexpr uint64_t kStyleFullScreen = 1ULL << 14;
         void* delegate = nullptr;
@@ -5704,79 +5841,91 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                      entering ? "entering" : "leaving", delegate, will ? 1 : 0, did ? 1 : 0);
         }
     }));
-    objc::register_method(g_cls_nswindow, "setContentAspectRatio:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint) {}));
-    objc::register_method(g_cls_nswindow, "setMinSize:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint) {}));
-    objc::register_method(g_cls_nswindow, "setContentSize:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint) {}));
-    objc::register_method(g_cls_nswindow, "setFrameOrigin:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint) {}));
-    objc::register_method(g_cls_nswindow, "invalidateCursorRectsForView:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
+    objc::register_method(g_cls_nswindow, "setContentAspectRatio:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSPoint) {}));
+    objc::register_method(g_cls_nswindow, "setMinSize:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSPoint) {}));
+    objc::register_method(g_cls_nswindow, "setContentSize:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSPoint) {}));
+    objc::register_method(g_cls_nswindow, "setFrameOrigin:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSPoint) {}));
+    objc::register_method(g_cls_nswindow, "invalidateCursorRectsForView:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*) {}));
     // The Android surface is one fullscreen window: never zoomed or miniaturized, its frame is the screen, there are no
     // title-bar buttons (nil, as for a borderless window). The level is kept for the game to read back.
     {
         static std::atomic<int64_t> s_level{0};
-        objc::register_method(g_cls_nswindow, "isZoomed", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> bool { return false; }));
-        objc::register_method(g_cls_nswindow, "isMiniaturized", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> bool { return false; }));
-        objc::register_method(g_cls_nswindow, "setLevel:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, int64_t l) { s_level.store(l, std::memory_order_relaxed); }));
-        objc::register_method(g_cls_nswindow, "level", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> int64_t { return s_level.load(std::memory_order_relaxed); }));
+        objc::register_method(g_cls_nswindow, "isZoomed", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> bool { return false; }));
+        objc::register_method(g_cls_nswindow, "isMiniaturized", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> bool { return false; }));
+        objc::register_method(g_cls_nswindow, "setLevel:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, int64_t l) { s_level.store(l, std::memory_order_relaxed); }));
+        objc::register_method(g_cls_nswindow, "level", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> int64_t { return s_level.load(std::memory_order_relaxed); }));
         // The window stays the screen; what the game asks for is logged (Palworld: fullscreen <-> window, 0.1.65).
-        objc::register_method(g_cls_nswindow, "setFrame:display:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, NSRect r, bool) {
+        objc::register_method(g_cls_nswindow, "setFrame:display:", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL, NSRect r, bool) {
             static std::atomic<uint32_t> s_logs{0};
             if (s_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
                 MLR_LOGI(kTag, "NSWindow setFrame:display: window=%p (%.0f,%.0f) %.0fx%.0f asked; the frame stays the "
                          "screen %ux%u", static_cast<void*>(w), r.x, r.y, r.w, r.h,
                          g_display.width, g_display.height);
             }
+            tell_sdl_window_size(w, r);
+            // Godot 3 sizes its viewport and input from windowDidResize:, and otherwise keeps the size it asked for (a
+            // 600x600 corner of the 1920x1080 frame): it is told on the next run loop tick that the window is still the
+            // screen's. Not the other engines: Unreal and Unity read -frame, and would take the news for a wish of the
+            // player's to have another resolution than the one just chosen.
+            if (w && std::strncmp(objc_class_name(w), "Godot", 5) == 0 && ui_window_frame_asked(w, r.w, r.h)) {
+                g_shown_resize_pending.store(true, std::memory_order_release);
+                wake_main_run_loop();
+            }
         }));
-        objc::register_method(g_cls_nswindow, "setFrame:display:animate:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSRect, bool, bool) {}));
-        objc::register_method(g_cls_nswindow, "standardWindowButton:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, uint64_t) -> void* { return nullptr; }));
+        // Where the mouse may go: the whole screen, always (SDL 2.0.18 and later, at each change of its window).
+        objc::register_method(g_cls_nswindow, "setMouseConfinementRect:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSRect) {}));
+        objc::register_method(g_cls_nswindow, "mouseConfinementRect", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> NSRect { return {}; }));
+        objc::register_method(g_cls_nswindow, "setFrame:display:animate:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSRect, bool, bool) {}));
+        objc::register_method(g_cls_nswindow, "standardWindowButton:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, uint64_t) -> void* { return nullptr; }));
         // A window is opaque until the game says otherwise. SDL 3 takes one that answers NO for a transparent window, and
         // its GPU API does not draw into those ("The GPU API doesn't support transparent windows", FNA games).
-        objc::register_method(g_cls_nswindow, "setOpaque:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, bool v) {
+        objc::register_method(g_cls_nswindow, "setOpaque:", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL, bool v) {
             std::lock_guard lock(AppKitState::mtx());
             AppKitState::windows()[w].opaque = v;
         }));
-        objc::register_method(g_cls_nswindow, "isOpaque", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> bool {
+        objc::register_method(g_cls_nswindow, "isOpaque", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL) -> bool {
             std::lock_guard lock(AppKitState::mtx());
             const auto it = AppKitState::windows().find(w);
             return it == AppKitState::windows().end() || it->second.opaque;
         }));
-        objc::register_method(g_cls_nswindow, "setBackgroundColor:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
-        objc::register_method(g_cls_nswindow, "setRestorable:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, bool) {}));
-        objc::register_method(g_cls_nswindow, "setTitleVisibility:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, int64_t) {}));
-        objc::register_method(g_cls_nswindow, "setTitlebarAppearsTransparent:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, bool) {}));
+        objc::register_method(g_cls_nswindow, "setBackgroundColor:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*) {}));
+        objc::register_method(g_cls_nswindow, "setRestorable:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, bool) {}));
+        objc::register_method(g_cls_nswindow, "setTitleVisibility:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, int64_t) {}));
+        objc::register_method(g_cls_nswindow, "setTitlebarAppearsTransparent:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, bool) {}));
         // Palworld (UE5, 0.1.58 log 150915). The window is always on the visible space: UE5 treats a window that is
         // not on the active space as hidden. A borderless fullscreen window's frame equals its content rect.
-        objc::register_method(g_cls_nswindow, "isOnActiveSpace", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> bool { return true; }));
-        objc::register_method(g_cls_nswindow, "frameRectForContentRect:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSRect r) -> NSRect { return r; }));
-        objc::register_method(g_cls_nswindow, "contentRectForFrameRect:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSRect r) -> NSRect { return r; }));
-        objc::register_method(g_cls_nswindow, "title", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return make_nsstring(""); }));
-        objc::register_method(g_cls_nswindow, "setAlphaValue:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, double) {}));
-        objc::register_method(g_cls_nswindow, "disableSnapshotRestoration", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) {}));
-        objc::register_method(g_cls_nswindow, "setReleasedWhenClosed:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, bool) {}));
-        objc::register_method(g_cls_nswindow, "setMaxSize:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint) {}));
-        objc::register_method(g_cls_nswindow, "registerForDraggedTypes:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
+        objc::register_method(g_cls_nswindow, "isOnActiveSpace", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> bool { return true; }));
+        objc::register_method(g_cls_nswindow, "frameRectForContentRect:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSRect r) -> NSRect { return r; }));
+        objc::register_method(g_cls_nswindow, "contentRectForFrameRect:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSRect r) -> NSRect { return r; }));
+        objc::register_method(g_cls_nswindow, "title", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* { return make_nsstring(""); }));
+        objc::register_method(g_cls_nswindow, "setAlphaValue:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, double) {}));
+        objc::register_method(g_cls_nswindow, "disableSnapshotRestoration", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) {}));
+        objc::register_method(g_cls_nswindow, "setReleasedWhenClosed:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, bool) {}));
+        objc::register_method(g_cls_nswindow, "setMaxSize:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSPoint) {}));
+        objc::register_method(g_cls_nswindow, "registerForDraggedTypes:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*) {}));
     }
 
     g_cls_nsview = objc::register_class("NSView", nsobj, sizeof(objc::ObjcObject));
-    objc::register_method(g_cls_nsview, "initWithFrame:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* v, objc::SEL, NSRect r) -> void* {
+    objc::register_method(g_cls_nsview, "initWithFrame:", ::machlator::x86::host_fn(+[](objc::ObjcObject* v, objc::SEL, NSRect r) -> void* {
         if (v) { std::lock_guard lock(AppKitState::mtx()); AppKitState::views()[v].frame_rect = r; }
         return v;
     }));
-    objc::register_method(g_cls_nsview, "frame", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> NSRect { return nsscreen_frame(nullptr, nullptr); }));
-    objc::register_method(g_cls_nsview, "bounds", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> NSRect { return nsscreen_frame(nullptr, nullptr); }));
-    objc::register_method(g_cls_nsview, "setFrame:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* v, objc::SEL, NSRect r) {
+    objc::register_method(g_cls_nsview, "frame", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> NSRect { return nsscreen_frame(nullptr, nullptr); }));
+    objc::register_method(g_cls_nsview, "bounds", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> NSRect { return nsscreen_frame(nullptr, nullptr); }));
+    objc::register_method(g_cls_nsview, "setFrame:", ::machlator::x86::host_fn(+[](objc::ObjcObject* v, objc::SEL, NSRect r) {
         if (v) { std::lock_guard lock(AppKitState::mtx()); AppKitState::views()[v].frame_rect = r; }
     }));
-    objc::register_method(g_cls_nsview, "convertRectToBacking:", reinterpret_cast<objc::IMP>(&nsrect_to_backing));
-    objc::register_method(g_cls_nsview, "convertRectFromBacking:", reinterpret_cast<objc::IMP>(&nsrect_from_backing));
-    objc::register_method(g_cls_nsview, "setWantsLayer:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* v, objc::SEL, bool b) {
+    objc::register_method(g_cls_nsview, "convertRectToBacking:", ::machlator::x86::host_fn(&nsrect_to_backing));
+    objc::register_method(g_cls_nsview, "convertRectFromBacking:", ::machlator::x86::host_fn(&nsrect_from_backing));
+    objc::register_method(g_cls_nsview, "setWantsLayer:", ::machlator::x86::host_fn(+[](objc::ObjcObject* v, objc::SEL, bool b) {
         if (v) { std::lock_guard lock(AppKitState::mtx()); AppKitState::views()[v].wants_layer = b; }
     }));
-    objc::register_method(g_cls_nsview, "wantsLayer", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* v, objc::SEL) -> bool {
+    objc::register_method(g_cls_nsview, "wantsLayer", ::machlator::x86::host_fn(+[](objc::ObjcObject* v, objc::SEL) -> bool {
         if (!v) return true;
         std::lock_guard lock(AppKitState::mtx());
         return AppKitState::views()[v].wants_layer;
     }));
-    objc::register_method(g_cls_nsview, "setLayer:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* v, objc::SEL, void* l) {
+    objc::register_method(g_cls_nsview, "setLayer:", ::machlator::x86::host_fn(+[](objc::ObjcObject* v, objc::SEL, void* l) {
         if (!v) return;
         // The view owns its layer (AppKit retains it), as the window owns its content view (see setContentView:).
         if (l) objc::retain_object(static_cast<objc::ObjcObject*>(l));
@@ -5788,7 +5937,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         }
         if (old && old != l) objc::release_object(static_cast<objc::ObjcObject*>(old));
     }));
-    objc::register_method(g_cls_nsview, "layer", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* v, objc::SEL) -> void* {
+    objc::register_method(g_cls_nsview, "layer", ::machlator::x86::host_fn(+[](objc::ObjcObject* v, objc::SEL) -> void* {
         if (!v) return nullptr;
         void* l = nullptr;
         bool wants = false;
@@ -5818,7 +5967,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     // -[NSView makeBackingLayer]: AppKit makes a new layer for a view that wants one. Here it is a CAMetalLayer (the
     // only layer class, it covers the screen). SDL 3's GLES path (Astro Duel 2 on ANGLE) turns wantsLayer on and hands
     // [view layer] to eglCreateWindowSurface: nil gave "Could not create GLES window surface".
-    objc::register_method(g_cls_nsview, "makeBackingLayer", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* v, objc::SEL) -> void* {
+    objc::register_method(g_cls_nsview, "makeBackingLayer", ::machlator::x86::host_fn(+[](objc::ObjcObject* v, objc::SEL) -> void* {
         if (!v) return nullptr;
         {
             std::lock_guard lock(AppKitState::mtx());
@@ -5827,85 +5976,85 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         objc::ObjcClass* cls = objc::lookup_class("CAMetalLayer");
         return cls ? objc::mlr_objc_msgSend(reinterpret_cast<objc::ObjcObject*>(cls), objc::register_selector("layer")) : nullptr;
     }));
-    objc::register_method(g_cls_nsview, "window", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* v, objc::SEL) -> void* {
+    objc::register_method(g_cls_nsview, "window", ::machlator::x86::host_fn(+[](objc::ObjcObject* v, objc::SEL) -> void* {
         if (!v) return AppKitState::main_window();
         std::lock_guard lock(AppKitState::mtx());
         void* w = AppKitState::views()[v].window;
         return w ? w : AppKitState::main_window();
     }));
-    objc::register_method(g_cls_nsview, "inLiveResize", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> bool { return false; }));
-    objc::register_method(g_cls_nsview, "setAutoresizingMask:",reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, uint64_t) {}));
-    objc::register_method(g_cls_nsview, "setWantsBestResolutionOpenGLSurface:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, bool) {}));
+    objc::register_method(g_cls_nsview, "inLiveResize", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> bool { return false; }));
+    objc::register_method(g_cls_nsview, "setAutoresizingMask:",::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, uint64_t) {}));
+    objc::register_method(g_cls_nsview, "setWantsBestResolutionOpenGLSurface:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, bool) {}));
     // -[NSView resetCursorRects]: AppKit's base implementation does nothing (subclasses add cursor rects).
-    objc::register_method(g_cls_nsview, "resetCursorRects", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) {}));
-    objc::register_method(g_cls_nsview, "addCursorRect:cursor:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSRect, void*) {}));
+    objc::register_method(g_cls_nsview, "resetCursorRects", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) {}));
+    objc::register_method(g_cls_nsview, "addCursorRect:cursor:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSRect, void*) {}));
     // Unity's player (UnityPlayer.dylib 2020.3.12f1; sent, implemented by none of its own classes). One window covers
     // the screen at its origin and every view covers the window, so the conversions between screen, window and view
     // coordinates are the identity; the view's next responder is its window, the view hit is the view itself.
     for (const char* sel : {"convertRect:toView:", "convertRect:fromView:"}) {
-        objc::register_method(g_cls_nsview, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSRect r, void*) -> NSRect { return r; }));
+        objc::register_method(g_cls_nsview, sel, ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSRect r, void*) -> NSRect { return r; }));
     }
     for (const char* sel : {"convertSize:toView:", "convertSize:fromView:"}) {
-        objc::register_method(g_cls_nsview, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSSize s, void*) -> NSSize { return s; }));
+        objc::register_method(g_cls_nsview, sel, ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSSize s, void*) -> NSSize { return s; }));
     }
     // The limits of a window nobody set any for; the window here is the screen, so one that is set changes nothing.
     for (const char* sel : {"minSize", "contentMinSize"}) {
-        objc::register_method(g_cls_nswindow, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> NSSize { return {0.0, 0.0}; }));
+        objc::register_method(g_cls_nswindow, sel, ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> NSSize { return {0.0, 0.0}; }));
     }
     for (const char* sel : {"maxSize", "contentMaxSize"}) {
-        objc::register_method(g_cls_nswindow, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> NSSize { return {FLT_MAX, FLT_MAX}; }));
+        objc::register_method(g_cls_nswindow, sel, ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> NSSize { return {FLT_MAX, FLT_MAX}; }));
     }
-    objc::register_method(g_cls_nswindow, "parentWindow", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return nullptr; }));
-    objc::register_class_method(g_cls_nswindow, "setAllowsAutomaticWindowTabbing:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, bool) {}));
-    objc::register_class_method(g_cls_nswindow, "frameRectForContentRect:styleMask:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, NSRect r, uint64_t) -> NSRect { return r; }));
+    objc::register_method(g_cls_nswindow, "parentWindow", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* { return nullptr; }));
+    objc::register_class_method(g_cls_nswindow, "setAllowsAutomaticWindowTabbing:", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, bool) {}));
+    objc::register_class_method(g_cls_nswindow, "frameRectForContentRect:styleMask:", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, NSRect r, uint64_t) -> NSRect { return r; }));
     // Path of Exile works its window's size out with this one: the content of a window here is the whole window.
-    objc::register_class_method(g_cls_nswindow, "contentRectForFrameRect:styleMask:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, NSRect r, uint64_t) -> NSRect { return r; }));
+    objc::register_class_method(g_cls_nswindow, "contentRectForFrameRect:styleMask:", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, NSRect r, uint64_t) -> NSRect { return r; }));
     // Key-value observing of a window, a view (MoltenVK watches its view's "layer") or the application (SDL 3 watches
     // its "effectiveAppearance"): what they are asked to watch does not change here, so no notification ever comes.
     for (objc::ObjcClass* c : {g_cls_nswindow, g_cls_nsview, g_cls_nsapp}) {
-        objc::register_method(c, "addObserver:forKeyPath:options:context:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*, uint64_t, void*) {}));
-        objc::register_method(c, "removeObserver:forKeyPath:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*) {}));
-        objc::register_method(c, "removeObserver:forKeyPath:context:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*, void*) {}));
+        objc::register_method(c, "addObserver:forKeyPath:options:context:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*, void*, uint64_t, void*) {}));
+        objc::register_method(c, "removeObserver:forKeyPath:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*, void*) {}));
+        objc::register_method(c, "removeObserver:forKeyPath:context:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*, void*, void*) {}));
     }
-    objc::register_method(g_cls_nswindow, "convertRectToScreen:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSRect r) -> NSRect { return r; }));
-    objc::register_method(g_cls_nswindow, "convertRectFromScreen:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSRect r) -> NSRect { return r; }));
-    objc::register_method(g_cls_nswindow, "mouseLocationOutsideOfEventStream", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> NSPoint {
+    objc::register_method(g_cls_nswindow, "convertRectToScreen:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSRect r) -> NSRect { return r; }));
+    objc::register_method(g_cls_nswindow, "convertRectFromScreen:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSRect r) -> NSRect { return r; }));
+    objc::register_method(g_cls_nswindow, "mouseLocationOutsideOfEventStream", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> NSPoint {
         return current_mouse_location();
     }));
-    objc::register_method(g_cls_nswindow, "attachedSheet", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return nullptr; }));
-    objc::register_method(g_cls_nswindow, "setParentWindow:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
-    objc::register_method(g_cls_nswindow, "deepestScreen", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return nsscreen_mainScreen(nullptr, nullptr); }));
-    objc::register_method(g_cls_nsview, "convertPoint:fromView:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint p, void*) -> NSPoint { return p; }));
+    objc::register_method(g_cls_nswindow, "attachedSheet", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* { return nullptr; }));
+    objc::register_method(g_cls_nswindow, "setParentWindow:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*) {}));
+    objc::register_method(g_cls_nswindow, "deepestScreen", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* { return nsscreen_mainScreen(nullptr, nullptr); }));
+    objc::register_method(g_cls_nsview, "convertPoint:fromView:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSPoint p, void*) -> NSPoint { return p; }));
     // NSMouseInRect's twin: the edges as in a view that is not flipped. GLFW asks whether the cursor is over its window.
-    objc::register_method(g_cls_nsview, "mouse:inRect:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint p, NSRect r) -> bool {
+    objc::register_method(g_cls_nsview, "mouse:inRect:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSPoint p, NSRect r) -> bool {
         return p.x >= r.x && p.x < r.x + r.w && p.y > r.y && p.y <= r.y + r.h;
     }));
-    objc::register_method(g_cls_nsview, "convertPoint:toView:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint p, void*) -> NSPoint { return p; }));
+    objc::register_method(g_cls_nsview, "convertPoint:toView:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSPoint p, void*) -> NSPoint { return p; }));
     // A view's layer has the view's own coordinates. Control takes the cursor's place from -convertPointToLayer: of every
     // mouse event: until 0.3.97 the method was missing and the cursor of its menus was not where the mouse was.
     for (const char* sel : {"convertPointToLayer:", "convertPointFromLayer:", "convertSizeToLayer:", "convertSizeFromLayer:"}) {
-        objc::register_method(g_cls_nsview, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint p) -> NSPoint { return p; }));
+        objc::register_method(g_cls_nsview, sel, ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSPoint p) -> NSPoint { return p; }));
     }
     for (const char* sel : {"convertRectToLayer:", "convertRectFromLayer:"}) {
-        objc::register_method(g_cls_nsview, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSRect r) -> NSRect { return r; }));
+        objc::register_method(g_cls_nsview, sel, ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSRect r) -> NSRect { return r; }));
     }
     for (objc::ObjcClass* c : {g_cls_nsview, g_cls_nswindow, g_cls_nsscreen}) {
         for (const char* sel : {"convertPointToBacking:", "convertSizeToBacking:"}) {
-            objc::register_method(c, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint p) -> NSPoint {
+            objc::register_method(c, sel, ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSPoint p) -> NSPoint {
                 const double s = g_display.scale_factor;
                 return {p.x * s, p.y * s};
             }));
         }
         for (const char* sel : {"convertPointFromBacking:", "convertSizeFromBacking:"}) {
-            objc::register_method(c, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint p) -> NSPoint {
+            objc::register_method(c, sel, ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSPoint p) -> NSPoint {
                 const double s = g_display.scale_factor > 0.0f ? g_display.scale_factor : 1.0;
                 return {p.x / s, p.y / s};
             }));
         }
     }
-    objc::register_method(g_cls_nsview, "superview", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return nullptr; }));
-    objc::register_method(g_cls_nsview, "hitTest:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* v, objc::SEL, NSPoint) -> void* { return v; }));
-    objc::register_method(g_cls_nsview, "nextResponder", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* v, objc::SEL) -> void* {
+    objc::register_method(g_cls_nsview, "superview", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* { return nullptr; }));
+    objc::register_method(g_cls_nsview, "hitTest:", ::machlator::x86::host_fn(+[](objc::ObjcObject* v, objc::SEL, NSPoint) -> void* { return v; }));
+    objc::register_method(g_cls_nsview, "nextResponder", ::machlator::x86::host_fn(+[](objc::ObjcObject* v, objc::SEL) -> void* {
         if (!v) return nullptr;
         if (void* n = explicit_next_responder(v)) return n;
         if (void* c = controller_of_view(v)) return c;
@@ -5915,9 +6064,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }));
     // -setNextResponder: (SDL2's Cocoa_WindowListener puts itself after the content view and the window: its
     // mouseDown: / mouseMoved: / ... are where SDL's mouse input comes from; SDLView implements only a few of them).
-    objc::register_method(g_cls_nsview, "setNextResponder:", reinterpret_cast<objc::IMP>(&set_next_responder));
-    objc::register_method(g_cls_nswindow, "setNextResponder:", reinterpret_cast<objc::IMP>(&set_next_responder));
-    objc::register_method(g_cls_nswindow, "nextResponder", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> void* {
+    objc::register_method(g_cls_nsview, "setNextResponder:", ::machlator::x86::host_fn(&set_next_responder));
+    objc::register_method(g_cls_nswindow, "setNextResponder:", ::machlator::x86::host_fn(&set_next_responder));
+    objc::register_method(g_cls_nswindow, "nextResponder", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL) -> void* {
         return w ? explicit_next_responder(w) : nullptr;
     }));
     g_cls_nscursor = objc::register_class("NSCursor", nsobj);
@@ -5931,7 +6080,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::ObjcClass* shape = objc::register_class("CAShapeLayer", ca_layer);
     for (const char* sel : {"setPath:", "setFillColor:", "setStrokeColor:", "setLineWidth:", "setLineCap:", "setLineJoin:",
                             "setStrokeStart:", "setStrokeEnd:", "setFillRule:", "setLineDashPattern:"}) {
-        objc::register_method(shape, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) {}));
+        objc::register_method(shape, sel, ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) {}));
     }
 
     // Additional ObjC classes from cyberpunk's 62 imports
@@ -5961,7 +6110,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     // What a view does with it: register_controls.
     using TrackingArea = TrackingAreaObj;
     objc::ObjcClass* tracking = objc::register_class("NSTrackingArea", nsobj, sizeof(TrackingArea));
-    objc::register_method(tracking, "initWithRect:options:owner:userInfo:", reinterpret_cast<objc::IMP>(
+    objc::register_method(tracking, "initWithRect:options:owner:userInfo:", ::machlator::x86::host_fn(
         +[](TrackingArea* a, objc::SEL, NSRect r, uint64_t options, void* owner, void* info) -> void* {
             if (a) {
                 a->rect = r;
@@ -5972,10 +6121,10 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             }
             return a;
         }));
-    objc::register_method(tracking, "rect", reinterpret_cast<objc::IMP>(+[](TrackingArea* a, objc::SEL) -> NSRect { return a ? a->rect : NSRect{}; }));
-    objc::register_method(tracking, "options", reinterpret_cast<objc::IMP>(+[](TrackingArea* a, objc::SEL) -> uint64_t { return a ? a->options : 0; }));
-    objc::register_method(tracking, "owner", reinterpret_cast<objc::IMP>(+[](TrackingArea* a, objc::SEL) -> void* { return a ? a->owner : nullptr; }));
-    objc::register_method(tracking, "userInfo", reinterpret_cast<objc::IMP>(+[](TrackingArea* a, objc::SEL) -> void* { return a ? a->user_info : nullptr; }));
+    objc::register_method(tracking, "rect", ::machlator::x86::host_fn(+[](TrackingArea* a, objc::SEL) -> NSRect { return a ? a->rect : NSRect{}; }));
+    objc::register_method(tracking, "options", ::machlator::x86::host_fn(+[](TrackingArea* a, objc::SEL) -> uint64_t { return a ? a->options : 0; }));
+    objc::register_method(tracking, "owner", ::machlator::x86::host_fn(+[](TrackingArea* a, objc::SEL) -> void* { return a ? a->owner : nullptr; }));
+    objc::register_method(tracking, "userInfo", ::machlator::x86::host_fn(+[](TrackingArea* a, objc::SEL) -> void* { return a ? a->user_info : nullptr; }));
     // NSOperation: -start runs -main (a game's subclass brings its own). NSBlockOperation's -main runs its block. Java's
     // launcher (libjli.dylib) starts the whole game as -start of one, performed on the main thread.
     {
@@ -6004,8 +6153,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             return s;
         };
         objc::ObjcClass* op = objc::register_class("NSOperation", nsobj);
-        objc::register_method(op, "main", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) {}));
-        objc::register_method(op, "start", reinterpret_cast<objc::IMP>(+[](void* o, objc::SEL) {
+        objc::register_method(op, "main", ::machlator::x86::host_fn(+[](void*, objc::SEL) {}));
+        objc::register_method(op, "start", ::machlator::x86::host_fn(+[](void* o, objc::SEL) {
             if (!o) return;
             const std::shared_ptr<OpState> s = state_of(o);
             if (s->finished.load() || s->executing.exchange(true)) return;
@@ -6015,22 +6164,22 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             s->executing.store(false);
             objc::release_object(static_cast<objc::ObjcObject*>(o));
         }));
-        objc::register_method(op, "cancel", reinterpret_cast<objc::IMP>(+[](void* o, objc::SEL) { if (o) state_of(o)->cancelled.store(true); }));
-        objc::register_method(op, "isFinished", reinterpret_cast<objc::IMP>(+[](void* o, objc::SEL) -> bool { return o && state_of(o)->finished.load(); }));
-        objc::register_method(op, "isExecuting", reinterpret_cast<objc::IMP>(+[](void* o, objc::SEL) -> bool { return o && state_of(o)->executing.load(); }));
-        objc::register_method(op, "isCancelled", reinterpret_cast<objc::IMP>(+[](void* o, objc::SEL) -> bool { return o && state_of(o)->cancelled.load(); }));
-        objc::register_method(op, "isReady", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
+        objc::register_method(op, "cancel", ::machlator::x86::host_fn(+[](void* o, objc::SEL) { if (o) state_of(o)->cancelled.store(true); }));
+        objc::register_method(op, "isFinished", ::machlator::x86::host_fn(+[](void* o, objc::SEL) -> bool { return o && state_of(o)->finished.load(); }));
+        objc::register_method(op, "isExecuting", ::machlator::x86::host_fn(+[](void* o, objc::SEL) -> bool { return o && state_of(o)->executing.load(); }));
+        objc::register_method(op, "isCancelled", ::machlator::x86::host_fn(+[](void* o, objc::SEL) -> bool { return o && state_of(o)->cancelled.load(); }));
+        objc::register_method(op, "isReady", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return true; }));
         objc::ObjcClass* bo = objc::register_class("NSBlockOperation", op);
-        objc::register_class_method(bo, "blockOperationWithBlock:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* cls, objc::SEL, void* blk) -> void* {
+        objc::register_class_method(bo, "blockOperationWithBlock:", ::machlator::x86::host_fn(+[](objc::ObjcClass* cls, objc::SEL, void* blk) -> void* {
             objc::ObjcObject* o = objc::alloc_object(cls, sizeof(objc::ObjcObject));
             if (blk) state_of(o)->block = darwin_Block_copy(blk);  // it often lives on the caller's stack
             return objc::autorelease_object(o);
         }));
-        objc::register_method(bo, "main", reinterpret_cast<objc::IMP>(+[](void* o, objc::SEL) {
+        objc::register_method(bo, "main", ::machlator::x86::host_fn(+[](void* o, objc::SEL) {
             const std::shared_ptr<OpState> s = o ? state_of(o) : nullptr;
             if (!s || !s->block) return;
             struct Lit { void* isa; int32_t flags; int32_t reserved; void (*invoke)(void*); void* desc; };
-            static_cast<Lit*>(s->block)->invoke(s->block);
+            ::machlator::x86::callable(static_cast<Lit*>(s->block)->invoke)(s->block);
         }));
     }
     // +[NSOperationQueue mainQueue] / currentQueue (from the UE4 module since 0.1.68: Control has no engine module and
@@ -6041,11 +6190,11 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     {
         static pthread_t s_main_thread = pthread_self();  // the thread that registers the frameworks runs the game's main()
         objc::ObjcClass* opq = objc::lookup_class("NSOperationQueue");
-        objc::register_class_method(opq, "mainQueue", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+        objc::register_class_method(opq, "mainQueue", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
             static objc::ObjcObject* const s_main = objc::alloc_object(c, sizeof(objc::ObjcObject));
             return s_main;
         }));
-        objc::register_class_method(opq, "currentQueue", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+        objc::register_class_method(opq, "currentQueue", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
             void* main_q = objc::mlr_objc_msgSend(c, objc::register_selector("mainQueue"));
             return pthread_equal(pthread_self(), s_main_thread) ? main_q : nullptr;
         }));
@@ -6064,7 +6213,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                 return;
             }
             struct Lit { void* isa; int32_t flags; int32_t reserved; void (*invoke)(void*); void* desc; };
-            static_cast<Lit*>(b)->invoke(b);
+            ::machlator::x86::callable(static_cast<Lit*>(b)->invoke)(b);
             darwin_Block_release(b);
         };
         // A private queue's operations in order, on at most `limit` threads (-setMaxConcurrentOperationCount:). Until
@@ -6140,26 +6289,26 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             }
             if (rc != 0) darwin_dispatch_async_f(darwin_dispatch_get_global_queue(0, 0), arg, run_queue);
         };
-        objc::register_method(opq, "addOperationWithBlock:", reinterpret_cast<objc::IMP>(+[](void* self, objc::SEL, void* blk) {
+        objc::register_method(opq, "addOperationWithBlock:", ::machlator::x86::host_fn(+[](void* self, objc::SEL, void* blk) {
             if (self && blk) enqueue(self, darwin_Block_copy(blk));
         }));
-        objc::register_method(opq, "addOperation:", reinterpret_cast<objc::IMP>(+[](void* self, objc::SEL, void* op) {
+        objc::register_method(opq, "addOperation:", ::machlator::x86::host_fn(+[](void* self, objc::SEL, void* op) {
             if (!self || !op) return;
             objc::retain_object(static_cast<objc::ObjcObject*>(op));
             enqueue(self, reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(op) | kIsOperation));
         }));
-        objc::register_method(opq, "setMaxConcurrentOperationCount:", reinterpret_cast<objc::IMP>(+[](void* self, objc::SEL, int64_t n) {
+        objc::register_method(opq, "setMaxConcurrentOperationCount:", ::machlator::x86::host_fn(+[](void* self, objc::SEL, int64_t n) {
             const std::shared_ptr<OpQueue> q = queue_of(self);
             std::lock_guard lock(q->m);
             q->asked = n;
             q->limit = n < 0 ? kDefaultOps : std::max<int64_t>(n, 1);
         }));
-        objc::register_method(opq, "maxConcurrentOperationCount", reinterpret_cast<objc::IMP>(+[](void* self, objc::SEL) -> int64_t {
+        objc::register_method(opq, "maxConcurrentOperationCount", ::machlator::x86::host_fn(+[](void* self, objc::SEL) -> int64_t {
             const std::shared_ptr<OpQueue> q = queue_of(self);
             std::lock_guard lock(q->m);
             return q->asked;
         }));
-        objc::register_method(opq, "waitUntilAllOperationsAreFinished", reinterpret_cast<objc::IMP>(+[](void* self, objc::SEL) {
+        objc::register_method(opq, "waitUntilAllOperationsAreFinished", ::machlator::x86::host_fn(+[](void* self, objc::SEL) {
             const std::shared_ptr<OpQueue> q = queue_of(self);
             std::unique_lock lock(q->m);
             q->idle.wait(lock, [&] { return q->ops.empty() && q->threads == 0; });
@@ -6216,7 +6365,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             darwin_dispatch_async_f(main_queue ? darwin_dispatch_main_q : darwin_dispatch_get_global_queue(0, 0), c, +[](void* p) {
                 auto* call = static_cast<Call*>(p);
                 struct Lit { void* isa; int32_t flags; int32_t reserved; void (*invoke)(void*, bool); void* desc; };
-                static_cast<Lit*>(call->blk)->invoke(call->blk, call->arg);
+                ::machlator::x86::callable(static_cast<Lit*>(call->blk)->invoke)(call->blk, call->arg);
                 darwin_Block_release(call->blk);
                 delete call;
             });
@@ -6290,6 +6439,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         struct MixParamsObj : objc::ObjcObject {
             objc::ObjcObject* track = nullptr;
             objc::ObjcObject* tap = nullptr;
+            int32_t track_id = 0;
             float volume = 1.0f;
             ~MixParamsObj() {
                 for (objc::ObjcObject* o : {track, tap}) {
@@ -6390,18 +6540,18 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             ensure_loaded(a);
             return a;
         };
-        objc::register_class_method(asset_cls, "URLAssetWithURL:options:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, void* url, void*) -> void* {
+        objc::register_class_method(asset_cls, "URLAssetWithURL:options:", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, void* url, void*) -> void* {
             return objc::autorelease_object(static_cast<objc::ObjcObject*>(asset_init(objc::alloc_object(c, sizeof(AssetObj)), url)));
         }));
-        objc::register_class_method(asset_cls, "assetWithURL:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, void* url) -> void* {
+        objc::register_class_method(asset_cls, "assetWithURL:", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, void* url) -> void* {
             return objc::autorelease_object(static_cast<objc::ObjcObject*>(asset_init(objc::alloc_object(c, sizeof(AssetObj)), url)));
         }));
-        objc::register_method(asset_cls, "initWithURL:options:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void* url, void*) -> void* {
+        objc::register_method(asset_cls, "initWithURL:options:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, void* url, void*) -> void* {
             return asset_init(self, url);
         }));
-        objc::register_method(asset_cls, "URL", reinterpret_cast<objc::IMP>(+[](AssetObj* a, objc::SEL) -> void* { return a->url; }));
-        objc::register_method(asset_cls, "resourceLoader", reinterpret_cast<objc::IMP>(+[](AssetObj* a, objc::SEL) -> void* { return a->loader; }));
-        objc::register_method(asset_cls, "loadValuesAsynchronouslyForKeys:completionHandler:", reinterpret_cast<objc::IMP>(+[](AssetObj* a, objc::SEL, void*, void* blk) {
+        objc::register_method(asset_cls, "URL", ::machlator::x86::host_fn(+[](AssetObj* a, objc::SEL) -> void* { return a->url; }));
+        objc::register_method(asset_cls, "resourceLoader", ::machlator::x86::host_fn(+[](AssetObj* a, objc::SEL) -> void* { return a->loader; }));
+        objc::register_method(asset_cls, "loadValuesAsynchronouslyForKeys:completionHandler:", ::machlator::x86::host_fn(+[](AssetObj* a, objc::SEL, void*, void* blk) {
             MLR_AV_TRACE("-[AVURLAsset loadValuesAsynchronouslyForKeys:completionHandler:] (handler %s)", blk ? "queued" : "none");
             // A global queue (AVFoundation's handler runs on an arbitrary one; the main thread may be the one waiting).
             if (a->loaded.load(std::memory_order_acquire)) return run_block_async(blk, false, false);
@@ -6416,7 +6566,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                 objc::release_object(a);
             }).detach();
         }));
-        objc::register_method(asset_cls, "statusOfValueForKey:error:", reinterpret_cast<objc::IMP>(+[](AssetObj* a, objc::SEL, void* key, void** err) -> int64_t {
+        objc::register_method(asset_cls, "statusOfValueForKey:error:", ::machlator::x86::host_fn(+[](AssetObj* a, objc::SEL, void* key, void** err) -> int64_t {
             // AVKeyValueStatus: 0 unknown (not loaded yet), 2 loaded, 4 cancelled.
             const int64_t st = !a->loaded.load(std::memory_order_acquire) ? 0 : a->cancelled->load() ? 4 : 2;
             MLR_AV_TRACE("-[AVURLAsset statusOfValueForKey:'%s'] -> %d", key ? cf_string_utf8(key).c_str() : "", static_cast<int>(st));
@@ -6424,16 +6574,16 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             return st;
         }));
         for (const char* sel : {"isPlayable", "isReadable"}) {
-            objc::register_method(asset_cls, sel, reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
+            objc::register_method(asset_cls, sel, ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return true; }));
         }
         for (const char* sel : {"isExportable", "hasProtectedContent", "isComposable"}) {
-            objc::register_method(asset_cls, sel, reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return false; }));
+            objc::register_method(asset_cls, sel, ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return false; }));
         }
-        objc::register_method(asset_cls, "cancelLoading", reinterpret_cast<objc::IMP>(+[](AssetObj* a, objc::SEL) {
+        objc::register_method(asset_cls, "cancelLoading", ::machlator::x86::host_fn(+[](AssetObj* a, objc::SEL) {
             if (!a->loaded.load(std::memory_order_acquire)) a->cancelled->store(true);
         }));
         for (objc::ObjcClass* c : {asset_cls, comp_cls}) {
-            objc::register_method(c, "duration", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> CMTimeV {
+            objc::register_method(c, "duration", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> CMTimeV {
                 MLR_AV_TRACE("-[%s duration]", self->isa->name);
                 MediaObj* m = media_of(self);
                 ensure_loaded(m);
@@ -6469,11 +6619,11 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             return arr;
         };
         for (objc::ObjcClass* c : {asset_cls, comp_cls}) {
-            objc::register_method(c, "tracksWithMediaType:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* a, objc::SEL, void* type) -> void* {
+            objc::register_method(c, "tracksWithMediaType:", ::machlator::x86::host_fn(+[](objc::ObjcObject* a, objc::SEL, void* type) -> void* {
                 MLR_AV_TRACE("-[%s tracksWithMediaType:'%s']", a->isa->name, type ? cf_string_utf8(type).c_str() : "(nil)");
                 return tracks_of(a, type);
             }));
-            objc::register_method(c, "tracks", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* a, objc::SEL) -> void* { return tracks_of(a, nullptr); }));
+            objc::register_method(c, "tracks", ::machlator::x86::host_fn(+[](objc::ObjcObject* a, objc::SEL) -> void* { return tracks_of(a, nullptr); }));
         }
 
         // AVMutableComposition of one whole movie, which may then be stretched or squeezed as a whole.
@@ -6485,20 +6635,20 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             objc::set_object_dtor(c, +[](objc::ObjcObject* o) { static_cast<CompositionObj*>(o)->~CompositionObj(); });
             return c;
         };
-        objc::register_method(comp_cls, "init", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> void* { return comp_init(self); }));
-        objc::register_class_method(comp_cls, "composition", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+        objc::register_method(comp_cls, "init", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> void* { return comp_init(self); }));
+        objc::register_class_method(comp_cls, "composition", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
             return objc::autorelease_object(static_cast<objc::ObjcObject*>(comp_init(objc::alloc_object(c, sizeof(CompositionObj)))));
         }));
         objc::register_method(comp_cls, "insertTimeRange:ofAsset:atTime:error:",
-            reinterpret_cast<objc::IMP>(+[](CompositionObj* c, objc::SEL, const CMTimeRangeV* range, objc::ObjcObject* asset, const CMTimeV* at, void** err) -> bool {
+            ::machlator::x86::host_fn(+[](CompositionObj* c, objc::SEL, CMTimeRangeV range, objc::ObjcObject* asset, CMTimeV at, void** err) -> bool {
                 if (err) *err = nullptr;
                 MediaObj* m = media_of(asset);
                 ensure_loaded(m);
-                const int64_t start = range ? us_from_cm(&range->start) : 0, len = range ? us_from_cm(&range->duration) : 0;
+                const int64_t start = us_from_cm(&range.start), len = us_from_cm(&range.duration);
                 const bool whole = m && start == 0 && len >= m->info.duration_us - 1000;
-                if (!whole || c->source || us_from_cm(at) != 0) {
+                if (!whole || c->source || us_from_cm(&at) != 0) {
                     MLR_LOGE(kTag, "AVMutableComposition insertTimeRange:%.3f s + %.3f s ofAsset:%s atTime:%.3f s: only one whole movie "
-                             "at the beginning is supported: refused", start / 1e6, len / 1e6, asset ? asset->isa->name : "nil", us_from_cm(at) / 1e6);
+                             "at the beginning is supported: refused", start / 1e6, len / 1e6, asset ? asset->isa->name : "nil", us_from_cm(&at) / 1e6);
                     return false;
                 }
                 objc::retain_object(asset);
@@ -6509,9 +6659,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                 MLR_AV_TRACE("-[AVMutableComposition insertTimeRange:ofAsset:atTime:error:] (%.3f s)", len / 1e6);
                 return true;
             }));
-        objc::register_method(comp_cls, "scaleTimeRange:toDuration:", reinterpret_cast<objc::IMP>(+[](CompositionObj* c, objc::SEL, const CMTimeRangeV* range, const CMTimeV* to) {
-            const int64_t start = range ? us_from_cm(&range->start) : 0, len = range ? us_from_cm(&range->duration) : 0;
-            const int64_t now = to_item(c->info.duration_us, c->scale->load()), want = us_from_cm(to);
+        objc::register_method(comp_cls, "scaleTimeRange:toDuration:", ::machlator::x86::host_fn(+[](CompositionObj* c, objc::SEL, CMTimeRangeV range, CMTimeV to) {
+            const int64_t start = us_from_cm(&range.start), len = us_from_cm(&range.duration);
+            const int64_t now = to_item(c->info.duration_us, c->scale->load()), want = us_from_cm(&to);
             if (start != 0 || std::llabs(len - now) > std::max<int64_t>(10000, now / 100) || want <= 0 || now <= 0) {
                 MLR_LOGE(kTag, "AVMutableComposition scaleTimeRange:%.3f s + %.3f s toDuration:%.3f s: only the whole movie (%.3f s) "
                          "can be scaled: left as it is", start / 1e6, len / 1e6, want / 1e6, now / 1e6);
@@ -6527,42 +6677,46 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             }
         }));
         for (const char* sel : {"isPlayable", "isReadable", "isComposable"}) {
-            objc::register_method(comp_cls, sel, reinterpret_cast<objc::IMP>(+[](CompositionObj* c, objc::SEL) -> bool { return c->source != nullptr; }));
+            objc::register_method(comp_cls, sel, ::machlator::x86::host_fn(+[](CompositionObj* c, objc::SEL) -> bool { return c->source != nullptr; }));
         }
-        objc::register_method(track_cls, "nominalFrameRate", reinterpret_cast<objc::IMP>(+[](TrackObj* t, objc::SEL) -> float {
+        objc::register_method(track_cls, "nominalFrameRate", ::machlator::x86::host_fn(+[](TrackObj* t, objc::SEL) -> float {
             return t && t->video ? t->info.fps : 0.0f;
         }));
-        objc::register_method(track_cls, "formatDescriptions", reinterpret_cast<objc::IMP>(+[](TrackObj* t, objc::SEL) -> void* {
+        objc::register_method(track_cls, "formatDescriptions", ::machlator::x86::host_fn(+[](TrackObj* t, objc::SEL) -> void* {
             MLR_AV_TRACE("-[AVAssetTrack formatDescriptions]");
             objc::ObjcClass* ma = objc::lookup_class("NSMutableArray");
             void* arr = ma ? objc::mlr_objc_msgSend(ma, objc::register_selector("array")) : nullptr;
             if (arr && t && t->format) objc::mlr_objc_msgSend(arr, objc::register_selector("addObject:"), t->format);
             return arr;
         }));
-        objc::register_method(track_cls, "naturalSize", reinterpret_cast<objc::IMP>(+[](TrackObj* t, objc::SEL) -> CGSizeV {
+        objc::register_method(track_cls, "naturalSize", ::machlator::x86::host_fn(+[](TrackObj* t, objc::SEL) -> CGSizeV {
             return t && t->video ? CGSizeV{double(t->info.width), double(t->info.height)} : CGSizeV{0.0, 0.0};
         }));
         // How the pictures are to be turned for showing: not at all, the movies of games are stored upright. Unity's movie
         // player reads it (issue 123); unanswered, the caller's structure kept whatever was on its stack.
         struct CGAffineTransformV { double a, b, c, d, tx, ty; };
-        objc::register_method(track_cls, "preferredTransform", reinterpret_cast<objc::IMP>(+[](TrackObj*, objc::SEL) -> CGAffineTransformV {
+        objc::register_method(track_cls, "preferredTransform", ::machlator::x86::host_fn(+[](TrackObj*, objc::SEL) -> CGAffineTransformV {
             return {1.0, 0.0, 0.0, 1.0, 0.0, 0.0};
         }));
-        objc::register_method(track_cls, "timeRange", reinterpret_cast<objc::IMP>(+[](TrackObj* t, objc::SEL) -> CMTimeRangeV {
+        objc::register_method(track_cls, "timeRange", ::machlator::x86::host_fn(+[](TrackObj* t, objc::SEL) -> CMTimeRangeV {
             return CMTimeRangeV{cm_from_us(0), cm_from_us(t ? to_item(t->info.duration_us, t->scale->load()) : 0)};
         }));
         // The time scale cm_from_us answers in (the extractor does not tell the file's own).
-        objc::register_method(track_cls, "naturalTimeScale", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> int32_t { return 90000; }));
-        objc::register_method(track_cls, "estimatedDataRate", reinterpret_cast<objc::IMP>(+[](TrackObj* t, objc::SEL) -> float {
+        objc::register_method(track_cls, "naturalTimeScale", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> int32_t { return 90000; }));
+        objc::register_method(track_cls, "estimatedDataRate", ::machlator::x86::host_fn(+[](TrackObj* t, objc::SEL) -> float {
             return t->video ? t->info.video_bit_rate : t->info.audio_bit_rate;
         }));
-        objc::register_method(track_cls, "languageCode", reinterpret_cast<objc::IMP>(+[](TrackObj* t, objc::SEL) -> void* {
+        objc::register_method(track_cls, "languageCode", ::machlator::x86::host_fn(+[](TrackObj* t, objc::SEL) -> void* {
             return cf_make_string(t->video || t->info.audio_language.empty() ? std::string("und") : t->info.audio_language);
         }));
-        objc::register_method(track_cls, "isEnabled", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
-        objc::register_method(track_cls, "isPlayable", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
-        objc::register_method(track_cls, "mediaType", reinterpret_cast<objc::IMP>(+[](TrackObj* t, objc::SEL) -> void* {
+        objc::register_method(track_cls, "isEnabled", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return true; }));
+        objc::register_method(track_cls, "isPlayable", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return true; }));
+        objc::register_method(track_cls, "mediaType", ::machlator::x86::host_fn(+[](TrackObj* t, objc::SEL) -> void* {
             return cf_make_string(t && !t->video ? "soun" : "vide");
+        }));
+        // CMPersistentTrackID: a movie has one picture and one sound track here. UE4's player names the sound's volume by it.
+        objc::register_method(track_cls, "trackID", ::machlator::x86::host_fn(+[](TrackObj* t, objc::SEL) -> int32_t {
+            return !t ? 0 : t->video ? 1 : 2;
         }));
 
         // Key-value observing. "status" (items and players): the observer is told once, on the main queue a moment later
@@ -6742,10 +6896,10 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             if (o->isa == objc::lookup_class("AVPlayer")) o = static_cast<PlayerObj*>(o)->item;
             return o && o->isa == objc::lookup_class("AVPlayerItem") ? static_cast<ItemObj*>(o)->pb.get() : nullptr;
         };
-        objc::register_class_method(item_cls, "playerItemWithAsset:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, objc::ObjcObject* a) -> void* {
+        objc::register_class_method(item_cls, "playerItemWithAsset:", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, objc::ObjcObject* a) -> void* {
             return objc::autorelease_object(static_cast<objc::ObjcObject*>(item_init(objc::alloc_object(c, sizeof(ItemObj)), a)));
         }));
-        objc::register_method(item_cls, "initWithAsset:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* a) -> void* {
+        objc::register_method(item_cls, "initWithAsset:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* a) -> void* {
             return item_init(self, a);
         }));
         static auto item_with_url = +[](objc::ObjcObject* self, void* url) -> void* {
@@ -6755,20 +6909,20 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             objc::release_object(a);
             return it;
         };
-        objc::register_class_method(item_cls, "playerItemWithURL:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, void* url) -> void* {
+        objc::register_class_method(item_cls, "playerItemWithURL:", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, void* url) -> void* {
             return objc::autorelease_object(static_cast<objc::ObjcObject*>(item_with_url(objc::alloc_object(c, sizeof(ItemObj)), url)));
         }));
-        objc::register_method(item_cls, "initWithURL:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void* url) -> void* {
+        objc::register_method(item_cls, "initWithURL:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, void* url) -> void* {
             return item_with_url(self, url);
         }));
-        objc::register_class_method(player_cls, "playerWithPlayerItem:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, objc::ObjcObject* item) -> void* {
+        objc::register_class_method(player_cls, "playerWithPlayerItem:", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, objc::ObjcObject* item) -> void* {
             return objc::autorelease_object(static_cast<objc::ObjcObject*>(player_init(objc::alloc_object(c, sizeof(PlayerObj)), item)));
         }));
-        objc::register_method(player_cls, "initWithPlayerItem:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* item) -> void* {
+        objc::register_method(player_cls, "initWithPlayerItem:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* item) -> void* {
             return player_init(self, item);
         }));
-        objc::register_method(player_cls, "init", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> void* { return player_init(self, nullptr); }));
-        objc::register_method(player_cls, "replaceCurrentItemWithPlayerItem:", reinterpret_cast<objc::IMP>(+[](PlayerObj* p, objc::SEL, objc::ObjcObject* item) {
+        objc::register_method(player_cls, "init", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> void* { return player_init(self, nullptr); }));
+        objc::register_method(player_cls, "replaceCurrentItemWithPlayerItem:", ::machlator::x86::host_fn(+[](PlayerObj* p, objc::SEL, objc::ObjcObject* item) {
             if (!p || p->item == item) return;
             if (av::Playback* old = item_pb(p)) old->pause();
             if (item) objc::retain_object(item);
@@ -6779,41 +6933,41 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             if (old_item) objc::release_object(old_item);
         }));
         for (objc::ObjcClass* c : {item_cls, player_cls}) {
-            objc::register_method(c, "status", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> int64_t { return 1; }));  // ReadyToPlay
-            objc::register_method(c, "error", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> void* { return nullptr; }));
-            objc::register_method(c, "addObserver:forKeyPath:options:context:", reinterpret_cast<objc::IMP>(add_observer));
-            objc::register_method(c, "removeObserver:forKeyPath:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* o, void* key) {
+            objc::register_method(c, "status", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> int64_t { return 1; }));  // ReadyToPlay
+            objc::register_method(c, "error", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> void* { return nullptr; }));
+            objc::register_method(c, "addObserver:forKeyPath:options:context:", ::machlator::x86::host_fn(add_observer));
+            objc::register_method(c, "removeObserver:forKeyPath:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* o, void* key) {
                 remove_observer(self, o, key);
             }));
-            objc::register_method(c, "removeObserver:forKeyPath:context:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* o, void* key, void*) {
+            objc::register_method(c, "removeObserver:forKeyPath:context:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* o, void* key, void*) {
                 remove_observer(self, o, key);
             }));
-            objc::register_method(c, "currentTime", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> CMTimeV {
+            objc::register_method(c, "currentTime", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> CMTimeV {
                 av::Playback* pb = item_pb(self);
                 return cm_from_us(pb ? to_item(pb->time_us(), pb->time_scale()) : 0);
             }));
-            objc::register_method(c, "seekToTime:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, const void* t) {
-                if (av::Playback* pb = item_pb(self)) pb->seek(to_media(us_from_cm(t), pb->time_scale()));
+            objc::register_method(c, "seekToTime:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, CMTimeV t) {
+                if (av::Playback* pb = item_pb(self)) pb->seek(to_media(us_from_cm(&t), pb->time_scale()));
             }));
-            objc::register_method(c, "seekToTime:completionHandler:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, const void* t, void* blk) {
-                if (av::Playback* pb = item_pb(self)) pb->seek(to_media(us_from_cm(t), pb->time_scale()));
+            objc::register_method(c, "seekToTime:completionHandler:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, CMTimeV t, void* blk) {
+                if (av::Playback* pb = item_pb(self)) pb->seek(to_media(us_from_cm(&t), pb->time_scale()));
                 run_block_async(blk, true, true);
             }));
             objc::register_method(c, "seekToTime:toleranceBefore:toleranceAfter:completionHandler:",
-                reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, const void* t, const void*, const void*, void* blk) {
-                    if (av::Playback* pb = item_pb(self)) pb->seek(to_media(us_from_cm(t), pb->time_scale()));
+                ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, CMTimeV t, CMTimeV, CMTimeV, void* blk) {
+                    if (av::Playback* pb = item_pb(self)) pb->seek(to_media(us_from_cm(&t), pb->time_scale()));
                     run_block_async(blk, true, true);
                 }));
             objc::register_method(c, "seekToTime:toleranceBefore:toleranceAfter:",
-                reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, const void* t, const void*, const void*) {
-                    if (av::Playback* pb = item_pb(self)) pb->seek(to_media(us_from_cm(t), pb->time_scale()));
+                ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, CMTimeV t, CMTimeV, CMTimeV) {
+                    if (av::Playback* pb = item_pb(self)) pb->seek(to_media(us_from_cm(&t), pb->time_scale()));
                 }));
         }
-        objc::register_method(item_cls, "asset", reinterpret_cast<objc::IMP>(+[](ItemObj* it, objc::SEL) -> void* { return it ? it->asset : nullptr; }));
-        objc::register_method(item_cls, "duration", reinterpret_cast<objc::IMP>(+[](ItemObj* it, objc::SEL) -> CMTimeV {
+        objc::register_method(item_cls, "asset", ::machlator::x86::host_fn(+[](ItemObj* it, objc::SEL) -> void* { return it ? it->asset : nullptr; }));
+        objc::register_method(item_cls, "duration", ::machlator::x86::host_fn(+[](ItemObj* it, objc::SEL) -> CMTimeV {
             return cm_from_us(it && it->pb ? to_item(it->pb->info().duration_us, it->pb->time_scale()) : 0);
         }));
-        objc::register_method(item_cls, "tracks", reinterpret_cast<objc::IMP>(+[](ItemObj* it, objc::SEL) -> void* {
+        objc::register_method(item_cls, "tracks", ::machlator::x86::host_fn(+[](ItemObj* it, objc::SEL) -> void* {
             void* arr = objc::mlr_objc_msgSend(objc::lookup_class("NSMutableArray"), objc::register_selector("array"));
             MediaObj* m = media_of(it->asset);
             if (!m || !arr) return arr;
@@ -6833,43 +6987,49 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             }
             return arr;
         }));
-        objc::register_method(item_track_cls, "assetTrack", reinterpret_cast<objc::IMP>(+[](ItemTrackObj* t, objc::SEL) -> void* { return t->track; }));
-        objc::register_method(item_track_cls, "isEnabled", reinterpret_cast<objc::IMP>(+[](ItemTrackObj* t, objc::SEL) -> bool { return t->enabled; }));
-        objc::register_method(item_track_cls, "setEnabled:", reinterpret_cast<objc::IMP>(+[](ItemTrackObj* t, objc::SEL, bool on) {
+        objc::register_method(item_track_cls, "assetTrack", ::machlator::x86::host_fn(+[](ItemTrackObj* t, objc::SEL) -> void* { return t->track; }));
+        objc::register_method(item_track_cls, "isEnabled", ::machlator::x86::host_fn(+[](ItemTrackObj* t, objc::SEL) -> bool { return t->enabled; }));
+        objc::register_method(item_track_cls, "setEnabled:", ::machlator::x86::host_fn(+[](ItemTrackObj* t, objc::SEL, bool on) {
             t->enabled = on;
             if (t->video) return;  // pictures nobody asks for cost nothing but their decoding
             if (const auto pb = t->pb.lock()) pb->set_audio_enabled(on);
         }));
         // The sound keeps step with the rate by resampling (AVAudioTimePitchAlgorithmVarispeed), whichever is asked for.
-        objc::register_method(item_cls, "setAudioTimePitchAlgorithm:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, void*) {}));
+        objc::register_method(item_cls, "setAudioTimePitchAlgorithm:", ::machlator::x86::host_fn(+[](void*, objc::SEL, void*) {}));
         for (const char* sel : {"canStepForward", "canStepBackward"}) {
-            objc::register_method(item_cls, sel, reinterpret_cast<objc::IMP>(+[](ItemObj* it, objc::SEL) -> bool { return it->pb && it->pb->info().ok; }));
+            objc::register_method(item_cls, sel, ::machlator::x86::host_fn(+[](ItemObj* it, objc::SEL) -> bool { return it->pb && it->pb->info().ok; }));
         }
-        objc::register_method(item_cls, "stepByCount:", reinterpret_cast<objc::IMP>(+[](ItemObj* it, objc::SEL, int64_t n) {
+        objc::register_method(item_cls, "stepByCount:", ::machlator::x86::host_fn(+[](ItemObj* it, objc::SEL, int64_t n) {
             if (it->pb) it->pb->seek(it->pb->time_us() + n * it->pb->frame_us());
         }));
 
         // The audio mix: what each input's parameters say (a volume, a processing tap) is applied when the mix is set.
-        objc::register_class_method(mix_params_cls, "audioMixInputParametersWithTrack:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, objc::ObjcObject* track) -> void* {
+        objc::register_class_method(mix_params_cls, "audioMixInputParametersWithTrack:", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, objc::ObjcObject* track) -> void* {
             auto* p = objc::make_object<MixParamsObj>(c);
             if (track) objc::retain_object(track);
             p->track = track;
+            if (track && track->isa == objc::lookup_class("AVAssetTrack")) p->track_id = static_cast<TrackObj*>(track)->video ? 1 : 2;
             return objc::autorelease_object(p);
         }));
-        objc::register_method(mix_params_cls, "setAudioTapProcessor:", reinterpret_cast<objc::IMP>(+[](MixParamsObj* p, objc::SEL, objc::ObjcObject* tap) {
+        objc::register_class_method(mix_params_cls, "audioMixInputParameters", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+            return objc::autorelease_object(objc::make_object<MixParamsObj>(c));
+        }));
+        objc::register_method(mix_params_cls, "setTrackID:", ::machlator::x86::host_fn(+[](MixParamsObj* p, objc::SEL, int32_t id) { p->track_id = id; }));
+        objc::register_method(mix_params_cls, "trackID", ::machlator::x86::host_fn(+[](MixParamsObj* p, objc::SEL) -> int32_t { return p->track_id; }));
+        objc::register_method(mix_params_cls, "setAudioTapProcessor:", ::machlator::x86::host_fn(+[](MixParamsObj* p, objc::SEL, objc::ObjcObject* tap) {
             if (tap) objc::retain_object(tap);
             if (p->tap) objc::release_object(p->tap);
             p->tap = tap;
         }));
-        objc::register_method(mix_params_cls, "audioTapProcessor", reinterpret_cast<objc::IMP>(+[](MixParamsObj* p, objc::SEL) -> void* { return p->tap; }));
-        objc::register_method(mix_params_cls, "setVolume:atTime:", reinterpret_cast<objc::IMP>(+[](MixParamsObj* p, objc::SEL, float v, const void* t) {
-            if (us_from_cm(t) > 0) MLR_LOGW(kTag, "AVMutableAudioMixInputParameters setVolume:%.2f atTime:%.3f s: from the beginning", v, us_from_cm(t) / 1e6);
+        objc::register_method(mix_params_cls, "audioTapProcessor", ::machlator::x86::host_fn(+[](MixParamsObj* p, objc::SEL) -> void* { return p->tap; }));
+        objc::register_method(mix_params_cls, "setVolume:atTime:", ::machlator::x86::host_fn(+[](MixParamsObj* p, objc::SEL, float v, CMTimeV t) {
+            if (us_from_cm(&t) > 0) MLR_LOGW(kTag, "AVMutableAudioMixInputParameters setVolume:%.2f atTime:%.3f s: from the beginning", v, us_from_cm(&t) / 1e6);
             p->volume = v;
         }));
-        objc::register_class_method(mix_cls, "audioMix", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+        objc::register_class_method(mix_cls, "audioMix", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
             return objc::autorelease_object(objc::make_object<MixObj>(c));
         }));
-        objc::register_method(mix_cls, "setInputParameters:", reinterpret_cast<objc::IMP>(+[](MixObj* m, objc::SEL, void* arr) {
+        objc::register_method(mix_cls, "setInputParameters:", ::machlator::x86::host_fn(+[](MixObj* m, objc::SEL, void* arr) {
             // The property is a copy: later changes of the game's array do not reach the mix.
             auto* copy = arr ? static_cast<objc::ObjcObject*>(objc::mlr_objc_msgSend(objc::lookup_class("NSMutableArray"), objc::register_selector("array"))) : nullptr;
             if (copy) {
@@ -6882,9 +7042,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             if (m->params) objc::release_object(m->params);
             m->params = copy;
         }));
-        objc::register_method(mix_cls, "inputParameters", reinterpret_cast<objc::IMP>(+[](MixObj* m, objc::SEL) -> void* { return m->params; }));
-        objc::register_method(item_cls, "audioMix", reinterpret_cast<objc::IMP>(+[](ItemObj* it, objc::SEL) -> void* { return it->mix; }));
-        objc::register_method(item_cls, "setAudioMix:", reinterpret_cast<objc::IMP>(+[](ItemObj* it, objc::SEL, objc::ObjcObject* mix) {
+        objc::register_method(mix_cls, "inputParameters", ::machlator::x86::host_fn(+[](MixObj* m, objc::SEL) -> void* { return m->params; }));
+        objc::register_method(item_cls, "audioMix", ::machlator::x86::host_fn(+[](ItemObj* it, objc::SEL) -> void* { return it->mix; }));
+        objc::register_method(item_cls, "setAudioMix:", ::machlator::x86::host_fn(+[](ItemObj* it, objc::SEL, objc::ObjcObject* mix) {
             if (mix && mix->isa != objc::lookup_class("AVMutableAudioMix")) mix = nullptr;
             if (mix) objc::retain_object(mix);
             if (it->mix) objc::release_object(it->mix);
@@ -6902,11 +7062,11 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             MLR_AV_TRACE("-[AVPlayerItem setAudioMix:] (volume %.2f, %s)", volume, tap ? "with a processing tap" : "no tap");
             if (it->pb) it->pb->set_mix(volume, av::audio_tap_for_playback(tap));
         }));
-        objc::register_method(item_cls, "presentationSize", reinterpret_cast<objc::IMP>(+[](ItemObj* it, objc::SEL) -> CGSizeV {
+        objc::register_method(item_cls, "presentationSize", ::machlator::x86::host_fn(+[](ItemObj* it, objc::SEL) -> CGSizeV {
             MLR_AV_TRACE("-[AVPlayerItem presentationSize]");
             return it && it->pb ? CGSizeV{double(it->pb->info().width), double(it->pb->info().height)} : CGSizeV{0.0, 0.0};
         }));
-        objc::register_method(item_cls, "addOutput:", reinterpret_cast<objc::IMP>(+[](ItemObj* it, objc::SEL, objc::ObjcObject* out) {
+        objc::register_method(item_cls, "addOutput:", ::machlator::x86::host_fn(+[](ItemObj* it, objc::SEL, objc::ObjcObject* out) {
             MLR_AV_TRACE("-[AVPlayerItem addOutput:%s]", out && out->isa ? out->isa->name : "nil");
             if (it && out && out->isa == objc::lookup_class("AVPlayerItemVideoOutput")) {
                 auto* o = static_cast<OutputObj*>(out);
@@ -6914,67 +7074,67 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                 if (o->format == av::kPixelFormatBgra && it->pb) it->pb->set_want_bgra();
             }
         }));
-        objc::register_method(item_cls, "removeOutput:", reinterpret_cast<objc::IMP>(+[](ItemObj*, objc::SEL, objc::ObjcObject* out) {
+        objc::register_method(item_cls, "removeOutput:", ::machlator::x86::host_fn(+[](ItemObj*, objc::SEL, objc::ObjcObject* out) {
             if (out && out->isa == objc::lookup_class("AVPlayerItemVideoOutput")) static_cast<OutputObj*>(out)->pb.reset();
         }));
-        objc::register_method(item_cls, "setPreferredForwardBufferDuration:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, double) {}));
-        objc::register_method(item_cls, "isPlaybackLikelyToKeepUp", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
+        objc::register_method(item_cls, "setPreferredForwardBufferDuration:", ::machlator::x86::host_fn(+[](void*, objc::SEL, double) {}));
+        objc::register_method(item_cls, "isPlaybackLikelyToKeepUp", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return true; }));
         // YES for a file on a Mac, and Unreal Engine 4 needs it for the normal speed too: without it the rates it supports
         // are [0, 0) (FAvfMediaPlayer::GetSupportedRates), its facade refuses rate 1.0 and keeps 0, and then takes only
         // the picture of this very moment from its queue. One picture missed in a long frame blocked the queue, and every
         // later one stayed with its texture (Dead Island 2, logs 2026-12-20: 8 MiB a picture, 30 a second, up to 5.5 GiB).
-        objc::register_method(item_cls, "canPlayFastForward", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
+        objc::register_method(item_cls, "canPlayFastForward", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return true; }));
         // Nothing is played backwards here.
-        objc::register_method(item_cls, "canPlayFastReverse", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return false; }));
-        objc::register_method(player_cls, "currentItem", reinterpret_cast<objc::IMP>(+[](PlayerObj* p, objc::SEL) -> void* { return p ? p->item : nullptr; }));
-        objc::register_method(player_cls, "play", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) {
+        objc::register_method(item_cls, "canPlayFastReverse", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return false; }));
+        objc::register_method(player_cls, "currentItem", ::machlator::x86::host_fn(+[](PlayerObj* p, objc::SEL) -> void* { return p ? p->item : nullptr; }));
+        objc::register_method(player_cls, "play", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) {
             MLR_AV_TRACE("-[AVPlayer play]");
             if (av::Playback* pb = item_pb(self)) pb->play();
         }));
-        objc::register_method(player_cls, "playImmediatelyAtRate:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, float r) {
+        objc::register_method(player_cls, "playImmediatelyAtRate:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, float r) {
             if (av::Playback* pb = item_pb(self)) pb->set_rate(r);
         }));
-        objc::register_method(player_cls, "pause", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) {
+        objc::register_method(player_cls, "pause", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) {
             MLR_AV_TRACE("-[AVPlayer pause]");
             if (av::Playback* pb = item_pb(self)) pb->pause();
         }));
-        objc::register_method(player_cls, "setRate:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, float r) {
+        objc::register_method(player_cls, "setRate:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, float r) {
             MLR_AV_TRACE("-[AVPlayer setRate:%.2f]", r);
             if (av::Playback* pb = item_pb(self)) pb->set_rate(r);
             if (r < 0.0f) MLR_LOGW(kTag, "AVPlayer setRate:%.2f: not played backwards (paused)", r);
         }));
-        objc::register_method(player_cls, "rate", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> float {
+        objc::register_method(player_cls, "rate", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> float {
             av::Playback* pb = item_pb(self);
             return pb ? pb->rate() : 0.0f;
         }));
-        objc::register_method(player_cls, "timeControlStatus", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> int64_t {
+        objc::register_method(player_cls, "timeControlStatus", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> int64_t {
             av::Playback* pb = item_pb(self);
             const int s = pb ? pb->time_control_status() : 0;
             MLR_AV_TRACE("-[AVPlayer timeControlStatus] -> %d", s);
             return s;
         }));
-        objc::register_method(player_cls, "setVolume:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, float v) {
+        objc::register_method(player_cls, "setVolume:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, float v) {
             if (av::Playback* pb = item_pb(self)) pb->set_volume(v);
         }));
-        objc::register_method(player_cls, "volume", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> float {
+        objc::register_method(player_cls, "volume", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> float {
             av::Playback* pb = item_pb(self);
             return pb ? pb->volume() : 1.0f;
         }));
-        objc::register_method(player_cls, "setMuted:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, bool m) {
+        objc::register_method(player_cls, "setMuted:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, bool m) {
             if (av::Playback* pb = item_pb(self)) pb->set_muted(m);
         }));
-        objc::register_method(player_cls, "isMuted", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> bool {
+        objc::register_method(player_cls, "isMuted", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> bool {
             av::Playback* pb = item_pb(self);
             return pb && pb->muted();
         }));
-        objc::register_method(player_cls, "setActionAtItemEnd:", reinterpret_cast<objc::IMP>(+[](PlayerObj* p, objc::SEL, int64_t a) {
+        objc::register_method(player_cls, "setActionAtItemEnd:", ::machlator::x86::host_fn(+[](PlayerObj* p, objc::SEL, int64_t a) {
             // 1 pause, 2 none: the rate stays, and a seek back goes on playing (how games loop a movie).
             MLR_LOGI(kTag, "AVPlayer setActionAtItemEnd:%lld", static_cast<long long>(a));
             p->at_end = a;
             if (av::Playback* pb = item_pb(p)) pb->set_keep_rate_at_end(a == 2);
         }));
-        objc::register_method(player_cls, "actionAtItemEnd", reinterpret_cast<objc::IMP>(+[](PlayerObj* p, objc::SEL) -> int64_t { return p->at_end ? p->at_end : 1; }));
-        objc::register_method(output_cls, "initWithPixelBufferAttributes:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void* attrs) -> void* {
+        objc::register_method(player_cls, "actionAtItemEnd", ::machlator::x86::host_fn(+[](PlayerObj* p, objc::SEL) -> int64_t { return p->at_end ? p->at_end : 1; }));
+        objc::register_method(output_cls, "initWithPixelBufferAttributes:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, void* attrs) -> void* {
             if (!self) return nullptr;
             auto* o = static_cast<OutputObj*>(self);
             new (&o->pb) std::shared_ptr<av::Playback>();
@@ -6990,30 +7150,30 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             objc::set_object_dtor(o, +[](objc::ObjcObject* x) { static_cast<OutputObj*>(x)->pb.~shared_ptr(); });
             return o;
         }));
-        objc::register_method(output_cls, "itemTimeForHostTime:", reinterpret_cast<objc::IMP>(+[](OutputObj* o, objc::SEL, double) -> CMTimeV {
+        objc::register_method(output_cls, "itemTimeForHostTime:", ::machlator::x86::host_fn(+[](OutputObj* o, objc::SEL, double) -> CMTimeV {
             return cm_from_us(o && o->pb ? to_item(o->pb->time_us(), o->pb->time_scale()) : 0);
         }));
-        objc::register_method(output_cls, "itemTimeForMachAbsoluteTime:", reinterpret_cast<objc::IMP>(+[](OutputObj* o, objc::SEL, int64_t) -> CMTimeV {
+        objc::register_method(output_cls, "itemTimeForMachAbsoluteTime:", ::machlator::x86::host_fn(+[](OutputObj* o, objc::SEL, int64_t) -> CMTimeV {
             return cm_from_us(o && o->pb ? to_item(o->pb->time_us(), o->pb->time_scale()) : 0);
         }));
-        objc::register_method(output_cls, "hasNewPixelBufferForItemTime:", reinterpret_cast<objc::IMP>(+[](OutputObj* o, objc::SEL, const void* t) -> bool {
-            const bool r = o && o->pb && o->pb->has_new_frame(to_media(us_from_cm(t), o->pb->time_scale()));
-            MLR_AV_TRACE("-[AVPlayerItemVideoOutput hasNewPixelBufferForItemTime:%.3f s] -> %s", us_from_cm(t) / 1e6, r ? "YES" : "NO");
+        objc::register_method(output_cls, "hasNewPixelBufferForItemTime:", ::machlator::x86::host_fn(+[](OutputObj* o, objc::SEL, CMTimeV t) -> bool {
+            const bool r = o && o->pb && o->pb->has_new_frame(to_media(us_from_cm(&t), o->pb->time_scale()));
+            MLR_AV_TRACE("-[AVPlayerItemVideoOutput hasNewPixelBufferForItemTime:%.3f s] -> %s", us_from_cm(&t) / 1e6, r ? "YES" : "NO");
             return r;
         }));
         objc::register_method(output_cls, "copyPixelBufferForItemTime:itemTimeForDisplay:",
-            reinterpret_cast<objc::IMP>(+[](OutputObj* o, objc::SEL, const void* t, CMTimeV* shown) -> void* {
+            ::machlator::x86::host_fn(+[](OutputObj* o, objc::SEL, CMTimeV t, CMTimeV* shown) -> void* {
                 if (!o || !o->pb) return nullptr;
                 int64_t pts = 0;
-                std::shared_ptr<av::VideoFrame> f = o->pb->frame_for(to_media(us_from_cm(t), o->pb->time_scale()), &pts);
+                std::shared_ptr<av::VideoFrame> f = o->pb->frame_for(to_media(us_from_cm(&t), o->pb->time_scale()), &pts);
                 pts = to_item(pts, o->pb->time_scale());
                 if (shown) *shown = cm_from_us(pts);
                 MLR_AV_TRACE("-[AVPlayerItemVideoOutput copyPixelBufferForItemTime:%.3f s] -> %s (picture %.3f s)",
-                             us_from_cm(t) / 1e6, f ? "a picture" : "nil", pts / 1e6);
+                             us_from_cm(&t) / 1e6, f ? "a picture" : "nil", pts / 1e6);
                 return f ? av::make_pixel_buffer(std::move(f), o->format) : nullptr;
             }));
-        objc::register_method(output_cls, "setSuppressesPlayerRendering:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, bool) {}));
-        objc::register_method(output_cls, "requestNotificationOfMediaDataChangeWithAdvanceInterval:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, double) {
+        objc::register_method(output_cls, "setSuppressesPlayerRendering:", ::machlator::x86::host_fn(+[](void*, objc::SEL, bool) {}));
+        objc::register_method(output_cls, "requestNotificationOfMediaDataChangeWithAdvanceInterval:", ::machlator::x86::host_fn(+[](void*, objc::SEL, double) {
             MLR_LOGW(kTag, "AVPlayerItemVideoOutput requestNotificationOfMediaDataChangeWithAdvanceInterval: not delivered");
         }));
 
@@ -7116,32 +7276,32 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             MLR_LOGI(kTag, "AVAssetReader for '%s' (%s)", m->where.path.c_str(), m->info.ok ? "readable" : m->info.error.c_str());
             return r;
         };
-        objc::register_method(reader_cls, "initWithAsset:error:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* asset, void** err) -> void* {
+        objc::register_method(reader_cls, "initWithAsset:error:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* asset, void** err) -> void* {
             return reader_init(self, asset, err);
         }));
-        objc::register_class_method(reader_cls, "assetReaderWithAsset:error:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, objc::ObjcObject* asset, void** err) -> void* {
+        objc::register_class_method(reader_cls, "assetReaderWithAsset:error:", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, objc::ObjcObject* asset, void** err) -> void* {
             return objc::autorelease_object(static_cast<objc::ObjcObject*>(reader_init(objc::alloc_object(c, sizeof(ReaderObj)), asset, err)));
         }));
-        objc::register_method(reader_cls, "asset", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL) -> void* { return r->asset; }));
-        objc::register_method(reader_cls, "status", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL) -> int64_t {
+        objc::register_method(reader_cls, "asset", ::machlator::x86::host_fn(+[](ReaderObj* r, objc::SEL) -> void* { return r->asset; }));
+        objc::register_method(reader_cls, "status", ::machlator::x86::host_fn(+[](ReaderObj* r, objc::SEL) -> int64_t {
             return r->status.load(std::memory_order_acquire);
         }));
-        objc::register_method(reader_cls, "error", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL) -> void* {
+        objc::register_method(reader_cls, "error", ::machlator::x86::host_fn(+[](ReaderObj* r, objc::SEL) -> void* {
             std::lock_guard<std::mutex> lk(r->mu);
             return r->error;
         }));
-        objc::register_method(reader_cls, "outputs", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL) -> void* {
+        objc::register_method(reader_cls, "outputs", ::machlator::x86::host_fn(+[](ReaderObj* r, objc::SEL) -> void* {
             void* arr = objc::mlr_objc_msgSend(objc::lookup_class("NSMutableArray"), sel("array"));
             std::lock_guard<std::mutex> lk(r->mu);
             for (ReaderOutputObj* o : r->outputs) objc::mlr_objc_msgSend(arr, sel("addObject:"), o);
             return arr;
         }));
-        objc::register_method(reader_cls, "canAddOutput:", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL, objc::ObjcObject* o) -> bool {
+        objc::register_method(reader_cls, "canAddOutput:", ::machlator::x86::host_fn(+[](ReaderObj* r, objc::SEL, objc::ObjcObject* o) -> bool {
             if (!o || o->isa != objc::lookup_class("AVAssetReaderTrackOutput") || r->status.load() != 0) return false;
             auto* out = static_cast<ReaderOutputObj*>(o);
             return out->reader == nullptr && out->track != nullptr;
         }));
-        objc::register_method(reader_cls, "addOutput:", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL, objc::ObjcObject* o) {
+        objc::register_method(reader_cls, "addOutput:", ::machlator::x86::host_fn(+[](ReaderObj* r, objc::SEL, objc::ObjcObject* o) {
             if (!o || o->isa != objc::lookup_class("AVAssetReaderTrackOutput") || r->status.load() != 0) {
                 MLR_LOGE(kTag, "AVAssetReader addOutput:%s refused (status %lld)", o ? o->isa->name : "nil", static_cast<long long>(r->status.load()));
                 return;
@@ -7152,23 +7312,22 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             out->reader = r;
             r->outputs.push_back(static_cast<ReaderOutputObj*>(retained(out)));
         }));
-        objc::register_method(reader_cls, "setTimeRange:", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL, const CMTimeRangeV* range) {
-            if (!range) return;
+        objc::register_method(reader_cls, "setTimeRange:", ::machlator::x86::host_fn(+[](ReaderObj* r, objc::SEL, CMTimeRangeV range) {
             std::lock_guard<std::mutex> lk(r->mu);
-            r->start_us = std::max<int64_t>(0, us_from_cm(&range->start));
-            const CMTimeV& d = range->duration;
+            r->start_us = std::max<int64_t>(0, us_from_cm(&range.start));
+            const CMTimeV& d = range.duration;
             const bool to_end = !(d.flags & 1) || (d.flags & 0x4) || d.timescale <= 0;  // invalid or +infinity
             r->end_us = to_end ? INT64_MAX : r->start_us + us_from_cm(&d);
             MLR_LOGI(kTag, "AVAssetReader setTimeRange: %.3f s to %s", r->start_us / 1e6,
                      to_end ? "the end" : std::to_string(r->end_us / 1e6).c_str());
         }));
-        objc::register_method(reader_cls, "timeRange", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL) -> CMTimeRangeV {
+        objc::register_method(reader_cls, "timeRange", ::machlator::x86::host_fn(+[](ReaderObj* r, objc::SEL) -> CMTimeRangeV {
             std::lock_guard<std::mutex> lk(r->mu);
             MediaObj* m = media_of(r->asset);
             const int64_t end = r->end_us == INT64_MAX ? (m ? m->info.duration_us : 0) : r->end_us;
             return CMTimeRangeV{cm_from_us(r->start_us), cm_from_us(std::max<int64_t>(0, end - r->start_us))};
         }));
-        objc::register_method(reader_cls, "startReading", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL) -> bool {
+        objc::register_method(reader_cls, "startReading", ::machlator::x86::host_fn(+[](ReaderObj* r, objc::SEL) -> bool {
             if (r->status.load() != 0) return false;
             MediaObj* m = media_of(r->asset);
             std::vector<ReaderOutputObj*> outs;
@@ -7197,7 +7356,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             MLR_LOGI(kTag, "AVAssetReader startReading: %zu output(s) from %.3f s", outs.size(), start / 1e6);
             return true;
         }));
-        objc::register_method(reader_cls, "cancelReading", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL) {
+        objc::register_method(reader_cls, "cancelReading", ::machlator::x86::host_fn(+[](ReaderObj* r, objc::SEL) {
             std::lock_guard<std::mutex> lk(r->mu);
             for (ReaderOutputObj* o : r->outputs) {
                 if (o->dec) o->dec->cancel();
@@ -7289,24 +7448,24 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                          (now - o->sound_first_ms.load(std::memory_order_relaxed)) / 1e3);
             }
         };
-        objc::register_method(track_output_cls, "initWithTrack:outputSettings:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* t, objc::ObjcObject* s) -> void* {
+        objc::register_method(track_output_cls, "initWithTrack:outputSettings:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* t, objc::ObjcObject* s) -> void* {
             return output_init(self, t, s);
         }));
-        objc::register_class_method(track_output_cls, "assetReaderTrackOutputWithTrack:outputSettings:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, objc::ObjcObject* t, objc::ObjcObject* s) -> void* {
+        objc::register_class_method(track_output_cls, "assetReaderTrackOutputWithTrack:outputSettings:", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, objc::ObjcObject* t, objc::ObjcObject* s) -> void* {
             return objc::autorelease_object(static_cast<objc::ObjcObject*>(output_init(objc::alloc_object(c, sizeof(ReaderOutputObj)), t, s)));
         }));
-        objc::register_method(track_output_cls, "track", reinterpret_cast<objc::IMP>(+[](ReaderOutputObj* o, objc::SEL) -> void* { return o->track; }));
-        objc::register_method(track_output_cls, "outputSettings", reinterpret_cast<objc::IMP>(+[](ReaderOutputObj* o, objc::SEL) -> void* { return o->settings; }));
-        objc::register_method(track_output_cls, "mediaType", reinterpret_cast<objc::IMP>(+[](ReaderOutputObj* o, objc::SEL) -> void* {
+        objc::register_method(track_output_cls, "track", ::machlator::x86::host_fn(+[](ReaderOutputObj* o, objc::SEL) -> void* { return o->track; }));
+        objc::register_method(track_output_cls, "outputSettings", ::machlator::x86::host_fn(+[](ReaderOutputObj* o, objc::SEL) -> void* { return o->settings; }));
+        objc::register_method(track_output_cls, "mediaType", ::machlator::x86::host_fn(+[](ReaderOutputObj* o, objc::SEL) -> void* {
             return objc::autorelease_object(static_cast<objc::ObjcObject*>(cf_make_string(o->video ? "vide" : "soun")));
         }));
-        objc::register_method(track_output_cls, "setAlwaysCopiesSampleData:", reinterpret_cast<objc::IMP>(+[](ReaderOutputObj* o, objc::SEL, bool b) { o->always_copies = b; }));
-        objc::register_method(track_output_cls, "alwaysCopiesSampleData", reinterpret_cast<objc::IMP>(+[](ReaderOutputObj* o, objc::SEL) -> bool { return o->always_copies; }));
-        objc::register_method(track_output_cls, "supportsRandomAccess", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return false; }));
-        objc::register_method(track_output_cls, "setSupportsRandomAccess:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, bool b) {
+        objc::register_method(track_output_cls, "setAlwaysCopiesSampleData:", ::machlator::x86::host_fn(+[](ReaderOutputObj* o, objc::SEL, bool b) { o->always_copies = b; }));
+        objc::register_method(track_output_cls, "alwaysCopiesSampleData", ::machlator::x86::host_fn(+[](ReaderOutputObj* o, objc::SEL) -> bool { return o->always_copies; }));
+        objc::register_method(track_output_cls, "supportsRandomAccess", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return false; }));
+        objc::register_method(track_output_cls, "setSupportsRandomAccess:", ::machlator::x86::host_fn(+[](void*, objc::SEL, bool b) {
             if (b) MLR_LOGW(kTag, "AVAssetReaderTrackOutput setSupportsRandomAccess:YES: not supported (resetForReadingTimeRanges: is not)");
         }));
-        objc::register_method(track_output_cls, "copyNextSampleBuffer", reinterpret_cast<objc::IMP>(+[](ReaderOutputObj* o, objc::SEL) -> void* {
+        objc::register_method(track_output_cls, "copyNextSampleBuffer", ::machlator::x86::host_fn(+[](ReaderOutputObj* o, objc::SEL) -> void* {
             ReaderObj* r = o->reader;
             if (!r || r->status.load(std::memory_order_acquire) != 1 || !o->dec || o->ended.load()) return nullptr;
             void* sample = nullptr;
@@ -7345,7 +7504,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }
     // +[NSMenu setMenuBarVisible:] (fullscreen setup): there is no menu bar on Android.
     objc::register_class_method(objc::lookup_class("NSMenu"), "setMenuBarVisible:",
-                                reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, bool) {}));
+                                ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, bool) {}));
 
     // AVFAudio objects. Channel counts come from the AudioChannelLayout the caller supplies: Wwise's
     // AkAVAudioEngineSink builds its main-mix bed format with
@@ -7496,20 +7655,20 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         // The output node reports the stereo AAudio device (outputFormatForBus: below). Whether the game's Wwise sink
         // then renders stereo or its 36-channel spatial mix does not depend on this node or its class (the sink never
         // checks either); audio::apply_output_mode decides that (runtime audit O2, audio_shim.hpp).
-        objc::register_method(cls_av_eng, "outputNode", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
+        objc::register_method(cls_av_eng, "outputNode", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* {
             static objc::ObjcObject* out_node = objc::alloc_object(objc::lookup_class("AVAudioEnvironmentNode"), sizeof(objc::ObjcObject));
             return out_node;
         }));
-        objc::register_method(cls_av_eng, "mainMixerNode", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
+        objc::register_method(cls_av_eng, "mainMixerNode", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* {
             static objc::ObjcObject* mixer_node = objc::alloc_object(objc::lookup_class("AVAudioEnvironmentNode"), sizeof(objc::ObjcObject));
             return mixer_node;
         }));
-        objc::register_method(cls_av_eng, "attachNode:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void* node) {
+        objc::register_method(cls_av_eng, "attachNode:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, void* node) {
             objc::set_object_dtor(self, engine_dtor);
             audio::av_engine_attach(self, node);
             sound_node_attach(self, node);
         }));
-        objc::register_method(cls_av_eng, "detachNode:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void* node) {
+        objc::register_method(cls_av_eng, "detachNode:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, void* node) {
             audio::av_engine_detach(self, node);
             sound_node_detach(self, node);
         }));
@@ -7518,19 +7677,19 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             sound_node_connect(engine, src, dst, format);
             if (audio::av_engine_is_running(engine)) sound_engine_prepare(engine);
         };
-        objc::register_method(cls_av_eng, "connect:to:format:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void* src, void* dst, void* format) {
+        objc::register_method(cls_av_eng, "connect:to:format:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, void* src, void* dst, void* format) {
             s_connect(self, src, dst, format);
         }));
-        objc::register_method(cls_av_eng, "connect:to:fromBus:toBus:format:", reinterpret_cast<objc::IMP>(
+        objc::register_method(cls_av_eng, "connect:to:fromBus:toBus:format:", ::machlator::x86::host_fn(
             +[](objc::ObjcObject* self, objc::SEL, void* src, void* dst, uint64_t, uint64_t, void* format) { s_connect(self, src, dst, format); }));
-        objc::register_method(cls_av_eng, "disconnectNodeOutput:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void* node) {
+        objc::register_method(cls_av_eng, "disconnectNodeOutput:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, void* node) {
             audio::av_engine_set_connected(self, node, false);
             sound_node_disconnect_output(node);
         }));
-        objc::register_method(cls_av_eng, "disconnectNodeInput:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void* node) {
+        objc::register_method(cls_av_eng, "disconnectNodeInput:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void* node) {
             sound_node_disconnect_input(node);
         }));
-        objc::register_method(cls_av_eng, "startAndReturnError:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void** error) -> bool {
+        objc::register_method(cls_av_eng, "startAndReturnError:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, void** error) -> bool {
             objc::set_object_dtor(self, engine_dtor);
             if (error) *error = nullptr;
             sound_engine_prepare(self);
@@ -7538,50 +7697,50 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             return true;
         }));
         for (const char* sel : {"stop", "pause"}) {
-            objc::register_method(cls_av_eng, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) {
+            objc::register_method(cls_av_eng, sel, ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) {
                 audio::av_engine_stop(self);
             }));
         }
-        objc::register_method(cls_av_eng, "isRunning", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> bool {
+        objc::register_method(cls_av_eng, "isRunning", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> bool {
             return audio::av_engine_is_running(self);
         }));
-        objc::register_method(cls_av_eng, "isInManualRenderingMode", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> bool {
+        objc::register_method(cls_av_eng, "isInManualRenderingMode", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> bool {
             return false;
         }));
-        objc::register_method(cls_av_eng, "prepare", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) {}));
-        objc::register_method(cls_av_eng, "reset", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) {}));
+        objc::register_method(cls_av_eng, "prepare", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) {}));
+        objc::register_method(cls_av_eng, "reset", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) {}));
     }
     if (auto* cls_av_env = objc::lookup_class("AVAudioEnvironmentNode")) {
         auto* cls_dist = objc::register_class("AVAudioEnvironmentDistanceAttenuationParameters", nsobj, sizeof(objc::ObjcObject));
-        objc::register_method(cls_dist, "setDistanceAttenuationModel:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, int64_t) {}));
-        objc::register_method(cls_dist, "setRolloffFactor:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, float) {}));
-        objc::register_method(cls_dist, "setMaximumDistance:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, float) {}));
-        objc::register_method(cls_dist, "setReferenceDistance:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, float) {}));
+        objc::register_method(cls_dist, "setDistanceAttenuationModel:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, int64_t) {}));
+        objc::register_method(cls_dist, "setRolloffFactor:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, float) {}));
+        objc::register_method(cls_dist, "setMaximumDistance:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, float) {}));
+        objc::register_method(cls_dist, "setReferenceDistance:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, float) {}));
 
         auto* cls_reverb = objc::register_class("AVAudioEnvironmentReverbParameters", nsobj, sizeof(objc::ObjcObject));
-        objc::register_method(cls_reverb, "setEnable:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, bool) {}));
-        objc::register_method(cls_reverb, "setLevel:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, float) {}));
-        objc::register_method(cls_reverb, "loadFactoryReverbPreset:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, int64_t) {}));
+        objc::register_method(cls_reverb, "setEnable:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, bool) {}));
+        objc::register_method(cls_reverb, "setLevel:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, float) {}));
+        objc::register_method(cls_reverb, "loadFactoryReverbPreset:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, int64_t) {}));
 
         // The output device is the stereo AAudio stream.
         auto stereo_format = +[](objc::ObjcObject*, objc::SEL, uint64_t) -> void* { return stereo_sound_format(); };
-        objc::register_method(cls_av_env, "outputFormatForBus:", reinterpret_cast<objc::IMP>(stereo_format));
-        objc::register_method(cls_av_env, "inputFormatForBus:", reinterpret_cast<objc::IMP>(stereo_format));
-        objc::register_method(cls_av_env, "setOutputVolume:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, float) {}));
-        objc::register_method(cls_av_env, "outputVolume", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> float { return 1.0f; }));
-        objc::register_method(cls_av_env, "setOutputType:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, uint64_t) {}));
-        objc::register_method(cls_av_env, "setListenerHeadTrackingEnabled:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, bool) {}));
-        objc::register_method(cls_av_env, "distanceAttenuationParameters", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
+        objc::register_method(cls_av_env, "outputFormatForBus:", ::machlator::x86::host_fn(stereo_format));
+        objc::register_method(cls_av_env, "inputFormatForBus:", ::machlator::x86::host_fn(stereo_format));
+        objc::register_method(cls_av_env, "setOutputVolume:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, float) {}));
+        objc::register_method(cls_av_env, "outputVolume", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> float { return 1.0f; }));
+        objc::register_method(cls_av_env, "setOutputType:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, uint64_t) {}));
+        objc::register_method(cls_av_env, "setListenerHeadTrackingEnabled:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, bool) {}));
+        objc::register_method(cls_av_env, "distanceAttenuationParameters", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* {
             static objc::ObjcObject* p = objc::alloc_object(objc::lookup_class("AVAudioEnvironmentDistanceAttenuationParameters"), sizeof(objc::ObjcObject));
             return p;
         }));
-        objc::register_method(cls_av_env, "reverbParameters", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
+        objc::register_method(cls_av_env, "reverbParameters", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* {
             static objc::ObjcObject* p = objc::alloc_object(objc::lookup_class("AVAudioEnvironmentReverbParameters"), sizeof(objc::ObjcObject));
             return p;
         }));
     }
     if (auto* cls_av_src = objc::lookup_class("AVAudioSourceNode")) {
-        objc::register_method(cls_av_src, "initWithFormat:renderBlock:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void* fmt, void* block) -> void* {
+        objc::register_method(cls_av_src, "initWithFormat:renderBlock:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, void* fmt, void* block) -> void* {
             AVFmtParams fp{};
             bool found = false;
             {
@@ -7602,52 +7761,52 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             return self;
         }));
         struct AVAudio3DPoint { float x, y, z; };
-        objc::register_method(cls_av_src, "setSourceMode:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, uint64_t) {}));
-        objc::register_method(cls_av_src, "setRenderingAlgorithm:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, uint64_t) {}));
-        objc::register_method(cls_av_src, "setPosition:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, AVAudio3DPoint p) {
+        objc::register_method(cls_av_src, "setSourceMode:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, uint64_t) {}));
+        objc::register_method(cls_av_src, "setRenderingAlgorithm:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, uint64_t) {}));
+        objc::register_method(cls_av_src, "setPosition:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, AVAudio3DPoint p) {
             audio::av_source_set_position(self, p.x, p.y, p.z);
         }));
-        objc::register_method(cls_av_src, "position", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> AVAudio3DPoint {
+        objc::register_method(cls_av_src, "position", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> AVAudio3DPoint {
             AVAudio3DPoint p{};
             audio::av_source_get_position(self, &p.x, &p.y, &p.z);
             return p;
         }));
-        objc::register_method(cls_av_src, "setVolume:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, float v) {
+        objc::register_method(cls_av_src, "setVolume:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, float v) {
             audio::av_source_set_volume(self, v);
         }));
-        objc::register_method(cls_av_src, "volume", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> float {
+        objc::register_method(cls_av_src, "volume", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> float {
             return audio::av_source_volume(self);
         }));
     }
     if (auto* cls_av_ch = objc::lookup_class("AVAudioChannelLayout")) {
-        objc::register_method(cls_av_ch, "initWithLayoutTag:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, uint32_t tag) -> void* {
+        objc::register_method(cls_av_ch, "initWithLayoutTag:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, uint32_t tag) -> void* {
             return AVHelpers::register_layout(self, AVHelpers::make_layout(audio::describe_channel_layout_tag(tag), nullptr));
         }));
-        objc::register_method(cls_av_ch, "initWithLayout:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, const void* acl) -> void* {
+        objc::register_method(cls_av_ch, "initWithLayout:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, const void* acl) -> void* {
             if (!acl) return self;
             return AVHelpers::register_layout(self, AVHelpers::make_layout(audio::describe_channel_layout(acl), acl));
         }));
-        objc::register_class_method(cls_av_ch, "layoutWithLayoutTag:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, uint32_t tag) -> void* {
+        objc::register_class_method(cls_av_ch, "layoutWithLayoutTag:", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, uint32_t tag) -> void* {
             return AVHelpers::register_layout(objc::alloc_object(c, sizeof(objc::ObjcObject)),
                                               AVHelpers::make_layout(audio::describe_channel_layout_tag(tag), nullptr));
         }));
-        objc::register_method(cls_av_ch, "layoutTag", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> uint32_t {
+        objc::register_method(cls_av_ch, "layoutTag", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> uint32_t {
             std::lock_guard lock(s_av_mtx);
             const AVLayoutParams* lp = AVHelpers::layout_of(self);
             return lp ? lp->desc.tag : s_stereo_desc.tag;
         }));
-        objc::register_method(cls_av_ch, "layout", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> const void* {
+        objc::register_method(cls_av_ch, "layout", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> const void* {
             static const AVLayoutParams s_stereo = AVHelpers::make_layout(s_stereo_desc, nullptr);
             std::lock_guard lock(s_av_mtx);
             const AVLayoutParams* lp = AVHelpers::layout_of(self);
             return lp ? lp->raw.data() : s_stereo.raw.data();
         }));
-        objc::register_method(cls_av_ch, "channelCount", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> uint32_t {
+        objc::register_method(cls_av_ch, "channelCount", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> uint32_t {
             std::lock_guard lock(s_av_mtx);
             const AVLayoutParams* lp = AVHelpers::layout_of(self);
             return lp ? lp->desc.channels : 2;
         }));
-        objc::register_method(cls_av_ch, "isEqual:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void* other) -> bool {
+        objc::register_method(cls_av_ch, "isEqual:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, void* other) -> bool {
             if (self == other) return true;
             std::lock_guard lock(s_av_mtx);
             const AVLayoutParams* a = AVHelpers::layout_of(self);
@@ -7659,48 +7818,48 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }
     if (auto* cls_av_fmt = objc::lookup_class("AVAudioFormat")) {
         objc::register_method(cls_av_fmt, "initWithCommonFormat:sampleRate:channels:interleaved:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, uint64_t common, double sr, uint32_t ch, bool inter) -> void* {
+            ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, uint64_t common, double sr, uint32_t ch, bool inter) -> void* {
                 return AVHelpers::init_format(self, common, sr, inter, audio::default_channel_layout(ch), nullptr);
             }));
         objc::register_method(cls_av_fmt, "initWithCommonFormat:sampleRate:interleaved:channelLayout:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, uint64_t common, double sr, bool inter, void* layout) -> void* {
+            ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, uint64_t common, double sr, bool inter, void* layout) -> void* {
                 return AVHelpers::init_format_with_layout(self, common, sr, inter, layout);
             }));
         objc::register_method(cls_av_fmt, "initStandardFormatWithSampleRate:channels:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, double sr, uint32_t ch) -> void* {
+            ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, double sr, uint32_t ch) -> void* {
                 return AVHelpers::init_format(self, 1, sr, false, audio::default_channel_layout(ch), nullptr);
             }));
         objc::register_method(cls_av_fmt, "initStandardFormatWithSampleRate:channelLayout:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, double sr, void* layout) -> void* {
+            ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, double sr, void* layout) -> void* {
                 return AVHelpers::init_format_with_layout(self, 1, sr, false, layout);
             }));
-        objc::register_method(cls_av_fmt, "sampleRate", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> double {
+        objc::register_method(cls_av_fmt, "sampleRate", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> double {
             std::lock_guard lock(s_av_mtx);
             auto it = s_av_fmts.find(self);
             return it != s_av_fmts.end() ? it->second.sample_rate : 48000.0;
         }));
-        objc::register_method(cls_av_fmt, "channelCount", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> uint32_t {
+        objc::register_method(cls_av_fmt, "channelCount", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> uint32_t {
             std::lock_guard lock(s_av_mtx);
             auto it = s_av_fmts.find(self);
             return it != s_av_fmts.end() ? it->second.layout.channels : 2;
         }));
-        objc::register_method(cls_av_fmt, "commonFormat", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> uint64_t {
+        objc::register_method(cls_av_fmt, "commonFormat", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> uint64_t {
             std::lock_guard lock(s_av_mtx);
             auto it = s_av_fmts.find(self);
             return it != s_av_fmts.end() ? it->second.common_format : 1ULL;
         }));
-        objc::register_method(cls_av_fmt, "isInterleaved", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> bool {
+        objc::register_method(cls_av_fmt, "isInterleaved", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> bool {
             std::lock_guard lock(s_av_mtx);
             auto it = s_av_fmts.find(self);
             return it != s_av_fmts.end() ? it->second.interleaved : false;
         }));
-        objc::register_method(cls_av_fmt, "streamDescription", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> const void* {
+        objc::register_method(cls_av_fmt, "streamDescription", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> const void* {
             static const CoreAudioASBD s_default{48000.0, 0x6C70636DU, 0x29U /* float|packed|non-interleaved */, 4, 1, 4, 2, 32, 0};
             std::lock_guard lock(s_av_mtx);
             auto it = s_av_fmts.find(self);
             return it != s_av_fmts.end() ? static_cast<const void*>(&it->second.asbd) : &s_default;
         }));
-        objc::register_method(cls_av_fmt, "channelLayout", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> void* {
+        objc::register_method(cls_av_fmt, "channelLayout", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> void* {
             audio::ChannelLayoutDesc desc = s_stereo_desc;
             {
                 std::lock_guard lock(s_av_mtx);
@@ -7734,79 +7893,79 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }
     if (auto* cls_wc = objc::lookup_class("NSWindowController")) {
         static std::unordered_map<void*, void*> wc_wins;
-        objc::register_method(cls_wc, "initWithWindow:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void* win) -> void* {
+        objc::register_method(cls_wc, "initWithWindow:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, void* win) -> void* {
             if (self) wc_wins[self] = win;
             return self;
         }));
-        objc::register_method(cls_wc, "setWindow:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void* win) {
+        objc::register_method(cls_wc, "setWindow:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, void* win) {
             if (self) wc_wins[self] = win;
         }));
-        objc::register_method(cls_wc, "window", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> void* {
+        objc::register_method(cls_wc, "window", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL) -> void* {
             return (self && wc_wins.count(self)) ? wc_wins[self] : AppKitState::main_window();
         }));
     }
     if (auto* cls_cs = objc::lookup_class("NSCharacterSet")) {
-        objc::register_class_method(cls_cs, "whitespaceAndNewlineCharacterSet", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+        objc::register_class_method(cls_cs, "whitespaceAndNewlineCharacterSet", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
             static objc::ObjcObject* ws = make_char_set(c, false, " \t\n\r\v\f");
             return ws;
         }));
-        objc::register_class_method(cls_cs, "whitespaceCharacterSet", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+        objc::register_class_method(cls_cs, "whitespaceCharacterSet", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
             static objc::ObjcObject* ws = make_char_set(c, false, " \t");
             return ws;
         }));
         // The URL component sets (RFC 3986, as Foundation defines them). Unity makes the URL of a movie it reads
         // through its own resource loader with the path set; nil from here left the game without a URL to open.
-        objc::register_class_method(cls_cs, "URLPathAllowedCharacterSet", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+        objc::register_class_method(cls_cs, "URLPathAllowedCharacterSet", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
             static objc::ObjcObject* s = make_char_set(c, true, "-._~!$&'()*+,=:@/");
             return s;
         }));
-        objc::register_class_method(cls_cs, "URLQueryAllowedCharacterSet", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+        objc::register_class_method(cls_cs, "URLQueryAllowedCharacterSet", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
             static objc::ObjcObject* s = make_char_set(c, true, "-._~!$&'()*+,;=:@/?");
             return s;
         }));
-        objc::register_class_method(cls_cs, "URLFragmentAllowedCharacterSet", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+        objc::register_class_method(cls_cs, "URLFragmentAllowedCharacterSet", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
             static objc::ObjcObject* s = make_char_set(c, true, "-._~!$&'()*+,;=:@/?");
             return s;
         }));
-        objc::register_class_method(cls_cs, "URLHostAllowedCharacterSet", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+        objc::register_class_method(cls_cs, "URLHostAllowedCharacterSet", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
             static objc::ObjcObject* s = make_char_set(c, true, "-._~!$&'()*+,;=:[]");
             return s;
         }));
-        objc::register_class_method(cls_cs, "URLUserAllowedCharacterSet", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+        objc::register_class_method(cls_cs, "URLUserAllowedCharacterSet", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
             static objc::ObjcObject* s = make_char_set(c, true, "-._~!$&'()*+,;=");
             return s;
         }));
-        objc::register_class_method(cls_cs, "URLPasswordAllowedCharacterSet", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+        objc::register_class_method(cls_cs, "URLPasswordAllowedCharacterSet", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
             static objc::ObjcObject* s = make_char_set(c, true, "-._~!$&'()*+,;=");
             return s;
         }));
-        objc::register_method(cls_cs, "characterIsMember:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, uint16_t ch) -> bool {
+        objc::register_method(cls_cs, "characterIsMember:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, uint16_t ch) -> bool {
             const CharSetObj* s = char_set_of(self);
             return s && s->has(ch);
         }));
-        objc::register_method(cls_cs, "longCharacterIsMember:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, uint32_t ch) -> bool {
+        objc::register_method(cls_cs, "longCharacterIsMember:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, uint32_t ch) -> bool {
             const CharSetObj* s = char_set_of(self);
             return s && s->has(ch);
         }));
     }
     if (auto* cls_img = objc::lookup_class("NSImage")) {
-        objc::register_method(cls_img, "initWithSize:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, NSPoint) -> void* { return self; }));
-        objc::register_method(cls_img, "initWithCGImage:size:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void*, NSPoint) -> void* { return self; }));
-        objc::register_method(cls_img, "lockFocus", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) {}));
-        objc::register_method(cls_img, "unlockFocus", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) {}));
+        objc::register_method(cls_img, "initWithSize:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, NSPoint) -> void* { return self; }));
+        objc::register_method(cls_img, "initWithCGImage:size:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, void*, NSPoint) -> void* { return self; }));
+        objc::register_method(cls_img, "lockFocus", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) {}));
+        objc::register_method(cls_img, "unlockFocus", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) {}));
         objc::register_method(cls_img, "drawInRect:fromRect:operation:fraction:respectFlipped:hints:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSRect, NSRect, uint64_t, double, bool, void*) {}));
+            ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSRect, NSRect, uint64_t, double, bool, void*) {}));
     }
-    objc::register_method(g_cls_nscursor, "initWithImage:hotSpot:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void*, NSPoint) -> void* { return self; }));
+    objc::register_method(g_cls_nscursor, "initWithImage:hotSpot:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, void*, NSPoint) -> void* { return self; }));
     if (auto* cls_ev = objc::lookup_class("NSEvent")) {
         // Screen coordinates = window coordinates here (the window covers the screen); centre until a touch moves it.
-        objc::register_class_method(cls_ev, "mouseLocation", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL) -> NSPoint {
+        objc::register_class_method(cls_ev, "mouseLocation", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL) -> NSPoint {
             return current_mouse_location();
         }));
-        objc::register_class_method(cls_ev, "setMouseCoalescingEnabled:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, bool) {}));
+        objc::register_class_method(cls_ev, "setMouseCoalescingEnabled:", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, bool) {}));
         // +[NSEvent eventWithCGEvent:]: a CGEvent here is an NSEvent already (cg_event_create*), the caller gets its own
         // reference, as from any autoreleased factory method.
-        objc::register_class_method(cls_ev, "eventWithCGEvent:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void* ev) -> void* {
+        objc::register_class_method(cls_ev, "eventWithCGEvent:", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, void* ev) -> void* {
             if (!ev) return nullptr;
             auto* e = static_cast<objc::ObjcObject*>(ev);
             objc::retain_object(e);
@@ -7815,49 +7974,49 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         // Events made by input_next_event (touch scheme). The game's handlers read type, locationInWindow, deltaX / Y,
         // scrollingDeltaX / Y, modifierFlags and keyCode; the rest is what AppKit reports for a plain mouse / key.
         g_cls_nsevent = cls_ev;
-        objc::register_method(cls_ev, "type", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> uint64_t { return e ? e->type : 0; }));
-        objc::register_method(cls_ev, "locationInWindow", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> NSPoint {
+        objc::register_method(cls_ev, "type", ::machlator::x86::host_fn(+[](NSEventObj* e, objc::SEL) -> uint64_t { return e ? e->type : 0; }));
+        objc::register_method(cls_ev, "locationInWindow", ::machlator::x86::host_fn(+[](NSEventObj* e, objc::SEL) -> NSPoint {
             return e ? NSPoint{e->x, e->y} : NSPoint{0.0, 0.0};
         }));
-        objc::register_method(cls_ev, "deltaX", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> double { return e ? e->dx : 0.0; }));
-        objc::register_method(cls_ev, "deltaY", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> double { return e ? e->dy : 0.0; }));
-        objc::register_method(cls_ev, "deltaZ", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> double { return 0.0; }));
-        objc::register_method(cls_ev, "scrollingDeltaX", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> double { return e ? e->sdx : 0.0; }));
-        objc::register_method(cls_ev, "scrollingDeltaY", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> double { return e ? e->sdy : 0.0; }));
+        objc::register_method(cls_ev, "deltaX", ::machlator::x86::host_fn(+[](NSEventObj* e, objc::SEL) -> double { return e ? e->dx : 0.0; }));
+        objc::register_method(cls_ev, "deltaY", ::machlator::x86::host_fn(+[](NSEventObj* e, objc::SEL) -> double { return e ? e->dy : 0.0; }));
+        objc::register_method(cls_ev, "deltaZ", ::machlator::x86::host_fn(+[](NSEventObj*, objc::SEL) -> double { return 0.0; }));
+        objc::register_method(cls_ev, "scrollingDeltaX", ::machlator::x86::host_fn(+[](NSEventObj* e, objc::SEL) -> double { return e ? e->sdx : 0.0; }));
+        objc::register_method(cls_ev, "scrollingDeltaY", ::machlator::x86::host_fn(+[](NSEventObj* e, objc::SEL) -> double { return e ? e->sdy : 0.0; }));
         // A wheel mouse (line steps), not a trackpad.
-        objc::register_method(cls_ev, "hasPreciseScrollingDeltas", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> bool { return false; }));
-        objc::register_method(cls_ev, "isDirectionInvertedFromDevice", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> bool { return false; }));
-        objc::register_method(cls_ev, "phase", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> uint64_t { return 0; }));
-        objc::register_method(cls_ev, "momentumPhase", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> uint64_t { return 0; }));
-        objc::register_method(cls_ev, "modifierFlags", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> uint64_t { return e ? e->flags : 0; }));
+        objc::register_method(cls_ev, "hasPreciseScrollingDeltas", ::machlator::x86::host_fn(+[](NSEventObj*, objc::SEL) -> bool { return false; }));
+        objc::register_method(cls_ev, "isDirectionInvertedFromDevice", ::machlator::x86::host_fn(+[](NSEventObj*, objc::SEL) -> bool { return false; }));
+        objc::register_method(cls_ev, "phase", ::machlator::x86::host_fn(+[](NSEventObj*, objc::SEL) -> uint64_t { return 0; }));
+        objc::register_method(cls_ev, "momentumPhase", ::machlator::x86::host_fn(+[](NSEventObj*, objc::SEL) -> uint64_t { return 0; }));
+        objc::register_method(cls_ev, "modifierFlags", ::machlator::x86::host_fn(+[](NSEventObj* e, objc::SEL) -> uint64_t { return e ? e->flags : 0; }));
         // +[NSEvent modifierFlags]: the modifier keys held now, whatever event is being handled. Unity 6's player asks
         // it on every mouse event (Valheim, log 2026-12-13 022054: unimplemented, so Shift / Control / Option read as up
         // there while the events themselves carried them).
-        objc::register_class_method(cls_ev, "modifierFlags", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL) -> uint64_t {
+        objc::register_class_method(cls_ev, "modifierFlags", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL) -> uint64_t {
             return cg_event_source_flags_state(0);
         }));
-        objc::register_method(cls_ev, "keyCode", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> uint16_t { return e ? e->key_code : 0; }));
-        objc::register_method(cls_ev, "isARepeat", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> bool { return e && e->repeat; }));
+        objc::register_method(cls_ev, "keyCode", ::machlator::x86::host_fn(+[](NSEventObj* e, objc::SEL) -> uint16_t { return e ? e->key_code : 0; }));
+        objc::register_method(cls_ev, "isARepeat", ::machlator::x86::host_fn(+[](NSEventObj* e, objc::SEL) -> bool { return e && e->repeat; }));
         // +[NSEvent pressedMouseButtons]: bit 0 left, bit 1 right, then the others, as MouseButton.
-        objc::register_class_method(cls_ev, "pressedMouseButtons", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL) -> uint64_t {
+        objc::register_class_method(cls_ev, "pressedMouseButtons", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL) -> uint64_t {
             std::lock_guard lock(g_input_mtx);
             return g_mouse_buttons;
         }));
-        objc::register_method(cls_ev, "buttonNumber", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> int64_t { return e ? e->button : 0; }));
-        objc::register_method(cls_ev, "clickCount", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> int64_t {
+        objc::register_method(cls_ev, "buttonNumber", ::machlator::x86::host_fn(+[](NSEventObj* e, objc::SEL) -> int64_t { return e ? e->button : 0; }));
+        objc::register_method(cls_ev, "clickCount", ::machlator::x86::host_fn(+[](NSEventObj* e, objc::SEL) -> int64_t {
             return e ? std::max<int64_t>(e->clicks, 1) : 1;
         }));
-        objc::register_class_method(cls_ev, "doubleClickInterval", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL) -> double {
+        objc::register_class_method(cls_ev, "doubleClickInterval", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL) -> double {
             return kDoubleClickSeconds;
         }));
-        objc::register_method(cls_ev, "pressure", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> float { return 1.0f; }));
-        objc::register_method(cls_ev, "subtype", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> int16_t { return e ? e->subtype : 0; }));
-        objc::register_method(cls_ev, "data1", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> int64_t { return e ? e->data1 : 0; }));
-        objc::register_method(cls_ev, "data2", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> int64_t { return e ? e->data2 : 0; }));
+        objc::register_method(cls_ev, "pressure", ::machlator::x86::host_fn(+[](NSEventObj*, objc::SEL) -> float { return 1.0f; }));
+        objc::register_method(cls_ev, "subtype", ::machlator::x86::host_fn(+[](NSEventObj* e, objc::SEL) -> int16_t { return e ? e->subtype : 0; }));
+        objc::register_method(cls_ev, "data1", ::machlator::x86::host_fn(+[](NSEventObj* e, objc::SEL) -> int64_t { return e ? e->data1 : 0; }));
+        objc::register_method(cls_ev, "data2", ::machlator::x86::host_fn(+[](NSEventObj* e, objc::SEL) -> int64_t { return e ? e->data2 : 0; }));
         // +otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2: -- UE re-sends
         // key events it did not handle this way (FMacApplication::ResendEvent). data2 is passed on the stack.
         objc::register_class_method(cls_ev, "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, uint64_t type, double x, double y, uint64_t flags,
+            ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, uint64_t type, double x, double y, uint64_t flags,
                                             double ts, int64_t, void*, int16_t subtype, int64_t data1, int64_t data2) -> void* {
                 auto* e = static_cast<NSEventObj*>(objc::alloc_object(g_cls_nsevent, sizeof(NSEventObj)));
                 e->type = type;
@@ -7871,50 +8030,50 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                 e->chars = e->chars_raw = key_string(0);
                 return objc::autorelease_object(e);
             }));
-        objc::register_method(cls_ev, "timestamp", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> double { return e ? e->timestamp : 0.0; }));
-        objc::register_method(cls_ev, "windowNumber", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> int64_t { return 1; }));
+        objc::register_method(cls_ev, "timestamp", ::machlator::x86::host_fn(+[](NSEventObj* e, objc::SEL) -> double { return e ? e->timestamp : 0.0; }));
+        objc::register_method(cls_ev, "windowNumber", ::machlator::x86::host_fn(+[](NSEventObj*, objc::SEL) -> int64_t { return 1; }));
         // UE (FMacApplication::FindEventWindow) takes a key event's window only from here: nil = the key is dropped.
-        objc::register_method(cls_ev, "window", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> void* {
+        objc::register_method(cls_ev, "window", ::machlator::x86::host_fn(+[](NSEventObj*, objc::SEL) -> void* {
             return event_window(AppKitState::main_window());
         }));
         // Key text from the key code on a US layout (key_char; no IME), empty for other events.
-        objc::register_method(cls_ev, "characters", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> void* {
+        objc::register_method(cls_ev, "characters", ::machlator::x86::host_fn(+[](NSEventObj* e, objc::SEL) -> void* {
             return e && e->chars ? e->chars : key_string(0);
         }));
-        objc::register_method(cls_ev, "charactersIgnoringModifiers", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> void* {
+        objc::register_method(cls_ev, "charactersIgnoringModifiers", ::machlator::x86::host_fn(+[](NSEventObj* e, objc::SEL) -> void* {
             return e && e->chars_raw ? e->chars_raw : key_string(0);
         }));
     }
     // NSCursor: the game sets its own cursor images (initWithImage:hotSpot: + -set); there is no system cursor on
     // Android, so they are accepted and not drawn. +currentCursor is one constant object.
-    objc::register_class_method(g_cls_nscursor, "currentCursor", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+    objc::register_class_method(g_cls_nscursor, "currentCursor", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
         static objc::ObjcObject* const s_cursor = objc::alloc_object(c, sizeof(objc::ObjcObject));
         return s_cursor;
     }));
-    objc::register_class_method(g_cls_nscursor, "arrowCursor", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+    objc::register_class_method(g_cls_nscursor, "arrowCursor", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
         static objc::ObjcObject* const s_cursor = objc::alloc_object(c, sizeof(objc::ObjcObject));
         return s_cursor;
     }));
-    objc::register_method(g_cls_nscursor, "set", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) {}));
-    objc::register_class_method(g_cls_nscursor, "hide", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL) { cursor_hide(); }));
+    objc::register_method(g_cls_nscursor, "set", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) {}));
+    objc::register_class_method(g_cls_nscursor, "hide", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL) { cursor_hide(); }));
     // Hidden until the mouse moves: there is no pointer to hide while a game is played with a pad or by touch.
-    objc::register_class_method(g_cls_nscursor, "setHiddenUntilMouseMoves:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, bool) {}));
-    objc::register_class_method(g_cls_nscursor, "unhide", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL) { cursor_unhide(); }));
+    objc::register_class_method(g_cls_nscursor, "setHiddenUntilMouseMoves:", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, bool) {}));
+    objc::register_class_method(g_cls_nscursor, "unhide", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL) { cursor_unhide(); }));
     // -[GameView keyDown:] hands text-input keys to [self inputContext] handleEvent:. No IME here: nil (the
     // message to nil does nothing), keys still reach the engine through keyDown: itself.
-    objc::register_method(g_cls_nsview, "inputContext", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return nullptr; }));
+    objc::register_method(g_cls_nsview, "inputContext", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* { return nullptr; }));
     if (auto* cls_mx = objc::lookup_class("MXMetricManager")) {
-        objc::register_class_method(cls_mx, "sharedManager", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+        objc::register_class_method(cls_mx, "sharedManager", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
             static objc::ObjcObject* mgr = objc::alloc_object(c, sizeof(objc::ObjcObject));
             return mgr;
         }));
-        objc::register_method(cls_mx, "addSubscriber:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
-        objc::register_method(cls_mx, "removeSubscriber:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
+        objc::register_method(cls_mx, "addSubscriber:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*) {}));
+        objc::register_method(cls_mx, "removeSubscriber:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*) {}));
     }
 
     if (auto* cls_nsdate = objc::lookup_class("NSDate")) {
         objc::register_class_method(cls_nsdate, "date",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) {
+            ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) {
                 auto* d = static_cast<NSDateObj*>(objc::alloc_object(c, sizeof(NSDateObj)));
                 d->abs_time = reference_date_now();
                 return objc::autorelease_owed(d);  // freed with the pool after a wait for it (vouch_unkept)
@@ -7924,7 +8083,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         // per call that nothing released ("ObjC objects" in log 225127: NSDate +1.0 per frame, 12 319 live after 8
         // minutes; an event-loop poll passes distantPast every frame).
         objc::register_class_method(cls_nsdate, "distantPast",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) {
+            ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) {
                 static objc::ObjcObject* const past = [c] {
                     auto* d = static_cast<NSDateObj*>(objc::alloc_object(c, sizeof(NSDateObj)));
                     d->abs_time = -63114076800.0;
@@ -7933,7 +8092,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                 return past;
             }));
         objc::register_class_method(cls_nsdate, "distantFuture",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) {
+            ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) {
                 static objc::ObjcObject* const future = [c] {
                     auto* d = static_cast<NSDateObj*>(objc::alloc_object(c, sizeof(NSDateObj)));
                     d->abs_time = 63114076800.0;
@@ -7942,7 +8101,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                 return future;
             }));
         objc::register_class_method(cls_nsdate, "dateWithTimeIntervalSinceNow:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, double sec) {
+            ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, double sec) {
                 auto* d = static_cast<NSDateObj*>(objc::alloc_object(c, sizeof(NSDateObj)));
                 d->abs_time = reference_date_now() + sec;
                 return objc::autorelease_owed(d);
@@ -7956,26 +8115,26 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
 
     if (auto* cls_ev = objc::lookup_class("NSEvent")) {
         objc::register_class_method(cls_ev, "addLocalMonitorForEventsMatchingMask:handler:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, uint64_t mask, void* handler) -> void* {
+            ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, uint64_t mask, void* handler) -> void* {
                 return add_local_event_monitor(mask, handler);
             }));
         objc::register_class_method(cls_ev, "removeMonitor:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void* handle) { remove_event_monitor(handle); }));
+            ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, void* handle) { remove_event_monitor(handle); }));
     }
 
     if (auto* cls_timer = objc::lookup_class("NSTimer")) {
         objc::register_class_method(cls_timer, "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
-            reinterpret_cast<objc::IMP>(&nstimer_scheduled));
+            ::machlator::x86::host_fn(&nstimer_scheduled));
         objc::register_class_method(cls_timer, "timerWithTimeInterval:target:selector:userInfo:repeats:",
-            reinterpret_cast<objc::IMP>(&nstimer_scheduled));
+            ::machlator::x86::host_fn(&nstimer_scheduled));
         objc::register_method(cls_timer, "invalidate",
-            reinterpret_cast<objc::IMP>(+[](NSTimerObj* t, objc::SEL) { if (t) t->valid = false; }));
+            ::machlator::x86::host_fn(+[](NSTimerObj* t, objc::SEL) { if (t) t->valid = false; }));
         objc::register_method(cls_timer, "isValid",
-            reinterpret_cast<objc::IMP>(+[](NSTimerObj* t, objc::SEL) -> bool { return t && t->valid; }));
+            ::machlator::x86::host_fn(+[](NSTimerObj* t, objc::SEL) -> bool { return t && t->valid; }));
         objc::register_method(cls_timer, "userInfo",
-            reinterpret_cast<objc::IMP>(+[](NSTimerObj* t, objc::SEL) -> void* { return t ? t->user_info : nullptr; }));
+            ::machlator::x86::host_fn(+[](NSTimerObj* t, objc::SEL) -> void* { return t ? t->user_info : nullptr; }));
         objc::register_method(cls_timer, "fire",
-            reinterpret_cast<objc::IMP>(+[](NSTimerObj* t, objc::SEL) {
+            ::machlator::x86::host_fn(+[](NSTimerObj* t, objc::SEL) {
                 if (t && t->valid && t->target && t->selector) {
                     objc::mlr_objc_msgSend(t->target, t->selector, t);
                     if (!t->repeats) t->valid = false;
@@ -7988,12 +8147,12 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             if (!g_main_run_loop) g_main_run_loop = objc::alloc_object(c, sizeof(objc::ObjcObject));
             return g_main_run_loop;
         };
-        objc::register_class_method(cls_rl, "mainRunLoop", reinterpret_cast<objc::IMP>(get_rl));
-        objc::register_class_method(cls_rl, "currentRunLoop", reinterpret_cast<objc::IMP>(get_rl));
+        objc::register_class_method(cls_rl, "mainRunLoop", ::machlator::x86::host_fn(get_rl));
+        objc::register_class_method(cls_rl, "currentRunLoop", ::machlator::x86::host_fn(get_rl));
         objc::register_method(cls_rl, "addTimer:forMode:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*) {}));
+            ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*, void*) {}));
         objc::register_method(cls_rl, "runMode:beforeDate:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*) -> bool {
+            ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*, void*) -> bool {
                 tick_run_loop_timers();
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 return true;
@@ -8047,7 +8206,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         resolver.register_host_library_symbol(lib, sym, slot);
     };
     auto reg_cf = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("CoreFoundation", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("CoreFoundation", name, ::machlator::x86::host_fn(ptr));
     };
     reg_cf("___CFConstantStringClassReference", g_cls_nsstring);
     reg_cf("_kCFAllocatorDefault", &g_cf_allocator_default);
@@ -8061,17 +8220,17 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         resolver.register_host_library_symbol("SystemConfiguration", symbol, new void*(framework_string_constant(key)));
     }
     resolver.register_host_library_symbol("SystemConfiguration", "_SCDynamicStoreCreateWithOptions",
-        reinterpret_cast<void*>(+[](void*, void*, void*, void*, void*) -> void* {
+        ::machlator::x86::host_fn(+[](void*, void*, void*, void*, void*) -> void* {
             return cf_dict_create_mutable(nullptr, 0, nullptr, nullptr);
         }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCDynamicStoreCopyProxies",
-        reinterpret_cast<void*>(+[](void*) -> void* {
+        ::machlator::x86::host_fn(+[](void*) -> void* {
             return cf_dict_create_mutable(nullptr, 0, nullptr, nullptr);
         }));
     // CFNetwork's questions about proxies, the same answer: there is none. Unity's web requests ask before each server
     // (Unity 6: Football Manager 26's log); unresolved, they got NULL where macOS always has a dictionary.
     const auto reg_net = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("CFNetwork", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("CFNetwork", name, ::machlator::x86::host_fn(ptr));
     };
     // The caller compares the type it finds with these constants, some by address: each is one object.
     for (const char* sym : {"_kCFProxyTypeKey", "_kCFProxyHostNameKey", "_kCFProxyPortNumberKey", "_kCFProxyAutoConfigurationURLKey",
@@ -8137,7 +8296,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf("___NSDictionary0__struct", s_empty_nsdict_ptr);  // the object itself
 
     auto reg_fd = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("Foundation", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("Foundation", name, ::machlator::x86::host_fn(ptr));
     };
     reg_fd("_NSLog", &darwin_nslog);
     reg_fd("_NSTemporaryDirectory", &foundation_temp_dir);
@@ -8148,7 +8307,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf_new_str("Foundation", "_NSProcessInfoPerformanceProfileDidChangeNotification", "NSProcessInfoPerformanceProfileDidChangeNotification");
 
     auto reg_ak = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("AppKit", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("AppKit", name, ::machlator::x86::host_fn(ptr));
     };
     reg_ak("_NSApp", &g_shared_app);
     // AppKit's version as on the macOS 15 the runtime reports. Unresolved it read 0, older than 10.6: an older SDL 2
@@ -8156,10 +8315,11 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     static double s_appkit_version = 2575.0;
     reg_ak("_NSAppKitVersionNumber", &s_appkit_version);
     reg_ak("_NSApplicationMain", &ns_application_main);
+    reg_ak("_NSApplicationLoad", +[]() -> bool { return nsapp_sharedApplication(nullptr, nullptr) != nullptr; });
     reg_cf_str_ptr("AppKit", "_NSEventTrackingRunLoopMode", &g_ns_event_tracking_mode);
 
     auto reg_cg = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("CoreGraphics", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("CoreGraphics", name, ::machlator::x86::host_fn(ptr));
     };
     reg_cg("_CGMainDisplayID", &cg_main_display_id);
     reg_cg("_CGGetActiveDisplayList", &cg_get_active_display_list);
@@ -8195,7 +8355,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     reg_cg("_CGEventSourceFlagsState", &cg_event_source_flags_state);
 
     auto reg_io = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("IOKit", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("IOKit", name, ::machlator::x86::host_fn(ptr));
     };
     reg_io("_kIOMainPortDefault", &g_io_main_port);
     // IOMainPort (macOS 12, the old name IOMasterPort): kern_return_t (mach_port_t bootstrap, mach_port_t* out). There
@@ -8340,23 +8500,23 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
 
     // Also expose NSBundle mainBundle path helper if needed
     objc::ObjcClass* cls_bundle = objc::register_class("NSBundle", nsobj);
-    objc::register_class_method(cls_bundle, "mainBundle", reinterpret_cast<objc::IMP>(+[]() -> void* {
+    objc::register_class_method(cls_bundle, "mainBundle", ::machlator::x86::host_fn(+[]() -> void* {
         static objc::ObjcObject* b = objc::alloc_object(objc::lookup_class("NSBundle"), sizeof(objc::ObjcObject));
         return b;
     }));
-    objc::register_method(cls_bundle, "bundlePath", reinterpret_cast<objc::IMP>(&nsbundle_bundlePath));
-    objc::register_method(cls_bundle, "resourcePath", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
+    objc::register_method(cls_bundle, "bundlePath", ::machlator::x86::host_fn(&nsbundle_bundlePath));
+    objc::register_method(cls_bundle, "resourcePath", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* {
         return make_nsstring(g_bundle_dir + "/Contents/Resources");
     }));
     // Project Zomboid (appbundler's JavaAppLauncher, 0.2.42): the bundled JRE is <bundle>/Contents/PlugIns/<JVMRuntime>;
     // with nil here the launcher dlopen'ed nothing and called strlen on a nil path.
-    objc::register_method(cls_bundle, "builtInPlugInsPath", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
+    objc::register_method(cls_bundle, "builtInPlugInsPath", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* {
         return make_nsstring(g_bundle_dir + "/Contents/PlugIns");
     }));
-    objc::register_method(cls_bundle, "executablePath",reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
+    objc::register_method(cls_bundle, "executablePath",::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* {
         return make_nsstring(g_bundle_dir + "/Contents/MacOS/" + g_executable_name);
     }));
-    objc::register_method(cls_bundle, "bundleIdentifier", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
+    objc::register_method(cls_bundle, "bundleIdentifier", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* {
         return make_nsstring(g_bundle_id);
     }));
     reg_cls("NSBundle");

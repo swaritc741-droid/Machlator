@@ -25,11 +25,9 @@ object SettingsFile {
         val tmp = File(target.parentFile, target.name + ".tmp")
         return try {
             java.io.FileOutputStream(tmp).use { p.store(it, "Machlator live settings"); it.fd.sync() }
-            if (!tmp.renameTo(target)) {
-                target.delete()
-                tmp.renameTo(target)
-            }
-            true
+            val renamed = tmp.renameTo(target)
+            if (!renamed) tmp.delete()
+            renamed
         } catch (_: Exception) {
             tmp.delete()
             false

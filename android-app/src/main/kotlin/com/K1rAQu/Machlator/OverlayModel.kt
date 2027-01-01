@@ -310,21 +310,29 @@ class OverlayPrefs {
      * as it always did.
      */
     var pauseOnOpen = false
+    /**
+     * While the game's screen is hidden (another app, the phone's screen off) the game stands still instead of going on
+     * without sound (GameActivity.applyHidden). Off by default: standing still ends an online session and stops a load.
+     */
+    var stillWhenHidden = false
     /** The panel stands at the left edge of the screen instead of the right. */
     var leftSide = false
 
     fun read(get: (String) -> String?) {
         pauseOnOpen = get(K_PAUSE)?.trim() == "true"
+        stillWhenHidden = get(K_STILL)?.trim() == "true"
         leftSide = get(K_SIDE)?.trim() == SIDE_LEFT
     }
 
     fun write(put: (String, String) -> Unit) {
         put(K_PAUSE, pauseOnOpen.toString())
+        put(K_STILL, stillWhenHidden.toString())
         put(K_SIDE, if (leftSide) SIDE_LEFT else SIDE_RIGHT)
     }
 
     companion object {
         const val K_PAUSE = "overlay_pause"
+        const val K_STILL = "overlay_still_when_hidden"
         const val K_SIDE = "overlay_side"
         const val SIDE_LEFT = "left"
         const val SIDE_RIGHT = "right"

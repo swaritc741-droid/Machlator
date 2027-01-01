@@ -39,11 +39,8 @@ class PhysicalGamepad(
         private const val HAT_MASK = (1 shl BTN_UP) or (1 shl BTN_DOWN) or (1 shl BTN_LEFT) or (1 shl BTN_RIGHT)
         private const val DEAD_ZONE = 0.12f
 
-        private fun hasPadSources(d: InputDevice): Boolean {
-            val s = d.sources
-            return (s and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
-                (s and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
-        }
+        private fun hasPadSources(d: InputDevice): Boolean =
+            PadSources.isPad(d.sources) { d.getMotionRange(it, InputDevice.SOURCE_JOYSTICK) != null }
 
         /**
          * Why a device with gamepad / joystick sources is still not a controller, or null when it is one.
@@ -64,7 +61,7 @@ class PhysicalGamepad(
             return null
         }
 
-        /** A device with a gamepad's buttons or a joystick's axes that is real hardware (not an on-screen source). */
+        /** A device with a gamepad's buttons or a joystick's sticks that is real hardware (not an on-screen source). */
         fun isController(d: InputDevice?): Boolean = d != null && hasPadSources(d) && rejectReason(d) == null
 
         /** The controllers connected right now. */

@@ -52,6 +52,8 @@ object StoreListing {
         UNCLEAR,
         /** Intel only: on a Mac it would need Rosetta. */
         INTEL,
+        /** Intel only, and the player has switched such games on: its code will be translated, experimental. */
+        TRANSLATED,
         /** A Windows game in a wrapper (Wine, Cider, eON). */
         WRAPPER,
         /** The account has no licence for the Mac files. */
@@ -66,15 +68,19 @@ object StoreListing {
 
     /** The reason kept for a game with no .app among its files (StoreDownload.look). */
     const val REASON_NO_APP = "no .app among the files"
+    /** The reason kept for a program that has no 64-bit code at all. */
+    const val REASON_32_BIT = "32-bit only"
 
     /**
      * [result]: what a look found, null when there was none; [wrapper] and [reason] as kept with it; [declaredArm]: the
-     * publisher marked the game for Apple silicon; [failed]: the look was tried in this run of the app and failed.
+     * publisher marked the game for Apple silicon; [failed]: the look was tried in this run of the app and failed;
+     * [intelRuns]: games for Intel Macs are switched on (MachO.intelRuns).
      */
-    fun state(result: Int?, wrapper: String, reason: String, declaredArm: Boolean, failed: Boolean): State = when {
+    fun state(result: Int?, wrapper: String, reason: String, declaredArm: Boolean, failed: Boolean, intelRuns: Boolean = false): State = when {
         result == null -> if (declaredArm) State.DECLARED else if (failed) State.UNREAD else State.CHECKING
         wrapper.isNotEmpty() -> if (result == ARM64 && WrapperCheck.translatesForArm(wrapper, reason)) State.EON else State.WRAPPER
         result == ARM64 -> State.ARM
+        result == INTEL_ONLY && intelRuns && REASON_32_BIT !in reason -> State.TRANSLATED
         result == INTEL_ONLY -> if (declaredArm) State.CONFLICT else State.INTEL
         result == NO_MAC -> State.NO_FILES
         "not owned" in reason -> State.NOT_OWNED
@@ -85,7 +91,7 @@ object StoreListing {
 
     /** Whether the list shows the game: the long one ([all]) every Mac game, the short one all but those known not to run. */
     fun shown(state: State, all: Boolean, declaredArm: Boolean): Boolean = when (state) {
-        State.ARM, State.EON, State.DECLARED, State.CONFLICT, State.UNREAD, State.UNCLEAR -> true
+        State.ARM, State.EON, State.TRANSLATED, State.DECLARED, State.CONFLICT, State.UNREAD, State.UNCLEAR -> true
         // A game sold as one for Apple silicon is not left out without a word (2026-12-11, Cyberpunk 2077).
         State.NOT_OWNED, State.NO_FILES, State.NO_APP -> all || declaredArm
         State.INTEL, State.WRAPPER, State.CHECKING -> all
@@ -94,8 +100,8 @@ object StoreListing {
     /** Whether nothing speaks against the game. */
     fun runs(state: State): Boolean = state == State.ARM || state == State.DECLARED
 
-    /** The order of the long list: the games that run, then the eON ones that may, then the rest. */
-    fun rank(state: State): Int = if (runs(state)) 0 else if (state == State.EON) 1 else 2
+    /** The order of the long list: the games that run, then those that may (eON, translated ones), then the rest. */
+    fun rank(state: State): Int = if (runs(state)) 0 else if (state == State.EON || state == State.TRANSLATED) 1 else 2
 
     /** Known not to run here: shown greyed. */
     fun hopeless(state: State): Boolean = when (state) {
@@ -129,6 +135,21 @@ object StoreListing {
     /** Bundles beside the game that are not the game. */
     private val TOOLS = listOf("crash", "report", "updat", "helper", "install", "setup", "diagnos", "bootstrap", "launcher",
         "editor", "server", "config", "settings")
+
+    /**
+     * Whether what a store gives for the Mac is the game's Linux version, as with Saints Row: The Third on Steam: programs
+     * and libraries named as Linux has them, and not one of a Mac.
+     */
+    fun forLinux(paths: Iterable<String>): Boolean {
+        var linux = false
+        for (p in paths) {
+            val name = p.substringAfterLast('/').lowercase()
+            if (name.endsWith(".dylib") || ".app/contents/" in p.lowercase() || ".framework/" in p.lowercase()) return false
+            if (LINUX_NAME.containsMatchIn(name)) linux = true
+        }
+        return linux
+    }
+    private val LINUX_NAME = Regex("\\.(so(\\.\\d+)*|i386|i686|x86|x86_64|amd64)$")
 
     /**
      * The .app bundles to look into, the likeliest first: those the store's own launcher starts ([launch]), else the one

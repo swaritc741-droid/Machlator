@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cstdint>
 #include <ctime>
+#include <vector>
 
 namespace machlator::darwin {
 
@@ -37,7 +38,62 @@ void set_wake_chain(bool on);
 
 namespace detail {
 extern std::atomic<bool> g_legacy_sync;
+extern std::atomic<void (*)() noexcept> g_before_sleep;
 }  // namespace detail
+
+// Called by a thread before it sleeps in one of the waits here (the runner sets OpenGL's, gfx::gl::before_sleep).
+inline void set_before_sleep(void (*fn)() noexcept) { detail::g_before_sleep.store(fn, std::memory_order_release); }
+inline void before_sleep() noexcept {
+    if (auto* const fn = detail::g_before_sleep.load(std::memory_order_acquire)) fn();
+}
+
+// --- What each thread waits for, for the log ("Thread waits"; performance diagnostics alone) ---------------------------
+// A frame of a program for Intel is often long while no thread of it is busy: each waits for another. The kernel says how
+// long a thread slept, these say for what, and for semaphores and condition variables which thread ended the wait.
+enum class WaitFor : uint8_t { kSemaphore, kCondition, kTime, kRunLoop, kPicture };
+inline constexpr size_t kWaitKinds = 5;
+struct ThreadWaits {
+    struct By {
+        int tid = 0;
+        uint64_t ns = 0;
+    };
+    int tid = 0;
+    uint64_t ns[kWaitKinds] = {};
+    uint32_t count[kWaitKinds] = {};
+    By by[6];  // who ended them, in no order; tid 0: no more
+};
+void set_count_waits(bool on);
+std::vector<ThreadWaits> take_thread_waits();  // since the last call; one caller
+
+namespace detail {
+extern std::atomic<bool> g_count_waits;
+}
+inline bool counting_waits() noexcept { return detail::g_count_waits.load(std::memory_order_relaxed); }
+
+// Around a wait. One inside another belongs to the outer one.
+class WaitNote {
+public:
+    explicit WaitNote(WaitFor kind) noexcept {
+        if (counting_waits()) begin(kind);
+    }
+    ~WaitNote() {
+        if (on_) end();
+    }
+    WaitNote(const WaitNote&) = delete;
+    WaitNote& operator=(const WaitNote&) = delete;
+    void ended_by(int tid) noexcept { by_ = tid; }
+
+private:
+    void begin(WaitFor kind) noexcept;
+    void end() noexcept;
+    uint64_t from_ = 0;
+    int by_ = 0;
+    WaitFor kind_ = WaitFor::kSemaphore;
+    bool on_ = false;
+};
+
+// True on a thread that runs blocks of dispatch queues (darwin_dispatch.cpp).
+bool on_dispatch_worker() noexcept;
 
 inline bool legacy_sync() noexcept { return detail::g_legacy_sync.load(std::memory_order_relaxed); }
 
@@ -116,6 +172,7 @@ private:
     std::atomic<uint64_t> wake_clock_{0};  // spin clock at the last wake
     std::atomic<uint32_t> avg_wait_ns_{kAvgWaitStart};  // how long its waits last: a moving average, clipped
     std::atomic<int32_t> in_place_gain_ns_{kInPlaceGainStart};  // what not sleeping gains a wait: a moving average
+    std::atomic<int32_t> signalled_by_{0};  // the thread that last handed a count over (counting_waits)
     // Atomic: a signaller may still read it for the statistics while the pool gives the semaphore to its next user.
     std::atomic<SemKind> kind_;
     unsigned kind() const noexcept { return static_cast<unsigned>(kind_.load(std::memory_order_relaxed)); }
@@ -156,6 +213,7 @@ private:
     uint32_t* futex_word() noexcept { return reinterpret_cast<uint32_t*>(&state_) + 1; }  // little endian
 
     std::atomic<uint64_t> state_{0};
+    std::atomic<int32_t> signalled_by_{0};  // counting_waits
 };
 
 // os_unfair_lock. `word` is the game's 32-bit lock (OS_UNFAIR_LOCK_INIT = 0). Flags: OS_UNFAIR_LOCK_ADAPTIVE_SPIN

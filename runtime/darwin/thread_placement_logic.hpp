@@ -74,6 +74,65 @@ inline Masks pick_masks(const std::vector<CoreClass>& classes, CoreMask allowed,
     return out;
 }
 
+// ---- The fastest core for the thread a frame waits for ---------------------------------------------------------------
+// Phones lower the clock of one class of cores and leave the others alone: the 8s Gen 4 of an Oppo K13 Turbo Pro held
+// 2-4 at 2.21 of 3.01 GHz for nearly a whole run with core 7 still allowed its 3.21. Raising the frame threads' clock did
+// nothing there (Graveyard Keeper, log of 2026-12-29: three trials, no gain): the scheduler kept the main thread on 2-4 for
+// 80 % of the time, at their limit, and core 7 idled at 1.1-1.7 GHz. So while the clock is raised, and only then, the
+// busiest frame thread gets the fastest class for itself. The trial decides about both together.
+constexpr double kHeldDown = 0.85;   // of its own clock: a class below that is held down
+constexpr double kLeadWorth = 1.30;  // of what one core of the next class gets done now
+
+// `now`: the clock each class is allowed at the moment, kHz, in the order of `classes`, 0 = not known. `frame`: the frame
+// threads' cores. The cores for the busiest one of `frame_threads`; 0 = it stays with the others.
+inline CoreMask lead_cores(const std::vector<CoreClass>& classes, const std::vector<uint64_t>& now, CoreMask frame,
+                           int frame_threads) {
+    if (now.size() != classes.size()) return 0;
+    auto below = [&](size_t end) {  // the fastest class before `end` with frame cores, as its index + 1
+        while (end > 0 && !(classes[end - 1].cores & frame)) --end;
+        return end;
+    };
+    const size_t top = below(classes.size());
+    const size_t next = top ? below(top - 1) : 0;
+    if (!next) return 0;  // one class only
+    const CoreClass &a = classes[top - 1], &b = classes[next - 1];
+    const uint64_t a_now = now[top - 1], b_now = now[next - 1];
+    if (!a_now || !b_now || !a.speed || !b.speed) return 0;
+    if (core_count(frame & ~a.cores) < std::max(1, frame_threads - 1)) return 0;  // the others need these cores as well
+    if (static_cast<double>(b_now) >= static_cast<double>(b.speed) * kHeldDown) return 0;
+    auto power = [](const CoreClass& c, uint64_t khz) {
+        return (c.capacity ? static_cast<double>(c.capacity) : static_cast<double>(c.speed)) * static_cast<double>(khz) /
+               static_cast<double>(c.speed);
+    };
+    return power(a, a_now) >= power(b, b_now) * kLeadWorth ? a.cores & frame : 0;
+}
+
+// A loading game that does everything on its main thread: 7 Days to Die reads its interface for 40 s with that thread at 97 %
+// of a core and nothing else to do, on cores held at 2.2 GHz, while core 7 idled (log of 2026-12-30). There the main thread
+// gets the fastest core as well (lead_cores says whether that is worth it). `share`: of one core, in the last second.
+struct SoloJudge {
+    static constexpr double kEnter = 0.85, kStay = 0.60;
+    static constexpr int kEnterTicks = 2, kLeaveTicks = 3;
+    bool solo = false;
+    int odd = 0;
+
+    bool tick(double share) {
+        odd = (solo ? share < kStay : share >= kEnter) ? odd + 1 : 0;
+        if (odd >= (solo ? kLeaveTicks : kEnterTicks)) {
+            solo = !solo;
+            odd = 0;
+        }
+        return solo;
+    }
+};
+
+// Where the threads go that are left to the system: not onto the core the frame waits for. Two threads that hand work to
+// each other shared core 7 there, and the bound one stood 180 - 290 ms of every second in the queue of its only core.
+inline CoreMask free_cores(CoreMask allowed, CoreMask lead) {
+    const CoreMask rest = allowed & ~lead;
+    return lead && core_count(rest) >= 4 ? rest : allowed;
+}
+
 // ---- Where shaders and pipelines are compiled ------------------------------------------------------------------------
 enum class CompileCores : uint8_t {
     kMiddle,  // what the game has asked for, next to its frames: not the slowest class, and not the fastest, which the
@@ -175,12 +234,15 @@ struct ThreadInfo {
     bool app = false;          // existed before the game started: Android's and the launcher's threads
     bool low_class = false;    // asked for QoS utility / background
     bool compiles = false;     // spends its time in the driver's compiler (CompileJudge)
+    bool unnamed = false;      // the game never named it: it carries the name of the thread the game was started on
     Role before = Role::kFree;
 };
 
 inline constexpr size_t kMaxFrameThreads = 4;
 inline constexpr double kFrameShare = 0.05;      // a frame thread uses at least this much of a core ...
 inline constexpr double kFrameStayShare = 0.02;  // ... and stays one down to this, so it does not come and go
+// Of a thread without a name nothing is known but how busy it is.
+inline constexpr double kUnnamedShare = 0.70, kUnnamedStayShare = 0.50;
 
 // Engine names of work that no frame waits for: Unity "Background Job.Worker N" and its asset collector, Unreal
 // "Background Worker" / "BackgroundThreadPool"; and the runtime's own helpers.
@@ -204,6 +266,9 @@ inline std::string_view name_stem(std::string_view n) {
 // work and those with an engine's frame-thread name, the busiest kMaxFrameThreads of them; the presenting thread is
 // always one. Pools (three threads or more of one name: job workers, parallel encoders) are left to the system: their
 // work has to spread over every core.
+// An engine that names no thread looks like one big pool. There the frame waits for the threads that hardly ever rest:
+// Dying Light (log of 2026-12-30) has three at 83 - 94 % of a core, five that encode at 43 - 48 %, and a main thread at 18 %,
+// which was the only one called a frame thread and got the fastest core for itself.
 inline std::vector<Role> assign_roles(const std::vector<ThreadInfo>& threads) {
     std::map<std::string_view, int> stems;
     for (const ThreadInfo& t : threads) ++stems[name_stem(t.name)];
@@ -211,8 +276,10 @@ inline std::vector<Role> assign_roles(const std::vector<ThreadInfo>& threads) {
     std::vector<size_t> frame;
     for (size_t i = 0; i < threads.size(); ++i) {
         const ThreadInfo& t = threads[i];
-        if (!t.app && (t.main || t.presents || t.commits || t.frame_name)) {
-            const bool pool = !t.main && !t.presents && stems[name_stem(t.name)] >= 3;
+        const bool never_rests = t.unnamed && !t.compiles && !t.low_class &&
+                                 t.share >= (t.before == Role::kFrame ? kUnnamedStayShare : kUnnamedShare);
+        if (!t.app && (t.main || t.presents || t.commits || t.frame_name || never_rests)) {
+            const bool pool = !t.main && !t.presents && !never_rests && stems[name_stem(t.name)] >= 3;
             const double least = t.before == Role::kFrame ? kFrameStayShare : kFrameShare;
             if (!pool && (t.presents || t.share >= least)) {
                 frame.push_back(i);
@@ -253,6 +320,7 @@ struct BoostInput {
     // different views when the camera moves: Cronos, seven equal walks, 2026-12-22: three trials passed and two failed by
     // the view alone. Same seconds of the route: 0.9 ms less GPU idle and 1.8 fps more with the clock raised.
     bool hold = false;
+    double all_cpu_ms = 0.0;  // CPU time a frame takes on all threads of the process together
 };
 
 class BoostController {
@@ -265,6 +333,13 @@ public:
     static constexpr double kMiss = 1.06;     // of the target
     static constexpr double kGpuBound = 0.85; // of the frame period
     static constexpr double kCpuShare = 0.35; // of the target: below it a faster CPU has nothing to shorten
+    // ... unless the frame is work handed from thread to thread, each waiting for the one before: then none of them is busy
+    // for long and yet every one of them holds the frame back (Divinity: Original Sin through OpenGL, 2026-12-29: 34 ms a
+    // frame, 5 ms of it on the busiest thread, 53 ms on all, 1.5 ms on the GPU; raised, the frames took 28 - 42 ms instead of
+    // 45 - 57, and the rule above took the clock away again). Seen by a GPU with little to do and more than a frame's
+    // worth of work on all threads together. The trial says whether it helps.
+    static constexpr double kChainGpu = 0.5;  // of the frame period: more than that and the GPU is a part of it
+    static constexpr double kChainCpu = 1.0;  // of the target
     static constexpr int kMaxWait = 240;
     // A GPU that is busy for 91 % of the frame and idle for the rest because the CPU is not ready (Cronos, 2026-12-22:
     // 25.8 ms of 28.4, cores at 2.1 GHz of 2.75) looks GPU-bound by its share, yet the idle part is the CPU's. There
@@ -306,7 +381,8 @@ public:
             patience_ = kFirstPatience;
             return was ? Event::kNewTarget : Event::kNone;
         }
-        const bool plain = in.gpu_ms < in.period_ms * kGpuBound && in.cpu_ms > in.target_ms * kCpuShare;
+        const bool chain = in.gpu_ms < in.period_ms * kChainGpu && in.all_cpu_ms > in.target_ms * kChainCpu;
+        const bool plain = in.gpu_ms < in.period_ms * kGpuBound && (chain || in.cpu_ms > in.target_ms * kCpuShare);
         const bool starved = starving_ || (state_ == State::kWatch && !plain && in.starved_ms >= kStarved &&
                                            in.gpu_ms >= in.period_ms * kStarvedBusy);
         const bool missing = in.period_ms > in.target_ms * (starved ? kStarvedMiss : kMiss);

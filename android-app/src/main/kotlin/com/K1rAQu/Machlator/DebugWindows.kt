@@ -28,7 +28,11 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
     private fun forCronos(name: String, value: String, hint: String, itself: Boolean = cronosWithTurnip, why: Int = R.string.switch_on_with_turnip) =
         if (itself) RuntimeSwitch(name, "0", str(why) + " " + hint, onByDefault = true) else RuntimeSwitch(name, value, hint)
 
-    private fun runtimeSwitches(): List<Pair<String, List<RuntimeSwitch>>> = listOf(
+    private fun runtimeSwitches(): List<Pair<String, List<RuntimeSwitch>>> = (if (!setup.game.intelOnly) emptyList() else listOf(
+        str(R.string.intel_games) to listOf(RuntimeSwitch("MACHLATOR_X86_ORDER", "1", str(R.string.switch_x86_order)),
+            RuntimeSwitch("MACHLATOR_X86_STORE", "0", str(R.string.switch_x86_store)),
+            RuntimeSwitch("MACHLATOR_X86_TIER", "0", str(R.string.switch_x86_tier))),
+    )) + listOf(
         str(R.string.shaders) to listOf(
             RuntimeSwitch("MACHLATOR_SHADER_AUDIT", "1", str(R.string.the_shader_translator_s_warnings_in)),
             RuntimeSwitch("MACHLATOR_ONLY_DRAWN", "1", str(R.string.switch_only_drawn)),
@@ -80,6 +84,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
         str(R.string.picture_checks) to listOf(
             RuntimeSwitch("MACHLATOR_EVENT_ORDER", "0", str(R.string.switch_event_order), onByDefault = true),
             RuntimeSwitch("MACHLATOR_JOIN_SUBMITS", "0", str(R.string.switch_join_submits), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_FETCH_READERS", "0", str(R.string.switch_fetch_readers), onByDefault = true),
             RuntimeSwitch("MACHLATOR_A8_FORMAT", "0", str(R.string.switch_a8_format), onByDefault = true),
             RuntimeSwitch("MACHLATOR_CHECKED_ACCESS", "0", str(R.string.switch_checked_access), onByDefault = true),
             RuntimeSwitch("MACHLATOR_MSAA", "0", str(R.string.switch_msaa), onByDefault = true),
@@ -134,6 +139,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch(RuntimeVars.PAD_XINPUT_ORDER, if (padAsOnWindows) "0" else "1",
                 str(if (padAsOnWindows) R.string.switch_pad_xinput_order_own else R.string.switch_pad_xinput_order), onByDefault = padAsOnWindows)),
         "OpenGL" to listOf(
+            RuntimeSwitch("MACHLATOR_GL_WAIT", "1", str(R.string.switch_gl_wait), onByDefault = true),
             RuntimeSwitch("MACHLATOR_GL_ERRORS", "0", str(R.string.on_by_default_opengl_errors_go), onByDefault = true),
             RuntimeSwitch("ZINK_DEBUG", "noshobj,nobgc", str(R.string.opengl_games_the_driver_builds_a)),
             RuntimeSwitch("MACHLATOR_GL_PROBE", "1", str(R.string.a_few_seconds_after_the_start))),
@@ -144,6 +150,10 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             (GameProfiles.isNba2k(setup.game.bundleId) && !File("/dev/kgsl-3d0").exists()).let { itself ->
                 RuntimeSwitch("MACHLATOR_CPU_COPY", if (itself) "0" else "1", str(if (itself) R.string.switch_cpu_copy_on else R.string.switch_cpu_copy), onByDefault = itself)
             },
+            (GameProfiles.isNba2k(setup.game.bundleId) && !File("/dev/kgsl-3d0").exists()).let { itself ->
+                RuntimeSwitch("MACHLATOR_CPU_COPY_SMALL", if (itself) "0" else "1", str(if (itself) R.string.switch_cpu_copy_small_on else R.string.switch_cpu_copy_small), onByDefault = itself)
+            },
+            RuntimeSwitch("MACHLATOR_CPU_COPY_COLD", "0", str(R.string.switch_cpu_copy_cold), onByDefault = true),
             RuntimeSwitch("MACHLATOR_MALI_COUNTERS", "1", str(R.string.switch_mali_counters)),
             RuntimeSwitch("MACHLATOR_ADDRESS_REPORT", "1", str(R.string.when_the_graphics_driver_fails_the)),
             RuntimeSwitch("MACHLATOR_GPU_FAULT_GO_ON", "0", str(R.string.switch_gpu_fault_go_on), onByDefault = true),

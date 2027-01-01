@@ -12,9 +12,21 @@
 
 #include "../core/logger.hpp"
 #include "../vfs/net_vfs.hpp"
+#include "../x86/guest.hpp"
 
 namespace machlator::loader {
 namespace {
+
+// What the loader runs: arm64 programs, and Intel ones through the translator. The bench of tests/test_swift is built for
+// the PC and runs x86-64 code as it is; nothing else defines the macro.
+uint32_t wanted_cpu() {
+#if defined(MLR_TEST_GUEST_X86_64)
+    return macho::kCpuTypeX86_64;
+#else
+    return x86::active() ? macho::kCpuTypeX86_64 : macho::kCpuTypeArm64;
+#endif
+}
+
 
 constexpr const char* kTag = "MLR_MAP";
 
@@ -288,6 +300,11 @@ bool ParsedImage::release_file_bytes(const uint8_t* mapped_linkedit) {
              inside(dyld_info.lazy_bind_off, dyld_info.lazy_bind_size) &&
              inside(dyld_info.export_off, dyld_info.export_size);
     }
+    if (has_dysymtab && !has_dyld_info && !has_chained_fixups) {
+        ok = ok && inside(dysymtab.indirectsymoff, uint64_t{dysymtab.nindirectsyms} * 4) &&
+             inside(dysymtab.extreloff, uint64_t{dysymtab.nextrel} * sizeof(macho::Relocation)) &&
+             inside(dysymtab.locreloff, uint64_t{dysymtab.nlocrel} * sizeof(macho::Relocation));
+    }
     if (has_symtab) {
         ok = ok && inside(symtab.symoff, uint64_t{symtab.nsyms} * sizeof(macho::Nlist64)) &&
              inside(symtab.stroff, symtab.strsize);
@@ -395,6 +412,7 @@ bool parse_file_bytes(const std::string& name, FileBytes bytes, ParsedImage& out
         if (swap) nfat = bswap32(nfat);
         size_t pos = 8;
         bool found = false;
+        const uint32_t wanted = wanted_cpu();
         for (uint32_t i = 0; i < nfat && pos + 20 <= file_size; ++i) {
             uint32_t cputype = 0, cpusubtype = 0, off = 0, sz = 0;
             std::memcpy(&cputype, file_data + pos, 4);
@@ -406,7 +424,7 @@ bool parse_file_bytes(const std::string& name, FileBytes bytes, ParsedImage& out
                 off = bswap32(off);
                 sz = bswap32(sz);
             }
-            if (cputype == macho::kCpuTypeGuest && static_cast<uint64_t>(off) + sz <= file_size) {
+            if (cputype == wanted && static_cast<uint64_t>(off) + sz <= file_size) {
                 out_image.slice_offset = off;
                 out_image.slice_size = sz;
                 found = true;
@@ -415,7 +433,7 @@ bool parse_file_bytes(const std::string& name, FileBytes bytes, ParsedImage& out
             pos += 20;
         }
         if (!found) {
-            out_error = "Fat Mach-O has no ARM64 slice";
+            out_error = wanted == macho::kCpuTypeArm64 ? "Fat Mach-O has no ARM64 slice" : "Fat Mach-O has no x86-64 slice";
             return false;
         }
     }
@@ -426,8 +444,8 @@ bool parse_file_bytes(const std::string& name, FileBytes bytes, ParsedImage& out
         return false;
     }
     std::memcpy(&out_image.header, data, sizeof(macho::MachHeader64));
-    if (out_image.header.magic != macho::kMhMagic64 || out_image.header.cputype != macho::kCpuTypeGuest) {
-        out_error = "Not an ARM64 64-bit Mach-O binary";
+    if (out_image.header.magic != macho::kMhMagic64 || out_image.header.cputype != wanted_cpu()) {
+        out_error = wanted_cpu() == macho::kCpuTypeArm64 ? "Not an ARM64 64-bit Mach-O binary" : "Not an x86-64 Mach-O binary";
         return false;
     }
 
@@ -505,6 +523,10 @@ bool parse_file_bytes(const std::string& name, FileBytes bytes, ParsedImage& out
             out_image.has_main = true;
             out_image.main_entryoff = ep.entryoff;
             out_image.main_stacksize = ep.stacksize;
+        } else if (lc.cmd == macho::kLcUnixThread && lc.cmdsize >= 16 + 21 * 8 && out_image.header.cputype == macho::kCpuTypeX86_64) {
+            uint32_t flavor = 0;  // then the number of words and the registers: rax first, rip the 17th
+            std::memcpy(&flavor, data + pos + 8, 4);
+            if (flavor == 4 /* x86_THREAD_STATE64 */) std::memcpy(&out_image.start_vmaddr, data + pos + 16 + 16 * 8, 8);
         } else if (lc.cmd == macho::kLcSymtab && lc.cmdsize >= sizeof(macho::SymtabCommand)) {
             std::memcpy(&out_image.symtab, data + pos, sizeof(macho::SymtabCommand));
             out_image.has_symtab = true;

@@ -147,6 +147,16 @@ void other_lists() {
     check(kept.picture(m) && m[lists.at + lists.bytes() - 1] == 1 && m[lists.at + lists.bytes()] == 0, "the last key of longer lists");
     kept.forget();
     check(kept.lists().at == lists.at && kept.lists().keys == lists.keys, "the lists stay where they are for a new key manager");
+
+    // Only the first list is known.
+    const control::Lists first{0x26C, 8, 1};
+    uint8_t n[0x300] = {};
+    control::KeptEvents one(first);
+    n[first.at] = n[first.at + 7] = n[first.at + 8] = n[first.at - 1] = 1;
+    one.updated(n);
+    std::memset(n, 0, sizeof(n));
+    check(one.picture(n) && n[first.at] == 1 && n[first.at + 7] == 1 && n[first.at + 8] == 0 && n[first.at - 1] == 0,
+          "one list alone: its keys and nothing behind them");
 }
 
 // Made-up code with the shapes that find_places() looks for when the pieces are not as they were written down.
@@ -236,7 +246,31 @@ void places_by_meaning() {
     t[4100] = strb(0, 21, 0x28C + 72);
     check(!stored(lists), "a key that is stored elsewhere");
     t[4100] = strb(0, 20, 0x28C + 72);
+    control::Lists found;
+    check(d::lists_of_turn(t.data(), t.size(), 4000, found) && found.at == 0x28C && found.keys == 24 && found.count == 3,
+          "the lists from the turn alone");
     t[4460] = kRet;
+
+    // A page that asks for one key after another: "compare with 1" as one compiler writes it, "is it zero" as another.
+    constexpr uint32_t kKeysAsked[6] = {6, 7, 5, 4, 0, 1};
+    const auto asks = [&](size_t at, bool compare) {
+        t[at] = adrp(20, pages(at));
+        t[at + 1] = add(20, 20, 0xa80);
+        for (uint32_t k = 0; k < 6; ++k) {
+            t[at + 3 + 3 * k] = ldrb(9, 8, 0x28C + kKeysAsked[k]);
+            t[at + 4 + 3 * k] = compare ? 0x7100053Fu : 0x340000E9u;  // cmp w9, #1 : cbz w9
+            t[at + 5 + 3 * k] = compare ? 0x540002E0u : kNop;         // b.eq
+        }
+    };
+    for (const bool compare : {true, false}) {
+        asks(5000, compare);
+        check(d::pressed_read(t.data(), t.size(), 5000, found) && found.at == 0x28C && found.keys == 8 && found.count == 1,
+              "the first list as a page asks for its keys");
+    }
+    t[5010] = kNop;
+    check(!d::pressed_read(t.data(), t.size(), 5000, found), "a byte that is not asked about is something else");
+    asks(5000, true);
+    for (size_t i = 5000; i < 5024; ++i) t[i] = kNop;
 
     const std::vector<std::string> lines = control::looks_like_them(t.data(), t.size(), kAt, kPointer);
     check(lines.size() == 4 && lines[0].rfind("pointer 100002ee0: ", 0) == 0, "the code of a page goes to the log");
@@ -247,11 +281,15 @@ void places_by_meaning() {
     check(control::looks_like_them(t.data(), t.size(), kAt, 0).size() == 1, "and of a call that looks like the start of a picture");
     for (size_t i = 0; i + 60 < t.size(); i += 60) t[i] = kOne1, t[i + 1] = kOne2, t[i + 2] = bl(1);
     check(control::looks_like_them(t.data(), t.size(), kAt, kPointer).size() == 24, "but not without end");
+    check(control::looks_like_them(t.data(), t.size(), kAt, kPointer, 4000).size() == 24 + 40, "the turn comes with it whole");
+    check(control::looks_like_them(t.data(), t.size(), kAt, kPointer, t.size() - 13).size() == 24 + 2, "and ends with the code");
     for (size_t end = 1; end < 60; ++end) {  // nothing is read behind the code (seen by the sanitizer)
         const std::vector<uint32_t> cut(t.begin() + 1990, t.begin() + 1990 + static_cast<std::ptrdiff_t>(end));
         control::looks_like_them(cut.data(), cut.size(), kAt, kPointer);
         d::picture_calls(cut.data(), cut.size(), 0);
         d::lists_stored(cut.data(), cut.size(), 0, lists);
+        d::pressed_read(cut.data(), cut.size(), 0, found);
+        d::lists_of_turn(cut.data(), cut.size(), 0, found);
     }
 }
 

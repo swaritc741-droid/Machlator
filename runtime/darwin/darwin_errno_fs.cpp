@@ -2832,7 +2832,9 @@ extern "C" int darwin_readdir_r(void* raw_dir, DarwinDirent* entry, DarwinDirent
     auto* d = darwin_readdir(raw_dir);
     if (!d) {
         *result = nullptr;
-        return 0;
+        // readdir leaves errno 0 at the end and the host's error in it after a failed read; readdir_r answers with the
+        // Darwin number instead of setting the game's errno itself.
+        return errno ? linux_errno_to_darwin(errno) : 0;
     }
     std::memcpy(entry, d, sizeof(DarwinDirent));
     *result = entry;
@@ -2857,19 +2859,27 @@ extern "C" int darwin_scandir(const char* path, DarwinDirent*** out, int (*selec
     void* dir = darwin_opendir(path);
     if (!dir) return -1;
     std::vector<DarwinDirent*> list;
-    bool failed = false;
+    int read_err = 0;
     while (const DarwinDirent* e = darwin_readdir(dir)) {
         if (select && !select(e)) continue;
         auto* copy = static_cast<DarwinDirent*>(std::malloc(sizeof(DarwinDirent)));
         if (!copy) {
-            failed = true;
+            read_err = ENOMEM;
             break;
         }
         std::memcpy(copy, e, sizeof(DarwinDirent));
         list.push_back(copy);
     }
+    if (!read_err) read_err = errno;
     darwin_closedir(dir);
-    auto** array = failed ? nullptr : static_cast<DarwinDirent**>(std::malloc((list.size() + 1) * sizeof(DarwinDirent*)));
+    if (read_err) {
+        // A cut listing is no listing. closedir may write its own errno; the game gets the read's.
+        for (DarwinDirent* e : list) std::free(e);
+        errno = read_err;
+        sync_darwin_errno_from_host();
+        return -1;
+    }
+    auto** array = static_cast<DarwinDirent**>(std::malloc((list.size() + 1) * sizeof(DarwinDirent*)));
     if (!array) {
         for (DarwinDirent* e : list) std::free(e);
         errno = ENOMEM;

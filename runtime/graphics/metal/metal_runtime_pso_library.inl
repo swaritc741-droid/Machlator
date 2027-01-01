@@ -703,7 +703,7 @@ VkRenderPass compat_render_pass(const RtSignature& sig) {
     VkSubpassDependency self_deps[3];
     uint32_t n_deps = 0;
     if (g_split_wait) self_deps[n_deps++] = kSplitSelfDep;
-    if (sig.fetch && n) self_deps[n_deps++] = kFetchSelfDep;
+    if (sig.fetch && n) self_deps[n_deps++] = fetch_self_dep();
     if (g_metal4_family.load(std::memory_order_relaxed)) self_deps[n_deps++] = order_self_dep();
     rpci.dependencyCount = n_deps;
     rpci.pDependencies = n_deps ? self_deps : nullptr;
@@ -1154,6 +1154,7 @@ VkPipeline compile_graphics_pipeline_for_rp(
         }
         // Only the pipeline cache is asked (metal_runtime_pso_gpl.inl): VK_PIPELINE_COMPILE_REQUIRED = not there.
         const bool used_id = vs_by_id || fs_by_id;
+        gpci.flags |= careful_flags(vs_fn, fs_fn);
         if (cache_only || used_id) gpci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
 
         VkPipeline out_pipe = VK_NULL_HANDLE;
@@ -1547,11 +1548,17 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
             MLR_LOGI(kTag, "Framebuffer fetch on (first PSO fs=%s, attachments mask 0x%x): colour attachments are input "
                      "attachments from the next render pass on, %s", fn_name_or(desc->fragment_fn, "none"),
                      desc->fragment_fn->fb_fetch_mask,
-                     g_fetch_raster_order ? "rasterization order access" : "by-region barrier between fetch draws");
+                     g_fetch_readers        ? "rasterization order access for the pipelines that read them, barriers around their "
+                                              "draws (MACHLATOR_FETCH_READERS=0: for every pipeline)"
+                     : g_fetch_raster_order ? "rasterization order access"
+                                            : "by-region barrier between fetch draws");
         }
     }
-    sig.fetch = g_fb_fetch_on.load(std::memory_order_acquire) && sig.color_count() > 0;
+    sig.fetch = g_fb_fetch_on.load(std::memory_order_acquire) && sig.color_count() > 0 && (fetch || !g_fetch_readers);
     pso->fetch = fetch;
+    for (uint32_t i = 0; desc->rasterization_enabled && i < kMaxColorAttachments; ++i) {
+        pso->writes_colour |= sig.color[i] != VK_FORMAT_UNDEFINED && blend[i].colorWriteMask != 0;
+    }
     pso->sig = sig;
     pso->blend = blend;
     // A converter vertex function with its stage-in function built in, when the descriptor links one (stage_in_variant).
@@ -1699,6 +1706,7 @@ VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, u
     // A kernel translated with its linked ray tracing functions reads the set of top-level structures.
     cpci.layout = fn->rt_linked ? rt::pipeline_layout() : g_shared_pipeline_layout;
     const bool ahead = into != VK_NULL_HANDLE;
+    cpci.flags |= careful_flags(fn);
     if (g_perf_diag && !ahead && !not_cached && g_vk->supports_executable_stats()) {  // with it Mesa reads no cache
         cpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
     }
@@ -2466,8 +2474,9 @@ bool build_warm_state(const WarmState& s, Function&& function, WarmCounts& count
     }
     // Framebuffer fetch: its pipelines need the fetch layout and fetch passes (whose subpass the recorded signature does not
     // describe), built when the game asks for them. Listed all the same: there is nothing to do here at the next start
-    // either (Saleblazers went through 84 of them before every start).
-    if (!s.compute && ((f1 && f1->fb_fetch_mask) || g_fb_fetch_on.load(std::memory_order_relaxed))) {
+    // either (Saleblazers went through 84 of them before every start). The other pipelines of such a game are the recorded
+    // ones with g_fetch_readers.
+    if (!s.compute && ((f1 && f1->fb_fetch_mask) || (g_fb_fetch_on.load(std::memory_order_relaxed) && !g_fetch_readers))) {
         count.skipped.fetch_add(1);
         return f1 && f1->fb_fetch_mask;
     }

@@ -143,6 +143,7 @@ std::atomic<uint64_t> g_swapchain_gen{0};
 std::mutex g_swapchain_op_mtx;
 std::mutex g_surface_mtx;
 std::condition_variable g_surface_cv;       // layer_next_drawable waiting for a surface (wait_for_surface)
+std::atomic<AwayWait> g_away_wait{AwayWait::kASecond};  // set under g_surface_mtx (set_away_wait)
 ANativeWindow* g_pending_window = nullptr;  // acquired reference, waiting to be swapped in
 ANativeWindow* g_current_window = nullptr;  // reference owned by the Metal layer (replacement windows only)
 // Bumped by every surface_lost() (under g_surface_mtx): a window taken from g_pending_window before a later
@@ -307,7 +308,7 @@ void apply_surface_changes() {
         const uint64_t reqs = g_away_requests.exchange(0, std::memory_order_relaxed);
         const uint64_t wait_ns = g_away_wait_ns.exchange(0, std::memory_order_relaxed);
         MLR_LOGI(kTag, "Surface restored: new swapchain %s (%ux%u) | away %.1f s: %llu drawable requests, each answered "
-                 "nil after waiting for the surface up to 1 s (%.1f s in all)", ok ? "created" : "FAILED",
+                 "nil after a wait for the surface (%.1f s in all)", ok ? "created" : "FAILED",
                  g_vk->swapchain_extent().width, g_vk->swapchain_extent().height,
                  since ? static_cast<double>(mono_now_ns() - since) / 1e9 : 0.0, static_cast<unsigned long long>(reqs),
                  static_cast<double>(wait_ns) / 1e9);
@@ -450,14 +451,14 @@ void apply_surface_changes() {
 // -[CAMetalLayer nextDrawable] waits up to one second for a drawable, then returns nil (allowsNextDrawableTimeout,
 // YES by default). With no surface (the app in the background) it returned nil at once until 0.1.229, and the game's
 // loop ran unpaced with nothing to draw: 0.1.228 used 2.6 cores for the 79 s it was in the background (log 072111),
-// its eight redDispatcher workers woken 2634 times a second each. Waits until a new surface arrives, up to 1 s;
-// returns true if one did.
+// its eight redDispatcher workers woken 2634 times a second each. Waits until a new surface arrives, up to 1 s, or as
+// set_away_wait says (metal_runtime_away.hpp); returns true if one did.
 bool wait_for_surface() {
     const int64_t t0 = mono_now_ns();
     bool got = false;
     {
         std::unique_lock lk(g_surface_mtx);
-        got = g_surface_cv.wait_for(lk, std::chrono::seconds(1), [] { return g_pending_window != nullptr; });
+        got = away::wait(lk, g_surface_cv, g_away_wait, [] { return g_pending_window != nullptr; });
     }
     g_away_requests.fetch_add(1, std::memory_order_relaxed);
     g_away_wait_ns.fetch_add(static_cast<uint64_t>(mono_now_ns() - t0), std::memory_order_relaxed);

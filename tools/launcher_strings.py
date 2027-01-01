@@ -157,7 +157,7 @@ def test_kotlin(out: Path, res_dir: Path = RES_DIR, functions: bool = True) -> N
                 cur = ""
         pieces.append(cur)
         lines.append(f'        "{lang}" to texts(')
-        lines += [f"            {kt_literal(p).replace(chr(0), '\\u0000').replace(chr(1), '\\u0001')}," for p in pieces]
+        lines += ["            " + kt_literal(p).replace(chr(0), '\\u0000').replace(chr(1), '\\u0001') + "," for p in pieces]
         lines.append("        ),")
     lines += ["    )", "}", "", "private val testPlurals: Map<String, Array<Map<String, String>?>> = mapOf("]
     for lang in LANG_DIRS:

@@ -38,7 +38,7 @@ unsigned long g_no_mutations = 1;
 template <typename R, typename... A>
 R call_block(void* blk, A... args) {
     void* fn = *reinterpret_cast<void**>(static_cast<uint8_t*>(blk) + 0x10);
-    return reinterpret_cast<R (*)(void*, A...)>(fn)(blk, args...);
+    return ::machlator::x86::callable(reinterpret_cast<R (*)(void*, A...)>(fn))(blk, args...);
 }
 bool chain_has(const objc::ObjcClass* cls, const char* sel) { return objc::method_of_class(cls, sel) != nullptr; }
 // Only where nothing answers yet.
@@ -840,10 +840,7 @@ void invalidate_url_session(UrlSessionObj* s, bool cancel) {
         s->invalidated = true;
         if (cancel) {
             for (UrlTaskObj* t : s->tasks) {
-                int64_t state = 0;
-                if (t->state.compare_exchange_strong(state, 2)) continue;  // running: its thread reports the cancellation
-                state = 1;
-                if (t->state.compare_exchange_strong(state, 2)) unstarted.push_back(t);
+                if (url_task_cancel_state(t->state) == UrlTaskCancel::kUnstarted) unstarted.push_back(t);
             }
         }
         idle = s->tasks.empty();
@@ -910,6 +907,34 @@ namespace {
 #include "frameworks_small_classes.inl"
 #include "frameworks_ordered_set.inl"
 
+// "*" is any text, "?" any one letter (-[NSString isCaseInsensitiveLike:]).
+bool like16(const std::u16string& text, const std::u16string& pattern) {
+    size_t t = 0, p = 0, star = std::u16string::npos, from = 0;
+    while (t < text.size()) {
+        if (p < pattern.size() && (pattern[p] == u'?' || (pattern[p] != u'*' && compare16(text.substr(t, 1), pattern.substr(p, 1), kCaseInsensitive) == 0))) {
+            ++t, ++p;
+        } else if (p < pattern.size() && pattern[p] == u'*') {
+            star = p++;
+            from = t;
+        } else if (star != std::u16string::npos) {
+            p = star + 1;
+            t = ++from;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.size() && pattern[p] == u'*') ++p;
+    return p == pattern.size();
+}
+
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define ACM(cls, sel, ...) add_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#include "frameworks_invocation.inl"
+#undef M
+#undef CM
+#undef ACM
+
 void register_foundation_more(loader::SymbolResolver& resolver) {
     using objc::IMP;
     using objc::ObjcClass;
@@ -922,12 +947,12 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;
     };
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define AM(cls, sel, ...) add_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define ACM(cls, sel, ...) add_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define AM(cls, sel, ...) add_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define ACM(cls, sel, ...) add_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
 
-    resolver.register_host_symbol("_NSStringFromClass", reinterpret_cast<void*>(+[](ObjcClass* c) -> void* {
+    resolver.register_host_symbol("_NSStringFromClass", ::machlator::x86::host_fn(+[](ObjcClass* c) -> void* {
         return c ? new_text(c->name ? c->name : "") : nullptr;
     }));
 
@@ -1186,19 +1211,21 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             }
             return {kNsNotFound, 0};
         });
-        AM(s, "rangeOfCharacterFromSet:options:", +[](void* self, SEL, void* set, uint64_t opts) -> NsRange {
+        static NsRange (*const first_of)(void*, void*, uint64_t, NsRange) = +[](void* self, void* set, uint64_t opts, NsRange in) -> NsRange {
             const std::u16string t = cf_string_utf16(self);
             const CharSetObj* cs = char_set_of(set);
-            if (opts & kBackwards) {
-                for (size_t i = t.size(); i-- > 0;) {
-                    if (in_set(cs, t[i])) return {i, 1};
-                }
-            } else {
-                for (size_t i = 0; i < t.size(); ++i) {
-                    if (in_set(cs, t[i])) return {i, 1};
-                }
+            in = clamp_range(in, t.size());
+            for (uint64_t n = 0; n < in.length; ++n) {
+                const uint64_t i = in.location + (opts & kBackwards ? in.length - 1 - n : n);
+                if (in_set(cs, t[i])) return {i, 1};
             }
             return {kNsNotFound, 0};
+        };
+        AM(s, "rangeOfCharacterFromSet:options:", +[](void* self, SEL, void* set, uint64_t opts) -> NsRange {
+            return first_of(self, set, opts, {0, kNsNotFound});
+        });
+        AM(s, "rangeOfCharacterFromSet:options:range:", +[](void* self, SEL, void* set, uint64_t opts, uint64_t loc, uint64_t len) -> NsRange {
+            return first_of(self, set, opts, {loc, len});
         });
         AM(s, "compare:options:", +[](void* self, SEL, void* other, uint64_t opts) -> int64_t {
             return compare16(cf_string_utf16(self), cf_string_utf16(other), opts);
@@ -1213,6 +1240,9 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         });
         AM(s, "localizedCaseInsensitiveCompare:", +[](void* self, SEL, void* other) -> int64_t {
             return compare16(cf_string_utf16(self), cf_string_utf16(other), kCaseInsensitive);
+        });
+        AM(s, "isCaseInsensitiveLike:", +[](void* self, SEL, void* other) -> bool {
+            return other && like16(cf_string_utf16(self), cf_string_utf16(other));
         });
         AM(s, "localizedCompare:", +[](void* self, SEL, void* other) -> int64_t {
             return compare16(cf_string_utf16(self), cf_string_utf16(other), 0);
@@ -1429,6 +1459,15 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             }
             return handed_out(r);
         });
+        AM(a, "sortedArrayUsingFunction:context:", +[](CFArrayObj* self, SEL, int64_t (*order)(void*, void*, void*), void* context) -> void* {
+            auto* r = new_owning_array();
+            if (self) {
+                std::vector<void*> v = self->items;
+                if (order) std::stable_sort(v.begin(), v.end(), [&](void* x, void* y) { return order(x, y, context) < 0; });
+                for (void* o : v) arr_insert(r, r->items.size(), o);
+            }
+            return handed_out(r);
+        });
         AM(ma, "sortUsingSelector:", +[](CFArrayObj* self, SEL, SEL sel) {
             if (self && sel) sort_by_selector(self->items, sel);
         });
@@ -1628,6 +1667,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             return set_with(c, objs ? std::vector<void*>(objs, objs + n) : std::vector<void*>());
         });
         CM(s, "setWithObjects:", &mlr_fw_set_with_objects);
+    nil_ended(&mlr_fw_set_with_objects);
         M(s, "init", +[](SetObj* self, SEL) -> void* {
             if (self) set_items(self);
             return self;
@@ -1962,10 +2002,10 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
 #undef CM
 #undef AM
 #undef ACM
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define AM(cls, sel, ...) add_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define ACM(cls, sel, ...) add_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define AM(cls, sel, ...) add_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define ACM(cls, sel, ...) add_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
     // --- NSFileManager -------------------------------------------------------------------------------------------
     {
         ObjcClass* fm = g_cls_nsfilemanager;
@@ -2348,7 +2388,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             return objc::autorelease_object(r);
         });
         // In place of NSObject's own, which AM would leave there.
-        const auto instead = [](const char* sel, auto fn) { objc::register_method(g_cls_nsurl, sel, reinterpret_cast<IMP>(fn)); };
+        const auto instead = [](const char* sel, auto fn) { objc::register_method(g_cls_nsurl, sel, ::machlator::x86::host_fn(fn)); };
         instead("isEqual:", +[](void* self, SEL, void* other) -> bool {
             return self == other || (other && (objc::object_class(other) == g_cls_nsurl || cf_is_string(other)) &&
                                      cf_string_utf8(self) == cf_string_utf8(other));
@@ -2566,9 +2606,11 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         M(in, "read:maxLength:", +[](InputStreamObj* self, SEL, uint8_t* buf, uint64_t max) -> int64_t {
             if (!self || !buf || (self->status != 2 && self->status != 5)) return -1;
             if (self->fd >= 0) {
+                const auto most = static_cast<size_t>(std::min<uint64_t>(max, 1u << 30));
+                const darwin::cold::KernelWrite kernel_write(buf, most);
                 ssize_t n;
                 do {
-                    n = ::read(self->fd, buf, static_cast<size_t>(std::min<uint64_t>(max, 1u << 30)));
+                    n = ::read(self->fd, buf, most);
                 } while (n < 0 && errno == EINTR);
                 if (n < 0) {
                     self->error = errno;
@@ -2673,15 +2715,12 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                return task_obj;
            });
         M(task, "resume", +[](UrlTaskObj* t, SEL) {
-            if (!t) return;
-            int64_t expected = 1;
-            if (!t->state.compare_exchange_strong(expected, 0)) return;
+            if (!t || !url_task_resume_state(t->state)) return;
             start_url_task(t);
         });
         M(task, "cancel", +[](UrlTaskObj* t, SEL) {
             if (!t) return;
-            int64_t running = 0;
-            t->state.compare_exchange_strong(running, 2);
+            if (url_task_cancel_state(t->state) == UrlTaskCancel::kUnstarted) start_url_task(t);
         });
         M(task, "suspend", +[](UrlTaskObj*, SEL) {});
         M(task, "state", +[](UrlTaskObj* t, SEL) -> int64_t { return t ? t->state.load() : 3; });
@@ -2712,6 +2751,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                          objc::lookup_class("NSDate"), objc::lookup_class("NSValue")}) {
         objc::add_protocols(c, {"NSCopying", "NSCoding", "NSSecureCoding"});
     }
+    register_invocation(nsobj, resolver);
     for (ObjcClass* c : {g_cls_nsstring, g_cls_nsdata, g_cls_nsarray, g_cls_nsdict, g_cls_nsset}) {
         objc::add_protocols(c, {"NSMutableCopying"});
     }

@@ -405,6 +405,49 @@ void apply_user_cvars() {
     }
 }
 
+// Unreal's Mac layer takes <bundle>/Contents/UE4/<project>/Binaries/Mac as the folder it started from, or the same under
+// Engine, whichever is there; three folders up from it lie the game's data. Both are empty in a packed game, and a copy can
+// lose empty folders (a zip, a file manager, a phone's cleaner). Then the engine takes the folder with the .app in it, finds
+// no project and ends itself with _Exit(1) half a second after the start (Stray, issue 214). Made again here.
+void restore_base_folder(const std::string& bundle) {
+    namespace fs = std::filesystem;
+    const auto below = [](const fs::path& dir, const char* name) -> fs::path {  // the folder `name` in any case; empty: none
+        std::error_code ec;
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code kind;
+            if (strcasecmp(it->path().filename().c_str(), name) == 0 && it->is_directory(kind)) return it->path();
+        }
+        return {};
+    };
+    if (bundle.empty()) return;
+    const fs::path contents = below(bundle, "Contents");
+    if (contents.empty()) return;
+    for (const char* name : {"UE4", "UE"}) {
+        const fs::path root = below(contents, name);
+        if (root.empty()) continue;
+        std::error_code ec;
+        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            const fs::path binaries = below(it->path(), "Binaries");
+            if (!binaries.empty() && !below(binaries, "Mac").empty()) return;  // as it was packed
+        }
+        fs::path at = root;
+        for (const char* part : {"Engine", "Binaries", "Mac"}) {
+            const fs::path there = below(at, part);
+            at = there.empty() ? at / part : there;
+        }
+        ec.clear();
+        fs::create_directories(at, ec);
+        if (ec) {
+            MLR_LOGW(kTag, "The game's copy has no Binaries/Mac folder and %s cannot be made (%s): the engine will not find its "
+                     "data and end at once", at.c_str(), ec.message().c_str());
+        } else {
+            MLR_LOGW(kTag, "The game's copy had no Binaries/Mac folder (empty, but the engine finds its data from it): %s made",
+                     at.c_str());
+        }
+        return;
+    }
+}
+
 class UnrealModule final : public EngineModule {
 public:
     const char* id() const override { return "unreal"; }
@@ -487,6 +530,7 @@ public:
         ::setenv("MACHLATOR_HEAP_PIECES", "1", /*overwrite=*/0);
         frameworks::register_foundation_extras(resolver);
         frameworks::register_darwin_compat_shims(resolver, dyld);
+        restore_base_folder(g_bundle_dir);
         check_user_resolution();
         log_preferences_settings();
         apply_user_cvars();

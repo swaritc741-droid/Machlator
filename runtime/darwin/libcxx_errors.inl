@@ -42,6 +42,7 @@ private:
 // Never destroyed: the game's static objects may ask after main().
 const std::error_category* guest_generic_category() {
     static const auto* const c = new GuestErrorCategory(false);
+    x86::note_virtual(c, &GuestErrorCategory::message);
     return c->as_std();
 }
 const std::error_category* guest_system_category() {
@@ -64,7 +65,7 @@ std::string error_text(const DarwinErrorCode& ec) {
     if (is_host_category(ec.cat)) return ec.cat->message(ec.val);
     using Message = DarwinString (*)(const void*, int);
     constexpr size_t kMessageSlot = 6;  // after D1, D0, name, default_error_condition and the two equivalent()
-    DarwinString s = (*reinterpret_cast<const Message* const*>(ec.cat))[kMessageSlot](ec.cat, ec.val);
+    DarwinString s = x86::callable((*reinterpret_cast<const Message* const*>(ec.cat))[kMessageSlot])(ec.cat, ec.val);
     std::string out(s.data(), s.size());
     s.destroy();
     return out;

@@ -36,7 +36,7 @@ fun killTest(args: Array<String>) {
     val work = File(args[0])
     val lines = ArrayList<String>()
     val log = { s: String -> println(s); synchronized(lines) { lines += s }; Unit }
-    val s = SteamSession(log)
+    val s = SteamSession(log = log)
     if (!s.connect() || s.logOnAnonymous() != "OK") { println("FAIL  no anonymous session"); exitProcess(1) }
     val game = s.describe(listOf(1007)).single()
     val servers = s.contentServers()

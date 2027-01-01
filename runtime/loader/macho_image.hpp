@@ -86,6 +86,7 @@ struct ParsedImage {
     bool has_main = false;
     uint64_t main_entryoff = 0;
     uint64_t main_stacksize = 0;
+    uint64_t start_vmaddr = 0;  // without LC_MAIN: the start routine of an Intel program (LC_UNIXTHREAD's rip)
 
     std::vector<ParsedSegment> segments;
     std::vector<ParsedDylib> dylibs;

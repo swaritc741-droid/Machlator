@@ -29,6 +29,25 @@ import java.util.zip.Inflater
 open class DmgFormatException(message: String) : IOException(message)
 
 /**
+ * The size decision for one compressed disk-image chunk, without the reader around it: tests/test_dmg runs it on the
+ * PC. [sectorBytes] is handed in so this small unit does not depend on DmgImage.
+ */
+object DmgChunkLimits {
+    const val MAX_COMPRESSED_CHUNK = 256L * 1024 * 1024
+    // One percent covers the small expansion of incompressible bytes in the codecs here (bzip2 is the largest); 64 KiB
+    // more covers their block headers and tables. This is far below the byte-array cap that let a damaged image make
+    // the reader allocate up to 2 GiB for one chunk.
+    const val MAX_STORED_COMPRESSED_CHUNK = MAX_COMPRESSED_CHUNK + MAX_COMPRESSED_CHUNK / 100 + 64 * 1024
+
+    /** Why the chunk is refused, null when its sizes are acceptable. */
+    fun compressedProblem(sectors: Long, length: Long, sectorBytes: Long): String? {
+        if (sectors !in 0L..(MAX_COMPRESSED_CHUNK / sectorBytes)) return "a compressed chunk of $sectors sectors: too large"
+        if (length !in 0L..MAX_STORED_COMPRESSED_CHUNK) return "a compressed chunk stored in $length bytes: too large"
+        return null
+    }
+}
+
+/**
  * The bytes of one partition, read through its chunk table from an open image file. Works without the image's
  * trailer: the installer keeps the table in its journal and goes on reading after the end of the file is cut off.
  */
@@ -81,8 +100,8 @@ class ChunkReader(private val source: ImageSource, chunks: List<DmgImage.Chunk>)
     }
 
     private fun unpacked(c: DmgImage.Chunk, way: ImageSource): ByteArray {
+        DmgChunkLimits.compressedProblem(c.sectors, c.length, DmgImage.SECTOR)?.let { throw DmgFormatException(it) }
         val outLen = c.sectors * DmgImage.SECTOR
-        if (outLen > MAX_COMPRESSED_CHUNK) throw DmgFormatException("a compressed chunk of ${outLen / (1024 * 1024)} MiB: too large")
         val comp = ByteArray(c.length.toInt())
         readSteadily(way, c.offset, comp, 0, comp.size)
         val out = ByteArray(outLen.toInt())
@@ -214,7 +233,6 @@ class ChunkReader(private val source: ImageSource, chunks: List<DmgImage.Chunk>)
     }
 
     companion object {
-        private const val MAX_COMPRESSED_CHUNK = 256L * 1024 * 1024
         private const val READ_TRIES = 4
         private const val RETRY_MS = 250L
         private const val SWITCH_AFTER = 3

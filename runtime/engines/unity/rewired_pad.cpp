@@ -304,7 +304,7 @@ void on_plugin_mapped(loader::LoadedImage& img, const game::RunnerConfig&) {
     frameworks::set_unassigned_pad_player(0);
 }
 
-game::ImageHookRegistration g_plugin_registration(&on_plugin_mapped);
+game::ImageHookRegistration g_plugin_registration(&on_plugin_mapped, game::HookFor::kAnyProcessor);
 
 // 4. A Windows game on Mono converted to a Mac build: a Mac player over the managed libraries of the Windows game
 //    (rewired_files.hpp; found with Risk of Rain 2, pull request 147). Its Rewired takes the pad from Unity's player and has

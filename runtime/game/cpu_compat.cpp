@@ -450,6 +450,7 @@ void patch_tpidrro_reads(loader::LoadedImage* img) {
 #if defined(__aarch64__)
     const auto base = static_cast<uintptr_t>(img->base);
     std::vector<TpidrroSite> sites;
+    std::vector<VerifiedInsnPatch> jit_state;
     size_t skipped = 0;
     std::vector<tpidrro::Range> text;
     const DataInCode data(img);
@@ -461,6 +462,15 @@ void patch_tpidrro_reads(loader::LoadedImage* img) {
             const size_t n = static_cast<size_t>(sec.size / 4);
             text.push_back({reinterpret_cast<uintptr_t>(host), reinterpret_cast<uintptr_t>(host + n)});
             for (size_t i = 0; i < n; ++i) {
+                // mrs Xt, S3_6_C15_C1_5: a register only Apple's processors have, which says whether this thread may write
+                // to MAP_JIT memory now (bit 21 set) or run it. Elsewhere the read is an undefined instruction. MonoMod,
+                // which lays the mods of .NET games over the running program, reads it before it writes code (tModLoader).
+                // Here such memory is always both (darwin_memory.cpp): the read becomes that answer, movz Xt, #0x20, lsl #16.
+                if ((host[i] & 0xFFFFFFE0u) == 0xD53EF1A0u && !data.covers(host + i)) {
+                    jit_state.push_back({"jit_write_state", reinterpret_cast<uintptr_t>(host + i) - base, host[i],
+                                         0xD2A00400u | (host[i] & 31u)});
+                    continue;
+                }
                 if ((host[i] & 0xFFFFFFE0u) != 0xD53BD060u || data.covers(host + i)) continue;  // mrs Xt, TPIDRRO_EL0
                 if ((host[i] & 31u) == 31u) {  // xzr: reads nothing
                     ++skipped;
@@ -469,6 +479,11 @@ void patch_tpidrro_reads(loader::LoadedImage* img) {
                 sites.push_back({reinterpret_cast<uintptr_t>(host + i), host[i]});
             }
         }
+    }
+    if (!jit_state.empty()) {
+        const bool ok = apply_patch_group(base, jit_state.data(), jit_state.size(), "jit_write_state");
+        MLR_LOGI(kTag, "%s: %zu reads of Apple's register for writing to JIT memory %s", img->parsed.path.c_str(), jit_state.size(),
+                 ok ? "now say that it may be written" : "NOT patched (the program will stop with SIGILL at the first one)");
     }
     if (stub_tpidrro_reads(base, img->parsed.path, sites, skipped, false)) return;
     // In place there is no room for a read into x30 (tpidrro_inplace.hpp): those stay.

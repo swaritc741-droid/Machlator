@@ -1,5 +1,6 @@
 #include "darwin_abi.hpp"
 #include "signal_registers.hpp"
+#include "signal_registers_x86.hpp"
 
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -19,6 +20,8 @@
 #include "../core/logger.hpp"
 #include "../game/game_runner.hpp"  // report_fault: the runtime's crash report for a guest-handled fatal signal
 #include "../loader/lazy_code.hpp"
+#include "../x86/guest.hpp"
+#include "no_stop.hpp"
 
 extern "C" bool darwin_is_jit_address(uintptr_t addr);  // darwin_memory.cpp
 
@@ -63,7 +66,8 @@ void darwin_sigset_to_linux(uint32_t dmask, sigset_t* lset) {
     // use (loader/lazy_code.hpp) each such use is a fault on the thread that runs it, and a fault while SIGSEGV is
     // blocked ends the process at once, without a report. So the fault signals are never among those a game blocks then;
     // it cannot tell, since a fault it had blocked would have ended it on a Mac as well.
-    if (loader::lazy_code::wanted()) {
+    // An Intel program's code is translated as it is reached, which rests on faults as well.
+    if (loader::lazy_code::wanted() || x86::active()) {
         sigdelset(lset, SIGSEGV);
         sigdelset(lset, SIGBUS);
     }
@@ -177,12 +181,25 @@ void start_guest_handler_watchdog();
 // Set by darwin_sigaction below (never from a handler) and read by the handler entry; the arming is opt-in with
 // the trace. Declared here because the definition is with the handler entry, further down.
 extern std::atomic<bool> g_watch_guest_handlers;
+bool intel_has_handler(int lsig);
+bool intel_handles_fault(int lsig, uint64_t addr, int code, uint32_t err, x86::Registers& r);
 
 }  // namespace
 
 extern "C" int darwin_sigaction(int sig, const DarwinSigaction* act, DarwinSigaction* oact) {
     int lsig = darwin_sig_to_linux(sig);
     const bool fatal = lsig > 0 && lsig < 65 && runtime_keeps_signal(lsig);
+    if (fatal && lsig != SIGABRT && lsig != SIGSYS && x86::active()) {
+        // An Intel program's own faults come from the translator, with the program's registers (intel_handles_fault); the
+        // signals themselves are the runtime's.
+        const DarwinSigaction previous = g_guest_fatal_actions[lsig];
+        if (act) {
+            g_guest_fatal_actions[lsig] = *act;
+            x86::set_fault_handler(&intel_has_handler, &intel_handles_fault);
+        }
+        if (oact) *oact = previous;
+        return 0;
+    }
     // A plain handler(int) for a fatal signal is wrapped below (trace_guest_fault), so the runtime's crash report is
     // written before the handler runs (the report says so; the handler itself still runs unchanged).
     const bool trace_guest = fatal && act && is_probe_handler(act) && trace_guest_fault(lsig);
@@ -359,6 +376,57 @@ int linux_fault_code_to_darwin(int lsig, int code) {
 
 std::atomic<uint64_t> g_guest_faults_handled{0};
 
+bool intel_has_handler(int lsig) {
+    return lsig > 0 && lsig < 65 && reinterpret_cast<uintptr_t>(g_guest_fatal_actions[lsig].handler) > 1;
+}
+// A fault of the program's own code (a null reference of Mono's or .NET's, a probe of the processor): its handler runs as
+// an ordinary call and may send the thread anywhere. With SA_ONSTACK it runs on the stack the program gave sigaltstack:
+// Mono's handler writes the frame the thread goes on with right below the interrupted stack pointer, where its own frames
+// were while it ran on the same stack (Moonlighter, 2026-12-29: a jump to a number of the game's at the first null
+// reference).
+bool intel_handles_fault(int lsig, uint64_t addr, int code, uint32_t err, x86::Registers& r) {
+    if (!intel_has_handler(lsig)) return false;
+    const DarwinSigaction act = g_guest_fatal_actions[lsig];
+    if (act.sa_flags & 0x0004 /* SA_RESETHAND */) g_guest_fatal_actions[lsig] = {};
+    const int dsig = linux_sig_to_darwin(lsig);
+    const uint64_t n = g_guest_faults_handled.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t at = r.rip;
+    const bool own_stack = (act.sa_flags & 0x0001 /* SA_ONSTACK */) && x86::to_signal_stack();
+    if (n < 4) {  // before it runs: a crash handler of the game's own does not come back
+        MLR_LOGI(kTag, "Fault of the program's code at %#llx, signal %d, address %#llx: its handler %p is called%s (first 4 logged)",
+                 static_cast<unsigned long long>(at), lsig, static_cast<unsigned long long>(addr), act.handler,
+                 own_stack ? " on its signal stack" : "");
+        MLR_LOGI(kTag, "  rax %#llx rcx %#llx rdx %#llx rbx %#llx rsp %#llx rbp %#llx rsi %#llx rdi %#llx",
+                 static_cast<unsigned long long>(r.gpr[0]), static_cast<unsigned long long>(r.gpr[1]),
+                 static_cast<unsigned long long>(r.gpr[2]), static_cast<unsigned long long>(r.gpr[3]),
+                 static_cast<unsigned long long>(r.gpr[4]), static_cast<unsigned long long>(r.gpr[5]),
+                 static_cast<unsigned long long>(r.gpr[6]), static_cast<unsigned long long>(r.gpr[7]));
+    }
+    if (!(act.sa_flags & 0x0040 /* SA_SIGINFO */)) {
+        x86::callable(reinterpret_cast<void (*)(int)>(act.handler))(dsig);
+    } else {
+        DarwinSiginfo info{};
+        info.d_signo = dsig;
+        info.d_code = linux_fault_code_to_darwin(lsig, code);
+        info.d_addr = reinterpret_cast<void*>(addr);
+        DarwinMcontextX86 mc{};
+        mc.trapno = lsig == SIGFPE ? 0 : lsig == SIGTRAP ? 3 : lsig == SIGILL ? 6 : 14;
+        mc.err = err;
+        mc.faultvaddr = addr;
+        registers_to_darwin(r, &mc);
+        DarwinUcontext uc{};
+        uc.uc_mcsize = sizeof mc;
+        uc.uc_mcontext = reinterpret_cast<DarwinMcontext64*>(&mc);
+        x86::callable(reinterpret_cast<void (*)(int, DarwinSiginfo*, DarwinUcontext*)>(act.handler))(dsig, &info, &uc);
+        registers_from_darwin(mc, &r);
+    }
+    if (n < 4) {
+        MLR_LOGI(kTag, "Fault of the program's code at %#llx: its handler goes on at %#llx", static_cast<unsigned long long>(at),
+                 static_cast<unsigned long long>(r.rip));
+    }
+    return true;
+}
+
 // --- A guest crash handler that never returns ----------------------------------------------------------------------
 // A guest's own handler for a fatal signal may block for ever: No Man's Sky 4.70's HandleSignal waits in
 // pthread_mutex_lock, and the game then shows a black window with nothing in the log (mac-experiment/recon/01). Two
@@ -441,6 +509,8 @@ void disarm_guest_handler_watch() {
 // (nxnative's shader translator: another shader failed or came out wrong in every run).
 void call_guest_handler(int lsig, siginfo_t* info, void* uctx) {
     if (lsig <= 0 || lsig >= 65) return;
+    // sent by a thread, not a fault: it may come later (no_stop.hpp)
+    if (info && info->si_code <= 0 && (x86::not_now(lsig, info) || stop_put_off(lsig, info))) return;
     const DarwinSigaction act = g_guest_actions[lsig];
     if (reinterpret_cast<uintptr_t>(act.handler) <= 1) return;
     if (act.sa_flags & 0x0004 /* SA_RESETHAND */) {  // the kernel went back to SIG_DFL when it called us
@@ -457,7 +527,8 @@ void call_guest_handler(int lsig, siginfo_t* info, void* uctx) {
                          (lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGABRT);
     if (!(act.sa_flags & 0x0040 /* SA_SIGINFO */)) {
         if (watched) arm_guest_handler_watch(lsig, info, uctx);
-        reinterpret_cast<void (*)(int)>(act.handler)(dsig);
+        if (x86::active()) x86::call_in_signal(uctx, act.handler, static_cast<uint64_t>(dsig), 0, 0, act.sa_flags & 1 /* SA_ONSTACK */);
+        else reinterpret_cast<void (*)(int)>(act.handler)(dsig);
         if (watched) disarm_guest_handler_watch();
         errno = saved_errno;
         return;
@@ -480,6 +551,24 @@ void call_guest_handler(int lsig, siginfo_t* info, void* uctx) {
             dinfo.d_uid = info->si_uid;
             if (lsig == SIGCHLD) dinfo.d_status = info->si_status;
         }
+    }
+    if (x86::active()) {
+        // The registers are for reading: a thread stopped in the middle of translated code goes on as it was.
+        x86::Registers r{};
+        if (!uctx || !x86::program_state(uctx, &r.rip, r.gpr)) r = {};
+        r.rflags = 0x202;
+        r.fcw = 0x37f;
+        r.mxcsr = 0x1f80;
+        DarwinMcontextX86 own{};
+        registers_to_darwin(r, &own);
+        duc.uc_mcsize = sizeof own;
+        duc.uc_mcontext = reinterpret_cast<DarwinMcontext64*>(&own);
+        if (watched) arm_guest_handler_watch(lsig, info, uctx);
+        x86::call_in_signal(uctx, act.handler, static_cast<uint64_t>(dsig), reinterpret_cast<uint64_t>(&dinfo),
+                            reinterpret_cast<uint64_t>(&duc), act.sa_flags & 1 /* SA_ONSTACK */);
+        if (watched) disarm_guest_handler_watch();
+        errno = saved_errno;
+        return;
     }
 #if defined(__aarch64__)
     if (auto* uc = static_cast<ucontext_t*>(uctx)) {

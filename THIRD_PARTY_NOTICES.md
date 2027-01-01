@@ -3,7 +3,7 @@
 Machlator's own code is under the MIT licence (`LICENSE`). This file lists third-party code that is part of the
 repository or the APK, its licence, and where it is used.
 
-The APK contains the LSFG frame-generation engine and the FSR 4 Lite engine, which are under the GPL-3.0. The APK as a whole is therefore
+The APK contains the LSFG frame-generation engine, the FSR 4 Lite engine and GNU's C++ library, which are under the GPL-3.0. The APK as a whole is therefore
 distributed under the terms of the GPL-3.0 (`GPL-3.0.txt` below); the licences of the other components allow that.
 Its source is the Machlator repository at the tag of the release, <https://github.com/K1rAQu/Machlator>, built with
 `tools/build_apk.py`. Machlator's own code stays available under the MIT licence on its own.
@@ -15,6 +15,8 @@ The APK carries these texts under `assets/licenses/`:
 | `LICENSE.txt` | `LICENSE` |
 | `THIRD_PARTY_NOTICES.md` | this file |
 | `GPL-3.0.txt` | `runtime/third_party/lsfg/LICENSE` |
+| `GCC-RUNTIME-EXCEPTION-3.1.txt` | `runtime/x86/gnu_cxx/COPYING.RUNTIME` |
+| `AArchX-LGPL-2.1.txt` | `runtime/third_party/aarchx/LICENSE` |
 | `DXVK-zlib.txt` | `runtime/third_party/dxbc/LICENSE.md` |
 | `AMD-FidelityFX-MIT.txt` | `runtime/third_party/fsr3/LICENSE.txt` |
 | `AMD-FidelityFX-SDK-MIT.txt` | `runtime/third_party/fsr4lite/AMD-FidelityFX-SDK-MIT.txt` |
@@ -34,6 +36,8 @@ runtime and Darwin interfaces that the runtime provides are written from scratch
 | Component | Licence | Where | In the APK |
 |---|---|---|---|
 | LSFG frame-generation engine | GPL-3.0 | `runtime/third_party/lsfg/` | yes, as the separate `libmlr_lsfg.so` |
+| AArchX (x86_64 → ARM64 translator, Android port) | **LGPL-2.1-or-later** | `runtime/third_party/aarchx/` | yes, as the separate `libocerz.so` |
+| GNU's C++ library, libstdc++ (GCC 15.2.0), as a Mac library for games built for Intel Macs | GPL-3.0 with the GCC Runtime Library Exception 3.1 | `android-app/src/main/assets/x86/libstdc++.6.dylib`, made by `tools/build_gnu_cxx.py` | yes, as `assets/x86/libstdc++.6.dylib` |
 | DXVK DXBC → SPIR-V translator 2.6.2 | zlib | `runtime/third_party/dxbc/` | yes, inside `libmlr_lsfg.so` |
 | Khronos SPIR-V headers (`spirv.hpp`, `GLSL.std.450.h`) | Khronos (MIT-style) | `runtime/third_party/dxbc/include/spirv/thirdparty/` | compiled in |
 | AMD FidelityFX Super Resolution 1 (EASU, RCAS) | MIT | `runtime/graphics/metal/shaders/mtlfx_rcas.comp`, `fsr1_easu.frag`, `fsr1_rcas.frag` | yes, as SPIR-V inside `libmachlator.so` |
@@ -407,6 +411,45 @@ THE SOFTWARE.
 - Licence: Apache License v2.0 with LLVM Exceptions, <https://llvm.org/LICENSE.txt>. The LLVM exception allows
   portions of the runtime that are embedded in object code to be redistributed without the attribution requirements
   of the Apache licence. They are listed here for completeness.
+
+---
+
+## AArchX: LGPL-2.1-or-later
+
+AArchX (<https://github.com/mont127/AArchX>) is a from-scratch x86-64 to arm64 translator for macOS, an open-source
+alternative to Rosetta 2. Machlator carries its translation core (decoder, lifter, arm64 code generator, JIT, signal
+handling) as `runtime/third_party/aarchx/`, ported to Android: the macOS-only parts of the original (dyld shared
+cache, the BSD/Mach syscall layer, the Objective-C bridge, the native-mode bridge) are left out, and `src/mlr_vm.c`,
+`src/mlr_mem.c`, `src/mlr_host.c` make it a part of Machlator's own process. It is built as its own library,
+`libocerz.so` (`build_aarchx` in `tools/build_apk.py`), not linked into `libmachlator.so`; it is opened with `dlopen` only when a
+Mac game whose program is x86_64 only is started, or for the launcher's speed test.
+
+Changes from the upstream sources: `include/ocerz/android_compat.h` (macOS API shims) and `include/ocerz/mlr.h` with
+`src/mlr_*.c` added; conditional compilation for the macOS headers; the memory order, NaN results and flags of some
+instructions in `jit.c` and `cpu.c`; calls between translated code and the process in `abi.c` and `abicall.s`; and
+`tools/macho2elf.py` (Mach-O assembler syntax to ELF, for `leaf.s` and `abicall.s`). The history of
+`runtime/third_party/aarchx/` in Machlator's repository shows every change.
+
+AArchX is licensed under the GNU Lesser General Public License, version 2.1 or (at your option) any later version; the
+text is shipped in the APK as `AArchX-LGPL-2.1.txt` (source: `runtime/third_party/aarchx/LICENSE`).
+
+---
+
+## GNU's C++ library (libstdc++): GPL-3.0 with the GCC Runtime Library Exception
+
+Games built for Intel Macs up to about 2017 use `/usr/lib/libstdc++.6.dylib`, GNU's C++ library, which was a part of macOS.
+`android-app/src/main/assets/x86/libstdc++.6.dylib` is that library made anew: the x86-64 code of the static library of
+GCC 15.2.0 (<https://gcc.gnu.org>, the package 15.2.0-16ubuntu1 of Ubuntu), linked with two files of ours that give it the
+sizes and functions of macOS (`runtime/x86/gnu_cxx/`), and written out as a Mach-O file by `tools/build_gnu_cxx.py`. It is
+used only by such games, whose translated code calls it; nothing of it is linked into Machlator's own libraries. No file of
+Apple's is in it.
+
+- Copyright (C) Free Software Foundation, Inc.
+- Licence: GNU General Public License, version 3 or (at your option) any later version, with the additional permissions of
+  the GCC Runtime Library Exception, version 3.1. The texts are in the APK as `assets/licenses/GPL-3.0.txt` and
+  `assets/licenses/GCC-RUNTIME-EXCEPTION-3.1.txt` (source: `runtime/x86/gnu_cxx/COPYING.RUNTIME`).
+- Source: GCC 15.2.0, <https://ftp.gnu.org/gnu/gcc/gcc-15.2.0/>, directory `libstdc++-v3`; Ubuntu's package `gcc-15`,
+  <https://launchpad.net/ubuntu/+source/gcc-15>; and the files named above in this repository.
 
 ---
 

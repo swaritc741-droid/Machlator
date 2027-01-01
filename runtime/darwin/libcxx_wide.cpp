@@ -34,11 +34,12 @@
 
 #include "../core/logger.hpp"
 #include "../loader/symbol_resolver.hpp"
+#include "../x86/guest.hpp"
 #include "darwin_crt.hpp"
 #include "guest_locale.hpp"
 #include "libcxx_layout.hpp"
 
-namespace machlator::darwin {
+namespace machlator::MLR_LIBCXX_NS {
 namespace {
 
 constexpr const char* kTag = "MLR_CXX";
@@ -47,11 +48,31 @@ constexpr const char* kTag = "MLR_CXX";
 
 // Apple's std::wstring: the same 24-byte alternate layout as std::string with 4-byte characters. Short form: 5
 // characters (4 + terminator), 3 bytes of padding, size in byte 23; long form: pointer, size, allocated count with
-// the top bit set.
+// the top bit set. In an Intel program the size is byte 0, twice the number, and the long form is count | 1, size, pointer.
 struct alignas(8) DarwinWString {
     static constexpr size_t kShortCap = 4;
-    static constexpr uint64_t kLongFlag64 = 1ULL << 63;
     static constexpr size_t kMaxSize = (size_t{1} << 61) - 8;
+    static constexpr const char* kNotation = "{LLL}";
+#ifdef MLR_LIBCXX_X86_LAYOUT
+    static constexpr uint64_t kLongFlag64 = 1;
+    static constexpr uint8_t kLongFlagByte = 1;
+    static constexpr int kShortShift = 1;
+    union {
+        struct {
+            uint8_t size;
+            uint8_t pad[3];
+            wchar_t data[5];
+        } s;
+        struct {
+            size_t cap;
+            size_t size;
+            wchar_t* data;
+        } l;
+    };
+#else
+    static constexpr uint64_t kLongFlag64 = 1ULL << 63;
+    static constexpr uint8_t kLongFlagByte = 0x80u;
+    static constexpr int kShortShift = 0;
     union {
         struct {
             wchar_t data[5];
@@ -64,9 +85,10 @@ struct alignas(8) DarwinWString {
             size_t cap;
         } l;
     };
+#endif
 
-    bool is_long() const { return (s.size & 0x80u) != 0; }
-    size_t size() const { return is_long() ? l.size : static_cast<size_t>(s.size); }
+    bool is_long() const { return (s.size & kLongFlagByte) != 0; }
+    size_t size() const { return is_long() ? l.size : static_cast<size_t>(s.size >> kShortShift); }
     size_t capacity() const { return is_long() ? (l.cap & ~kLongFlag64) - 1 : kShortCap; }
     const wchar_t* data() const { return is_long() ? l.data : s.data; }
     wchar_t* ptr() { return is_long() ? l.data : s.data; }
@@ -75,7 +97,7 @@ struct alignas(8) DarwinWString {
     void init_empty() { std::memset(static_cast<void*>(this), 0, sizeof(*this)); }
     void set_size(size_t n) {
         if (is_long()) l.size = n;
-        else s.size = static_cast<uint8_t>(n);
+        else s.size = static_cast<uint8_t>(n << kShortShift);
     }
     void release() {
         if (is_long() && l.data) guest_free(l.data);
@@ -520,7 +542,14 @@ struct FacetKind {
 };
 template <typename V>
 const void* make_view(const void* host) {
-    return new V(host);
+    const V* const view = new V(host);
+    if constexpr (requires { &V::do_transform; }) x86::note_virtual(view, &V::do_transform);
+    if constexpr (requires { &V::do_grouping; }) {
+        x86::note_virtual(view, &V::do_grouping);
+        x86::note_virtual(view, &V::do_truename);
+        x86::note_virtual(view, &V::do_falsename);
+    }
+    return view;
 }
 const FacetKind* facet_kind(const void* id) {
     static const FacetKind kKinds[] = {
@@ -645,7 +674,7 @@ template <typename C>
 DarwinFpos buffer_seekoff(std::basic_streambuf<C>* sb, int64_t off, std::ios_base::seekdir way, unsigned which) {
     if (is_host_streambuf(sb)) return make_fpos(static_cast<int64_t>(std::streamoff(sb->pubseekoff(off, way, which))));
     using Fn = DarwinFpos (*)(void*, int64_t, int, unsigned);
-    return reinterpret_cast<Fn>((*reinterpret_cast<void***>(sb))[4])(sb, off, static_cast<int>(way), which);
+    return x86::callable(reinterpret_cast<Fn>((*reinterpret_cast<void***>(sb))[4]))(sb, off, static_cast<int>(way), which);
 }
 template <typename C>
 DarwinFpos buffer_seekpos(std::basic_streambuf<C>* sb, const DarwinFpos& pos, unsigned which) {
@@ -653,7 +682,7 @@ DarwinFpos buffer_seekpos(std::basic_streambuf<C>* sb, const DarwinFpos& pos, un
         return make_fpos(static_cast<int64_t>(std::streamoff(sb->pubseekpos(std::streampos(pos.off), which))));
     }
     using Fn = DarwinFpos (*)(void*, DarwinFpos, unsigned);
-    return reinterpret_cast<Fn>((*reinterpret_cast<void***>(sb))[5])(sb, pos, which);
+    return x86::callable(reinterpret_cast<Fn>((*reinterpret_cast<void***>(sb))[5]))(sb, pos, which);
 }
 
 template <typename C>
@@ -769,7 +798,7 @@ void add_host_streambuf_vtable(const void* vptr) {
 
 void register_libcxx_wide_symbols(loader::SymbolResolver& resolver) {
     const auto reg = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("libc++.1.dylib", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("libc++.1.dylib", name, ::machlator::x86::host_fn(ptr));
     };
     const auto data = [&](const char* name, const void* ptr) {
         resolver.register_host_library_symbol("libc++.1.dylib", name, const_cast<void*>(ptr));
@@ -777,17 +806,27 @@ void register_libcxx_wide_symbols(loader::SymbolResolver& resolver) {
 
     // The NDK's own functions and objects. Each declaration names one symbol through its assembler label; the C++ name
     // only has to be its own.
+    // The mangled name of a member function does not say what it returns. These return a std::locale, which is made where the
+    // caller says: a program for Intel gives that address as its first argument, arm64 in a register of its own (Legion TD
+    // 2, log of 2026-12-29: ios_base::getloc wrote through whatever that register had).
+    const auto returning_locale = [](std::string_view host) -> const char* {
+        if (host.ends_with("6getlocEv")) return "m(p)";
+        if (host.ends_with("8pubimbueERKNS_6localeE") || host.ends_with("8ios_base5imbueERKNS_6localeE")) return "m(pp)";
+        return nullptr;
+    };
 #define MLR_CXX_CAT2(a, b) a##b
 #define MLR_CXX_CAT(a, b) MLR_CXX_CAT2(a, b)
-#define MLR_CXX_FN_(id, host, guest) \
-    {                                \
-        void id() __asm__(host);     \
-        reg(guest, &id);             \
+#define MLR_CXX_FN_(id, host, guest)                                                                  \
+    {                                                                                                 \
+        void id() __asm__(host);                                                                      \
+        const void* const fn = reinterpret_cast<const void*>(&id);                                    \
+        const char* const notation = returning_locale(host);                                          \
+        data(guest, notation ? x86::host_fn_noted(fn, notation) : x86::host_fn_any(fn));              \
     }
 #define MLR_CXX_THIS_(id, host, guest)                       \
     {                                                        \
         void id(void*, void*, void*, void*) __asm__(host);   \
-        reg(guest, &returning_this<&id>);                    \
+        data(guest, x86::host_fn_any(reinterpret_cast<const void*>(&returning_this<&id>))); \
     }
 #define MLR_CXX_DATA_(id, host, guest)           \
     {                                            \
@@ -937,4 +976,4 @@ void register_libcxx_wide_symbols(loader::SymbolResolver& resolver) {
     reg("__ZTv0_n24_NSt3__113basic_ostreamIwNS_11char_traitsIwEEED0Ev", &stream_d0_from_ios<&ndk_wostream_d1>);
 }
 
-}  // namespace machlator::darwin
+}  // namespace machlator::MLR_LIBCXX_NS

@@ -57,6 +57,7 @@ def main() -> int:
         ROOT / "runtime" / "loader" / "dyld_compat.cpp",
         ROOT / "runtime" / "darwin" / "darwin_errno_fs.cpp",
         ROOT / "runtime" / "darwin" / "darwin_memory.cpp",
+        ROOT / "runtime" / "core" / "heap_census.cpp",
     ROOT / "runtime" / "darwin" / "cold_memory.cpp",
         ROOT / "runtime" / "darwin" / "darwin_threads.cpp",
         ROOT / "runtime" / "darwin" / "thread_placement.cpp",
@@ -77,6 +78,7 @@ def main() -> int:
         ROOT / "runtime" / "audio" / "audio_converter.cpp",
         # Games run from a PC: the darwin layer's file calls pass through runtime/vfs.
         ROOT / "runtime" / "darwin" / "darwin_commoncrypto.cpp",
+        ROOT / "runtime" / "darwin" / "darwin_cryptor.cpp",
         ROOT / "runtime" / "vfs" / "net_crypto.cpp",
         ROOT / "runtime" / "vfs" / "net_client.cpp",
         ROOT / "runtime" / "vfs" / "net_cache.cpp",

@@ -18,6 +18,15 @@
 
 #include "core/logger.hpp"
 #include "darwin/darwin_sync.hpp"
+#include "x86/guest.hpp"
+
+// No program for Intel here: what darwin_threads.cpp asks of runtime/x86/guest.cpp, answered for an arm64 one.
+namespace machlator::x86 {
+std::atomic<Guest> g_guest{Guest::kArm64};
+namespace detail {
+const void* guest_callable(const void* fn, const char*) { return fn; }
+}  // namespace detail
+}  // namespace machlator::x86
 
 // darwin_threads.cpp is linked for the Mach semaphore / os_unfair_lock entry points; the errno helpers it calls live
 // in darwin_errno_fs.cpp, which drags in the whole file layer, so they are stubbed here (not used by these paths).

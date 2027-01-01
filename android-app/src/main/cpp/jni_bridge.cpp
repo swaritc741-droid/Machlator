@@ -18,6 +18,7 @@
 #include "core/device_info.hpp"
 #include "core/logger.hpp"
 #include "darwin/thread_placement.hpp"
+#include "audio/audio_shim.hpp"
 #include "frameworks/frameworks_core.hpp"
 #include "frameworks/host_net.hpp"
 #include "frameworks/steam_cloud.hpp"
@@ -26,8 +27,10 @@
 #include "game/swift_program.hpp"
 #include "graphics/framegen/lsfg_host.hpp"
 #include "graphics/fsr4lite/fsr4lite_host.hpp"
+#include "graphics/gl/gl_frame_shot.hpp"
 #include "graphics/nfru/nfru_host.hpp"
 #include "graphics/metal/compile_governor.hpp"
+#include "graphics/metal/metal_runtime_away.hpp"
 #include "graphics/metal/metal_runtime_device_readings.hpp"
 #include "graphics/metal/metal_api.hpp"
 #include "graphics/metal/metal_runtime_program.hpp"
@@ -39,6 +42,8 @@
 #include "media/game_recorder.hpp"
 #include "vfs/net_crypto.hpp"
 #include "vfs/net_vfs.hpp"
+#include "x86/guest.hpp"
+#include "x86/speed_test.hpp"
 
 #include <vector>
 
@@ -62,6 +67,9 @@ jstring utf8_to_jstring(JNIEnv* env, const std::string& s) {
 bool g_discord_stub = true;
 // Game setting "Steam DRM-free" (MachlatorJni.nativeSetSteamDrmFree, before nativeRunGame): RunnerConfig::steam_drm_free.
 bool g_steam_drm_free = false;
+// What the offline Steam API says then: the player's Steam ID (0 = the runtime's own) and Steam's language ("" = english).
+uint64_t g_steam_offline_id = 0;
+std::string g_steam_offline_language;
 // Game setting "HDR output" (MachlatorJni.nativeSetHdrOutput, before nativeRunGame): RunnerConfig::hdr_output.
 bool g_hdr_output = false;
 // Game setting "Mac's network address" (MachlatorJni.nativeSetMacAddress, before nativeRunGame): RunnerConfig::mac_address.
@@ -439,7 +447,8 @@ void host_http_impl(const machlator::frameworks::HostHttpRequest& req, machlator
     jobject r = env->CallStaticObjectMethod(
         g_hostnet_cls, g_hostnet_perform, to_bytes(env, req.method), to_bytes(env, req.url), to_byte_arrays(env, names),
         to_byte_arrays(env, values), req.body.empty() ? nullptr : to_bytes(env, req.body.data(), req.body.size()),
-        static_cast<jint>(req.timeout_ms), static_cast<jboolean>(req.follow_redirects ? JNI_TRUE : JNI_FALSE),
+        static_cast<jint>(req.timeout_ms), static_cast<jint>(req.connect_timeout_ms),
+        static_cast<jboolean>(req.follow_redirects ? JNI_TRUE : JNI_FALSE),
         static_cast<jlong>(reinterpret_cast<intptr_t>(req.progress.get())));
     if (env->ExceptionCheck() || !r) {
         const std::string exc = take_jni_exception(env);
@@ -533,7 +542,7 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetHostNet(JNIEnv* env, jclass /*cl
         jclass rc = env->FindClass("com/K1rAQu/Machlator/HostNet$Result");
         if (c && rc) {
             g_hostnet_perform = env->GetStaticMethodID(
-                c, "perform", "([B[B[[B[[B[BIZJ)Lcom/K1rAQu/Machlator/HostNet$Result;");
+                c, "perform", "([B[B[[B[[B[BIIZJ)Lcom/K1rAQu/Machlator/HostNet$Result;");
             g_hostnet_verify = env->GetStaticMethodID(c, "verifyChain", "([[B[B[[BZ)Ljava/lang/String;");
             g_res_status = env->GetFieldID(rc, "status", "I");
             g_res_url = env->GetFieldID(rc, "url", "Ljava/lang/String;");
@@ -576,8 +585,10 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetDiscordStub(JNIEnv* /*env*/, jcl
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetSteamDrmFree(JNIEnv* /*env*/, jclass /*clazz*/, jboolean on) {
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetSteamDrmFree(JNIEnv* env, jclass /*clazz*/, jboolean on, jlong steam_id, jstring language) {
     g_steam_drm_free = (on == JNI_TRUE);
+    g_steam_offline_id = steam_id > 0 ? static_cast<uint64_t>(steam_id) : 0;
+    g_steam_offline_language = jstring_to_std(env, language);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -849,6 +860,8 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeRunGame(
     cfg.gpu_breadcrumbs = (gpu_breadcrumbs == JNI_TRUE);
     cfg.discord_stub = g_discord_stub;
     cfg.steam_drm_free = g_steam_drm_free;
+    cfg.steam_offline_id = g_steam_offline_id;
+    cfg.steam_offline_language = g_steam_offline_language;
     cfg.hdr_output = g_hdr_output;
     cfg.mac_address = g_mac_address;
     cfg.game_gamepad = g_game_gamepad;
@@ -878,6 +891,12 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeRunGame(
         ANativeWindow_release(window);
     }
     return static_cast<jint>(ret);
+}
+
+// The speed test of translated code (IntelGames.kt), in its own process: x86/speed_test.hpp.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSpeedTest(JNIEnv* env, jclass /*clazz*/, jstring program, jint order) {
+    return env->NewStringUTF(machlator::x86::speed_test(jstring_to_std(env, program), order).c_str());
 }
 
 // The game library's question "is there a profile for this bundle?": the profile's id for a CFBundleIdentifier, ""
@@ -1056,6 +1075,16 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetAppFocused(JNIEnv* /*env*/, jcla
     }
 }
 
+// The game's screen is hidden / back (GameActivity.applyHidden, MachlatorJni.HIDDEN_*): 0 = it is shown; hidden, its sound
+// is silent and the game 1 = goes on, 2 = stands still until the screen is back, 3 = has been asked to end.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetScreenHidden(JNIEnv* /*env*/, jclass /*clazz*/, jint how) {
+    using machlator::audio::HiddenSound;
+    using machlator::gfx::metal::AwayWait;
+    machlator::audio::set_screen_hidden(how == 0 ? HiddenSound::kHeard : how == 2 ? HiddenSound::kHeld : HiddenSound::kMuted);
+    machlator::gfx::metal::set_away_wait(how == 2 ? AwayWait::kUntilBack : how == 3 ? AwayWait::kShort : AwayWait::kASecond);
+}
+
 // Android onTrimMemory: the runtime gives back GPU memory it holds without using (docs/runtime-audit.md V1).
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeTrimMemory(JNIEnv* /*env*/, jclass /*clazz*/, jint level) {
@@ -1066,7 +1095,9 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeTrimMemory(JNIEnv* /*env*/, jclass 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeRequestFrameProbe(JNIEnv* env, jclass /*clazz*/, jstring label,
                                                                jstring log_dir) {
-    return machlator::gfx::metal::request_frame_probe(jstring_to_std(env, label), jstring_to_std(env, log_dir)) ? JNI_TRUE : JNI_FALSE;
+    const std::string name = jstring_to_std(env, label), dir = jstring_to_std(env, log_dir);
+    if (machlator::gfx::gl::shows_frames()) return machlator::gfx::gl::request_frame_shot(name, dir) ? JNI_TRUE : JNI_FALSE;
+    return machlator::gfx::metal::request_frame_probe(name, dir) ? JNI_TRUE : JNI_FALSE;
 }
 
 // The player quits: the game is asked to end (frameworks::request_app_quit); nativeQuitState() is 2 when it has.
@@ -1140,6 +1171,11 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetNfruFile(JNIEnv* env, jclass /*c
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetSwiftLibraries(JNIEnv* env, jclass /*clazz*/, jstring dir) {
     machlator::game::set_swift_library_dir(jstring_to_std(env, dir));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetIntelLibraries(JNIEnv* env, jclass /*clazz*/, jstring dir) {
+    machlator::x86::set_library_dir(jstring_to_std(env, dir));
 }
 
 // FSR 4 Lite: out[0] = 0 not chosen, 1 runs on the GPU, 2 on the NPU, 3 being built (FSR 3.1 meanwhile), 4 cannot run

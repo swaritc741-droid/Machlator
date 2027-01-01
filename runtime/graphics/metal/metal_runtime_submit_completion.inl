@@ -335,6 +335,9 @@ bool any_held();
 bool on_own_thread();
 void log_window(double secs, uint64_t frames);
 }  // namespace queue_ahead
+namespace surface_pictures {  // metal_runtime_surface_picture.inl
+void drop(MlrMTLCommandBuffer* cb);
+}
 // The objects `cb` kept alive in its own table (adopt_cb_transient) lose that reference: the GPU is done with the command
 // buffer, or it was never committed.
 void cb_release_kept(MlrMTLCommandBuffer* cb) {
@@ -366,6 +369,7 @@ void cb_recording_done(MlrMTLCommandBuffer* cb, bool finished) {
     cb->xfer.drop();
     cb->scratch.drop();
     delete std::exchange(cb->readback, nullptr);  // made again by the next copy out of a texture, if one comes
+    surface_pictures::drop(cb);
     // Empty since the commit; their memory is not the object's and would stay behind it (the object is freed as memory).
     std::vector<MlrMTLBuffer*>().swap(cb->host_read_writes);
     std::vector<MlrMTLCommandBuffer::StagingCheck>().swap(cb->staging_checks);
@@ -717,7 +721,7 @@ struct ListenerCall {  // a listener block on its way to its queue
 };
 void call_event_listener(void* ev, const EventListener& l) {
     auto* b = static_cast<GuestBlockLiteral*>(l.block);
-    if (b && b->invoke) reinterpret_cast<void (*)(void*, void*, uint64_t)>(b->invoke)(b, ev, l.value);
+    if (b && b->invoke) ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*, uint64_t)>(b->invoke))(b, ev, l.value);
     release_guest_block(l.block);
     g_stat_listeners.fetch_add(1, std::memory_order_relaxed);
 }
@@ -936,7 +940,7 @@ std::string take_stats() {
 void invoke_cb_handlers(std::vector<void*>& handlers, MlrMTLCommandBuffer* cb) {
     for (void* h : handlers) {
         auto* b = static_cast<GuestBlockLiteral*>(h);
-        if (b && b->invoke) reinterpret_cast<void (*)(void*, void*)>(b->invoke)(b, cb);
+        if (b && b->invoke) ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*)>(b->invoke))(b, cb);
         release_guest_block(h);
     }
     handlers.clear();
@@ -1059,7 +1063,7 @@ void drawable_was_presented(MlrCAMetalDrawable* d, int64_t at_ns) {
     g_stat_presented_handlers.fetch_add(hs.size(), std::memory_order_relaxed);
     for (void* h : hs) {
         auto* b = static_cast<GuestBlockLiteral*>(h);
-        if (b && b->invoke) reinterpret_cast<void (*)(void*, void*)>(b->invoke)(b, d);
+        if (b && b->invoke) ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*)>(b->invoke))(b, d);
         release_guest_block(h);
     }
     objc::release_object(d);
@@ -1374,7 +1378,7 @@ void drawable_add_presented_handler(MlrCAMetalDrawable* d, objc::SEL, void* bloc
     void* copy = darwin_Block_copy(block);
     if (d->presented_time > 0.0) {  // already presented
         auto* b = static_cast<GuestBlockLiteral*>(copy);
-        if (b && b->invoke) reinterpret_cast<void (*)(void*, void*)>(b->invoke)(b, d);
+        if (b && b->invoke) ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*)>(b->invoke))(b, d);
         release_guest_block(copy);
         return;
     }

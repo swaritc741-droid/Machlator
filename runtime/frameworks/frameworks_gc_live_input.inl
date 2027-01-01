@@ -64,7 +64,7 @@ objc::ObjcClass* g_cls_gc_list = nullptr;
 
 template <typename F>
 void gc_method(objc::ObjcClass* cls, const char* sel, F fn) {
-    objc::register_method(cls, sel, reinterpret_cast<objc::IMP>(+fn));
+    objc::register_method(cls, sel, ::machlator::x86::host_fn(+fn));
 }
 
 GCElementObj* gc_live_element(const GCGamepadObj* gp, int i) {
@@ -407,8 +407,8 @@ void* gc_input_back_right(int64_t position) {
     return framework_string_constant(position > 0 ? "Back Right Button 1" : "Back Right Button 0");
 }
 void register_gc_live_symbols(loader::SymbolResolver& resolver) {
-    resolver.register_host_library_symbol("GameController", "_GCInputBackLeftButton", reinterpret_cast<void*>(&gc_input_back_left));
-    resolver.register_host_library_symbol("GameController", "_GCInputBackRightButton", reinterpret_cast<void*>(&gc_input_back_right));
+    resolver.register_host_library_symbol("GameController", "_GCInputBackLeftButton", ::machlator::x86::host_fn(&gc_input_back_left));
+    resolver.register_host_library_symbol("GameController", "_GCInputBackRightButton", ::machlator::x86::host_fn(&gc_input_back_right));
     for (const auto& [sym, name] : std::initializer_list<std::pair<const char*, const char*>>{
              {"_GCInputLeftPaddle", "Left Paddle"}, {"_GCInputRightPaddle", "Right Paddle"}}) {
         resolver.register_host_library_symbol("GameController", sym, new void*(framework_string_constant(name)));

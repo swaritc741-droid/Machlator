@@ -489,20 +489,22 @@ private fun testTexts() {
 private fun testPrefs() {
     // A settings file from before the overlay had settings: the old behaviour (no pause, the right edge).
     val old = OverlayPrefs().apply { read { null } }
-    check(!old.pauseOnOpen && !old.leftSide, "without keys: no pause, the panel at the right")
+    check(!old.pauseOnOpen && !old.stillWhenHidden && !old.leftSide, "without keys: no pause, a hidden game goes on, the panel at the right")
     val p = OverlayPrefs()
     p.pauseOnOpen = true
+    p.stillWhenHidden = true
     p.leftSide = true
     val file = HashMap<String, String>()
     p.write { k, v -> file[k] = v }
     eq(file[OverlayPrefs.K_PAUSE], "true", "the pause is written under its key")
     eq(file[OverlayPrefs.K_SIDE], "left", "the side is written under its key")
-    eq(file.size, 2, "two keys and no more")
+    eq(file[OverlayPrefs.K_STILL], "true", "standing still is written under its key")
+    eq(file.size, 3, "three keys and no more")
     val back = OverlayPrefs().apply { read { file[it] } }
-    check(back.pauseOnOpen && back.leftSide, "written and read back")
+    check(back.pauseOnOpen && back.stillWhenHidden && back.leftSide, "written and read back")
     val odd = OverlayPrefs().apply { read { if (it == OverlayPrefs.K_SIDE) " LEFT " else "yes" } }
-    check(!odd.pauseOnOpen && !odd.leftSide, "values this build does not know read as the defaults")
-    check(OverlayPrefs.K_PAUSE.startsWith("overlay_") && OverlayPrefs.K_SIDE.startsWith("overlay_"), "the keys cannot meet another setting's")
+    check(!odd.pauseOnOpen && !odd.stillWhenHidden && !odd.leftSide, "values this build does not know read as the defaults")
+    check(listOf(OverlayPrefs.K_PAUSE, OverlayPrefs.K_STILL, OverlayPrefs.K_SIDE).all { it.startsWith("overlay_") }, "the keys cannot meet another setting's")
 }
 
 private fun testState() {

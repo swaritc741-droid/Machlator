@@ -67,7 +67,8 @@ void keep_menu_events(const loader::LoadedImage& img) {
     if (!places.missing.empty()) {
         MLR_LOGW(kTag, "Another build of the game (not found: %s): it runs unchanged and may lose presses in the menus opened "
                  "from its world while it draws fewer than 60 pictures a second", places.missing.c_str());
-        for (const std::string& line : looks_like_them(code, text->size / 4, reinterpret_cast<uint64_t>(code), places.manager)) {
+        const size_t turn = places.update ? static_cast<size_t>((places.update - reinterpret_cast<uint64_t>(code)) / 4) : SIZE_MAX;
+        for (const std::string& line : looks_like_them(code, text->size / 4, reinterpret_cast<uint64_t>(code), places.manager, turn)) {
             MLR_LOGI(kTag, "%s", line.c_str());
         }
         return;
@@ -82,8 +83,8 @@ void keep_menu_events(const loader::LoadedImage& img) {
     };
     if (!game::redirect_calls(img, calls, std::size(calls), "control_menu_events")) return;
     MLR_LOGI(kTag, "Menu events are kept until a picture shows them (key manager's turn +0x%llx, start of a picture +0x%llx, "
-             "%zu keys at 0x%zx%s)", static_cast<unsigned long long>(places.update - img.base),
-             static_cast<unsigned long long>(places.picture - img.base), places.lists.keys, places.lists.at,
+             "%zu keys at 0x%zx in %zu lists%s)", static_cast<unsigned long long>(places.update - img.base),
+             static_cast<unsigned long long>(places.picture - img.base), places.lists.keys, places.lists.at, places.lists.count,
              places.by_meaning ? "; another build, its places were found by what they do" : "");
 }
 

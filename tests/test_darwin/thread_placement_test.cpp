@@ -79,6 +79,45 @@ static void masks() {
     CHECK(pick_masks({}, all, 2) == Masks{});
 }
 
+// The busiest frame thread's own core, while the phone holds the other fast cores down.
+static void lead() {
+    const std::vector<CoreClass> oppo = {{2016000, cores({0, 1}), 569}, {2803200, cores({5, 6}), 792},
+                                         {3014400, cores({2, 3, 4}), 852}, {3206400, cores({7}), 1024}};
+    const CoreMask frame = cores({2, 3, 4, 7});
+    CHECK(lead_cores(oppo, {1080000, 2210000, 2210000, 3206400}, frame, 2) == cores({7}));
+    CHECK(lead_cores(oppo, {1080000, 2210000, 2210000, 3206400}, frame, 4) == cores({7}));
+    CHECK(lead_cores(oppo, {1080000, 2210000, 2210000, 3206400}, frame, 5) == 0);      // four others on three cores
+    CHECK(lead_cores(oppo, {2016000, 2803200, 3014400, 3206400}, frame, 2) == 0);      // nothing is held down
+    CHECK(lead_cores(oppo, {1080000, 2210000, 2210000, 2000000}, frame, 2) == 0);      // the fastest core is held down too
+    CHECK(lead_cores(oppo, {0, 0, 0, 0}, frame, 2) == 0);                              // the files are closed
+    CHECK(lead_cores(oppo, {}, frame, 2) == 0);
+    CHECK(lead_cores(oppo, {1080000, 2210000, 2210000, 3206400}, cores({2, 3, 4}), 2) == 0);  // core 7 is not the game's
+    CHECK(lead_cores(oppo, {1080000, 2210000, 2210000, 3206400}, 0, 2) == 0);
+    CHECK(lead_cores(k8Elite, {2000000, 4320000}, cores({6, 7}), 2) == 0);             // both frame cores are alike
+    // Without cpu_capacity the clocks alone decide.
+    CHECK(lead_cores(k8sGen4, {2016000, 2803200, 2210000, 3206400}, frame, 2) == cores({7}));
+    CHECK(lead_cores(k8sGen4, {2016000, 2803200, 2500000, 3206400}, frame, 2) == 0);
+}
+
+// A loading game: the main thread alone keeps a core busy.
+static void solo() {
+    SoloJudge j;
+    CHECK(!j.tick(0.97));
+    CHECK(j.tick(0.97));
+    CHECK(j.tick(0.55) && j.tick(0.55) && j.tick(0.70));  // two short waits do not end it
+    CHECK(j.tick(0.10) && j.tick(0.10) && !j.tick(0.10));
+    CHECK(!j.tick(0.90) && !j.tick(0.80) && !j.tick(0.90));
+    const std::vector<CoreClass> oppo = {{2016000, cores({0, 1}), 569}, {2803200, cores({5, 6}), 792},
+                                         {3014400, cores({2, 3, 4}), 852}, {3206400, cores({7}), 1024}};
+    const CoreMask all = 0xFF;
+    CHECK(lead_cores(oppo, {1080000, 2320000, 2320000, 3206400}, all, 1) == cores({7}));
+    CHECK(lead_cores(k8Elite, {2000000, 4320000}, all, 1) == cores({6, 7}));
+    CHECK(lead_cores(k8Elite, {3532800, 4320000}, all, 1) == 0);
+    CHECK(free_cores(all, cores({7})) == cores({0, 1, 2, 3, 4, 5, 6}));
+    CHECK(free_cores(all, 0) == all);
+    CHECK(free_cores(cores({4, 5, 6, 7}), cores({7})) == cores({4, 5, 6, 7}));  // few cores: nothing to keep off
+}
+
 static void compile_threads() {
     const CoreMask all = 0xFF;
     const std::vector<CoreClass> k4x4 = {{2000000, cores({0, 1, 2, 3})}, {2600000, cores({4, 5, 6, 7})}};
@@ -235,6 +274,37 @@ static void roles() {
     CHECK(r[5] == Role::kFrame && r[0] == Role::kFrame && r[4] == Role::kFree);
 }
 
+// An engine that names no thread (Dying Light, log of 2026-12-30): all of them carry the first one's name.
+static void unnamed_roles() {
+    std::vector<ThreadInfo> ts;
+    const double share[] = {0.18, 0.94, 0.93, 0.83, 0.48, 0.47, 0.46, 0.44, 0.43, 0.02};
+    for (int i = 0; i < 10; ++i) {
+        ts.push_back(thread(17507 + i, "MachlatorGame", share[i]));
+        ts.back().unnamed = true;
+        ts.back().commits = i >= 4 && i < 9;  // five encode in parallel
+    }
+    ts[0].main = ts[0].presents = true;
+    std::vector<Role> r = assign_roles(ts);
+    for (int i = 0; i < 4; ++i) CHECK(r[static_cast<size_t>(i)] == Role::kFrame);
+    for (int i = 4; i < 10; ++i) CHECK(r[static_cast<size_t>(i)] == Role::kFree);
+    // One of the three does less for a while and stays; one that never was one needs more than that.
+    for (int i = 0; i < 4; ++i) ts[static_cast<size_t>(i)].before = Role::kFrame;
+    ts[3].share = 0.55, ts[4].share = 0.55;
+    r = assign_roles(ts);
+    CHECK(r[3] == Role::kFrame && r[4] == Role::kFree);
+    ts[3].share = 0.45;
+    CHECK(assign_roles(ts)[3] == Role::kFree);
+    // Workers the game has named are a pool, however busy.
+    for (ThreadInfo& t : ts) t.unnamed = false;
+    ts[1].before = Role::kFree;
+    CHECK(assign_roles(ts)[1] == Role::kFree);
+    // Busy with work no frame waits for.
+    ts[1].unnamed = ts[2].unnamed = true;
+    ts[1].low_class = true, ts[2].compiles = true;
+    r = assign_roles(ts);
+    CHECK(r[1] == Role::kBackground && r[2] == Role::kBackground);
+}
+
 static void compiler_roles() {
     std::vector<ThreadInfo> ts;
     for (int i = 0; i < 6; ++i) ts.push_back(thread(18885 + i, "MachlatorGame", 0.1));
@@ -242,6 +312,7 @@ static void compiler_roles() {
     ts[1].presents = ts[1].commits = true;
     ts[2].compiles = ts[3].compiles = true, ts[2].share = ts[3].share = 0.98;
     ts[0].compiles = true;  // the main thread stays what it is, whatever it compiles
+    for (ThreadInfo& t : ts) t.unnamed = true;
     const std::vector<Role> r = assign_roles(ts);
     CHECK(r[0] == Role::kFrame && r[1] == Role::kFrame);
     CHECK(r[2] == Role::kBackground && r[3] == Role::kBackground);
@@ -296,6 +367,32 @@ static void boost() {
         for (int i = 0; i < 100; ++i) CHECK(b.tick(in(33, 5, 4)) == Event::kNone);
         for (int i = 0; i < 100; ++i) CHECK(b.tick(in(16.6, 5, 9)) == Event::kNone);
         CHECK(!b.active());
+    }
+    {  // Divinity: 34 ms a frame, 5 ms on the busiest thread, 53 ms on all of them: each waits for the one before.
+        auto chain = [](double period, double gpu, double cpu, double all) {
+            BoostInput v = in(period, gpu, cpu);
+            v.all_cpu_ms = all;
+            return v;
+        };
+        BoostController b;
+        for (int i = 0; i < 2; ++i) CHECK(b.tick(chain(45, 1.5, 5, 53)) == Event::kNone);
+        CHECK(b.tick(chain(45, 1.5, 5, 53)) == Event::kTrial);
+        for (int i = 0; i < 4; ++i) CHECK(b.tick(chain(28, 1.3, 5, 45)) == Event::kNone);
+        CHECK(b.tick(chain(28, 1.3, 5, 45)) == Event::kKept);
+        for (int i = 0; i < 100; ++i) CHECK(b.tick(chain(34, 1.5, 5, 50)) == Event::kNone);
+        CHECK(b.active());
+        // Little work on all threads together, or a GPU with half a frame to do: as before.
+        for (int i = 0; i < 3; ++i) CHECK(b.tick(chain(34, 1.5, 5, 12)) == Event::kNone);
+        CHECK(b.tick(chain(34, 1.5, 5, 12)) == Event::kOff);
+        for (int i = 0; i < 100; ++i) CHECK(b.tick(chain(34, 20, 5, 50)) == Event::kNone);
+        // A game with a limit of 30 of its own: tried now and then, never kept.
+        BoostController c;
+        int boosted = 0;
+        for (int i = 0; i < 600; ++i) {
+            c.tick(chain(33.1, 2, 5, 40));
+            boosted += c.active();
+        }
+        CHECK(boosted < 40);
     }
     {  // Heat ends it at once and for a while; a pause (loading) ends it too.
         BoostController b;
@@ -424,9 +521,12 @@ static void boost() {
 int main() {
     darwin_priorities();
     masks();
+    lead();
+    solo();
     compile_threads();
     game_compilers();
     roles();
+    unnamed_roles();
     compiler_roles();
     boost();
     std::printf("thread_placement_test: %d checks, %d failed\n", g_checks, g_failed);

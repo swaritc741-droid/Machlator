@@ -23,7 +23,8 @@ import java.util.Locale
  *
  * With a real controller it is that one's own gyroscope, when Android offers it (DualSense, DualShock 4, Switch Pro), and
  * the turn goes to its right stick ([toPad], GyroStick). A controller that is part of the device, as on a handheld console,
- * turns with the screen: there it is the device's.
+ * turns with the screen: there it is the device's. So does a telescopic controller clamped to the phone, or any other
+ * controller Android reports without a gyroscope of its own: the device's gyroscope then turns its right stick.
  */
 class GyroAim(
     private val activity: Activity,
@@ -49,14 +50,16 @@ class GyroAim(
     /** Listens for the on-screen controls, or with [controllers] for the real ones that play; none of them turns: it stops. */
     fun start(controllers: List<InputDevice> = emptyList()) {
         val want = if (controllers.isEmpty()) ofDevice(false)
-        else controllers.firstNotNullOfOrNull { ofController(it) } ?: if (controllers.any { !it.isExternal }) ofDevice(true) else null
+        else controllers.firstNotNullOfOrNull { ofController(it) } ?: ofDevice(true)
         val now = source
         if (want != null && now != null && want.toPad == now.toPad && want.controller?.id == now.controller?.id) return
         stop()
         if (controllers.isNotEmpty()) {
             report("Gyroscope aiming: " + when {
-                want == null -> "no gyroscope in the connected controller"
-                want.controller == null -> "the device's own gyroscope, with its built-in controller"
+                want == null -> "no gyroscope in the connected controller or the device"
+                want.controller == null ->
+                    if (controllers.any { !it.isExternal }) "the device's own gyroscope, with its built-in controller"
+                    else "the device's own gyroscope, with the connected controller"
                 else -> "the gyroscope of '${want.controller.name}'"
             })
         }

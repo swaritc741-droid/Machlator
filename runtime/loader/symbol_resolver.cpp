@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include "../core/logger.hpp"
+#include "../x86/guest.hpp"
 
 namespace machlator::loader {
 namespace {
@@ -93,6 +94,14 @@ void SymbolResolver::register_host_library_symbol(
     // of darwin_compat_shims instead of the Mach thread suspension of darwin_libsystem_ext that replaces them.
     auto [it, inserted] = host_symbols_.try_emplace(name, addr);
     if (!inserted && replaced != nullptr && it->second == replaced) it->second = addr;
+}
+
+void SymbolResolver::replace_host_symbol(const std::string& name, void* addr) {
+    WriteLock lock(tables_lock_);
+    for (auto& [lib, symbols] : lib_symbols_) {
+        if (auto it = symbols.find(name); it != symbols.end()) it->second = addr;
+    }
+    host_symbols_[name] = addr;
 }
 
 bool SymbolResolver::has_library(const std::string& lib_basename) const {
@@ -214,9 +223,21 @@ bool SymbolResolver::lookup_tables(const std::string& base, const std::string& s
 // pthread_cancel ends the thread. Nothing here ends one there, so the second name is the first. What .NET builds into a
 // program (NativeAOT) calls the second kind throughout; until 0.6.35 all but close were unresolved, and Hytale's client got 0
 // for the descriptor of every file it opened: "End of Central Directory record not found" about a sound archive.
+//
+// An Intel program has more of them: a function that changed kept its name for old programs and got one with a suffix for
+// the rest ("stat$INODE64", "fopen$DARWIN_EXTSN", "select$1050"). The new form is the only one arm64 ever had.
 static std::string cancellable_name(const std::string& sym_name) {
-    static constexpr std::string_view kSuffix = "$NOCANCEL";
-    return sym_name.ends_with(kSuffix) ? sym_name.substr(0, sym_name.size() - kSuffix.size()) : std::string();
+    std::string name = sym_name;
+    const auto drop = [&name](std::string_view suffix) {
+        if (!name.ends_with(suffix)) return false;
+        name.resize(name.size() - suffix.size());
+        return true;
+    };
+    bool cut = drop("$NOCANCEL");
+    if (x86::active()) {
+        while (drop("$INODE64") || drop("$UNIX2003") || drop("$DARWIN_EXTSN") || drop("$1050") || drop("$NOCANCEL")) cut = true;
+    }
+    return cut ? name : std::string();
 }
 
 void* SymbolResolver::find(const std::string& lib_name, const std::string& sym_name) const {
@@ -239,6 +260,14 @@ void* SymbolResolver::resolve(const std::string& lib_name, const std::string& sy
     }
 
     if (weak_import) {
+        // Not every class of the runtime has a linker symbol of its own. A strong import finds the class by its name (the
+        // unresolved handler); a weak one has to as well, or the program takes the class for missing. Unity 2017 for Intel
+        // imports AVFoundation this way (Blasphemous had no movies, issue 276), LWJGL its NSOpenGLPixelFormat (issue 275).
+        const bool metaclass = sym_name.rfind("_OBJC_METACLASS_$_", 0) == 0;
+        if (metaclass || sym_name.rfind("_OBJC_CLASS_$_", 0) == 0) {
+            const ClassFinder finder = class_finder_.load(std::memory_order_acquire);
+            if (void* const cls = finder ? finder(sym_name.c_str() + (metaclass ? 18 : 14), metaclass) : nullptr) return cls;
+        }
         // Visible on purpose: a weak import nobody provides is null, and code that calls it unchecked jumps to 0.
         MLR_LOGW(kTag, "Weak import unresolved (null): %s (%s)", sym_name.c_str(), lib_name.c_str());
         return nullptr;

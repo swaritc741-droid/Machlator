@@ -153,7 +153,7 @@ void return_loop() {
                 if (!r.quit.load(std::memory_order_acquire)) {
                     objc::AutoreleasePoolScope pool;
                     // A plain completion handler takes no argument, one asked for by type is told which: x1 either way.
-                    reinterpret_cast<void (*)(void*, int64_t)>(static_cast<Block*>(p.handler)->invoke)(p.handler, p.type);
+                    ::machlator::x86::callable(reinterpret_cast<void (*)(void*, int64_t)>(static_cast<Block*>(p.handler)->invoke))(p.handler, p.type);
                 }
             }
             if (p.handler) darwin_Block_release(p.handler);
@@ -191,7 +191,7 @@ struct PcmObj : ObjcObject {
     AudioBufferList* abl_whole() { return whole.empty() ? nullptr : reinterpret_cast<AudioBufferList*>(whole.data()); }
     ~PcmObj() {
         if (on_free) {
-            reinterpret_cast<void (*)(void*, const AudioBufferList*)>(static_cast<Block*>(on_free)->invoke)(on_free, abl());
+            ::machlator::x86::callable(reinterpret_cast<void (*)(void*, const AudioBufferList*)>(static_cast<Block*>(on_free)->invoke))(on_free, abl());
             darwin_Block_release(on_free);
         }
         std::free(memory);
@@ -355,7 +355,7 @@ int32_t run_effect(void* ctx, uint64_t sample_time, double rate, uint32_t frames
     uint32_t flags = 0;
     // AUInternalRenderBlock(actionFlags, timestamp, frameCount, outputBusNumber, outputData, realtimeEvents, pullInputBlock)
     using Render = int32_t (*)(void*, uint32_t*, const AudioTimeStamp*, uint32_t, int64_t, AudioBufferList*, const void*, void*);
-    const int32_t rc = reinterpret_cast<Render>(static_cast<Block*>(e->block)->invoke)(e->block, &flags, &ts, frames, 0, list,
+    const int32_t rc = ::machlator::x86::callable(reinterpret_cast<Render>(static_cast<Block*>(e->block)->invoke))(e->block, &flags, &ts, frames, 0, list,
                                                                                          nullptr, &from);
     if (rc != 0) {
         if (!e->failed.exchange(true)) MLR_LOGW(kTag, "The program's audio unit answers %d: no sound of it (said once)", rc);
@@ -469,7 +469,7 @@ int32_t block_input(audio::AudioConverter*, uint32_t* packets, AudioBufferList* 
     auto* in = static_cast<BlockInput*>(user);
     using Fn = void* (*)(void*, uint32_t, int64_t*);
     in->status = 0;
-    auto* b = static_cast<PcmObj*>(reinterpret_cast<Fn>(static_cast<Block*>(in->block)->invoke)(in->block, *packets, &in->status));
+    auto* b = static_cast<PcmObj*>(::machlator::x86::callable(reinterpret_cast<Fn>(static_cast<Block*>(in->block)->invoke))(in->block, *packets, &in->status));
     if (in->status == 1) return kNoDataNow;
     if (in->status != 0 || !b || b->length == 0) {
         in->status = 2;
@@ -569,8 +569,8 @@ void sound_engine_forget(void* engine) {
 
 // --- Registration ------------------------------------------------------------------------------------------------------------------
 // The rest of the arguments is the function: the text of one may have commas outside brackets.
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<objc::IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<objc::IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
 
 namespace {
 

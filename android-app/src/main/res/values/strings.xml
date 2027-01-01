@@ -17,7 +17,6 @@
     <string name="closing_it_here_loses">If its picture is gone, it is stuck. Closing it here ends it at once: progress that is not saved is lost.</string>
     <string name="close_the_game">Close the game</string>
     <string name="a_game_is_running_close_it">A game is running. Close it first.</string>
-    <string name="a_game_protected_by_steam_s">A game protected by Steam\'s DRM wrapper will download but not start; the wrapper is not removed.</string>
     <string name="a_game_thread_that_waits_for">A game thread that waits for the next frame by reading the clock over and over keeps a core busy, as before; without this it sleeps in short steps. To compare load and smoothness.</string>
     <string name="a_large_game_takes_a_minute">A large game takes a minute or two to start.</string>
     <string name="a_reset_brings_them_back_if">A reset brings them back; if a shader really crashes the GPU, it is disabled again after two faults.\n%1$s</string>
@@ -156,6 +155,39 @@
     <string name="delete_the_nfru_network">Delete the NFRU network?</string>
     <string name="download_the_nfru_network">Download the NFRU network?</string>
     <string name="downloading_the_nfru_network">Downloading the NFRU network</string>
+    <string name="fetching_dotnet">Downloading .NET from Microsoft</string>
+    <string name="folder_game_dotnet">%1$s runs on Microsoft\'s .NET: about 30 MB more are downloaded from Microsoft for it.</string>
+    <string name="folder_game_needs">%1$s does not start without %2$s: install %2$s into the same folder (%3$s).</string>
+    <string name="free_game_add">Add to account</string>
+    <string name="free_game_not_added">Steam did not add %1$s to your account: %2$s</string>
+    <string name="free_game_to_account">%1$s is free on Steam, but it is not on your account yet. Machlator will add it there, as the Install button of Steam does, and then download it.</string>
+    <string name="intel_can_be_tried">Such games can be tried: Settings → Games for Intel Macs.</string>
+    <string name="intel_games">Games for Intel Macs</string>
+    <string name="intel_note">Built for Intel Macs only: its code is translated while it runs. This is experimental.</string>
+    <string name="intel_speed">Speed of translated code</string>
+    <string name="intel_speed_average">Average</string>
+    <string name="intel_speed_failed">The test ended early: %1$s</string>
+    <string name="intel_speed_legend">100 % means as fast as the phone\'s own code. The first number is how games run; the second is without keeping the order of memory accesses (a switch in the game\'s Debug section: faster, but a game may crash).</string>
+    <string name="intel_speed_measure">Speed test</string>
+    <string name="intel_speed_note">Runs the same tasks as the phone\'s own code and as Intel code. Takes about 20 seconds.</string>
+    <string name="intel_speed_running">Measuring…</string>
+    <string name="intel_speed_start">Start</string>
+    <string name="intel_store_mark">For Intel Macs: the code is translated, experimental</string>
+    <string name="intel_switch">Games for Intel Macs (experimental)</string>
+    <string name="intel_switch_note">Shows and starts games that were built only for Intel Macs. Their code is translated while they run, so they are slower, and some will not start. Games for Apple silicon run as before.</string>
+    <string name="intel_task_back">System sort</string>
+    <string name="intel_task_calls">Function calls</string>
+    <string name="intel_task_double">Double precision</string>
+    <string name="intel_task_float">Floating point</string>
+    <string name="intel_task_locks">Locks between threads</string>
+    <string name="intel_task_numbers">Whole numbers</string>
+    <string name="intel_task_objects">Objects and virtual calls</string>
+    <string name="intel_task_small">Many small functions</string>
+    <string name="intel_task_sorting">Sorting</string>
+    <string name="intel_task_system">System functions</string>
+    <string name="intel_task_unpacking">Unpacking data</string>
+    <string name="intel_task_vectors">Vectors and matrices</string>
+    <string name="intel_verdict">Intel, experimental</string>
     <string name="nfru_files_are_in_components">Install the NFRU files in Components</string>
     <string name="nfru_in_short">NFRU (a test): like FSR 3.1, but Arm\'s small neural network on the phone\'s NPU puts the frame together. Needs the MetalFX upscaler in the game, and the network and the NPU files in Components.</string>
     <string name="nfru_needs_its_files">NFRU needs its network and the NPU files, installed in the launcher (Components) before the game starts</string>
@@ -168,6 +200,8 @@
     <string name="switch_shaders_steady">Games packed by nxnative: shaders compiled ahead go one or two at a time and stay off the fastest cores, so the phone heats up less. \"0\" = up to four at once on any core.</string>
     <string name="switch_limit_at_present">Games packed by nxnative: the frame rate limit is held where the picture is shown, for even frames. \"0\" = held where the game asks for the next picture, as before.</string>
     <string name="switch_factory_objects">Games packed by nxnative: files, texts and shader descriptions the runtime has read for the game are freed after use. \"0\" = they stay in memory until the game ends.</string>
+    <string name="switch_fetch_readers">On by default, Turnip only: in games whose shaders read back the frame they are drawing (Sniper Elite 4, Paralives, Saleblazers), only the draws that read it wait for the drawing before them. Without the tick every draw of such a pass does, as up to 0.6.51, which is slower. Untick if light, sky or objects look wrong, and compare. Has no effect in other games.</string>
+    <string name="switch_gl_wait">On by default, for OpenGL games: the game goes on with its next frame while the graphics chip is still drawing this one. Without the tick it waits for the chip at the end of every frame, as up to 0.6.62, which is slower. Untick if the picture flickers or shows parts of an older frame.</string>
     <string name="switch_mesh_shaders">On by default: what a game draws with mesh shaders (grass, leaves, ground in some games) goes through the graphics driver\'s own mesh shaders, if it offers VK_EXT_mesh_shader. \"0\" = it is worked out by compute shaders, as on drivers without them (see MACHLATOR_MESH_FALLBACK).</string>
     <string name="switch_mesh_fallback">On by default: where the graphics driver has no mesh shaders (VK_EXT_mesh_shader), or MACHLATOR_MESH_SHADERS is \"0\", what a game draws with them is worked out by compute shaders in front of the render pass. \"0\" = those draws are left out, as up to 0.6.10.</string>
     <string name="switch_metal4_scaler">Games packed by nxnative whose settings ask for MetalFX: the picture is enlarged by MetalFX. \"0\" = the game does not find it and enlarges the picture its own way.</string>
@@ -200,13 +234,24 @@
     <string name="switch_keep_blocks">Emptied GPU memory blocks stay allocated instead of being given back after 4 seconds. For games that read images they already released (Cyberpunk 2077 on Mali: GPU device lost). Costs RAM.</string>
     <string name="switch_sg_emu">Emulate the Metal 32-lane SIMD-group shuffles and reductions in compute shaders on 16-lane GPUs (Mali) through shared memory. Experimental: can hang a shader. For Cyberpunk 2077 on Mali.</string>
     <string name="switch_addr_floor">Shaders that read a pointer below 0x4000000000 read zeros instead of crashing the GPU. Experimental, Mali. For Cyberpunk 2077 (GPU device lost at address 0x1f000000xx). Also sends a garbage texture-table index to entry 0. Hides the bad read; the picture may glitch.</string>
+    <string name="switch_x86_order">Memory accesses of the game\'s translated code are not kept in order. Faster, but the game may crash or hang.</string>
+    <string name="switch_x86_store">The game\'s code is translated anew at every start, and nothing of it is stored. To find out whether stored code is to blame for an error.</string>
+    <string name="switch_x86_tier">The busiest parts of the game\'s translated code are not brought together. To compare the speed, or if a game has begun to crash.</string>
+    <string name="translated_code_ask">Delete the translated code?</string>
+    <string name="translated_code_delete">Delete translated code</string>
+    <string name="translated_code_deleted">Translated code deleted</string>
+    <string name="translated_code_none">Nothing is stored yet. What the game\'s first run translates is kept, and later starts are faster.</string>
+    <string name="translated_code_note">The game\'s Intel code, translated in earlier runs so that it starts faster: %1$s. Once deleted, it is translated again at the next start. Saves and settings stay.</string>
     <string name="switch_zone_blocks">The game\'s large memory blocks are taken from Android one by one, as before. Turn it on only if a game started to crash after an update: without it a long game can run out of them.</string>
     <string name="switch_bc_small">On by default on Mali: light maps, normal maps and pictures of the sky (BC4, BC5 and BC6H) are kept in the small formats the graphics chip reads. Off, they are unpacked and take two to eight times the memory, as up to 0.6.40. Try it when such a surface looks wrong. Has no effect on Adreno.</string>
     <string name="switch_bc_decode">A picture test for phones with Adreno: the game\'s textures are converted as they are on Mali, into the formats a Mali reads. For seeing on this phone whether they look right there. Loading takes longer. On Mali it is always so.</string>
     <string name="switch_arm_fixes">On by default on Mali with the phone\'s own driver: known mistakes of that driver are worked around, in drawing, in waiting for the graphics chip and in shaders. Try it when a game got worse with 0.6.41. The next start builds the shaders anew. Has no effect on other graphics chips.</string>
     <string name="switch_uncached_atomics">On by default on phones with Xclipse, and with Mali and other chips whose graphics memory the processor sees without its cache: locks and counters a game keeps there are worked with in a safe way. Off, NBA 2K games and others may close or restart the phone, as up to 0.6.42. Try it only when a game got slower with 0.6.43. Has no effect on Snapdragon.</string>
     <string name="switch_cpu_copy">A test for games that are slow on phones with Xclipse or Mali, where the processor sees graphics memory without its cache: a game\'s large shared buffers (32 MB and more) lie in ordinary memory, and only what changed in them goes to the graphics chip. Takes up to twice the size of the buffers in memory. A game whose shaders write into such a buffer may go wrong.</string>
+    <string name="switch_cpu_copy_cold">Parts of those copies the game has not written to for a while are passed over until it writes there again, so much less has to be compared for each frame. Off, all of them are looked at every time. Only together with MACHLATOR_CPU_COPY.</string>
     <string name="switch_cpu_copy_on">On by default in NBA 2K on phones without Snapdragon where the processor sees graphics memory without its cache: the game\'s objects lie in ordinary memory, and only what changed goes to the graphics chip. Off, the game works in graphics memory, as up to 0.6.43.</string>
+    <string name="switch_cpu_copy_small">A test together with MACHLATOR_CPU_COPY for games that stay slow though their large buffers already lie in ordinary memory: every shared buffer of the game does, not only the large ones. Takes about 200 MB more memory.</string>
+    <string name="switch_cpu_copy_small_on">On by default in NBA 2K on phones without Snapdragon: every shared buffer of the game lies in ordinary memory, not only the large one. Takes about 200 MB more memory. Off, only the large one does, as up to 0.6.66.</string>
     <string name="switch_mali_counters">Only for Mali: the load and the clock of the graphics chip go into the log, read from its own counters. Few phones allow it; the log says when one does not. Has no effect on other graphics chips.</string>
     <string name="switch_mali_const_hoist">A speed test for Mali with the phone\'s own driver. Shaders read their constants where they are used, not all at the start; with PanVK it is always so. Compare the FPS in the same place with it and without it. The first start with it builds the shaders anew.</string>
     <string name="blue">Blue</string>
@@ -1015,7 +1060,7 @@
     <string name="mali_drivers_note">This phone has a Mali GPU: games run on it only in part so far. If a game ends when its scene appears, try a PanVK driver. These come from their own authors and are experimental; take the package for adrenotools and install it here.</string>
     <string name="map">Map</string>
     <string name="marked_buttons">Marked buttons</string>
-    <string name="marked_buttons_only_while_a_button">\"Marked buttons\": only while a button marked \"Gyroscope while it is on\" is held, the aim button for instance. With a connected controller: while its left trigger is held. Its own gyroscope is used, if it has one; if the view moves by itself, put the controller down for two seconds and it finds its rest.</string>
+    <string name="marked_buttons_only_while_a_button">\"Marked buttons\": only while a button marked \"Gyroscope while it is on\" is held, the aim button for instance. With a connected controller: while its left trigger is held. Its own gyroscope is used, or the phone\'s when it has none; if the view moves by itself, put the controller down for two seconds and it finds its rest.</string>
     <string name="max_clock">Max clock</string>
     <string name="max_clock_the_highest_clock_heat">Max clock: the highest clock heat allows. Awake: the GPU never powers down. Both heat more.</string>
     <string name="may_need_a_restart">may need a restart</string>
@@ -1146,6 +1191,7 @@
     <string name="nothing_is_being_downloaded">Nothing is being downloaded.</string>
     <string name="nothing_to_enlarge_in_this_run">Nothing to enlarge in this run</string>
     <string name="nothing_yet">(nothing yet)</string>
+    <string name="notice_closing">Saving and closing…</string>
     <string name="notice_game_running">A game is running</string>
     <string name="notice_running_in">Running in %1$s</string>
     <string name="now">"Now: "</string>
@@ -1268,6 +1314,7 @@
     <string name="presses">Presses</string>
     <string name="presses_per_second">Presses per second</string>
     <string name="probe">Probe</string>
+    <string name="problem_encrypted">%1$s is encrypted: this game\'s copy protection keeps its code closed, so it cannot be started here</string>
     <string name="problem_executable_missing">the executable %1$s is missing</string>
     <string name="problem_no_executable">Info.plist names no executable (CFBundleExecutable)</string>
     <string name="problem_not_arm64">the executable%1$s is %2$s only: an Apple Silicon (arm64) build is needed</string>
@@ -1276,6 +1323,8 @@
     <string name="problem_script_target_missing">the launch script %1$s starts %2$s, which is missing</string>
     <string name="problem_script_unreadable">the launch script %1$s could not be read</string>
     <string name="processor">Processor</string>
+    <string name="processor_too_old">This phone\'s processor is too old</string>
+    <string name="processor_too_old_about">Mac games are built for Apple\'s M1 and later and use processor commands (ARMv8.1 atomics) that %1$s does not have, so none of them can run here, and Machlator itself cannot either. No setting or driver changes this. A phone with a newer processor is needed: Snapdragon 845 and later have these commands, for example.</string>
     <string name="profile">Profile</string>
     <string name="profile_section_note">Settings made for this game</string>
     <string name="profiled_times_every_pass_on_the">profiled times every pass on the GPU in both modes and keeps the faster one. The sysmem / gmem flags of TU_DEBUG override this choice.</string>
@@ -1366,6 +1415,7 @@
     <string name="saves_exported">"Saves exported: "</string>
     <string name="saves_import_failed">Import failed: %1$s</string>
     <string name="saves_imported">"Saves imported: "</string>
+    <string name="saves_import_running">A save import is already running</string>
     <string name="saves_memory_in_games_that_keep">Saves memory in games that keep textures in their own memory pools (Metal placement heaps): such a texture is put inside the pool, where the game placed it, as on a Mac, instead of getting extra memory next to the pool. Up to about half a gigabyte less in Assassin\'s Creed Shadows. These textures lose the GPU\'s compression, so the game may run a little slower. If you see squares of garbage or wrong textures, turn it off. The log line \"Placement heap textures in heap memory\" shows how much it saved.</string>
     <string name="saves_none_to_export">This game has no saves yet</string>
     <string name="saves_not_imported">Not imported: %1$s</string>
@@ -1490,12 +1540,15 @@
     <string name="steam_cloud_sync">Sync saves</string>
     <string name="steam_cloud_sync_note">Before a start with Steam, newer saves are taken from Steam Cloud; what the game changed goes back to it when the game ends. If both changed, Machlator asks which to keep. A replaced copy stays on the phone. Off: the saves are left alone.</string>
     <string name="steam_cloud_which_saves_to_keep">Steam Cloud: which saves to keep?</string>
+    <string name="steam_could_not_reach_a_server">Could not reach a Steam server. Check the network and try again.</string>
     <string name="steam_did_not_answer_in_time">Steam did not answer in time. Try again in a minute.</string>
     <string name="steam_did_not_let_in">"Steam did not let in: "</string>
     <string name="steam_drm_free">Steam DRM-free</string>
     <string name="steam_for_games">Steam for games</string>
     <string name="steam_guard_code">Steam Guard code</string>
     <string name="steam_host">"Steam host: "</string>
+    <string name="steam_host_running">Steam host running</string>
+    <string name="steam_host_running_note">Valve\'s Steam client is signed in for games. Tap to open Machlator.</string>
     <string name="steam_is_waiting">Steam is waiting</string>
     <string name="steam_named_no_content_server">Steam named no content server</string>
     <string name="steam_persona_away">Away</string>
@@ -1517,6 +1570,8 @@
     <string name="stick_mouse">Stick: mouse</string>
     <string name="stick_wasd">Stick: WASD</string>
     <string name="sticks_and_d_pads">Sticks and d-pads</string>
+    <string name="stop_the_game_in_the_background">Stop the game in the background</string>
+    <string name="stop_the_game_in_the_background_note">With another app in front or the screen off, the game stands still until you are back. Online games may lose their connection, and loading stops too. Off: the game goes on without sound.</string>
     <string name="stop_the_steam_host">Stop the Steam host</string>
     <string name="stopped">Stopped</string>
     <string name="stopped_2">"Stopped: "</string>
@@ -1676,6 +1731,7 @@
     <string name="the_game_starts_as_soon_as">The game starts as soon as the current shaders and pipelines are done.</string>
     <string name="the_game_starts_signed_in_to">The game starts signed in to the account: that needs the network and a valid sign-in in the Stores tab. Signed out, a game that needs the network will not let you in.</string>
     <string name="the_game_starts_them_from_its">The game starts them from its own menu, so they have no tiles in the library.</string>
+    <string name="chosen_in_what_to_start">They are chosen in \"What to start\", so they have no tiles in the library.</string>
     <string name="the_game_stays_on_the_pc">The game stays on the PC. Its cache and the files it wrote on the phone are deleted.</string>
     <string name="the_game_waits_for">the game waits for</string>
     <string name="the_gamepad_moves_the_cursor_and">The gamepad moves the cursor and the camera and presses keys.</string>
@@ -1758,6 +1814,9 @@
     <string name="theme_note">The panel over a game is always dark and takes the chosen color. The phone\'s colors come from Android\'s wallpaper.</string>
     <string name="theme_system">As in the system</string>
     <string name="there_is_no_mac_app_app">There is no Mac app (.app) among the game\'s files</string>
+    <string name="store_gives_linux_files">What the store gives is the game\'s Linux version.</string>
+    <string name="store_gives_no_mac_program">There is no Mac app (.app) among the files: the game cannot be started here and will not appear in Games.</string>
+    <string name="store_program_is_32_bit">Checked just now: the store\'s file %1$s is an old 32-bit program (%2$s). The game will NOT run here: 32-bit Mac programs do not run on new Macs either.</string>
     <string name="thermal_guard">Thermal guard</string>
     <string name="these_saves_are_from_another_game">"These saves are from another game: %1$s (%2$s).\n\n"</string>
     <string name="this_copy_is_built_under_another">This copy is built under another app name; releases cannot update it.</string>

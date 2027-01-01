@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../x86/guest.hpp"
 
 extern "C" uint64_t darwin_mach_absolute_time();
 
@@ -47,6 +48,20 @@ constexpr int64_t kReadySig = 0x4D324452LL;  // "MlrR"
 // A mutex or read-write lock in uncached GPU memory (core/uncached_memory.hpp), where the atomics of bionic's would fault:
 // the host's object stands in ordinary memory, and the game's holds its address.
 constexpr int64_t kAwaySig = 0x4D324441LL;
+
+// The signature of a lock, whose low half says all of it. By halves, because a program's lock may lie at an address that is
+// a multiple of 4 only (macOS allows that, and Borderlands 2 has one): an 8-byte atomic faults there where it crosses 16 bytes.
+// The host's objects inside of such a lock are made of atomics of 2 and 4 bytes.
+template <class Lock>
+std::atomic<int32_t>& sig_of(Lock* l) {
+    return *reinterpret_cast<std::atomic<int32_t>*>(&l->sig);
+}
+// Under g_lazy_init_mutex, once the host's object stands.
+template <class Lock>
+void publish_sig(Lock* l, int64_t sig) {
+    std::memset(reinterpret_cast<char*>(&l->sig) + 4, 0, 4);
+    sig_of(l).store(static_cast<int32_t>(sig), std::memory_order_release);
+}
 
 // The host's object for the lock `l` that is about to be made, and what its signature will be.
 template <class Host, class Lock>
@@ -122,10 +137,9 @@ constexpr int64_t kDarwinRecursiveMutexSigInit = 0x32AAABA2;
 // The game's locks come through ensure_* at every call. Making the host's object is the rare case and stays out of line, so
 // that the usual one is a load and a compare in the caller, without a call and a stack frame of its own.
 [[gnu::noinline, gnu::cold]] pthread_mutex_t* make_mutex(DarwinPthreadMutex* m) {
-    auto* sig_atomic = reinterpret_cast<std::atomic<int64_t>*>(&m->sig);
-    if (sig_atomic->load(std::memory_order_acquire) == kAwaySig) return place_of<pthread_mutex_t>(m, kAwaySig);
+    if (sig_of(m).load(std::memory_order_acquire) == kAwaySig) return place_of<pthread_mutex_t>(m, kAwaySig);
     std::lock_guard lock(g_lazy_init_mutex);
-    const int64_t sig = sig_atomic->load(std::memory_order_relaxed);
+    const int64_t sig = sig_of(m).load(std::memory_order_relaxed);
     if (auto* const there = place_of<pthread_mutex_t>(m, sig)) return there;
     const auto [native, ready] = new_place<pthread_mutex_t>(m);
     int type = PTHREAD_MUTEX_NORMAL;
@@ -146,12 +160,12 @@ constexpr int64_t kDarwinRecursiveMutexSigInit = 0x32AAABA2;
                      static_cast<void*>(m));
         }
     }
-    sig_atomic->store(ready, std::memory_order_release);
+    publish_sig(m, ready);
     return native;
 }
 
 inline pthread_mutex_t* ensure_mutex(DarwinPthreadMutex* m) {
-    if (reinterpret_cast<std::atomic<int64_t>*>(&m->sig)->load(std::memory_order_acquire) != kReadySig) return make_mutex(m);
+    if (sig_of(m).load(std::memory_order_acquire) != kReadySig) return make_mutex(m);
     return reinterpret_cast<pthread_mutex_t*>(m->opaque);
 }
 
@@ -169,14 +183,14 @@ void* make_cond() {
 
 [[gnu::noinline, gnu::cold]] void make_static_cond(DarwinPthreadCond* c) {
     std::lock_guard lock(g_lazy_init_mutex);
-    if (c->sig == kReadySig) return;
+    if (sig_of(c).load(std::memory_order_relaxed) == kReadySig) return;
     void* const host = make_cond();
     std::memcpy(c->opaque, &host, sizeof(host));
-    reinterpret_cast<std::atomic<int64_t>*>(&c->sig)->store(kReadySig, std::memory_order_release);
+    publish_sig(c, kReadySig);
 }
 
 inline void* ensure_cond(DarwinPthreadCond* c) {
-    if (reinterpret_cast<std::atomic<int64_t>*>(&c->sig)->load(std::memory_order_acquire) != kReadySig) make_static_cond(c);
+    if (sig_of(c).load(std::memory_order_acquire) != kReadySig) make_static_cond(c);
     void* host = nullptr;
     std::memcpy(&host, c->opaque, sizeof(host));
     return host;
@@ -197,18 +211,17 @@ int cond_wait_until(DarwinPthreadCond* c, DarwinPthreadMutex* m, clockid_t clock
 }
 
 [[gnu::noinline, gnu::cold]] pthread_rwlock_t* make_rwlock(DarwinPthreadRwlock* rw) {
-    auto* sig_atomic = reinterpret_cast<std::atomic<int64_t>*>(&rw->sig);
-    if (sig_atomic->load(std::memory_order_acquire) == kAwaySig) return place_of<pthread_rwlock_t>(rw, kAwaySig);
+    if (sig_of(rw).load(std::memory_order_acquire) == kAwaySig) return place_of<pthread_rwlock_t>(rw, kAwaySig);
     std::lock_guard lock(g_lazy_init_mutex);
-    if (auto* const there = place_of<pthread_rwlock_t>(rw, rw->sig)) return there;
+    if (auto* const there = place_of<pthread_rwlock_t>(rw, sig_of(rw).load(std::memory_order_relaxed))) return there;
     const auto [native, ready] = new_place<pthread_rwlock_t>(rw);
     pthread_rwlock_init(native, nullptr);
-    sig_atomic->store(ready, std::memory_order_release);
+    publish_sig(rw, ready);
     return native;
 }
 
 inline pthread_rwlock_t* ensure_rwlock(DarwinPthreadRwlock* rw) {
-    if (reinterpret_cast<std::atomic<int64_t>*>(&rw->sig)->load(std::memory_order_acquire) != kReadySig) return make_rwlock(rw);
+    if (sig_of(rw).load(std::memory_order_acquire) != kReadySig) return make_rwlock(rw);
     return reinterpret_cast<pthread_rwlock_t*>(rw->opaque);
 }
 
@@ -364,6 +377,16 @@ extern "C" int darwin_pthread_cond_wait(DarwinPthreadCond* c, DarwinPthreadMutex
 extern "C" int darwin_pthread_cond_timedwait(DarwinPthreadCond* c, DarwinPthreadMutex* m, const DarwinTimespec* abstime) {
     if (!abstime) return darwin_pthread_cond_wait(c, m);
     timespec ts{abstime->tv_sec, abstime->tv_nsec};
+    // Darwin takes the difference to the clock, so nanoseconds past a second (a time summed without the carry, as in the
+    // Chrome engine) are a time like any other; Linux refuses them, and the wait would end at once.
+    if (ts.tv_nsec >= 1000000000L || ts.tv_nsec < 0) {
+        ts.tv_sec += ts.tv_nsec / 1000000000L;
+        ts.tv_nsec %= 1000000000L;
+        if (ts.tv_nsec < 0) {
+            ts.tv_nsec += 1000000000L;
+            ts.tv_sec -= 1;
+        }
+    }
     return linux_errno_to_darwin(cond_wait_until(c, m, CLOCK_REALTIME, &ts));
 }
 
@@ -1109,6 +1132,7 @@ struct GuestThread {
     bool created_here;               // by darwin_pthread_create (joinable unless detached)
     bool detached;
     std::atomic<uint32_t> port;      // guest_set_port; 0 = not asked for yet, or the thread has ended
+    int32_t tid;                     // the kernel's number once the thread itself has come here (g_handle_mtx), else 0
 };
 struct DarwinHandlerRec {  // struct __darwin_pthread_handler_rec
     void (*routine)(void*);
@@ -1214,6 +1238,10 @@ thread_local ThreadEndGuard t_end_guard;
 
 void adopt_self(GuestThread* h) {
     t_self = h;
+    {
+        std::lock_guard lock(g_handle_mtx);
+        h->tid = static_cast<int32_t>(gettid());
+    }
     ThreadEndGuard* volatile guard = &t_end_guard;  // odr-use: constructed now, destroyed at this thread's end
     (void)guard;
 }
@@ -1297,6 +1325,18 @@ void guest_set_port(pthread_t t, uint32_t port) {
     if (h->state == kRunning) h->port.store(port, std::memory_order_release);
 }
 
+// Its threads: those it made, and those of the runtime that run its code and have asked who they are.
+std::vector<uint32_t> program_threads() {
+    std::vector<uint32_t> tids;
+    std::lock_guard lock(g_handle_mtx);
+    uint8_t* const base = g_handle_base.load(std::memory_order_relaxed);
+    for (size_t i = 0; base && i < g_handle_used.load(std::memory_order_relaxed); ++i) {
+        const auto* const h = reinterpret_cast<const GuestThread*>(base + i * kHandleBytes);
+        if (h->state == kRunning && h->tid > 0) tids.push_back(static_cast<uint32_t>(h->tid));
+    }
+    return tids;
+}
+
 pthread_t guest_of_host(pthread_t host) {
     if (!host) return 0;
     if (pthread_equal(host, pthread_self())) return guest_pthread_self();
@@ -1327,7 +1367,7 @@ extern "C" void darwin_pthread_exit(void* value) {
     if (GuestThread* h = t_self) {
         while (auto* rec = static_cast<DarwinHandlerRec*>(h->cleanup_stack)) {
             h->cleanup_stack = rec->next;
-            if (rec->routine) rec->routine(rec->arg);
+            if (rec->routine) x86::callable(rec->routine)(rec->arg);
         }
     }
     pthread_exit(value);
@@ -1428,7 +1468,8 @@ int pthread_create_host(
     // asks. Death Stranding's 'AsyncPsoQueue' threads have about 48 KiB: with the Qualcomm driver they overflowed it at
     // their first pipeline (log 2026-12-16 201459: SIGSEGV with the fault address equal to SP, two threads at once).
     // Only address space is taken: the pages are committed when touched. The game's attributes stay as it set them.
-    constexpr size_t kMinGuestStack = size_t{1} << 20;
+    // An Intel program has its own stacks (x86/), and the translator needs some 200 KB of this one.
+    const size_t kMinGuestStack = size_t{x86::active() ? 2u : 1u} << 20;
     pthread_attr_t raised_attr;
     size_t asked_stack = 0;
     if (nattr && pthread_attr_getstacksize(nattr, &asked_stack) == 0 && asked_stack < kMinGuestStack) {
@@ -2102,6 +2143,7 @@ extern "C" uint64_t darwin_game_mach_absolute_time() {
 // mach_wait_until(deadline): the deadline is in mach_absolute_time's unit, nanoseconds here.
 extern "C" int darwin_mach_wait_until(uint64_t deadline) {
     timespec ts{static_cast<time_t>(deadline / 1000000000ULL), static_cast<long>(deadline % 1000000000ULL)};
+    machlator::darwin::WaitNote note(machlator::darwin::WaitFor::kTime);
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {
     }
     return 0;

@@ -69,9 +69,9 @@ void register_small_classes() {
     using objc::ObjcClass;
     using objc::SEL;
     ObjcClass* const nsobj = objc::lookup_class("NSObject");
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define AM(cls, sel, ...) add_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define AM(cls, sel, ...) add_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
 
     // --- NSScanner --------------------------------------------------------------------------------------------------
     ObjcClass* const sc = objc::register_class("NSScanner", nsobj);

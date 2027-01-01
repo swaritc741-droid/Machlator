@@ -248,24 +248,24 @@ void register_classes(objc::ObjcClass* nsobj) {
     g_cls = objc::register_class("MlrMTLArgumentEncoder", nsobj, sizeof(Encoder));
     using objc::IMP;
     objc::register_method(g_cls_function, "newArgumentEncoderWithBufferIndex:",
-        reinterpret_cast<IMP>(+[](MlrMTLFunction* fn, objc::SEL, uint64_t index) -> void* { return new_encoder(fn, index, false); }));
+        ::machlator::x86::host_fn(+[](MlrMTLFunction* fn, objc::SEL, uint64_t index) -> void* { return new_encoder(fn, index, false); }));
     objc::register_method(g_cls_function, "newArgumentEncoderWithBufferIndex:reflection:",
-        reinterpret_cast<IMP>(+[](MlrMTLFunction* fn, objc::SEL, uint64_t index, void** refl) -> void* {
+        ::machlator::x86::host_fn(+[](MlrMTLFunction* fn, objc::SEL, uint64_t index, void** refl) -> void* {
             auto* e = static_cast<Encoder*>(new_encoder(fn, index, refl != nullptr));
             if (refl) *refl = e && e->layout ? reflection_of(fn, *e->layout) : nullptr;
             return e;
         }));
-    objc::register_method(g_cls, "encodedLength", reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL) -> uint64_t {
+    objc::register_method(g_cls, "encodedLength", ::machlator::x86::host_fn(+[](Encoder* e, objc::SEL) -> uint64_t {
         return e && e->layout ? e->layout->size : 0;
     }));
-    objc::register_method(g_cls, "alignment", reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL) -> uint64_t {
+    objc::register_method(g_cls, "alignment", ::machlator::x86::host_fn(+[](Encoder* e, objc::SEL) -> uint64_t {
         return e && e->layout ? e->layout->align : 8;
     }));
-    objc::register_method(g_cls, "device", reinterpret_cast<IMP>(+[](Encoder*, objc::SEL) -> void* { return g_default_device; }));
-    objc::register_method(g_cls, "label", reinterpret_cast<IMP>(+[](Encoder*, objc::SEL) -> void* { return nullptr; }));
-    objc::register_method(g_cls, "setLabel:", reinterpret_cast<IMP>(&objc::unkept_arg_method));
+    objc::register_method(g_cls, "device", ::machlator::x86::host_fn(+[](Encoder*, objc::SEL) -> void* { return g_default_device; }));
+    objc::register_method(g_cls, "label", ::machlator::x86::host_fn(+[](Encoder*, objc::SEL) -> void* { return nullptr; }));
+    objc::register_method(g_cls, "setLabel:", ::machlator::x86::host_fn(&objc::unkept_arg_method));
     objc::register_method(g_cls, "setArgumentBuffer:offset:",
-        reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, MlrMTLBuffer* b, uint64_t off) {
+        ::machlator::x86::host_fn(+[](Encoder* e, objc::SEL, MlrMTLBuffer* b, uint64_t off) {
             if (!e) return;
             if (b) objc::retain_object(b);
             if (e->buffer) objc::release_object(e->buffer);
@@ -273,7 +273,7 @@ void register_classes(objc::ObjcClass* nsobj) {
             e->offset = off;
         }));
     objc::register_method(g_cls, "setArgumentBuffer:startOffset:arrayElement:",
-        reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, MlrMTLBuffer* b, uint64_t start, uint64_t elem) {
+        ::machlator::x86::host_fn(+[](Encoder* e, objc::SEL, MlrMTLBuffer* b, uint64_t start, uint64_t elem) {
             if (!e || !e->layout) return;
             if (b) objc::retain_object(b);
             if (e->buffer) objc::release_object(e->buffer);
@@ -282,38 +282,38 @@ void register_classes(objc::ObjcClass* nsobj) {
             e->offset = start + elem * ((e->layout->size + a - 1) / a * a);
         }));
     objc::register_method(g_cls, "setTexture:atIndex:",
-        reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, void* t, uint64_t i) { put64(e, i, tex_id(t), "texture"); }));
+        ::machlator::x86::host_fn(+[](Encoder* e, objc::SEL, void* t, uint64_t i) { put64(e, i, tex_id(t), "texture"); }));
     objc::register_method(g_cls, "setTextures:withRange:",
-        reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, void* const* ts, NSRange r) {
+        ::machlator::x86::host_fn(+[](Encoder* e, objc::SEL, void* const* ts, NSRange r) {
             for (uint64_t k = 0; k < r.length; ++k) put64(e, r.location + k, tex_id(ts ? ts[k] : nullptr), "texture");
         }));
     objc::register_method(g_cls, "setSamplerState:atIndex:",
-        reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, void* s, uint64_t i) { put64(e, i, smp_id(s), "sampler"); }));
+        ::machlator::x86::host_fn(+[](Encoder* e, objc::SEL, void* s, uint64_t i) { put64(e, i, smp_id(s), "sampler"); }));
     objc::register_method(g_cls, "setSamplerStates:withRange:",
-        reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, void* const* ss, NSRange r) {
+        ::machlator::x86::host_fn(+[](Encoder* e, objc::SEL, void* const* ss, NSRange r) {
             for (uint64_t k = 0; k < r.length; ++k) put64(e, r.location + k, smp_id(ss ? ss[k] : nullptr), "sampler");
         }));
     objc::register_method(g_cls, "setBuffer:offset:atIndex:",
-        reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, void* b, uint64_t off, uint64_t i) {
+        ::machlator::x86::host_fn(+[](Encoder* e, objc::SEL, void* b, uint64_t off, uint64_t i) {
             put64(e, i, buf_addr(b, off), "buffer");
         }));
     objc::register_method(g_cls, "setBuffers:offsets:withRange:",
-        reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, void* const* bs, const uint64_t* offs, NSRange r) {
+        ::machlator::x86::host_fn(+[](Encoder* e, objc::SEL, void* const* bs, const uint64_t* offs, NSRange r) {
             for (uint64_t k = 0; k < r.length; ++k) {
                 put64(e, r.location + k, buf_addr(bs ? bs[k] : nullptr, offs ? offs[k] : 0), "buffer");
             }
         }));
     // Inline constants ([[id(n)]] data members): the game writes them through the returned pointer.
     objc::register_method(g_cls, "constantDataAtIndex:",
-        reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, uint64_t i) -> void* { return slot_of(e, i, "constant data"); }));
+        ::machlator::x86::host_fn(+[](Encoder* e, objc::SEL, uint64_t i) -> void* { return slot_of(e, i, "constant data"); }));
     // An indirect command buffer member (command_buffer, 8 bytes): its gpuResourceID, the address shaders write its
     // commands at (metal_runtime_icb.inl).
     objc::register_method(g_cls, "setIndirectCommandBuffer:atIndex:",
-        reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, void* icb, uint64_t i) {
+        ::machlator::x86::host_fn(+[](Encoder* e, objc::SEL, void* icb, uint64_t i) {
             put64(e, i, resource_id(icb), "indirect command buffer");
         }));
     objc::register_method(g_cls, "setIndirectCommandBuffers:withRange:",
-        reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, void* const* icbs, NSRange r) {
+        ::machlator::x86::host_fn(+[](Encoder* e, objc::SEL, void* const* icbs, NSRange r) {
             for (uint64_t k = 0; k < r.length; ++k) {
                 put64(e, r.location + k, resource_id(icbs ? icbs[k] : nullptr), "indirect command buffer");
             }
@@ -321,7 +321,7 @@ void register_classes(objc::ObjcClass* nsobj) {
     // Nested argument buffers: not met yet (Resident Evil Village encodes flat descriptor sets); logged with the
     // game's call site when a game uses them.
     objc::register_method(g_cls, "newArgumentEncoderForBufferAtIndex:",
-        reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, uint64_t i) -> void* {
+        ::machlator::x86::host_fn(+[](Encoder* e, objc::SEL, uint64_t i) -> void* {
             MLR_LOGW(kTag, "MTLArgumentEncoder (%s): newArgumentEncoderForBufferAtIndex:%llu (nested argument buffer) "
                      "not implemented: nil (caller %p)", e && e->layout ? e->layout->fn_name.c_str() : "?",
                      static_cast<unsigned long long>(i), __builtin_return_address(0));
@@ -330,7 +330,7 @@ void register_classes(objc::ObjcClass* nsobj) {
     for (const char* sel : {"setRenderPipelineState:atIndex:",
                             "setComputePipelineState:atIndex:", "setAccelerationStructure:atIndex:",
                             "setVisibleFunctionTable:atIndex:", "setIntersectionFunctionTable:atIndex:"}) {
-        objc::register_method(g_cls, sel, reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL s, void* v, uint64_t i) {
+        objc::register_method(g_cls, sel, ::machlator::x86::host_fn(+[](Encoder* e, objc::SEL s, void* v, uint64_t i) {
             if (!v) return;
             static std::atomic<uint32_t> n{0};
             if (n.fetch_add(1, std::memory_order_relaxed) < 8) {

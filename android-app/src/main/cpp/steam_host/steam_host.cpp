@@ -255,6 +255,19 @@ int run_host(const std::string& lib_dir, const std::string& home, const std::str
     status("starting");
     logf("Machlator Steam host, pid %d, runtime %s, account %s, app %d", getpid(), lib_dir.c_str(),
          account.empty() ? "-" : "(set)", app_id);
+    {
+        // Which CM the launcher's steamconsole.cfg override points Valve's client at (or none: its own choice).
+        std::string forced = "none (Valve's own choice)";
+        std::ifstream cfg(home + "/Steam/config/steamconsole.cfg");
+        for (std::string line; std::getline(cfg, line);) {
+            const size_t at = line.find_first_not_of(" \t\r\n");
+            if (at != std::string::npos && line.compare(at, 15, "cm_force_change") == 0) {
+                forced = line.substr(at);
+                break;
+            }
+        }
+        logf("CM override: %s", forced.c_str());
+    }
 
     // 1. The client's home: Steam/config/{config,local}.vdf must exist (without them the client gives up silently).
     const std::string steam_dir = home + "/Steam";
@@ -366,8 +379,17 @@ int run_host(const std::string& lib_dir, const std::string& home, const std::str
     logf("logon started (%s)", cached ? "cached credentials" : "refresh token");
 
     int refused = 0;
-    auto start = std::chrono::steady_clock::now();
+    const auto attempt_start = std::chrono::steady_clock::now();
+    auto phase_start = attempt_start;
+    bool token_attempt = !cached;  // false while the client's cached credentials are the ones in use
+    bool connected = false;        // SteamServersConnected_t (callback 101) arrived in this attempt
+    auto connected_at = attempt_start;
     bool logged_on = false;
+    // A CM that stalls can give no callback at all (neither connected nor connect failure): switching credentials
+    // cannot help while the transport is not even up, so give each phase a bound instead of waiting 45 s for one.
+    constexpr int kConnectBudgetSec = 20;
+    constexpr int kTokenWaitSec = 15;
+    constexpr int kAttemptCapSec = 36;
     while (!g_stop.load()) {
         CallbackMsg msg {};
         while (get_callback(pipe, &msg)) {
@@ -377,12 +399,21 @@ int run_host(const std::string& lib_dir, const std::string& home, const std::str
                 if (auth_refused(r)) refused = r;
             } else if (msg.id == 101) {
                 logf("connected to Steam");
+                if (!connected) {
+                    connected = true;
+                    connected_at = std::chrono::steady_clock::now();
+                    status("signing_in", "connected");  // a step forward for who waits (SteamHost.waitReady)
+                }
             } else if (msg.id == 103 && msg.data && msg.size >= 4) {  // SteamServersDisconnected_t
                 logf("disconnected: EResult %d", *reinterpret_cast<int32_t*>(msg.data));
+                if (connected) status("signing_in");
+                connected = false;
             }
             free_callback(pipe);
         }
         if (b_logged_on(pipe, user)) { logged_on = true; break; }
+        const auto now = std::chrono::steady_clock::now();
+        // A refused logon is acted on at once, even if the server dropped the connection right after refusing.
         if (refused && !token.empty()) {
             // The credentials the client kept are no longer good (a changed password, "sign out everywhere"); the
             // launcher's own session may be. Once: use_token empties the token.
@@ -390,19 +421,42 @@ int run_host(const std::string& lib_dir, const std::string& home, const std::str
             refused = 0;
             use_token();
             vcall<int>(cuser, slots.log_on, steam_id);
-            start = std::chrono::steady_clock::now();
+            token_attempt = true;
+            phase_start = now;
+            continue;
         }
         if (refused) break;
-        if (std::chrono::steady_clock::now() - start > std::chrono::seconds(45)) break;
+        if (!connected) {
+            if (now - attempt_start >= std::chrono::seconds(kAttemptCapSec) ||
+                now - phase_start >= std::chrono::seconds(kConnectBudgetSec)) {
+                logf("no connection to Steam for %d s", kConnectBudgetSec);
+                break;
+            }
+        } else {
+            if (!token_attempt && !token.empty() && now - connected_at >= std::chrono::seconds(3)) {
+                // Cached credentials that are silently ignored by Steam (no answer, no refusal callback) once the
+                // connection is up: hand over the launcher's refresh token rather than waiting out the timeout.
+                logf("cached credentials got no answer 3 s after connecting: trying the refresh token");
+                use_token();
+                vcall<int>(cuser, slots.log_on, steam_id);
+                token_attempt = true;
+                phase_start = now;
+                continue;
+            }
+            if (now - attempt_start >= std::chrono::seconds(kAttemptCapSec) ||
+                (token_attempt && now - phase_start >= std::chrono::seconds(kTokenWaitSec))) break;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     std::fill(token.begin(), token.end(), '\0');
     if (g_stop.load()) { status("stopped"); return 0; }
     check(logged_on, "LOGON", "%s", logged_on ? "logged on" :
-          refused ? ("refused, EResult " + std::to_string(refused)).c_str() : "no answer in 45 s");
+          refused ? ("refused, EResult " + std::to_string(refused)).c_str() :
+          connected ? "no answer in time" : "could not connect to a CM in time");
     if (!logged_on) {
-        status("login_failed", refused ? "EResult " + std::to_string(refused) : "timeout");
-        log_off(pipe, user);
+        // "no_connection": the transport never came up; "timeout": connected but the logon never completed.
+        status("login_failed", refused ? "EResult " + std::to_string(refused) : (connected ? "timeout" : "no_connection"));
+        // Never logged on: logging off a dead session can itself block on the unreachable server.
         return 2;
     }
 

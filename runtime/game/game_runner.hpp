@@ -61,6 +61,10 @@ struct RunnerConfig {
     // Game setting "Steam DRM-free" (off by default): the offline Steam API shim pretends SteamAPI_Init succeeded,
     // so a game that refuses to start without Steam can run offline. When off, SteamAPI_Init returns false as before.
     bool steam_drm_free = false;
+    // What the shim says then: the player's Steam ID, after which games name the folder of their saves (0 = one of its own),
+    // and Steam's name of the player's language ("" = "english").
+    uint64_t steam_offline_id = 0;
+    std::string steam_offline_language;
     // Game setting "HDR output" (off by default, 2026-12-12): with it on, a phone whose panel and surface take HDR10
     // tells the game an EDR headroom and gives an HDR layer an HDR10 swapchain (configure_hdr_output). Off = the game
     // is told EDR 1.0 and a PQ frame it still makes is decoded and tone-mapped to SDR by the present pass. The HDR10

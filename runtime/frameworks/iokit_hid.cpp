@@ -39,6 +39,7 @@
 #include <type_traits>
 #include <unordered_set>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "../core/logger.hpp"
@@ -61,7 +62,6 @@ constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xE00002C7);
 
 // IOHIDElementType / IOHIDElementCollectionType / IOHIDReportType / IOHIDValueScaleType.
 constexpr uint32_t kTypeMisc = 1, kTypeButton = 2, kTypeCollection = 513;
-constexpr uint32_t kCollectionApplication = 1;
 constexpr uint32_t kReportInput = 0, kReportOutput = 1;
 constexpr uint32_t kScaleCalibrated = 0, kScalePhysical = 1;
 
@@ -131,6 +131,10 @@ const void* dict_get(const void* dict, const char* key) {
     const void* v = get(dict, k);
     objc::release_object(static_cast<objc::ObjcObject*>(k));
     return v;
+}
+long dict_count(const void* dict) {
+    static auto count = cf_fn<long (*)(const void*)>("_CFDictionaryGetCount");
+    return (dict && count && cf_kind_of(dict) == CfKind::kDictionary) ? count(dict) : 0;
 }
 long array_count(const void* a) {
     static auto count = cf_fn<long (*)(const void*)>("_CFArrayGetCount");
@@ -247,6 +251,7 @@ struct ManagerObj : objc::ObjcObject {
     void* report_ctx = nullptr;
     bool open = false;
     bool announced = false;  // the matching callback has been given the device
+    bool sdl = false;        // SDL's: scheduled in its own mode of the run loop
     Scheduled sched;
     std::deque<ValueObj*> values;  // +1 each
     std::deque<Report> reports;
@@ -266,7 +271,8 @@ struct QueueObj : objc::ObjcObject {
 };
 
 struct DeviceObj : objc::ObjcObject {
-    std::vector<ElementObj*> elements;  // [0] is the application collection
+    std::vector<ElementObj*> elements;  // as hid_pad::tree lists them; [0] is the application collection
+    std::vector<ElementObj*> inputs;    // those with a value, as hid_pad::values has them
     hid_pad::Order order = hid_pad::Order::kDriver;  // the one the elements are listed in, for as long as it lives
     std::map<std::string, void*> props;  // created once, Get rule
     ValueCallback value_cb = nullptr;
@@ -295,7 +301,7 @@ std::atomic<bool (*)(const void*)> g_pad_from_start{nullptr};
 std::atomic<void (*)(const void*)> g_values_taken{nullptr};
 // For the log: what became of the values since the last line about it. Under g_mtx.
 struct ValueCounts {
-    uint32_t queued = 0, taken = 0, lost = 0, to_callbacks = 0;
+    uint32_t queued = 0, taken = 0, lost = 0, to_callbacks = 0, to_device = 0, reports = 0;
     int64_t line_ns = 0;
 } g_counts;
 int64_t steady_ns() {
@@ -333,35 +339,40 @@ ValueObj* new_value(ElementObj* e, int64_t v, uint64_t ts) {
 DeviceObj* device_locked() {
     if (g_device) return g_device;
     auto* d = objc::make_object<DeviceObj>(g_cls_device);
-    auto* app = new_element(1, kTypeCollection, kUsagePageDesktop, kUsageGamePad, 0, 0, 0);
-    app->collection_type = kCollectionApplication;
-    d->elements.push_back(app);
-    uint32_t cookie = 2;
     d->order = g_order;
+    const bool java = java_game();
+    const std::vector<hid_pad::Node> tree = hid_pad::tree(d->order, java);
+    d->elements.resize(tree.size());
+    uint32_t cookie = 1;  // the collections first, then the inputs
+    for (size_t i = 0; i < tree.size(); ++i) {
+        if (tree[i].input >= 0) continue;
+        d->elements[i] = new_element(cookie++, kTypeCollection, kUsagePageDesktop, tree[i].usage, 0, 0, 0);
+        d->elements[i]->collection_type = tree[i].collection;
+    }
     for (size_t i = 0; i < hid_pad::kButtonCount; ++i) {
-        d->elements.push_back(new_element(cookie++, kTypeButton, kUsagePageButton, hid_pad::buttons(d->order)[i].usage, 0, 1, 1));
+        d->inputs.push_back(new_element(cookie++, kTypeButton, kUsagePageButton, hid_pad::buttons(d->order)[i].usage, 0, 1, 1));
     }
     for (size_t i = 0; i < hid_pad::axis_count(d->order); ++i) {
         const hid_pad::AxisDef& a = hid_pad::axes(d->order)[i];
-        d->elements.push_back(new_element(cookie++, kTypeMisc, kUsagePageDesktop, a.usage, a.lmin, a.lmax, a.size));
+        d->inputs.push_back(new_element(cookie++, kTypeMisc, kUsagePageDesktop, a.usage, a.lmin, a.lmax, a.size));
     }
     // Mirror the D-pad as a standard HID Hat Switch (usage 0x39, logical 0..7, null=8) so callers
     // that poll glfwGetJoystickHats() (e.g. Project Zomboid's LWJGLx Controller) see D-pad presses too.
-    const bool java = java_game();
-    if (java) d->elements.push_back(new_element(cookie++, kTypeMisc, kUsagePageDesktop, kUsageHatSwitch, 0, 7, 8));
-    std::vector<void*> kids;
-    for (size_t i = 1; i < d->elements.size(); ++i) {
-        d->elements[i]->parent = app;
-        kids.push_back(d->elements[i]);
+    if (java) d->inputs.push_back(new_element(cookie++, kTypeMisc, kUsagePageDesktop, kUsageHatSwitch, 0, 7, 8));
+    std::vector<std::vector<void*>> kids(tree.size());
+    for (size_t i = 0; i < tree.size(); ++i) {
+        if (tree[i].input >= 0) d->elements[i] = d->inputs[static_cast<size_t>(tree[i].input)];
+        if (i == 0) continue;
+        d->elements[i]->parent = d->elements[static_cast<size_t>(tree[i].parent)];
+        kids[static_cast<size_t>(tree[i].parent)].push_back(d->elements[i]);
     }
-    app->children = cf_array(kids);
+    for (size_t i = 0; i < tree.size(); ++i) {
+        if (tree[i].input < 0) d->elements[i]->children = cf_array(kids[i]);
+    }
     const uint64_t ts = darwin_mach_absolute_time();
-    for (ElementObj* e : d->elements) {
-        if (e->type != kTypeCollection) {
-            const int64_t init_v = (e->page == kUsagePageDesktop && e->usage == kUsageHatSwitch) ? 8 : 0;
-            e->value = init_v;
-            e->value_obj = new_value(e, init_v, ts);
-        }
+    for (ElementObj* e : d->inputs) {
+        e->value = e->page == kUsagePageDesktop && e->usage == kUsageHatSwitch ? 8 : 0;
+        e->value_obj = new_value(e, e->value, ts);
     }
     d->report = hid_pad::report({});
 
@@ -414,6 +425,15 @@ const char* order_note_locked() {
     return g_device->order == hid_pad::Order::kXInput ? ", buttons and axes in the order of a Windows XInput pad" : "";
 }
 
+// A number in a matching dictionary: IOKit compares 32 bits of it. Unity 5.3 makes its usage page of four bytes as a number of
+// eight (Hue, 2026-12-29), so what is above them is whatever was on its stack.
+bool match_number(const void* v, int64_t* out) {
+    int64_t n = 0;
+    if (!number_of(v, &n)) return false;
+    *out = static_cast<uint32_t>(n);
+    return true;
+}
+
 // Whether a matching dictionary takes the device (unknown keys are logged and do not count against it).
 bool dict_matches(const void* dict) {
     if (!dict) return true;
@@ -422,7 +442,7 @@ bool dict_matches(const void* dict) {
         if (!v) return true;
         *known = true;
         int64_t n = 0;
-        return number_of(v, &n) && n == want;
+        return match_number(v, &n) && n == want;
     };
     bool known = false;
     bool ok = true;
@@ -431,8 +451,8 @@ bool dict_matches(const void* dict) {
     if (page || usage) {
         known = true;
         int64_t p = kUsagePageDesktop, u = kUsageGamePad;
-        if (page && !number_of(page, &p)) ok = false;
-        if (usage && !number_of(usage, &u)) ok = false;
+        if (page && !match_number(page, &p)) ok = false;
+        if (usage && !match_number(usage, &u)) ok = false;
         ok = ok && p == kUsagePageDesktop && (!usage || u == kUsageGamePad);
     }
     ok = ok && num_is("PrimaryUsagePage", kUsagePageDesktop, &known);
@@ -454,22 +474,142 @@ bool manager_matches(const ManagerObj* m) {
     return false;
 }
 // Whether the manager looks for game controllers at all (and not only for keyboards / mice): the pad is shown only then.
+// A dictionary without a key, and one that names the Generic Desktop page alone, take every device, a pad among them: that
+// is how Unity 5.3 looks (Hue, log of 2026-12-29: "game pads not among them", and no press ever read).
 bool manager_wants_pads(const ManagerObj* m) {
     if (m->match_all) return true;
     for (void* d : m->criteria) {
+        if (dict_count(d) == 0) return true;
         const void* page = dict_get(d, "DeviceUsagePage");
         const void* usage = dict_get(d, "DeviceUsage");
         if (!page) page = dict_get(d, "PrimaryUsagePage");
         if (!usage) usage = dict_get(d, "PrimaryUsage");
         int64_t p = -1, u = -1;
-        if (page) number_of(page, &p);
-        if (usage) number_of(usage, &u);
-        if (p == kUsagePageDesktop && (u == kUsageGamePad || u == kUsageJoystick || u == kUsageMultiAxis)) return true;
+        if (page) match_number(page, &p);
+        if (usage) match_number(usage, &u);
+        if (p == kUsagePageDesktop && (!usage || u == kUsageGamePad || u == kUsageJoystick || u == kUsageMultiAxis)) return true;
         if (dict_matches(d) && (dict_get(d, "VendorID") || dict_get(d, "ProductID"))) return true;
     }
     return false;
 }
 
+// --- "A device has come": IONotificationPort and IOServiceAddMatchingNotification ----------------------------------
+// The other way to hear of a controller: a program that lists devices itself (IOHIDManagerCopyDevices) asks IOKit to tell it
+// when there is something new to list. Unity 5.3 does (Hue: its thread LookForNewDevices watches IOHIDDevice services from a run
+// loop and makes its list of joysticks anew at every call). Up to 0.6.59 such a watch was accepted and never called.
+using ServiceCallback = void (*)(void* refcon, uint32_t iterator);
+struct Watch {
+    void* matching = nullptr;  // the program's dictionary, handed over with the call (IOKit consumes a reference)
+    ServiceCallback cb = nullptr;
+    void* refcon = nullptr;
+    uint32_t iterator = 0;
+    bool due = false;
+};
+struct NotificationPort {
+    void* source = nullptr;
+    std::vector<Watch> watches;  // for devices that come; what goes away is not watched, the pad stays
+    bool destroyed = false;
+};
+
+// The device's service among those the dictionary asks for.
+bool service_matches(const void* dict) {
+    const void* cls = dict_get(dict, "IOProviderClass");
+    return cls && cf_string_utf8(cls) == "IOHIDDevice" && dict_matches(dict);
+}
+void port_perform(void* info) {
+    auto* port = static_cast<NotificationPort*>(info);
+    std::vector<Watch> due;
+    {
+        std::lock_guard lock(g_mtx);
+        for (Watch& w : port->watches) {
+            if (std::exchange(w.due, false)) due.push_back(w);
+        }
+    }
+    for (const Watch& w : due) {
+        {
+            std::lock_guard lock(g_mtx);
+            if (port->destroyed) break;
+        }
+        MLR_LOGI(kTag, "IOServiceAddMatchingNotification: the program hears of the virtual pad's service");
+        objc::AutoreleasePoolScope pool;
+        w.cb(w.refcon, w.iterator);
+    }
+}
+// Under g_mtx, once the pad is attached.
+std::vector<NotificationPort*> g_ports;
+void tell_ports_locked() {
+    for (NotificationPort* port : g_ports) {
+        bool any = false;
+        for (Watch& w : port->watches) {
+            if (!w.cb || !service_matches(w.matching)) continue;
+            io_iterator_put(w.iterator, kHidPadService);
+            w.due = any = true;
+        }
+        if (any && port->source) rl_source_signal_host(port->source);
+    }
+}
+NotificationPort* as_port_locked(void* p) {  // under g_mtx
+    const auto it = std::find(g_ports.begin(), g_ports.end(), p);
+    return it == g_ports.end() ? nullptr : *it;
+}
+void* port_create(uint32_t) {
+    auto* port = new NotificationPort;
+    port->source = rl_source_create_host(port, &port_perform);
+    std::lock_guard lock(g_mtx);
+    g_ports.push_back(port);
+    return port;
+}
+// The port itself stays: its source may still be on a run loop of the program's.
+void port_destroy(void* p) {
+    std::lock_guard lock(g_mtx);
+    NotificationPort* const port = as_port_locked(p);
+    if (!port) return;
+    port->destroyed = true;
+    for (Watch& w : port->watches) release(w.matching);
+    port->watches.clear();
+    g_ports.erase(std::find(g_ports.begin(), g_ports.end(), port));
+}
+void* port_source(void* p) {
+    std::lock_guard lock(g_mtx);
+    NotificationPort* const port = as_port_locked(p);
+    return port ? port->source : nullptr;
+}
+int32_t add_matching_notification(void* p, const char* type, void* matching, ServiceCallback cb, void* refcon, uint32_t* it) {
+    const std::string kind = type ? type : "";
+    const bool comes = kind != "IOServiceTerminate";  // FirstMatch, Matched, Publish: all once it is there
+    std::lock_guard lock(g_mtx);
+    const bool ours = service_matches(matching);
+    std::vector<uint32_t> there;
+    if (comes && ours && g_attached) there.push_back(kHidPadService);
+    const uint32_t iterator = io_make_iterator(std::move(there));
+    if (it) *it = iterator;
+    NotificationPort* const port = as_port_locked(p);
+    if (ours) {
+        MLR_LOGI(kTag, "IOServiceAddMatchingNotification(%s) for HID devices a game pad is among: %s", kind.c_str(),
+                 !comes ? "nothing goes away here" : port ? "the program is told when the pad comes" : "on no port, never told");
+    } else {
+        const void* cls = dict_get(matching, "IOProviderClass");
+        MLR_LOGI(kTag, "IOServiceAddMatchingNotification(%s) for '%s' (%ld keys): no such device here", kind.c_str(),
+                 cls ? cf_string_utf8(cls).c_str() : "", dict_count(matching));
+    }
+    if (port && comes && ours) {
+        port->watches.push_back({matching, cb, refcon, iterator, false});
+    } else {
+        release(matching);
+    }
+    return kIOReturnSuccess;
+}
+
+}  // namespace
+
+// IOServiceGetMatchingServices: Rewired looks its device up among the services once it has heard of it, and did not take
+// the pad while there was none (Graveyard Keeper, log of 2026-12-29).
+bool hid_pad_service_matches(const void* matching) {
+    std::lock_guard lock(g_mtx);
+    return g_attached && service_matches(matching);
+}
+
+namespace {
 // --- Delivery on the scheduled run loops -------------------------------------------------------------------------
 void manager_perform(void* info) {
     auto* m = static_cast<ManagerObj*>(info);
@@ -608,6 +748,7 @@ void hid_gamepad_feed(const VirtualGamepadState& st) {
             for (ManagerObj* m : g_managers) {
                 if (manager_matches(m)) to_signal.push_back(&m->sched);
             }
+            tell_ports_locked();
         }
         DeviceObj* d = device_locked();
         const uint64_t ts = darwin_mach_absolute_time();
@@ -615,8 +756,8 @@ void hid_gamepad_feed(const VirtualGamepadState& st) {
         const Report report = hid_pad::report(st);
         bool changed = report != d->report;
         d->report = report;
-        for (size_t i = 0; i < nv.count && 1 + i < d->elements.size(); ++i) {
-            ElementObj* e = d->elements[1 + i];
+        for (size_t i = 0; i < nv.count && i < d->inputs.size(); ++i) {
+            ElementObj* e = d->inputs[i];
             if (e->value == nv.v[i]) continue;
             changed = true;
             e->value = nv.v[i];
@@ -628,7 +769,10 @@ void hid_gamepad_feed(const VirtualGamepadState& st) {
                 push_capped(m->values, new_value(e, nv.v[i], ts), kPendingCap);
                 ++g_counts.to_callbacks;
             }
-            if (d->value_cb) push_capped(d->values, new_value(e, nv.v[i], ts), kPendingCap);
+            if (d->value_cb) {
+                push_capped(d->values, new_value(e, nv.v[i], ts), kPendingCap);
+                ++g_counts.to_device;
+            }
             for (QueueObj* q : g_queues) {
                 if (!q->started || std::find(q->elements.begin(), q->elements.end(), e) == q->elements.end()) continue;
                 push_capped(q->values, new_value(e, nv.v[i], ts), static_cast<size_t>(std::max<long>(q->depth, 1)));
@@ -641,7 +785,10 @@ void hid_gamepad_feed(const VirtualGamepadState& st) {
                 if ((m->report_cb || m->report_ts_cb) && m->announced && m->open) push_capped(m->reports, d->report, kPendingCap);
                 if ((m->value_cb || m->report_cb || m->report_ts_cb) && m->announced && m->open) to_signal.push_back(&m->sched);
             }
-            if (d->report_cb || d->report_ts_cb) push_capped(d->reports, d->report, kPendingCap);
+            if (d->report_cb || d->report_ts_cb) {
+                push_capped(d->reports, d->report, kPendingCap);
+                ++g_counts.reports;
+            }
             if (d->value_cb || d->report_cb || d->report_ts_cb) to_signal.push_back(&d->sched);
         }
         // Every half minute of use, and first after five seconds of it: does the game take what it is offered?
@@ -650,8 +797,9 @@ void hid_gamepad_feed(const VirtualGamepadState& st) {
             if (g_counts.line_ns == 0) g_counts.line_ns = now + 5'000'000'000LL;
             if (now >= g_counts.line_ns) {
                 MLR_LOGI(kTag, "Virtual pad so far: %u values put into %zu queue(s) of the game, %u of them taken by it, %u "
-                         "pushed out by newer ones; %u to value callbacks", g_counts.queued, g_queues.size(), g_counts.taken,
-                         g_counts.lost, g_counts.to_callbacks);
+                         "pushed out by newer ones; %u to value callbacks of managers, %u of the device; %u input reports",
+                         g_counts.queued, g_queues.size(), g_counts.taken, g_counts.lost, g_counts.to_callbacks,
+                         g_counts.to_device, g_counts.reports);
                 g_counts.line_ns = now + 30'000'000'000LL;
             }
         }
@@ -763,11 +911,46 @@ void manager_register_report_ts(void* mp, ReportTsCallback cb, void* ctx) {
         m->report_ctx = ctx;
     }
 }
+void attach_from_start_locked(ManagerObj* m) {
+    device_locked();
+    g_attached = true;
+    MLR_LOGI(kTag, "Virtual pad attached as a HID game pad from the start: %s (VID 0x%04X PID 0x%04X), %zu manager(s)%s",
+             kProductName, kVendorId, kProductId, g_managers.size(), order_note_locked());
+    for (ManagerObj* other : g_managers) {
+        if (other != m) kick_manager_locked(other);
+    }
+    tell_ports_locked();
+}
+
+// SDL's look for controllers: a manager in the run loop's mode "SDLJoystick", which it runs once before SDL_Init returns. A
+// game may count the controllers then and never again: Don't Starve Together opens those it finds at its start and has no
+// code for one that comes later, so a pad that appeared with the first press was never read (0.6.63). A player who has a
+// controller has it from the beginning on a Mac too. Not where SDL reads controllers through GameController as well
+// (2.0.14 and later ask it about each HID device with supportsHIDDevice:): the pad would be there twice.
+void sdl_pad_from_start_locked(ManagerObj* m) {
+    if (!m->sdl || !m->open || g_attached || !g_pad_present.load(std::memory_order_acquire)) return;
+    if (read_elsewhere_locked() || !manager_wants_pads(m)) return;
+    attach_from_start_locked(m);
+}
+
+// The same for every program for Intel processors that has no better rule of its own (g_pad_from_start): those are games from
+// before GameController, and Gear Up, for one, gives its players their devices while it starts. A Mac with a controller has
+// it there from the beginning, and so does the phone when the player has one or the one on the screen.
+void intel_pad_from_start_locked(ManagerObj* m) {
+    if (!x86::active() || m->sdl || !m->open || g_attached || !g_pad_present.load(std::memory_order_acquire)) return;
+    if (g_pad_from_start.load(std::memory_order_acquire) || objc::selector_known("supportsHIDDevice:")) return;
+    if (read_elsewhere_locked() || !manager_wants_pads(m)) return;
+    attach_from_start_locked(m);
+}
+
 void manager_schedule(void* mp, void* rl, void* mode) {
     ManagerObj* m = as_manager(mp);
     if (!m) return;
+    const bool sdl = mode && cf_string_utf8(mode) == "SDLJoystick" && !objc::selector_known("supportsHIDDevice:");
     std::lock_guard lock(g_mtx);
     schedule(m->sched, m, &manager_perform, rl, mode, true);
+    m->sdl = m->sdl || sdl;
+    sdl_pad_from_start_locked(m);
     kick_manager_locked(m);
 }
 void manager_unschedule(void* mp, void* rl, void* mode) {
@@ -788,15 +971,9 @@ int32_t manager_open(void* mp, uint32_t) {
     now = now && from_start(__builtin_return_address(0));
     std::lock_guard lock(g_mtx);
     m->open = true;
-    if (now && !g_attached && manager_wants_pads(m)) {
-        device_locked();
-        g_attached = true;
-        MLR_LOGI(kTag, "Virtual pad attached as a HID game pad from the start: %s (VID 0x%04X PID 0x%04X), %zu manager(s)%s",
-                 kProductName, kVendorId, kProductId, g_managers.size(), order_note_locked());
-        for (ManagerObj* other : g_managers) {
-            if (other != m) kick_manager_locked(other);
-        }
-    }
+    if (now && !g_attached && manager_wants_pads(m)) attach_from_start_locked(m);
+    sdl_pad_from_start_locked(m);
+    intel_pad_from_start_locked(m);
     kick_manager_locked(m);
     return kIOReturnSuccess;
 }
@@ -1370,23 +1547,23 @@ void register_iokit_hid(loader::SymbolResolver& resolver) {
         register_cf_type_id(g_cls_queue, kTypeIdQueue);
         register_cf_type_id(g_cls_set, kTypeIdSet);
         // -count / -allObjects / -anyObject / -containsObject: for code that treats the set as an NSSet.
-        objc::register_method(g_cls_set, "count", reinterpret_cast<objc::IMP>(+[](SetObj* s, objc::SEL) -> uint64_t {
+        objc::register_method(g_cls_set, "count", ::machlator::x86::host_fn(+[](SetObj* s, objc::SEL) -> uint64_t {
             return s ? s->items.size() : 0;
         }));
-        objc::register_method(g_cls_set, "allObjects", reinterpret_cast<objc::IMP>(+[](SetObj* s, objc::SEL) -> void* {
+        objc::register_method(g_cls_set, "allObjects", ::machlator::x86::host_fn(+[](SetObj* s, objc::SEL) -> void* {
             void* a = cf_array(s ? s->items : std::vector<void*>{});
             return a ? objc::autorelease_object(static_cast<objc::ObjcObject*>(a)) : nullptr;
         }));
-        objc::register_method(g_cls_set, "anyObject", reinterpret_cast<objc::IMP>(+[](SetObj* s, objc::SEL) -> void* {
+        objc::register_method(g_cls_set, "anyObject", ::machlator::x86::host_fn(+[](SetObj* s, objc::SEL) -> void* {
             return (s && !s->items.empty()) ? s->items[0] : nullptr;
         }));
-        objc::register_method(g_cls_set, "containsObject:", reinterpret_cast<objc::IMP>(+[](SetObj* s, objc::SEL, void* o) -> bool {
+        objc::register_method(g_cls_set, "containsObject:", ::machlator::x86::host_fn(+[](SetObj* s, objc::SEL, void* o) -> bool {
             return s && std::find(s->items.begin(), s->items.end(), o) != s->items.end();
         }));
     }
 
     auto reg = [&](const char* lib, const char* name, auto fn) {
-        resolver.register_host_library_symbol(lib, name, reinterpret_cast<void*>(fn));
+        resolver.register_host_library_symbol(lib, name, ::machlator::x86::host_fn(fn));
     };
     const char* cf = "CoreFoundation";
     reg(cf, "_CFSetGetCount", &set_count);
@@ -1504,6 +1681,14 @@ void register_iokit_hid(loader::SymbolResolver& resolver) {
     reg(io, "_IOHIDQueueGetDepth", &queue_depth);
     reg(io, "_IOHIDQueueSetDepth", &queue_set_depth);
     reg(io, "_IOHIDQueueGetDevice", &queue_device);
+
+    reg(io, "_IONotificationPortCreate", &port_create);
+    reg(io, "_IONotificationPortDestroy", &port_destroy);
+    reg(io, "_IONotificationPortGetRunLoopSource", &port_source);
+    reg(io, "_IONotificationPortSetDispatchQueue", +[](void*, void*) {
+        HID_ONCE("IONotificationPortSetDispatchQueue: nothing is told on a queue here, only on a run loop");
+    });
+    reg(io, "_IOServiceAddMatchingNotification", &add_matching_notification);
 
     // ForceFeedback.framework: no driver of this pad offers it (the rumble goes another way, above), which is what a Mac
     // says for a controller without such a driver. Rewired asks of every controller; without the functions each one cost

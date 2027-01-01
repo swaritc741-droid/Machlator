@@ -4,12 +4,15 @@
 #include <dlfcn.h>
 #include <vulkan/vulkan.h>
 
+#include <poll.h>
+
 #include <cstdio>
 #include <vector>
 
 #include "../../runtime/graphics/gl/gl_frames.hpp"
 #include "../../runtime/graphics/gl/gl_selftest.hpp"
 #include "../../runtime/graphics/gl/gl_shader_source.hpp"
+#include "../../runtime/graphics/gl/gl_surface_copy.hpp"
 
 using namespace machlator::gfx::gl;
 
@@ -23,6 +26,7 @@ void check(bool ok, const char* what) {
 VkInstance g_inst;
 VkPhysicalDevice g_phys;
 VkDevice g_dev;
+bool g_semaphores = false;  // VK_KHR_external_semaphore_fd
 
 bool make_device() {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -46,12 +50,13 @@ bool make_device() {
     VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     q.queueCount = 1;
     q.pQueuePriorities = &prio;
-    const char* ext = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+    const char* const ext[] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME};
+    for (const auto& x : list) g_semaphores |= std::strcmp(x.extensionName, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) == 0;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &q;
-    dci.enabledExtensionCount = 1;
-    dci.ppEnabledExtensionNames = &ext;
+    dci.enabledExtensionCount = g_semaphores ? 2 : 1;
+    dci.ppEnabledExtensionNames = ext;
     return vkCreateDevice(g_phys, &dci, nullptr, &g_dev) == VK_SUCCESS;
 }
 
@@ -136,6 +141,8 @@ bool make_gl(Egl& e) {
     get(e, e.BindTexture, "glBindTexture");
     get(e, e.GenFramebuffers, "glGenFramebuffers");
     get(e, e.BindFramebuffer, "glBindFramebuffer");
+    get(e, e.DeleteFramebuffers, "glDeleteFramebuffers");
+    get(e, e.DeleteTextures, "glDeleteTextures");
     get(e, e.FramebufferTexture2D, "glFramebufferTexture2D");
     get(e, e.CheckFramebufferStatus, "glCheckFramebufferStatus");
     get(e, e.ReadBuffer, "glReadBuffer");
@@ -163,7 +170,76 @@ bool make_gl(Egl& e) {
     get(e, Clear, "glClear");
     get(e, Scissor, "glScissor");
     e.dpy = e.GetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, nullptr, nullptr);
-    return e.dpy && e.Initialize(e.dpy, nullptr, nullptr);
+    if (!e.dpy || !e.Initialize(e.dpy, nullptr, nullptr)) return false;
+    get(e, e.QueryString, "eglQueryString");
+    if (std::strstr(e.QueryString(e.dpy, EGL_EXTENSIONS), "EGL_ANDROID_native_fence_sync")) {
+        get(e, e.CreateSync, "eglCreateSyncKHR");
+        get(e, e.DestroySync, "eglDestroySyncKHR");
+        get(e, e.DupNativeFenceFD, "eglDupNativeFenceFDANDROID");
+    }
+    return true;
+}
+
+// Frames this thread does not wait for: the queue does, over a semaphore made of OpenGL's fence, as gl_context.cpp and
+// VkContext::import_ready_fd do it. Behind that wait the image holds the whole frame. `into`: the framebuffer over `image`.
+void check_fences(const Egl& e, GLuint into, const LinearImage& image, uint32_t w, uint32_t h) {
+    if (!g_semaphores || !e.CreateSync) return std::printf("      no fences here: not checked\n"), void();
+    VkQueue queue{};
+    vkGetDeviceQueue(g_dev, 0, 0, &queue);
+    VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkSemaphore drawn{};
+    VkFence fence{};
+    vkCreateSemaphore(g_dev, &sci, nullptr, &drawn);
+    vkCreateFence(g_dev, &fci, nullptr, &fence);
+    const auto import = reinterpret_cast<PFN_vkImportSemaphoreFdKHR>(vkGetDeviceProcAddr(g_dev, "vkImportSemaphoreFdKHR"));
+    const auto gw = static_cast<GLint>(w), gh = static_cast<GLint>(h);
+    int fences = 0, early = 0, whole = 0, times = 0;
+    constexpr int kFrames = 40;
+    for (int i = 0; i < kFrames; ++i) {
+        const auto color = static_cast<uint8_t>(20 + 5 * i);
+        e.BindFramebuffer(GL_DRAW_FRAMEBUFFER, into);
+        ClearColor(0, 0, 0, 1);
+        Clear(GL_COLOR_BUFFER_BIT);
+        e.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        for (int k = 0; k < 30; ++k) {  // something to do, the color of this frame last
+            ClearColor(static_cast<float>(k == 29 ? color : k) / 255.0f, 0, 1, 1);
+            Clear(GL_COLOR_BUFFER_BIT);
+            e.BindFramebuffer(GL_DRAW_FRAMEBUFFER, into);
+            e.BlitFramebuffer(0, 0, gw, gh, 0, gh, gw, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            e.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        }
+        const int fd = gpu_done_fence(&e);
+        if (fd < 0) break;
+        ++fences;
+        pollfd ready{fd, POLLIN, 0};
+        early += ::poll(&ready, 1, 0) == 0;
+        const int watched = ::dup(fd);
+        VkImportSemaphoreFdInfoKHR info{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR};
+        info.semaphore = drawn;
+        info.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+        info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        info.fd = fd;
+        if (import(g_dev, &info) != VK_SUCCESS) break;
+        const VkPipelineStageFlags all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &drawn;
+        si.pWaitDstStageMask = &all;
+        vkQueueSubmit(queue, 1, &si, fence);
+        if (vkWaitForFences(g_dev, 1, &fence, VK_TRUE, 10'000'000'000) != VK_SUCCESS) break;
+        vkResetFences(g_dev, 1, &fence);
+        times += ready_since_ns(watched) > 0;
+        ::close(watched);
+        const uint8_t* const last = image.pixels + (h - 1) * image.pitch + (w - 1) * 4;
+        whole += image.pixels[0] == color && last[0] == color && last[2] == 255;
+    }
+    std::printf("      %d fences, %d of them before the frame was done, %d frames whole behind the wait, %d times read\n", fences, early, whole, times);
+    check(fences == kFrames && whole == kFrames, "the queue waits for a frame OpenGL is still drawing");
+    if (times != 0) check(times == kFrames, "the fence says when that was");  // the kernel's own fences alone do
+    check(e.GlGetError() == 0, "no GL error comes of it");
+    vkDestroySemaphore(g_dev, drawn, nullptr);
+    vkDestroyFence(g_dev, fence, nullptr);
 }
 
 // A game that asks for 24 bits of color without alpha gets 8 bits a channel, not the 10 that EGL puts first.
@@ -281,6 +357,7 @@ void run(const Egl& e, EGLConfig cfg, bool core, uint32_t w, uint32_t h) {
         check(frame_is_in(shared, w, h), "a frame arrives through the shared memory");
         const FrameLook l = look_at(shared.pixels, shared.pitch, w, h);
         check(l.lit == 1000 && l.mean[0] > 200 && l.mean[1] > 10 && l.mean[2] == 0, "the log's look at it sees the colors");
+        check_fences(e, fb, shared, w, h);
     }
 
     const LinearImage copy = make_image(w, h);
@@ -299,6 +376,111 @@ void run(const Egl& e, EGLConfig cfg, bool core, uint32_t w, uint32_t h) {
     e.GetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &bound);
     check(rows == 5 && align == 1 && invert == 0 && bound == (core ? 0 : 77), "the game's pixel store state is put back");
     check(e.GlGetError() == 0, "no GL error is left for the game");
+    e.MakeCurrent(e.dpy, nullptr, nullptr, nullptr);
+    e.DestroyContext(e.dpy, ctx);
+}
+
+// A picture of the runtime's Vulkan side in a game's rectangle texture (gl_surface_copy.hpp), shown as a game shows it: a
+// framebuffer over the texture, blitted into framebuffer 0. The pictures: one color with a corner of another.
+void paint(const LinearImage& l, uint32_t w, uint32_t h, const uint8_t (&ground)[4], const uint8_t (&corner)[4]) {
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) std::memcpy(l.pixels + y * l.pitch + x * 4, x < w / 3 && y < h / 4 ? corner : ground, 4);
+    }
+}
+bool texture_holds(const Egl& e, GLuint frame, uint32_t w, uint32_t h, const uint8_t (&ground)[4], const uint8_t (&corner)[4]) {
+    const auto gw = static_cast<GLint>(w), gh = static_cast<GLint>(h);
+    e.BindFramebuffer(GL_READ_FRAMEBUFFER, frame);
+    e.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    e.BlitFramebuffer(0, 0, gw, gh, 0, 0, gw, gh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    e.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    std::vector<uint8_t> seen(size_t{w} * h * 4);
+    e.ReadPixels(0, 0, gw, gh, GL_RGBA, GL_UNSIGNED_BYTE, seen.data());
+    e.BindFramebuffer(GL_READ_FRAMEBUFFER, frame);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint8_t* const p = seen.data() + (size_t{y} * w + x) * 4;
+            const auto& want = x < w / 3 && y < h / 4 ? corner : ground;
+            if (std::memcmp(p, want, 3) != 0) {
+                std::printf("      first wrong pixel: %u,%u = %u %u %u\n", x, y, p[0], p[1], p[2]);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+void check_surface_copies(const Egl& e, EGLConfig cfg, uint32_t w, uint32_t h, GLenum storage) {
+    std::printf("--- a surface's picture in a rectangle texture, %ux%u, storage 0x%x\n", w, h, storage);
+    const EGLint attrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_CONTEXT_OPENGL_PROFILE_MASK,
+                            EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE};
+    const EGLContext ctx = e.CreateContext(e.dpy, cfg, nullptr, attrs);
+    const EGLint pb[] = {EGL_WIDTH, static_cast<EGLint>(w), EGL_HEIGHT, static_cast<EGLint>(h), EGL_NONE};
+    const EGLSurface surface = e.CreatePbufferSurface(e.dpy, cfg, pb);
+    if (!ctx || !e.MakeCurrent(e.dpy, surface, surface, ctx)) return check(false, "a context on a pbuffer");
+    const CopyFn& f = copy_functions(&e);
+    check(f.ok && f.CopyImageSubData, "the host GL has what the copy needs");
+
+    GLuint mine[2] = {}, frame = 0;  // the game's: the surface's texture, and a 2D one it has bound meanwhile
+    e.GenTextures(2, mine);
+    e.BindTexture(GL_TEXTURE_2D, mine[1]);
+    e.BindTexture(GL_TEXTURE_RECTANGLE, mine[0]);
+    f.TexImage2D(GL_TEXTURE_RECTANGLE, 0, static_cast<GLint>(storage), static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0, 0x80E1,
+                 0x8367, nullptr);
+    e.GenFramebuffers(1, &frame);
+    e.BindFramebuffer(GL_READ_FRAMEBUFFER, frame);
+    e.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_RECTANGLE, mine[0], 0);
+    e.ReadBuffer(GL_COLOR_ATTACHMENT0);
+    check(e.CheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "the game's framebuffer over it is complete");
+    check(texture_in_use(&e, f, GL_TEXTURE_RECTANGLE, mine[0], true) && !texture_in_use(&e, f, GL_TEXTURE_RECTANGLE, mine[1], true),
+          "a blit out of that framebuffer reads it");
+    check(texture_in_use(&e, f, GL_TEXTURE_RECTANGLE, mine[0], false) && !texture_in_use(&e, f, GL_TEXTURE_RECTANGLE, 999, false),
+          "a draw with it bound may read it");
+    f.PixelStorei(0x0CF2 /* UNPACK_ROW_LENGTH */, 17);
+
+    static constexpr uint8_t kA[4] = {250, 10, 30, 255}, kB[4] = {1, 240, 60, 255}, kC[4] = {20, 40, 200, 255}, kD[4] = {90, 200, 7, 255};
+    const auto run_way = [&](LinearImage image, PictureCopy::Way want, const char* first, const char* next) {
+        SharedPicture p;
+        p.memory = image;
+        p.width = w + 16;  // the surface is larger than the texture
+        p.height = h + 8;
+        const auto name = [&] {
+            GLuint n = 0;
+            e.GenTextures(1, &n);
+            return n;
+        };
+        PictureCopy copy;
+        const auto gw = static_cast<GLsizei>(w), gh = static_cast<GLsizei>(h);
+        paint(image, w, h, kA, kB);
+        copy.take(&e, p, GL_TEXTURE_RECTANGLE, mine[0], gw, gh, name);
+        check(copy.way() == want && texture_holds(e, frame, w, h, kA, kB), first);
+        bool all = true;
+        for (int i = 0; i < 6; ++i) {
+            e.Finish();  // the GPU is past the picture before this one
+            paint(image, w, h, i % 2 ? kA : kC, i % 2 ? kB : kD);
+            copy.take(&e, p, GL_TEXTURE_RECTANGLE, mine[0], gw, gh, name);
+            all &= i % 2 ? texture_holds(e, frame, w, h, kA, kB) : texture_holds(e, frame, w, h, kC, kD);
+        }
+        check(all, next);
+        copy.drop(&e);
+    };
+    LinearImage image = make_image(w + 16, h + 8);
+    run_way(image, PictureCopy::Way::kGpu, "the first picture arrives", "the pictures after it arrive through the shared memory");
+    image.fd = -1;
+    run_way(image, PictureCopy::Way::kCpu, "the first picture arrives without shared memory", "and so do the ones after it");
+    image.pixels = nullptr;
+    SharedPicture none;
+    none.memory = image, none.width = w, none.height = h;
+    PictureCopy nothing;
+    nothing.take(&e, none, GL_TEXTURE_RECTANGLE, mine[0], static_cast<GLsizei>(w), static_cast<GLsizei>(h), [] { return GLuint{0}; });
+    check(nothing.way() == PictureCopy::Way::kNone, "a driver that shares nothing at all is noticed");
+
+    GLint flat = 0, rect = 0, length = 0, read = 0;
+    e.GetIntegerv(GL_TEXTURE_BINDING_2D, &flat);
+    e.GetIntegerv(0x84F6, &rect);
+    e.GetIntegerv(0x0CF2, &length);
+    e.GetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+    check(static_cast<GLuint>(flat) == mine[1] && static_cast<GLuint>(rect) == mine[0] && length == 17 &&
+              static_cast<GLuint>(read) == frame && e.GlGetError() == 0,
+          "the game's state is as it was and no error is left");
     e.MakeCurrent(e.dpy, nullptr, nullptr, nullptr);
     e.DestroyContext(e.dpy, ctx);
 }
@@ -388,6 +570,8 @@ int main() {
     run(e, with_alpha, false, 1920, 1080);
     run(e, with_alpha, true, 1366, 771);  // rows that are no round number of bytes
     run(e, opaque, true, 1280, 720);
+    check_surface_copies(e, opaque, 1920, 1080, GL_RGBA8);
+    check_surface_copies(e, opaque, 1366, 771, 0x8C43 /* SRGB8_ALPHA8 */);
     check_wishes(e);
     std::printf("--- framebuffer 0 with 4 samples a pixel\n");
     run(e, choose_config(&e, false, 24, 8, 4), false, 1280, 720);

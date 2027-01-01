@@ -341,7 +341,7 @@ class DmgInstallUi(
         val cpu = found.foreignCpu ?: return place(image, found)
         AlertDialog.Builder(activity)
             .setTitle(str(R.string.this_game_will_not_run))
-            .setMessage(str(R.string.in_this_image_is_built_for, found.name, cpu))
+            .setMessage(str(R.string.in_this_image_is_built_for, found.name, cpu) + (if ("x86_64" in cpu) "\n\n" + str(R.string.intel_can_be_tried) else ""))
             .setPositiveButton(str(android.R.string.ok), null)
             .setNeutralButton(str(R.string.install_anyway)) { _, _ -> place(image, found) }
             .show()

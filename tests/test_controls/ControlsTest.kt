@@ -1286,6 +1286,21 @@ private fun testMouse() {
     check(r2.at == (0.75f to 0.5f) && r2.wayX == 0.25f, "the cursor goes where the system's pointer is")
 }
 
+private fun testPadSources() {
+    val none: (Int) -> Boolean = { false }
+    val volume: (Int) -> Boolean = { it == 32 }  // AXIS_GENERIC_1: ABS_VOLUME
+    val media = 0x101 or 0x201 or 0x1000010      // KEYBOARD | DPAD | JOYSTICK
+    check(!PadSources.isPad(media, volume), "a keyboard's media keys with a volume axis (issue 273)")
+    check(!PadSources.isPad(media, none), "a joystick without an axis")
+    check(!PadSources.isPad(0x101 or 0x201, none), "a keyboard")
+    check(!PadSources.isPad(0x2002) { it == 0 || it == 1 }, "a mouse, which has the axes X and Y")
+    check(PadSources.isPad(0x101 or 0x401, none), "a gamepad's buttons without a stick")
+    check(PadSources.isPad(0x101 or 0x401 or 0x1000010) { it in listOf(0, 1, 11, 14, 15, 16, 17, 18) }, "a gamepad")
+    check(PadSources.isPad(0x1000010) { it == 0 || it == 1 }, "a joystick")
+    check(PadSources.isPad(0x1000010) { it == 0 || it == 22 || it == 23 }, "a steering wheel")
+    check(PadSources.isPad(0x1000010) { it == 15 || it == 16 }, "a pad with a hat only")
+}
+
 private fun testPointerSources() {
     val keyboard = 0x101
     val joystick = 0x1000010
@@ -1916,6 +1931,7 @@ fun main() {
     testKeyboard()
     testMouse()
     testPointerSources()
+    testPadSources()
     testStylus()
     testTouchpad()
     testNintendoSigns()

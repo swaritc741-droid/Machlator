@@ -43,6 +43,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -66,12 +67,20 @@
 #include "../darwin/freed_memory.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
 #include "../darwin/darwin_swift_support.hpp"
+#include "../graphics/gl/gl_video_texture.hpp"
 #include "../loader/lazy_code.hpp"
 #include "carbon_keylayout.hpp"
+#include "cf_runloop_timer.hpp"
 #include "code_signature.hpp"
 #include "curl_shims.hpp"
+#include "format_spec.hpp"
+#include "host_net.hpp"
+#include "host_net_util.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "frameworks_core.hpp"
+#include "old_mac_display_mode.hpp"
+#include "old_mac_window_level.hpp"
+#include "runloop_observer_registry.hpp"
 #include "steam_input.hpp"
 #include "steam_bridge.hpp"
 #include "vsync_pacer.hpp"
@@ -211,9 +220,14 @@ int darwin_sig_to_host(int sig) {
 // SIGKILL on quit): what runs at its exit() runs now - the end of the player's log, the GPU's power settings, the app it
 // asked to start next.
 void before_own_sigkill(int host_signal) {
-    if (host_signal != SIGKILL) return;
-    darwin::run_process_end_hook();
-    machlator::flush_log();
+    if (host_signal == SIGKILL) darwin::run_process_end_hook();
+    if (host_signal != 0) machlator::flush_log();
+}
+// A program stops itself for a debugger to look at it, which nobody here will do, nor let it go on.
+bool stops_itself(int host_signal) {
+    if (host_signal != SIGSTOP && host_signal != SIGTSTP) return false;
+    MLR_LOGW(kTag, "The program stops itself (a debugger or a shell would let it go on): not done, it goes on");
+    return true;
 }
 
 int compat_kill(pid_t pid, int sig) {
@@ -226,7 +240,10 @@ int compat_kill(pid_t pid, int sig) {
         MLR_LOGW(kTag, "kill(pid %d, Darwin signal %d -> %d) from %s", pid, sig, hs,
                  caller_text(__builtin_return_address(0)).c_str());
     }
-    if (pid == ::getpid() || pid == 0) before_own_sigkill(hs);
+    if (pid == ::getpid() || pid == 0) {
+        before_own_sigkill(hs);
+        if (stops_itself(hs)) return 0;
+    }
     return ::kill(pid, hs) == 0 ? 0 : fail_with_host_errno();
 }
 int compat_raise(int sig) {
@@ -237,6 +254,7 @@ int compat_raise(int sig) {
         return -1;
     }
     before_own_sigkill(hs);
+    if (stops_itself(hs)) return 0;
     return ::raise(hs) == 0 ? 0 : fail_with_host_errno();
 }
 int compat_pthread_kill(pthread_t t, int sig) {
@@ -697,6 +715,16 @@ struct DarwinStackT {
     int ss_flags;
 };
 int compat_sigaltstack(const DarwinStackT* ss, DarwinStackT* old) {
+    if (::machlator::x86::active()) {  // the program's stack is its own matter: the kernel's belongs to the translator
+        uint64_t now[2] = {}, was[2] = {};
+        if (ss && !(ss->ss_flags & 4)) {
+            now[0] = reinterpret_cast<uint64_t>(ss->ss_sp);
+            now[1] = ss->ss_size;
+        }
+        const bool on = ::machlator::x86::signal_stack(ss ? now : nullptr, was);
+        if (old) *old = {reinterpret_cast<void*>(was[0]), was[1], on ? 1 : was[1] ? 0 : 4};
+        return 0;
+    }
     stack_t hn{}, ho{};
     if (ss) {
         hn.ss_sp = ss->ss_sp;
@@ -774,6 +802,35 @@ void uuid_text(const uint8_t* u, char* out, const char* digits) {
 }
 void compat_uuid_unparse(const uint8_t* u, char* out) { uuid_text(u, out, "0123456789ABCDEF"); }
 void compat_uuid_unparse_lower(const uint8_t* u, char* out) { uuid_text(u, out, "0123456789abcdef"); }
+void compat_uuid_clear(uint8_t* u) { std::memset(u, 0, 16); }
+void compat_uuid_copy(uint8_t* to, const uint8_t* from) { std::memmove(to, from, 16); }
+int compat_uuid_compare(const uint8_t* a, const uint8_t* b) {
+    const int r = std::memcmp(a, b, 16);
+    return r < 0 ? -1 : r > 0;
+}
+int compat_uuid_is_null(const uint8_t* u) {
+    static constexpr uint8_t kZero[16] = {};
+    return std::memcmp(u, kZero, 16) == 0;
+}
+int compat_uuid_parse(const char* text, uint8_t* out) {
+    uint8_t made[16];
+    int at = 0;
+    for (int i = 0; i < 36; ++i) {
+        const char c = text ? text[i] : '\0';
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-') return -1;
+            continue;
+        }
+        const int v = c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1;
+        if (v < 0) return -1;
+        if (at & 1) made[at / 2] = static_cast<uint8_t>(made[at / 2] | v);
+        else made[at / 2] = static_cast<uint8_t>(v << 4);
+        ++at;
+    }
+    if (text[36] != '\0') return -1;
+    std::memcpy(out, made, 16);
+    return 0;
+}
 
 // vm_protect(task, address, size, set_maximum, protection): the protection bits are mprotect's. KERN_PROTECTION_FAILURE
 // (2) on a refusal. A change of the maximum only (set_maximum) has no counterpart here.
@@ -916,6 +973,34 @@ uint32_t compat_dyld_image_count() { return g_dyld ? g_dyld->image_count() : 0; 
 const void* compat_dyld_get_image_header(uint32_t idx) {
     if (!g_dyld || idx >= g_dyld->image_count()) return nullptr;
     return g_dyld->image_header(dyld_public_to_internal(idx));
+}
+// The load command of a segment of a mapped file, or with `sect` the entry of its section.
+const void* part_of_file(const uint8_t* mh, const char* seg, const char* sect) {
+    uint32_t magic = 0, ncmds = 0;
+    if (mh) std::memcpy(&magic, mh, 4);
+    if (magic != 0xfeedfacfu) return nullptr;
+    std::memcpy(&ncmds, mh + 16, 4);
+    auto is = [](const uint8_t* name, const char* wanted) {
+        return std::strncmp(reinterpret_cast<const char*>(name), wanted, 16) == 0;
+    };
+    const uint8_t* p = mh + 32;
+    for (uint32_t i = 0; i < ncmds; ++i) {
+        uint32_t cmd = 0, size = 0;
+        std::memcpy(&cmd, p, 4);
+        std::memcpy(&size, p + 4, 4);
+        if (cmd == 0x19) {  // LC_SEGMENT_64: section_64 entries of 80 bytes follow the 72-byte command
+            if (!sect && is(p + 8, seg)) return p;
+            uint32_t nsects = 0;
+            std::memcpy(&nsects, p + 64, 4);
+            for (uint32_t s = 0; sect && s < nsects; ++s) {
+                const uint8_t* sc = p + 72 + 80 * s;
+                if (is(sc, sect) && is(sc + 16, seg)) return sc;
+            }
+        }
+        if (size == 0) break;
+        p += size;
+    }
+    return nullptr;
 }
 const char* compat_dyld_get_image_name(uint32_t idx) {
     if (!g_dyld || idx >= g_dyld->image_count()) return nullptr;
@@ -1128,31 +1213,60 @@ int compat_task_info(uint32_t, int flavor, uint32_t* info, uint32_t* count) {
         put(tt, sizeof(tt), 4);
         return kKernSuccess;
     }
+    if (flavor == 17 && g_dyld && g_dyld->find_loaded("libclrjit.dylib")) {  // TASK_DYLD_INFO
+        // Where dyld's list of loaded images is. Only for .NET, where MonoMod looks for the JIT's library in it (without it no
+        // mod can be laid over the program: tModLoader); a crash reporter would go on to dyld's own fields, which are not here.
+        struct Image {
+            const void* header;
+            const char* path;
+            uintptr_t modified;
+        };
+        struct Images {
+            uint32_t version, count;
+            const Image* list;
+            uint64_t rest[46];
+        };
+        static std::mutex s_mtx;
+        static Images s_images{};
+        std::lock_guard<std::mutex> lock(s_mtx);
+        if (const uint32_t n = compat_dyld_image_count(); n != s_images.count) {
+            auto* list = new Image[n];  // never given back: an earlier reader may still go through the older one
+            for (uint32_t i = 0; i < n; ++i) list[i] = {compat_dyld_get_image_header(i), compat_dyld_get_image_name(i), 0};
+            s_images.version = 1;
+            s_images.list = list;
+            s_images.count = n;
+        }
+#pragma pack(push, 4)
+        struct {
+            uint64_t address, size;
+            int32_t format;
+        } di{reinterpret_cast<uint64_t>(&s_images), sizeof(s_images), 1 /* 64-bit */};
+#pragma pack(pop)
+        static_assert(sizeof(di) == 20);
+        put(&di, sizeof(di), 5);
+        return kKernSuccess;
+    }
     MLR_LOGW(kTag, "task_info(flavor %d) from %s: not supported (KERN_INVALID_ARGUMENT)", flavor,
              caller_text(__builtin_return_address(0)).c_str());
     return kKernInvalidArgument;
 }
 // task_threads(task, &threads, &count): every thread of this task as a Mach port. Here a thread port is simply its
-// Linux tid (see mach_thread_info / thread_suspend in darwin_libsystem_ext.cpp), so enumerate /proc/self/task. The
-// caller releases the array with vm_deallocate, which is munmap here: allocate with mmap, not malloc.
+// Linux tid (see mach_thread_info / thread_suspend in darwin_libsystem_ext.cpp). The program is told of its own threads
+// only. Up to 0.6.67 it was told of Android's too, and a crash reporter stops all it is told of before it writes: Deus Ex's
+// (PLCrashReporter) stopped the screen's thread and the log's, stood still itself, and the player saw a frozen app
+// without a word in the log. The caller releases the array with vm_deallocate, which is munmap here: allocate with mmap,
+// not malloc.
 // CoreCLR's thread manager (Thread::GetThreads / GC suspension on macOS) calls this at startup and treats a failure as
 // fatal (Slay the Spire 2 2026-12-25: "task_threads: not supported (KERN_FAILURE)" followed by abort).
 int compat_task_threads(uint32_t, void** list, uint32_t* count) {
     if (!list || !count) return kKernInvalidArgument;
     *list = nullptr;
     *count = 0;
-    DIR* dir = ::opendir("/proc/self/task");
-    if (!dir) return kKernFailure;
-    std::vector<uint32_t> tids;
-    while (struct dirent* e = ::readdir(dir)) {
-        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
-        char* end = nullptr;
-        const unsigned long tid = std::strtoul(e->d_name, &end, 10);
-        if (end && *end == 0 && tid > 0) tids.push_back(static_cast<uint32_t>(tid));
-    }
-    ::closedir(dir);
-    if (tids.empty()) return kKernFailure;
+    std::vector<uint32_t> tids = darwin::program_threads();
+    tids.push_back(static_cast<uint32_t>(::syscall(SYS_gettid)));
+    if (const int main = darwin::placement::main_tid(); main > 0) tids.push_back(static_cast<uint32_t>(main));
     std::sort(tids.begin(), tids.end());
+    tids.erase(std::unique(tids.begin(), tids.end()), tids.end());
     const size_t bytes = tids.size() * sizeof(uint32_t);
     const size_t page = static_cast<size_t>(::getpagesize());
     const size_t alloc = std::max(page, (bytes + page - 1) & ~(page - 1));
@@ -1220,6 +1334,7 @@ int vm_alloc(uint64_t* addr, uint64_t size, int flags, uint64_t mask, const void
             return kKernNoSpace;
         }
         change.unmapped();
+        if (flags & kVmFlagsOverwrite) x86::code_gone(*addr, *addr + len);
         darwin_note_vm_allocate(p, len, caller);
         return kKernSuccess;
     }
@@ -1272,7 +1387,9 @@ int compat_mach_vm_map(uint32_t, uint64_t* addr, uint64_t size, uint64_t mask, i
     }
     const int rc = vm_alloc(addr, size, flags, mask, __builtin_return_address(0));
     if (rc == kKernSuccess && (cur_prot & 7) != 3) {
-        ::mprotect(reinterpret_cast<void*>(*addr), round_page(size), cur_prot & 7);
+        void* const p = reinterpret_cast<void*>(*addr);
+        if (x86::active()) darwin_mprotect(p, round_page(size), cur_prot & 7);  // it knows what an Intel program's code is
+        else ::mprotect(p, round_page(size), cur_prot & 7);
     }
     return rc;
 }
@@ -1323,8 +1440,14 @@ int compat_mach_vm_region(uint32_t, uint64_t* addr, uint64_t* size, int flavor, 
         unsigned long long lo = 0, hi = 0, offset = 0;
         char prot[5] = {};
         if (!first_part || std::sscanf(line, "%llx-%llx %4s %llx", &lo, &hi, prot, &offset) != 4 || hi <= asked) continue;
+        // The pages of an Intel program's code are a region of their own, with the rights the program gave them.
+        const auto at = static_cast<uintptr_t>(std::max<uint64_t>(lo, asked));
+        const bool code = x86::is_program_code(at);
+        uintptr_t from = code ? 0 : lo, to = code ? uintptr_t{1} << 47 : hi;
         BasicInfo64 out{};
-        out.protection = (prot[0] == 'r' ? 1 : 0) | (prot[1] == 'w' ? 2 : 0) | (prot[2] == 'x' ? 4 : 0);
+        out.protection = x86::program_rights(at, (prot[0] == 'r' ? 1 : 0) | (prot[1] == 'w' ? 2 : 0) | (prot[2] == 'x' ? 4 : 0),
+                                             &from, &to);
+        if (from > lo) offset += from - lo;
         out.max_protection = 7;
         out.inheritance = 1;  // VM_INHERIT_COPY
         out.shared = prot[3] == 's' ? 1 : 0;
@@ -1332,8 +1455,8 @@ int compat_mach_vm_region(uint32_t, uint64_t* addr, uint64_t* size, int flavor, 
         out.offset[1] = static_cast<uint32_t>(offset >> 32);
         std::memcpy(info, &out, sizeof(out));
         *count = sizeof(out) / 4;
-        *addr = lo;
-        *size = hi - lo;
+        *addr = from;
+        *size = to - from;
         found = true;
     }
     std::fclose(f);
@@ -1356,7 +1479,20 @@ int compat_vm_region_recurse_64(uint32_t t, uint64_t* addr, uint64_t* size, uint
         uint64_t object_id_full;
     };
     static_assert(sizeof(SubmapInfo64) == 76);
-    constexpr uint32_t kShortCount = 12;  // the oldest record's words, up to share_mode
+    // vm_region_submap_short_info_data_64_t: what a caller gets whose count is below that of the longer record's first form.
+    struct __attribute__((packed)) ShortInfo64 {
+        int32_t protection, max_protection;
+        uint32_t inheritance;
+        uint64_t offset;
+        uint32_t user_tag, ref_count;
+        uint16_t shadow_depth;
+        uint8_t external_pager, share_mode;
+        int32_t is_submap, behavior;
+        uint32_t object_id;
+        uint16_t user_wired_count, pad;
+    };
+    static_assert(sizeof(ShortInfo64) == 48);
+    constexpr uint32_t kShortCount = sizeof(ShortInfo64) / 4, kLongCount = 16;
     if (!addr || !size || !info || !count || *count < kShortCount) return kKernInvalidArgument;
     struct {
         int32_t protection, max_protection;
@@ -1374,6 +1510,18 @@ int compat_vm_region_recurse_64(uint32_t t, uint64_t* addr, uint64_t* size, uint
     out.ref_count = 1;
     out.share_mode = basic.shared ? 4 : 2;  // SM_TRUESHARED : SM_PRIVATE
     if (depth) *depth = 0;
+    if (*count < kLongCount) {
+        ShortInfo64 s{};
+        s.protection = out.protection;
+        s.max_protection = out.max_protection;
+        s.inheritance = out.inheritance;
+        s.offset = out.offset;
+        s.ref_count = out.ref_count;
+        s.share_mode = out.share_mode;
+        std::memcpy(info, &s, sizeof(s));
+        *count = kShortCount;
+        return kKernSuccess;
+    }
     const uint32_t n = std::min<uint32_t>(*count, sizeof(out) / 4);
     std::memcpy(info, &out, n * 4);
     *count = n;
@@ -1500,7 +1648,10 @@ std::string os_log_format(const char* fmt, const uint8_t* buf, uint32_t size) {
         }
     }
     size_t next = 0;
-    auto take = [&]() -> const Arg* { return next < args.size() ? &args[next++] : nullptr; };
+    auto take = [&](int place = 0) -> const Arg* {
+        const size_t i = place > 0 ? static_cast<size_t>(place) - 1 : next++;
+        return i < args.size() ? &args[i] : nullptr;
+    };
     auto as_u64 = [](const Arg* a) -> uint64_t {
         uint64_t v = 0;
         if (a && a->data) std::memcpy(&v, a->data, std::min<size_t>(a->size, sizeof(v)));
@@ -1516,25 +1667,14 @@ std::string os_log_format(const char* fmt, const uint8_t* buf, uint32_t size) {
             while (*c && *c != '}') ++c;
             if (*c) ++c;
         }
-        std::string spec = "%";
-        int precision = -1;
-        while (*c && std::strchr("-+ #0", *c)) spec += *c++;
-        if (*c == '*') { take(); ++c; }  // width from an argument: not applied
-        while (*c && std::isdigit(static_cast<unsigned char>(*c))) spec += *c++;
-        if (*c == '.') {
-            ++c;
-            if (*c == '*') { precision = static_cast<int>(as_u64(take())); ++c; }  // %.*s / %.*P: a count argument
-            else {
-                std::string digits;
-                while (*c && std::isdigit(static_cast<unsigned char>(*c))) digits += *c++;
-                precision = digits.empty() ? 0 : std::atoi(digits.c_str());
-            }
-        }
-        bool wide = false;
-        while (*c && std::strchr("hlLqjzt", *c)) { if (*c == 'l' || *c == 'q' || *c == 'j' || *c == 'z' || *c == 't') wide = true; ++c; }
+        FormatSpec fs;
+        c = read_format_spec(c, fs, [&](int place) { return static_cast<int>(as_u64(take(place))); });  // %.*s / %.*P: a count argument
         if (!*c) break;
+        const int precision = fs.precision;
+        const bool wide = fs.wide();
+        const std::string spec = fs.text();
         const char conv = *c;
-        const Arg* a = take();
+        const Arg* a = take(fs.place);
         char tmp[128];
         switch (conv) {
             case 'd': case 'i': {
@@ -1556,7 +1696,6 @@ std::string os_log_format(const char* fmt, const uint8_t* buf, uint32_t size) {
                 double v = 0;
                 if (a && a->data && a->size == 8) std::memcpy(&v, a->data, 8);
                 else if (a && a->data && a->size == 4) { float f; std::memcpy(&f, a->data, 4); v = f; }
-                if (precision >= 0) spec += "." + std::to_string(precision);
                 std::snprintf(tmp, sizeof(tmp), (spec + conv).c_str(), v);
                 out += tmp;
                 break;
@@ -1605,11 +1744,13 @@ int compat_check_fd_set_overflow(int, const void*, int) { return 1; }
 
 struct RlSource;
 struct RlObserver;
+struct CfTimerObj;
 struct RunLoopObj : objc::ObjcObject {
     std::mutex mtx;
     std::condition_variable cv;
     std::vector<std::pair<RlSource*, std::string>> sources;
     std::vector<std::pair<RlObserver*, std::string>> observers;
+    std::vector<std::pair<CfTimerObj*, std::string>> timers;  // not for the main run loop: its timers are NSTimers
     std::vector<std::string> mode_stack;
     bool woken = false;
     bool is_main = false;
@@ -1705,7 +1846,7 @@ struct BlockLiteral {
 };
 template <typename... A>
 void call_block(void* blk, A... args) {
-    reinterpret_cast<void (*)(void*, A...)>(static_cast<BlockLiteral*>(blk)->invoke)(blk, args...);
+    x86::callable(reinterpret_cast<void (*)(void*, A...)>(static_cast<BlockLiteral*>(blk)->invoke))(blk, args...);
 }
 
 struct RlObserver : objc::ObjcObject {
@@ -1715,11 +1856,19 @@ struct RlObserver : objc::ObjcObject {
     std::atomic<bool> firing{false};  // its block runs: not entered again when the block turns the loop, as CoreFoundation does
     long order = 0;
     void* block = nullptr;
+    // CFRunLoopObserverCreate: a function in place of the block, with what its context holds
+    using Callback = void (*)(void* observer, unsigned long activity, void* info);
+    Callback callback = nullptr;
+    void* info = nullptr;
+    void (*release_info)(const void*) = nullptr;
     ~RlObserver() {
         if (block) darwin_Block_release(block);
+        if (release_info && info) x86::callable(release_info)(info);
     }
 };
 objc::ObjcClass* g_cls_rl_observer = nullptr;
+// Never destroyed: threads may still run their loops while the process exits.
+auto& g_rl_observer_registry = *new RunLoopObserverRegistry<RlObserver, RunLoopObj>;
 constexpr uint64_t kActivityBeforeWaiting = 1ULL << 5;
 constexpr uint64_t kActivityAfterWaiting = 1ULL << 6;
 
@@ -1747,21 +1896,21 @@ void perform_activity(RunLoopObj* rl, uint64_t activity, const std::string& mode
                 std::atomic<bool>& firing;
                 ~Done() { firing = false; }
             } done{o->firing};
-            if (!o->repeats) o->valid = false;
-            call_block(o->block, static_cast<void*>(o), static_cast<unsigned long>(activity));
+            if (o->callback) x86::callable(o->callback)(o, static_cast<unsigned long>(activity), o->info);
+            else call_block(o->block, static_cast<void*>(o), static_cast<unsigned long>(activity));
+            const size_t invalid_refs = o->repeats ? 0 : g_rl_observer_registry.invalidate(o);
+            for (size_t i = 0; i < invalid_refs; ++i) objc::release_object(o);  // outside every list lock
         }
         objc::release_object(o);
     }
 }
 
-void* compat_cf_runloop_observer_create_with_handler(void*, uint64_t activities, bool repeats, long order, void* block) {
-    if (!block) return nullptr;
+RlObserver* new_observer(uint64_t activities, bool repeats, long order) {
     auto* o = objc::make_object<RlObserver>(g_cls_rl_observer);
     o->activities = activities;
     o->repeats = repeats;
     o->valid = true;
     o->order = order;
-    o->block = darwin_Block_copy(block);
     if (activities & ~(kActivityBeforeWaiting | kActivityAfterWaiting)) {
         static std::atomic<bool> s_told{false};
         if (!s_told.exchange(true)) {
@@ -1771,41 +1920,51 @@ void* compat_cf_runloop_observer_create_with_handler(void*, uint64_t activities,
     }
     return o;
 }
+void* compat_cf_runloop_observer_create_with_handler(void*, uint64_t activities, bool repeats, long order, void* block) {
+    if (!block) return nullptr;
+    RlObserver* const o = new_observer(activities, repeats, order);
+    o->block = darwin_Block_copy(block);
+    return o;
+}
+struct RlObserverContext {
+    long version;
+    void* info;
+    const void* (*retain)(const void*);
+    void (*release)(const void*);
+    void* (*describe)(const void*);
+};
+void* compat_cf_runloop_observer_create(void*, uint64_t activities, bool repeats, long order, RlObserver::Callback callback,
+                                        const RlObserverContext* ctx) {
+    if (!callback) return nullptr;
+    RlObserver* const o = new_observer(activities, repeats, order);
+    o->callback = callback;
+    if (ctx) {
+        o->info = ctx->info && ctx->retain ? const_cast<void*>(x86::callable(ctx->retain)(ctx->info)) : ctx->info;
+        o->release_info = ctx->release;
+    }
+    return o;
+}
 void compat_cf_runloop_add_observer(void* rl_raw, void* obs_raw, void* mode_obj) {
     RunLoopObj* rl = as_run_loop(rl_raw);
     if (!rl || !obs_raw || objc::object_class(obs_raw) != g_cls_rl_observer) return;
     auto* o = static_cast<RlObserver*>(obs_raw);
     const std::string mode = mode_obj ? cf_string_utf8(mode_obj) : kDefaultMode;
-    {
-        std::lock_guard lock(rl->mtx);
-        for (auto& [eo, em] : rl->observers) {
-            if (eo == o && em == mode) return;
-        }
-        objc::retain_object(o);
-        rl->observers.emplace_back(o, mode);
-    }
+    g_rl_observer_registry.add(rl, o, mode,
+                               +[](RlObserver* observer) { objc::retain_object(observer); },
+                               +[](RlObserver* observer) { objc::release_object(observer); });
 }
 void compat_cf_runloop_remove_observer(void* rl_raw, void* obs_raw, void* mode_obj) {
     RunLoopObj* rl = as_run_loop(rl_raw);
     if (!rl || !obs_raw || objc::object_class(obs_raw) != g_cls_rl_observer) return;
     auto* o = static_cast<RlObserver*>(obs_raw);
     const std::string mode = mode_obj ? cf_string_utf8(mode_obj) : kDefaultMode;
-    bool removed = false;
-    {
-        std::lock_guard lock(rl->mtx);
-        for (auto it = rl->observers.begin(); it != rl->observers.end(); ++it) {
-            if (it->first == o && it->second == mode) {
-                rl->observers.erase(it);
-                removed = true;
-                break;
-            }
-        }
-    }
-    if (removed) objc::release_object(o);
+    if (g_rl_observer_registry.remove(rl, o, mode)) objc::release_object(o);
 }
 void compat_cf_runloop_observer_invalidate(void* obs_raw) {
     if (obs_raw && objc::object_class(obs_raw) == g_cls_rl_observer) {
-        static_cast<RlObserver*>(obs_raw)->valid = false;
+        auto* o = static_cast<RlObserver*>(obs_raw);
+        const size_t refs = g_rl_observer_registry.invalidate(o);
+        for (size_t i = 0; i < refs; ++i) objc::release_object(o);  // outside every list lock
     }
 }
 
@@ -1958,14 +2117,23 @@ void* compat_cf_runloop_copy_current_mode(void* rl_raw) {
     return rl->is_main ? cf_make_string(kDefaultMode) : nullptr;  // the main thread runs -[NSApplication run]
 }
 
+// The timers of a run loop other than the main one (below, with CFRunLoopTimer).
+bool any_timer_locked(RunLoopObj* rl, const std::string& mode);
+double seconds_to_timer_locked(RunLoopObj* rl, const std::string& mode);
+void fire_due_timers(RunLoopObj* rl, const std::string& mode);
+
+// Nothing in this mode can end a wait: CFRunLoopRunInMode answers kCFRunLoopRunFinished at once.
+bool mode_is_empty(RunLoopObj* rl, const std::string& mode) {
+    std::lock_guard lock(rl->mtx);
+    for (auto& [s, m] : rl->sources) {
+        if (mode_matches(m, mode)) return false;
+    }
+    return !any_timer_locked(rl, mode);
+}
+
 int32_t run_in_mode(const std::string& mode, double seconds, bool return_after_source) {
     RunLoopObj* rl = current_run_loop();
-    if (!rl->is_main) {
-        std::lock_guard lock(rl->mtx);
-        bool any = false;
-        for (auto& [s, m] : rl->sources) any = any || mode_matches(m, mode);
-        if (!any) return kRunFinished;
-    }
+    if (!rl->is_main && mode_is_empty(rl, mode)) return kRunFinished;
     using clock = std::chrono::steady_clock;
     const double secs = std::isfinite(seconds) ? std::clamp(seconds, 0.0, 1.0e7) : 1.0e7;
     const auto deadline = clock::now() + std::chrono::microseconds(static_cast<int64_t>(secs * 1e6));
@@ -1994,6 +2162,7 @@ int32_t run_in_mode(const std::string& mode, double seconds, bool return_after_s
             if (handled == 0 && waited && return_after_source && darwin_dispatch_main_queue_held()) handled = 1;
         } else {
             handled = perform_signaled(rl, mode, return_after_source);
+            fire_due_timers(rl, mode);  // no handled source, as in CoreFoundation
             perform_activity(rl, kActivityBeforeWaiting, mode);
         }
         if (handled > 0 && return_after_source) {
@@ -2006,6 +2175,10 @@ int32_t run_in_mode(const std::string& mode, double seconds, bool return_after_s
         }
         const auto now = clock::now();
         if (now >= deadline) break;
+        if (!rl->is_main && mode_is_empty(rl, mode)) {  // its last source or timer is gone
+            result = kRunFinished;
+            break;
+        }
         const auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
         if (rl->is_main) {
             rl->waiting.store(true, std::memory_order_release);
@@ -2014,7 +2187,8 @@ int32_t run_in_mode(const std::string& mode, double seconds, bool return_after_s
         } else {
             std::unique_lock lock(rl->mtx);
             rl->waiting.store(true, std::memory_order_release);
-            rl->cv.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(100)),
+            const auto turn = std::chrono::microseconds(static_cast<int64_t>(std::min(0.1, seconds_to_timer_locked(rl, mode)) * 1e6));
+            rl->cv.wait_until(lock, std::min(deadline, now + turn),
                               [&] { return rl->woken || rl->stop.load() || any_signaled_locked(rl, mode); });
             rl->waiting.store(false, std::memory_order_release);
             rl->woken = false;
@@ -2049,6 +2223,9 @@ void cf_runloop_stop(void* rl_raw) {
 // CFRunLoopTimer. Java's launcher (libjli.dylib, ParkEventLoop) gives the main run loop a timer due in 10^20 seconds
 // only to keep the loop from ending, then sits in CFRunLoopRunInMode for the life of the game. Such a timer is an object
 // and nothing else; one that is due some day runs through an NSTimer of the main run loop.
+// The timers of any other thread's run loop are fired by that loop. The message queues of Feral's games live on them: each
+// thread keeps a timer 1000 years away in its loop, and a message for the thread sets its time to now. Without the timer
+// CFRunLoopRunInMode returned at once, and seven threads of Rise of the Tomb Raider asked again without a pause (0.6.70).
 struct CfTimerContext {
     long version;
     void* info;
@@ -2057,21 +2234,114 @@ struct CfTimerContext {
     void* (*copy_description)(const void*);
 };
 struct CfTimerObj : objc::ObjcObject {
-    double fire_at, interval;  // CFAbsoluteTime, seconds (0: once)
-    void (*callout)(void*, void*);
-    void* info;
-    void (*info_release)(const void*);
-    void* ns_timer;  // not owned: the run loop keeps it while it is valid
-    bool valid;
+    double fire_at = 0.0, interval = 0.0;  // CFAbsoluteTime, seconds (0: once)
+    void (*callout)(void*, void*) = nullptr;
+    void* info = nullptr;
+    void (*info_release)(const void*) = nullptr;
+    void* ns_timer = nullptr;  // not owned: the run loop keeps it while it is valid
+    std::atomic<bool> valid{true};
+    bool added = false;    // to the main run loop
+    bool by_date = false;  // fires at fire_at rather than every `interval`: see cf_timer_schedule
+    bool first_firing = true;     // an ordinary repeating timer of the main run loop has not fired yet
+    bool first_one_shot = false;  // that first firing is a one-shot NSTimer
+    std::atomic<RunLoopObj*> loop{nullptr};  // another thread's run loop it is in; that loop's mtx guards fire_at then
+    ~CfTimerObj() {
+        if (info_release && info) x86::callable(info_release)(info);
+    }
 };
+void* cf_timer_make(CfTimerObj* t, double ti, bool repeats) {
+    return msg(objc::lookup_class("NSTimer"), "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
+               ti, static_cast<void*>(t), objc::register_selector("mlrTimerFired:"), static_cast<void*>(nullptr), repeats);
+}
+void cf_timer_schedule(CfTimerObj* t);
+double cf_absolute_now();
+bool any_timer_locked(RunLoopObj* rl, const std::string& mode) {
+    for (auto& [t, m] : rl->timers) {
+        if (mode_matches(m, mode)) return true;
+    }
+    return false;
+}
+double seconds_to_timer_locked(RunLoopObj* rl, const std::string& mode) {
+    double at = std::numeric_limits<double>::infinity();
+    for (auto& [t, m] : rl->timers) {
+        if (mode_matches(m, mode)) at = std::min(at, t->fire_at);
+    }
+    return std::max(0.0, at - cf_absolute_now());
+}
+// Takes the timer out of its loop: one mode, or all of them (nullptr). The loop's hold on it goes to the caller.
+int take_from_loop_locked(RunLoopObj* rl, CfTimerObj* t, const std::string* mode) {
+    int taken = 0;
+    bool left = false;
+    for (auto it = rl->timers.begin(); it != rl->timers.end();) {
+        if (it->first == t && (!mode || it->second == *mode)) {
+            it = rl->timers.erase(it);
+            ++taken;
+        } else {
+            left = left || it->first == t;
+            ++it;
+        }
+    }
+    if (!left) t->loop.store(nullptr, std::memory_order_release);
+    return taken;
+}
+void leave_loop(CfTimerObj* t, const std::string* mode) {
+    RunLoopObj* const rl = t->loop.load(std::memory_order_acquire);
+    if (!rl) return;
+    int taken = 0;
+    {
+        std::lock_guard lock(rl->mtx);
+        taken = take_from_loop_locked(rl, t, mode);
+    }
+    while (taken-- > 0) objc::release_object(t);
+}
+void fire_due_timers(RunLoopObj* rl, const std::string& mode) {
+    std::vector<CfTimerObj*> due;
+    int holds = 0;
+    {
+        std::lock_guard lock(rl->mtx);
+        if (rl->timers.empty()) return;
+        const double now = cf_absolute_now();
+        for (auto& [t, m] : rl->timers) {
+            if (!mode_matches(m, mode) || t->fire_at > now || std::find(due.begin(), due.end(), t) != due.end()) continue;
+            objc::retain_object(t);
+            due.push_back(t);
+        }
+        for (CfTimerObj* t : due) {
+            if (t->interval > 0.0) {
+                t->fire_at = cf_timer_next_fire(t->fire_at, t->interval, now);
+            } else {  // fires once: invalid by the time its function runs
+                t->valid.store(false, std::memory_order_release);
+                for (holds = take_from_loop_locked(rl, t, nullptr); holds > 1; --holds) objc::release_object(t);
+                objc::release_object(t);  // the hold taken above stays
+            }
+        }
+    }
+    for (CfTimerObj* t : due) {
+        if ((t->valid.load(std::memory_order_acquire) || t->interval <= 0.0) && t->callout) t->callout(t, t->info);
+        objc::release_object(t);
+    }
+}
 objc::ObjcClass* cf_timer_class() {
     static objc::ObjcClass* const s_cls = [] {
         objc::ObjcClass* c = objc::register_class("__NSCFTimer", objc::lookup_class("NSObject"), sizeof(CfTimerObj));
-        objc::register_method(c, "mlrTimerFired:", reinterpret_cast<objc::IMP>(+[](CfTimerObj* t, objc::SEL, void*) {
+        objc::register_method(c, "mlrTimerFired:", ::machlator::x86::host_fn(+[](CfTimerObj* t, objc::SEL, void*) {
             if (!t->valid) return;
             if (t->interval <= 0.0) {
                 t->valid = false;
                 t->ns_timer = nullptr;
+            } else if (t->by_date) {
+                t->ns_timer = nullptr;
+                t->fire_at = cf_absolute_now() + t->interval;
+                cf_timer_schedule(t);
+            } else {
+                const double now = cf_absolute_now();
+                if (t->first_one_shot) {
+                    t->first_one_shot = false;
+                    t->ns_timer = nullptr;  // the one-shot NSTimer that brought this firing is spent
+                    t->ns_timer = cf_timer_make(t, t->interval, true);  // before the callout: it may end it
+                }
+                t->first_firing = false;
+                t->fire_at = cf_timer_next_fire(t->fire_at, t->interval, now);
             }
             if (t->callout) t->callout(t, t->info);
         }));
@@ -2079,21 +2349,17 @@ objc::ObjcClass* cf_timer_class() {
     }();
     return s_cls;
 }
-double cf_absolute_now();
 void* compat_cf_runloop_timer_create(void*, double fire_at, double interval, uint64_t, long, void (*callout)(void*, void*),
                                      const CfTimerContext* ctx) {
-    auto* t = static_cast<CfTimerObj*>(objc::alloc_object(cf_timer_class(), sizeof(CfTimerObj)));
+    auto* t = objc::make_object<CfTimerObj>(cf_timer_class());
     t->fire_at = fire_at;
     t->interval = interval;
     t->callout = callout;
-    t->info = ctx ? (ctx->retain ? const_cast<void*>(ctx->retain(ctx->info)) : ctx->info) : nullptr;
+    t->info = ctx ? (ctx->retain ? const_cast<void*>(x86::callable(ctx->retain)(ctx->info)) : ctx->info) : nullptr;
     t->info_release = ctx ? ctx->release : nullptr;
-    t->ns_timer = nullptr;
-    t->valid = true;
-    objc::set_object_dtor(t, +[](objc::ObjcObject* o) {
-        auto* self = static_cast<CfTimerObj*>(o);
-        if (self->info_release && self->info) self->info_release(self->info);
-    });
+    // WebKit's timer (Coherent UI, Legion TD 2): made with a first time and an interval centuries away, and set to its next
+    // time again and again.
+    t->by_date = interval > 1.0e9;
     return t;
 }
 void cf_timer_block_callout(void* timer, void* info) {
@@ -2107,29 +2373,89 @@ void* compat_cf_runloop_timer_create_with_handler(void*, double fire_at, double 
     ctx.release = +[](const void* p) { darwin_Block_release(const_cast<void*>(p)); };
     return compat_cf_runloop_timer_create(nullptr, fire_at, interval, flags, order, &cf_timer_block_callout, &ctx);
 }
-void compat_cf_runloop_add_timer(void* rl_raw, void* timer, void*) {
+void compat_cf_runloop_add_timer(void* rl_raw, void* timer, void* mode_obj) {
     auto* t = static_cast<CfTimerObj*>(timer);
     if (!t || objc::object_class(t) != cf_timer_class() || !t->valid || t->ns_timer) return;
-    const double left = t->fire_at - cf_absolute_now();
-    if (left > 1.0e9) return;  // 30 years and more: never
-    const RunLoopObj* rl = as_run_loop(rl_raw);
-    if (!rl || !rl->is_main) {
-        static std::atomic<int> s_logged{0};
-        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
-            MLR_LOGW(kTag, "CFRunLoopAddTimer on a run loop other than the main one: the timer does not fire");
+    RunLoopObj* const rl = as_run_loop(rl_raw);
+    if (!rl) return;
+    if (!rl->is_main) {
+        const std::string mode = mode_obj ? cf_string_utf8(mode_obj) : kDefaultMode;
+        {
+            std::lock_guard lock(rl->mtx);
+            RunLoopObj* const in = t->loop.load(std::memory_order_acquire);
+            if (t->added || (in && in != rl)) return;  // a timer belongs to one run loop
+            for (auto& [et, em] : rl->timers) {
+                if (et == t && em == mode) return;
+            }
+            objc::retain_object(t);
+            rl->timers.emplace_back(t, mode);
+            t->loop.store(rl, std::memory_order_release);
         }
+        if (rl != t_rl) wake_loop(rl);
         return;
     }
-    const bool repeats = t->interval > 0.0;
-    t->ns_timer = msg(objc::lookup_class("NSTimer"), "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
-                      repeats ? t->interval : std::max(0.0, left), static_cast<void*>(t),
-                      objc::register_selector("mlrTimerFired:"), static_cast<void*>(nullptr), repeats);
+    if (t->loop.load(std::memory_order_acquire)) return;
+    t->added = true;
+    cf_timer_schedule(t);
+}
+void cf_timer_schedule(CfTimerObj* t) {
+    const double now = cf_absolute_now();
+    const double left = t->fire_at - now;
+    if (left > 1.0e9) return;  // 30 years and more: never
+    const bool repeats = t->interval > 0.0 && !t->by_date;
+    t->first_one_shot = repeats && t->first_firing && !cf_timer_first_is_interval(t->fire_at, t->interval, now);
+    const bool host_repeats = repeats && !t->first_one_shot;
+    t->ns_timer = cf_timer_make(t, host_repeats ? t->interval : std::max(0.0, left), host_repeats);
 }
 void compat_cf_runloop_timer_invalidate(void* timer) {
     auto* t = static_cast<CfTimerObj*>(timer);
-    if (!t || objc::object_class(t) != cf_timer_class() || !t->valid) return;
-    t->valid = false;
+    if (!t || objc::object_class(t) != cf_timer_class() || !t->valid.exchange(false)) return;
     if (void* ns = std::exchange(t->ns_timer, nullptr)) msg<void>(ns, "invalidate");
+    leave_loop(t, nullptr);
+}
+void compat_cf_runloop_remove_timer(void* rl_raw, void* timer, void* mode_obj) {
+    auto* t = static_cast<CfTimerObj*>(timer);
+    if (!t || objc::object_class(t) != cf_timer_class()) return;
+    if (RunLoopObj* const in = t->loop.load(std::memory_order_acquire)) {
+        const std::string mode = mode_obj ? cf_string_utf8(mode_obj) : kDefaultMode;
+        if (in == as_run_loop(rl_raw)) leave_loop(t, &mode);
+        return;
+    }
+    t->added = false;
+    if (void* ns = std::exchange(t->ns_timer, nullptr)) msg<void>(ns, "invalidate");
+}
+void compat_cf_runloop_timer_set_next(void* timer, double fire_at) {
+    auto* t = static_cast<CfTimerObj*>(timer);
+    if (!t || objc::object_class(t) != cf_timer_class() || !t->valid) return;
+    if (RunLoopObj* const rl = t->loop.load(std::memory_order_acquire)) {
+        {
+            std::lock_guard lock(rl->mtx);
+            t->fire_at = fire_at;
+        }
+        if (rl != t_rl) wake_loop(rl);  // it may sleep until the time the timer had before
+        return;
+    }
+    t->fire_at = fire_at;
+    t->by_date = true;
+    if (!t->added) return;
+    if (void* ns = std::exchange(t->ns_timer, nullptr)) msg<void>(ns, "invalidate");
+    cf_timer_schedule(t);
+}
+double compat_cf_runloop_timer_get_next(void* timer) {
+    auto* t = static_cast<CfTimerObj*>(timer);
+    if (!t || objc::object_class(t) != cf_timer_class() || !t->valid) return 0.0;
+    std::unique_lock<std::mutex> lock;
+    if (RunLoopObj* const rl = t->loop.load(std::memory_order_acquire)) lock = std::unique_lock(rl->mtx);
+    return t->fire_at;
+}
+uint8_t compat_cf_runloop_timer_is_valid(void* timer) {
+    auto* t = static_cast<CfTimerObj*>(timer);
+    return t && objc::object_class(t) == cf_timer_class() && t->valid;
+}
+uint8_t compat_cf_runloop_contains_timer(void* rl, void* timer, void*) {
+    auto* t = static_cast<CfTimerObj*>(timer);
+    if (!t || objc::object_class(t) != cf_timer_class() || !t->valid) return 0;
+    return t->added ? rl == g_main_rl : rl && t->loop.load(std::memory_order_acquire) == rl;
 }
 
 // NSRunLoop: the CFRunLoop objects are of class NSRunLoop (-getCFRunLoop answers self).
@@ -2461,10 +2787,24 @@ std::recursive_mutex g_plugin_mtx;  // recursive: a plugin's initializers may as
 std::unordered_map<std::string, objc::ObjcObject*> g_plugin_by_path;
 std::unordered_map<const void*, PluginBundle> g_plugins;  // bundle object -> state
 
+void* plugin_place(const void* bundle, const char* inside) {
+    std::string at;
+    {
+        std::lock_guard lock(g_plugin_mtx);
+        const auto it = g_plugins.find(bundle);
+        if (it == g_plugins.end()) return nullptr;
+        at = it->second.path + (it->second.system_framework ? "" : inside);
+    }
+    return msg(cf_make_string(at), "autorelease");
+}
 objc::ObjcClass* plugin_bundle_class() {
     static objc::ObjcClass* const s_cls = [] {
         objc::ObjcClass* nsobj = objc::lookup_class("NSObject");
-        return objc::register_class("MLRPluginBundle", nsobj);
+        objc::ObjcClass* const c = objc::register_class("MLRPluginBundle", nsobj);
+        objc::register_method(c, "bundlePath", ::machlator::x86::host_fn(+[](void* self, objc::SEL) -> void* { return plugin_place(self, ""); }));
+        objc::register_method(c, "resourcePath",
+                              ::machlator::x86::host_fn(+[](void* self, objc::SEL) -> void* { return plugin_place(self, "/Contents/Resources"); }));
+        return c;
     }();
     return s_cls;
 }
@@ -2601,9 +2941,55 @@ void* compat_cf_bundle_get_function(void* bundle, void* name) {
 void* cf_bundle_get_data(void* bundle, void* name) {
     return cf_bundle_lookup(bundle, name, "CFBundleGetDataPointerForName");
 }
-void* compat_cf_url_copy_file_system_path(void* url, long) {
+// The other styles of a file's place that CoreFoundation knows beside "/a/b" (CFURLPathStyle 0):
+// 1, HFS: "Macintosh HD:Users:me" from a disk down, ":a:b" from a folder on, "::" one folder up; a ':' in a name is
+//    written '/', and the other way round. A disk that is not the start disk is a folder of /Volumes.
+// 2, Windows: "\a\b".
+// Feral's games (Rise of the Tomb Raider, Deus Ex, Sleeping Dogs) ask for the place of their data folder in the HFS
+// style, add ":file" to it and make a URL of the whole again. With the style left out they looked for one file named
+// "folder:file" and closed with "Invalid installation detected".
+constexpr const char* kStartDisk = "Macintosh HD";
+constexpr long kHfsStyle = 1, kWindowsStyle = 2;
+
+std::string styled_path(std::string at, long style) {
+    if (style != kHfsStyle && style != kWindowsStyle) return at;
+    while (at.size() > 1 && at.back() == '/') at.pop_back();
+    if (style == kWindowsStyle) {
+        std::replace(at.begin(), at.end(), '/', '\\');
+        return at;
+    }
+    for (char& c : at) c = c == '/' ? ':' : c == ':' ? '/' : c;
+    if (at.empty() || at[0] != ':') return ":" + at;
+    const std::string disks = ":Volumes:";
+    return at.size() > disks.size() && at.compare(0, disks.size(), disks) == 0 ? at.substr(disks.size()) : kStartDisk + at;
+}
+
+std::string plain_path(std::string at, long style) {
+    if (style == kWindowsStyle) std::replace(at.begin(), at.end(), '\\', '/');
+    if (style != kHfsStyle || at.empty()) return at;
+    std::vector<std::string> parts(1);
+    for (const char c : at) {
+        if (c == ':') parts.emplace_back();
+        else parts.back() += c == '/' ? ':' : c;
+    }
+    std::string out;
+    size_t i = 1;
+    if (at[0] == ':') out = "";  // from a folder on
+    else if (parts[0] == kStartDisk) out = "/";
+    else if (parts.size() > 1) out = "/Volumes/" + parts[0] + "/";
+    else i = 0;  // one name alone
+    for (; i < parts.size(); ++i) {
+        if (parts[i].empty() && i + 1 == parts.size()) break;  // "folder:" is the folder
+        if (!out.empty() && out.back() != '/') out += '/';
+        out += parts[i].empty() ? ".." : parts[i];
+    }
+    return out;
+}
+
+void* compat_cf_url_copy_file_system_path(void* url, long style) {
     if (!url) return nullptr;
     void* p = msg(url, "path");
+    if (p && style) return cf_make_string(styled_path(cf_string_utf8(p), style));
     if (p) objc::retain_object(static_cast<objc::ObjcObject*>(p));
     return p;
 }
@@ -2654,7 +3040,12 @@ void* compat_cf_uuid_create(void*) {
     compat_uuid_generate(u->bytes);
     return u;
 }
+struct CaTransform3D {
+    static constexpr const char* kNotation = "{dddddddddddddddd}";
+    double m[16];
+};
 struct CfUuidBytes {
+    static constexpr const char* kNotation = "{LL}";
     uint8_t b[16];
 };
 void* cf_uuid_create_from_bytes(void*, CfUuidBytes bytes) {
@@ -2739,6 +3130,10 @@ std::string user_search_dir(uint64_t dir) {
         case 13: return home + "/Library/Caches";                  // NSCachesDirectory
         case 14: return home + "/Library/Application Support";     // NSApplicationSupportDirectory
         case 15: return home + "/Downloads";                       // NSDownloadsDirectory
+        case 17: return home + "/Movies";                          // NSMoviesDirectory
+        case 18: return home + "/Music";                           // NSMusicDirectory
+        case 19: return home + "/Pictures";                        // NSPicturesDirectory
+        case 21: return home + "/Public";                          // NSSharedPublicDirectory
         case 99: return home + "/Library/Caches/TemporaryItems";  // NSItemReplacementDirectory
         default:
             MLR_LOGW(kTag, "NSSearchPathForDirectoriesInDomains(%llu): not mapped, answers HOME",
@@ -2757,6 +3152,12 @@ std::string folder_type_path(uint32_t type) {
         case 0x646f6373: return user_search_dir(9);                  // 'docs'
         case 0x6465736b: return user_search_dir(12);                 // 'desk'
         case 0x70726566: return home_dir() + "/Library/Preferences";  // 'pref'
+        case 0x73646174: return home_dir() + "/Shared";              // 'sdat': what all users of a Mac share (/Users/Shared)
+        case 0x6375736c:                                             // 'cusr'
+        case 0x75737273: return home_dir();                          // 'usrs'
+        case 0x6c6f6773: return home_dir() + "/Library/Logs";        // 'logs'
+        case 0x74656d70:                                             // 'temp'
+        case 0x666c6e74: return home_dir() + "/Library/Caches/TemporaryItems";  // 'flnt'
         default: return {};
     }
 }
@@ -3140,6 +3541,7 @@ struct IoIterator {
 };
 std::unordered_map<uint32_t, IoIterator> g_io_iterators;  // guarded by g_io_mtx
 uint32_t g_io_next_iterator = 0x6001;
+}  // namespace
 
 uint32_t io_make_iterator(std::vector<uint32_t> items) {
     std::lock_guard<std::mutex> lock(g_io_mtx);
@@ -3147,6 +3549,12 @@ uint32_t io_make_iterator(std::vector<uint32_t> items) {
     g_io_iterators[h] = IoIterator{std::move(items), 0};
     return h;
 }
+void io_iterator_put(uint32_t iterator, uint32_t service) {
+    std::lock_guard<std::mutex> lock(g_io_mtx);
+    if (auto found = g_io_iterators.find(iterator); found != g_io_iterators.end()) found->second.items.push_back(service);
+}
+
+namespace {
 void* io_make_dict(const std::vector<std::pair<const char*, void*>>& entries) {
     if (!g_cf_dict_create) return nullptr;
     std::vector<void*> keys;
@@ -3226,6 +3634,7 @@ int32_t compat_io_service_get_matching_services(uint32_t, void* matching, uint32
     const std::string bsd = value_of("IOBSDName");
     std::vector<uint32_t> items;
     if (name == "AppleARMIODevice") items.push_back(kIoGpuEntry);
+    if (hid_pad_service_matches(matching)) items.push_back(kHidPadService);
     bool mac_set = false;
     {
         std::lock_guard<std::mutex> lock(g_mac_mtx);
@@ -3251,6 +3660,10 @@ uint32_t compat_io_iterator_next(uint32_t it) {
     auto found = g_io_iterators.find(it);
     if (found == g_io_iterators.end() || found->second.pos >= found->second.items.size()) return 0;
     return found->second.items[found->second.pos++];
+}
+void compat_io_iterator_reset(uint32_t it) {
+    std::lock_guard<std::mutex> lock(g_io_mtx);
+    if (auto found = g_io_iterators.find(it); found != g_io_iterators.end()) found->second.pos = 0;
 }
 int32_t compat_io_object_release(uint32_t obj) {
     std::lock_guard<std::mutex> lock(g_io_mtx);
@@ -3537,6 +3950,14 @@ int32_t sec_code_copy_self(uint32_t, void** out) {
     *out = c;
     return 0;
 }
+// The code on the disk that a running one came from: the same object here.
+int32_t sec_code_copy_static(void* code, uint32_t, void** out) {
+    if (out) *out = nullptr;
+    if (!sec_is_code(code) || !out) return kErrSecCSObjectRequired;
+    objc::retain_object(static_cast<objc::ObjcObject*>(code));
+    *out = code;
+    return 0;
+}
 int32_t sec_copy_requirement(void* code, uint32_t, void** out) {
     if (out) *out = nullptr;
     if (!sec_is_code(code) || !out) return kErrSecCSObjectRequired;
@@ -3649,6 +4070,8 @@ int32_t compat_audio_object_listener(uint32_t, const void*, void*, void*) { retu
 // Steam API (libsteam_api.dylib is never mapped): no Steam client, the game runs offline
 // =====================================================================================================================
 bool g_steam_drm_free = false;
+uint64_t g_steam_offline_id = 76561198000000001ULL;  // the player's own when the launcher gives it (SteamOffline.OWN_ID there)
+std::string g_steam_offline_language = "english";
 
 bool compat_steam_restart_app(uint32_t appid) {
     MLR_LOGI(kTag, "SteamAPI_RestartAppIfNecessary(%u) -> false (no Steam client here)", appid);
@@ -3753,10 +4176,15 @@ bool steam_input_version(const char* version) {
 // run were never found by the next. It is the id the flat SteamAPI_ISteamUser_GetSteamID has always given.
 static void* g_steam_user_vtable[512];
 static void* g_steam_client_vtable[512];
+static void* g_steam_utils_vtable[512];
 static SteamDrmIface g_steam_user_sentinel;
 static SteamDrmIface g_steam_client_sentinel;
+static SteamDrmIface g_steam_utils_sentinel;
 int32_t compat_steam_drm_handle();
 uint64_t compat_steam_drm_steamid(void*);
+bool compat_steam_drm_false_v(void*);
+int compat_steam_drm_zero_v(void*);
+const char* compat_steam_drm_ui_lang(void*);
 // Without Steam the questions below are answered with 0 or NULL. The first of each kind is logged: a program that stops over
 // such an answer looked in its log like one that never asked.
 void* steam_none(const char* what, const void* caller) {
@@ -3790,11 +4218,21 @@ void steam_drm_init_fake_object() {
     for (auto& slot : g_steam_drm_vtable) slot = reinterpret_cast<void*>(&compat_steam_drm_vtable_stub);
     for (auto& slot : g_steam_user_vtable) slot = reinterpret_cast<void*>(&compat_steam_drm_vtable_stub);
     for (auto& slot : g_steam_client_vtable) slot = reinterpret_cast<void*>(&compat_steam_drm_vtable_stub);
+    for (auto& slot : g_steam_utils_vtable) slot = reinterpret_cast<void*>(&compat_steam_drm_vtable_stub);
     g_steam_user_vtable[0] = reinterpret_cast<void*>(&compat_steam_drm_handle);       // GetHSteamUser
     g_steam_user_vtable[2] = reinterpret_cast<void*>(&compat_steam_drm_steamid);      // GetSteamID
     g_steam_client_vtable[5] = reinterpret_cast<void*>(&compat_steam_drm_user_iface);  // GetISteamUser
     g_steam_user_sentinel.vtable = g_steam_user_vtable;
     g_steam_client_sentinel.vtable = g_steam_client_vtable;
+    // ISteamUtils010, the interface C++ games call SteamUtils() for (GodotSteam, Source). The generic stub answers
+    // every call with its own non-null address, which made Godot games believe they run on a Steam Deck
+    // (Luck be a Landlord then forces 1280x800 on every start and enables Deck-only input). Answer the two hardware
+    // questions with false, the UI language with the same offline language the flat API returns, and app id with 0.
+    g_steam_utils_vtable[9] = reinterpret_cast<void*>(&compat_steam_drm_zero_v);          // GetAppID
+    g_steam_utils_vtable[23] = reinterpret_cast<void*>(&compat_steam_drm_ui_lang);         // GetSteamUILanguage
+    g_steam_utils_vtable[26] = reinterpret_cast<void*>(&compat_steam_drm_false_v);         // IsSteamInBigPictureMode
+    g_steam_utils_vtable[34] = reinterpret_cast<void*>(&compat_steam_drm_false_v);         // IsSteamRunningOnSteamDeck
+    g_steam_utils_sentinel.vtable = g_steam_utils_vtable;
     for (auto& slot : g_steam_input_vtable) slot = reinterpret_cast<void*>(&compat_steam_input_vtable_stub);
     g_steam_drm_sentinel.vtable = g_steam_drm_vtable;
     g_steam_input_sentinel.vtable = g_steam_input_vtable;
@@ -3803,6 +4241,7 @@ void* steam_drm_iface_for(const char* version) {
     if (!g_steam_drm_free) return nullptr;
     if (steam_version_of(version, "SteamUser")) return &g_steam_user_sentinel;
     if (steam_version_of(version, "SteamClient")) return &g_steam_client_sentinel;
+    if (steam_version_of(version, "SteamUtils")) return &g_steam_utils_sentinel;
     if (!steam_input_version(version)) return &g_steam_drm_sentinel;
     void* input = steam_input_interface(version);
     return input ? input : static_cast<void*>(&g_steam_input_sentinel);
@@ -3855,14 +4294,39 @@ uint32_t compat_steam_drm_auth_ticket(void*, void*, int32_t, uint32_t* pcb) {
 }
 // Flat-API stubs for the functions Steamworks.NET P/Invokes after a successful init.
 bool compat_steam_drm_true_v(void*) { return g_steam_drm_free; }
-uint64_t compat_steam_drm_steamid(void*) { return g_steam_drm_free ? 76561198000000001ULL : 0; }
+uint64_t compat_steam_drm_steamid(void*) { return g_steam_drm_free ? g_steam_offline_id : 0; }
 const char* compat_steam_drm_name(void*) { return "Player"; }
+// ISteamFriends::GetFriendPersonaName: the player name Slay the Spire 2 asks for in combat hover tips.
+const char* compat_steam_drm_friend_name(void*, uint64_t) { return "Player"; }
 const char* compat_steam_drm_lang(void*) { return "english"; }
+const char* compat_steam_drm_ui_lang(void*) { return g_steam_offline_language.c_str(); }
 bool compat_steam_drm_false_v(void*) { return false; }
 void compat_steam_drm_void_v(void*) {}
 bool compat_steam_drm_set_rich(void*, const char*, const char*) { return g_steam_drm_free; }
 int compat_steam_drm_zero_v(void*) { return 0; }
 int compat_steam_drm_zero_vi(void*, int) { return 0; }
+// ISteamUGC::GetNumSubscribedItems / GetSubscribedItems: no Workshop items.
+uint32_t compat_steam_drm_ugc_num_items(void*) { return 0; }
+uint32_t compat_steam_drm_ugc_items(void*, uint64_t*, uint32_t) { return 0; }
+// ISteamRemoteStorage: the cloud is off and has no files. FileWriteAsync and FileReadAsync are left out: their answers come
+// as call results, which never come here, and a game could wait for one.
+// GetFileTimestamp: 0, as Steam answers for a file the cloud does not have. The time of now would pass for a newer save.
+int64_t compat_steam_drm_file_timestamp(void*, const char*) { return 0; }
+const char* compat_steam_drm_file_name_and_size(void*, int32_t, int32_t* size) {
+    if (size) *size = 0;
+    return "";
+}
+bool compat_steam_drm_quota(void*, uint64_t* total, uint64_t* available) {
+    if (total) *total = 0;
+    if (available) *available = 0;
+    return false;
+}
+uint64_t compat_steam_drm_request_global_stats(void*, int32_t) { return 0; }
+// ISteamApps::GetCurrentBetaName: not on a beta branch; write an empty name when a buffer is given.
+bool compat_steam_drm_beta_name(void*, char* name, int size) {
+    if (name && size > 0) name[0] = '\0';
+    return false;
+}
 // SteamInternal_ContextInit: { void (*init)(void* ctx); uintptr_t counter; ctx }: the init runs once (it asks for the
 // interfaces, which are all NULL here) and the context address is returned.
 void* compat_steam_context_init(void* data) {
@@ -3951,8 +4415,8 @@ void register_compat_appkit_extras(loader::SymbolResolver& resolver, objc::ObjcC
     (void)nsobj;
     if (objc::ObjcClass* img = objc::lookup_class("NSImage")) {
         // The image keeps no pixels here: nothing draws it.
-        objc::register_method(img, "addRepresentation:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, void*) {}));
-        objc::register_method(img, "removeRepresentation:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, void*) {}));
+        objc::register_method(img, "addRepresentation:", ::machlator::x86::host_fn(+[](void*, objc::SEL, void*) {}));
+        objc::register_method(img, "removeRepresentation:", ::machlator::x86::host_fn(+[](void*, objc::SEL, void*) {}));
     }
     if (objc::ObjcClass* cur = objc::lookup_class("NSCursor")) {
         // The system cursors UE4's FMacCursor loads at start: one shared object per kind (nothing is drawn).
@@ -3961,7 +4425,7 @@ void register_compat_appkit_extras(loader::SymbolResolver& resolver, objc::ObjcC
                                 "disappearingItemCursor", "dragCopyCursor", "dragLinkCursor", "contextualMenuCursor",
                                 "IBeamCursorForVerticalLayout", "resizeLeftCursor", "resizeRightCursor",
                                 "resizeUpCursor", "resizeDownCursor"}) {
-            objc::register_class_method(cur, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+            objc::register_class_method(cur, sel, ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
                 static objc::ObjcObject* const s_cursor = objc::alloc_object(c, sizeof(objc::ObjcObject));
                 return s_cursor;
             }));
@@ -3969,9 +4433,7 @@ void register_compat_appkit_extras(loader::SymbolResolver& resolver, objc::ObjcC
     }
 
     if (objc::ObjcClass* app = objc::lookup_class("NSApplication")) {
-        // The game is the only, frontmost application on the phone.
-        objc::register_method(app, "isActive", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
-        objc::register_method(app, "windowWithWindowNumber:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, int64_t n) -> void* {
+        objc::register_method(app, "windowWithWindowNumber:", ::machlator::x86::host_fn(+[](void*, objc::SEL, int64_t n) -> void* {
             UE4_ONCE("windowWithWindowNumber", "-[NSApplication windowWithWindowNumber:] answers nil (window lookup by "
                      "number is not kept here)");
             (void)n;
@@ -3979,20 +4441,20 @@ void register_compat_appkit_extras(loader::SymbolResolver& resolver, objc::ObjcC
         }));
     }
     if (objc::ObjcClass* win = objc::lookup_class("NSWindow")) {
-        objc::register_method(win, "setHasShadow:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, bool) {}));
-        objc::register_method(win, "hasShadow", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return false; }));
-        objc::register_method(win, "center", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) {}));
+        objc::register_method(win, "setHasShadow:", ::machlator::x86::host_fn(+[](void*, objc::SEL, bool) {}));
+        objc::register_method(win, "hasShadow", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return false; }));
+        objc::register_method(win, "center", ::machlator::x86::host_fn(+[](void*, objc::SEL) {}));
         // UE4 (FMacApplication) skips mouse events for a window that ignores them: the game window never does.
-        objc::register_method(win, "ignoresMouseEvents", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return false; }));
-        objc::register_method(win, "setIgnoresMouseEvents:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, bool) {}));
+        objc::register_method(win, "ignoresMouseEvents", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return false; }));
+        objc::register_method(win, "setIgnoresMouseEvents:", ::machlator::x86::host_fn(+[](void*, objc::SEL, bool) {}));
         // Class method: the window under a screen point. 0 = none (UE4 then asks its own windows by frame).
         objc::register_class_method(win, "windowNumberAtPoint:belowWindowWithWindowNumber:",
-                                    reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, double, double, int64_t) -> int64_t { return 0; }));
+                                    ::machlator::x86::host_fn(+[](void*, objc::SEL, double, double, int64_t) -> int64_t { return 0; }));
     }
     if (objc::ObjcClass* ev = objc::lookup_class("NSEvent")) {
         // Global monitors see events of other applications: there are none.
         objc::register_class_method(ev, "addGlobalMonitorForEventsMatchingMask:handler:",
-                                    reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, uint64_t, void*) -> void* {
+                                    ::machlator::x86::host_fn(+[](void*, objc::SEL, uint64_t, void*) -> void* {
                                         return reinterpret_cast<void*>(2);
                                     }));
     }
@@ -4027,7 +4489,7 @@ void compat_cf_runloop_perform_block(void* rl, void* mode, void* block) {
             int flags, reserved;
             void (*invoke)(void*);
         };
-        static_cast<Literal*>(o->block)->invoke(o->block);
+        x86::callable(static_cast<Literal*>(o->block)->invoke)(o->block);
         darwin_Block_release(o->block);
         if (o->mode) objc::release_object(static_cast<objc::ObjcObject*>(o->mode));
         objc::release_object(static_cast<objc::ObjcObject*>(o->source));
@@ -4045,9 +4507,16 @@ void rl_source_schedule_host(void* run_loop, void* source, void* mode, bool add)
 }
 void rl_source_signal_host(void* source) { compat_cf_runloop_source_signal(source); }
 
+namespace {
+#include "old_mac_api.inl"
+}
+#include "core_foundation_more.inl"
+
 // =====================================================================================================================
 void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& dyld) {
     g_dyld = &dyld;
+    old_mac::register_all(resolver);
+    old_mac::register_classes(resolver);
     // CoreCLR's globalization shim opens macOS's /usr/lib/libicucore.dylib; answer it from Android's system ICU
     // (libicuuc.so + libicui18n.so), as .NET for Android does. With no ICU the managed runtime stops at startup
     // ("Couldn't find a valid ICU package").
@@ -4073,7 +4542,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     g_cls_rl_observer = objc::register_class("__NSCFRunLoopObserver", nsobj, sizeof(RlObserver));
 
     auto reg = [&](const char* lib, const char* name, auto fn) {
-        resolver.register_host_library_symbol(lib, name, reinterpret_cast<void*>(fn));
+        resolver.register_host_library_symbol(lib, name, ::machlator::x86::host_fn(fn));
     };
     const char* sys = "libSystem.B.dylib";
     register_curl_shims(resolver);
@@ -4357,6 +4826,24 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         if (v) objc::retain_object(static_cast<objc::ObjcObject*>(v));  // "Copy": the caller releases
         return v;
     });
+    // The same store under its longer name (key, application, user, host).
+    reg("CoreFoundation", "_CFPreferencesCopyValue", +[](void* key, void*, void*, void*) -> void* {
+        void* ud = msg(objc::lookup_class("NSUserDefaults"), "standardUserDefaults");
+        void* v = (ud && key) ? msg(ud, "objectForKey:", key) : nullptr;
+        if (v) objc::retain_object(static_cast<objc::ObjcObject*>(v));  // "Copy": the caller releases
+        return v;
+    });
+    reg("CoreFoundation", "_CFPreferencesSetValue", +[](void* key, void* value, void*, void*, void*) {
+        void* ud = msg(objc::lookup_class("NSUserDefaults"), "standardUserDefaults");
+        if (ud && key) msg<void>(ud, "setObject:forKey:", value, key);
+    });
+    reg("CoreFoundation", "_CFPreferencesSynchronize", +[](void*, void*, void*) -> uint8_t { return 1; });
+    reg_str("CoreFoundation", "_kCFPreferencesAnyHost", "kCFPreferencesAnyHost");
+    reg_str("CoreFoundation", "_kCFPreferencesCurrentHost", "kCFPreferencesCurrentHost");
+    reg_str("CoreFoundation", "_kCFPreferencesAnyUser", "kCFPreferencesAnyUser");
+    reg_str("CoreFoundation", "_kCFPreferencesCurrentUser", "kCFPreferencesCurrentUser");
+    reg_str("CoreFoundation", "_kCFPreferencesAnyApplication", "kCFPreferencesAnyApplication");
+    reg_str("CoreFoundation", "_kCFPreferencesCurrentApplication", "kCFPreferencesCurrentApplication");
     reg("CoreFoundation", "_CFPreferencesSetAppValue", +[](void* key, void* value, void*) {
         void* ud = msg(objc::lookup_class("NSUserDefaults"), "standardUserDefaults");
         if (!ud || !key) return;
@@ -4445,8 +4932,10 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         if (!bytes || location >= size) return;
         std::memcpy(buffer, bytes + location, static_cast<size_t>(std::min(length, size - location)));
     });
-    reg("CoreFoundation", "_CFURLCreateWithFileSystemPath", +[](void*, void* path, long /*style*/, uint8_t) -> void* {
-        void* url = path_to_url(path);
+    reg("CoreFoundation", "_CFURLCreateWithFileSystemPath", +[](void*, void* path, long style, uint8_t folder) -> void* {
+        void* url = !style || !path ? path_to_url(path)
+                                    : msg(objc::lookup_class("NSURL"), "fileURLWithPath:isDirectory:",
+                                          cf_make_string(plain_path(cf_string_utf8(path), style)), folder != 0);
         if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // "Create": the caller releases
         return url;
     });
@@ -4468,6 +4957,27 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         void* url = (url_cls && text) ? msg(url_cls, "URLWithString:", text) : nullptr;
         if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // "Create": the caller releases
         return url;
+    });
+    // CFURLCreateAbsoluteURLWithBytes(allocator, bytes, length, encoding, baseURL, useCompatibilityMode).
+    reg("CoreFoundation", "_CFURLCreateAbsoluteURLWithBytes", +[](void*, const uint8_t* bytes, long length, uint32_t, void* base,
+                                                                  uint8_t) -> void* {
+        objc::ObjcClass* const url_cls = objc::lookup_class("NSURL");
+        if (!bytes || length < 0 || !url_cls) return nullptr;
+        void* const text = cf_make_string(std::string(reinterpret_cast<const char*>(bytes), static_cast<size_t>(length)));
+        void* url = base ? msg(url_cls, "URLWithString:relativeToURL:", text, base) : msg(url_cls, "URLWithString:", text);
+        if (url && base) url = msg(url, "absoluteURL");
+        if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // "Create": the caller releases
+        return url;
+    });
+    // CFURLGetBytes(url, buffer, room): the length of the URL's text, which is copied when there is a buffer; -1: no room.
+    reg("CoreFoundation", "_CFURLGetBytes", +[](void* url, uint8_t* buffer, long room) -> long {
+        void* const text = url ? msg(url, "absoluteString") : nullptr;
+        const std::string s = text ? cf_string_utf8(text) : std::string();
+        const long n = static_cast<long>(s.size());
+        if (!buffer) return n;
+        if (n > room) return -1;
+        std::memcpy(buffer, s.data(), s.size());
+        return n;
     });
     // CFURLCreateWithString(allocator, text, baseURL).
     reg("CoreFoundation", "_CFURLCreateWithString", +[](void*, void* text, void* base) -> void* {
@@ -4625,19 +5135,19 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
             std::memcpy(&tag, ref, 4);
             std::memcpy(&type, ref + 4, 4);
         }
-        if (!path || tag != kFolderRefTag) {
-            log_once("FSRefMakePath", __builtin_return_address(0), "not an FSRef made by FSFindFolder: paramErr");
+        if (!path || (tag != kFolderRefTag && tag != old_mac::kPathRefTag)) {
+            log_once("FSRefMakePath", __builtin_return_address(0), "not an FSRef made by FSFindFolder or FSPathMakeRef: paramErr");
             return -50;  // paramErr
         }
-        const std::string p = folder_type_path(type);
+        const std::string p = tag == kFolderRefTag ? folder_type_path(type) : old_mac::path_of_ref(type);
         if (p.size() >= max) return -2110;  // pathTooLongErr
         std::memcpy(path, p.c_str(), p.size() + 1);
         return 0;
     });
-    reg("CoreGraphics", "_CGRectGetHeight", +[](double, double, double, double h) -> double { return h < 0 ? -h : h; });
-    reg("CoreGraphics", "_CGRectGetMaxY", +[](double, double y, double, double h) -> double { return h < 0 ? y : y + h; });
-    reg("CoreGraphics", "_CGRectGetMidX", +[](double x, double, double w, double) -> double { return x + w / 2; });
-    reg("CoreGraphics", "_CGRectGetMidY", +[](double, double y, double, double h) -> double { return y + h / 2; });
+    reg("CoreGraphics", "_CGRectGetHeight", +[](NSRectD r) -> double { return r.h < 0 ? -r.h : r.h; });
+    reg("CoreGraphics", "_CGRectGetMaxY", +[](NSRectD r) -> double { return r.h < 0 ? r.y : r.y + r.h; });
+    reg("CoreGraphics", "_CGRectGetMidX", +[](NSRectD r) -> double { return r.x + r.w / 2; });
+    reg("CoreGraphics", "_CGRectGetMidY", +[](NSRectD r) -> double { return r.y + r.h / 2; });
     // IL2CPP's GameAssembly.dylib (imports no runtime source named before 0.1.89; each with its macOS meaning).
     reg(sys, "_strlcpy", +[](char* dst, const char* src, size_t n) -> size_t { return strlcpy(dst, src, n); });
     reg(sys, "_scalbn", +[](double x, int e) -> double { return std::scalbn(x, e); });
@@ -4801,7 +5311,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         return nullptr;
     });
     reg("CoreGraphics", "_CGBitmapContextGetData", +[](void*) -> void* { return nullptr; });
-    reg("CoreGraphics", "_CGContextDrawImage", +[](void*, double, double, double, double, void*) {});
+    reg("CoreGraphics", "_CGContextDrawImage", +[](void*, NSRectD, void*) {});
     reg("CoreGraphics", "_CGContextRelease", +[](void*) {});
     reg("CoreGraphics", "_CGDataProviderCreateWithCFData", +[](void*) -> void* {
         UE4_ONCE("CGDataProviderCreateWithCFData", "data providers are not available: NULL");
@@ -4812,7 +5322,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         UE4_ONCE("CGImageCreate", "images cannot be made from bytes here: NULL");
         return nullptr;
     });
-    reg("CoreGraphics", "_CGImageCreateWithImageInRect", +[](void*, double, double, double, double) -> void* {
+    reg("CoreGraphics", "_CGImageCreateWithImageInRect", +[](void*, NSRectD) -> void* {
         UE4_ONCE("CGImageCreateWithImageInRect", "sub-images are not available here: NULL");
         return nullptr;
     });
@@ -4849,6 +5359,15 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
                 if (rects && count > 0) std::memset(rects, 0, static_cast<size_t>(count) * sizeof(CGRectD));
                 return CGRectD{0.0, 0.0, 0.0, 0.0};
             });
+        reg("CoreText", "_CTFontGetBoundingBox", +[](void*) -> CGRectD { return CGRectD{0.0, 0.0, 0.0, 0.0}; });
+    }
+    reg("CoreText", "_CTFontCreateUIFontForLanguage", +[](uint32_t, double, void*) -> void* {
+        UE4_ONCE("CTFontCreateUIFontForLanguage", "CoreText fonts are not available here: NULL");
+        return nullptr;
+    });
+    // Asked of the font above all the same (Deus Ex: Mankind Divided): without them the answer was whatever lay in the register.
+    for (const char* s : {"_CTFontGetSize", "_CTFontGetAscent", "_CTFontGetDescent", "_CTFontGetLeading"}) {
+        reg("CoreText", s, +[](void*) -> double { return 0.0; });
     }
     reg("CoreText", "_CTFontCreatePathForGlyph", +[](void*, uint16_t, const void*) -> void* {
         UE4_ONCE("CTFontCreatePathForGlyph", "CoreText glyph paths are not available here: NULL");
@@ -4934,6 +5453,21 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
             return CMTime{t.value * m, t.timescale, 1, 0};
         });
         reg("CoreMedia", "_CMTimeRangeMake", +[](CMTime start, CMTime duration) -> CMTimeRange { return CMTimeRange{start, duration}; });
+        static const auto range_end = [](const CMTimeRange& r) -> CMTime {
+            const CMTime &a = r.start, &b = r.duration;
+            if (rank(a) != 2 || rank(b) != 2) return rank(a) != 2 ? a : b;
+            if (a.timescale == b.timescale) return CMTime{a.value + b.value, a.timescale, 1, 0};
+            const int32_t ts = std::max(a.timescale, b.timescale);
+            const double s = static_cast<double>(a.value) / a.timescale + static_cast<double>(b.value) / b.timescale;
+            return CMTime{static_cast<int64_t>(std::llround(s * ts)), ts, 1, 0};
+        };
+        reg("CoreMedia", "_CMTimeRangeGetEnd", +[](CMTimeRange r) -> CMTime { return range_end(r); });
+        reg("CoreMedia", "_CMTimeRangeContainsTime", +[](CMTimeRange r, CMTime t) -> unsigned char {
+            const CMTime end = range_end(r);
+            if (rank(r.start) != 2 || rank(end) != 2 || rank(t) != 2) return 0;
+            const double at = static_cast<double>(t.value) / t.timescale;
+            return at >= static_cast<double>(r.start.value) / r.start.timescale && at < static_cast<double>(end.value) / end.timescale;
+        });
         reg("CoreMedia", "_CMTimeSubtract", +[](CMTime a, CMTime b) -> CMTime {
             if (rank(a) != 2 || rank(b) != 2) return rank(a) != 2 ? a : CMTime{0, 0, 0, 0};
             if (a.timescale == b.timescale) return CMTime{a.value - b.value, a.timescale, 1, 0};
@@ -5166,8 +5700,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         info[0] = cpus;                                           // max_cpus
         info[1] = cpus;                                           // avail_cpus
         info[2] = static_cast<int32_t>(std::min<uint64_t>(mem, 0x7FFFFFFFu));  // memory_size (32 bits; max_mem below)
-        info[3] = 0x0100000C;                                     // cpu_type: CPU_TYPE_ARM64
-        info[4] = 2;                                              // cpu_subtype: ARM64E-less "ARM64_V8"
+        info[3] = x86::active() ? 7 : 0x0100000C;                                     // cpu_type: CPU_TYPE_ARM64
+        info[4] = x86::active() ? 4 : 2;                                              // cpu_subtype: ARM64E-less "ARM64_V8"
         info[6] = cpus;                                           // physical_cpu
         info[7] = cpus;                                           // physical_cpu_max
         info[8] = cpus;                                           // logical_cpu
@@ -5204,6 +5738,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "__Exit", &compat_exit_now);
     reg(sys, "_flock", &compat_flock);
     reg(sys, "_mkstemp", &compat_mkstemp);
+    static int s_mb_cur_max = 4;  // UTF-8; the variable behind MB_CUR_MAX in programs built with an old SDK
+    reg(sys, "___mb_cur_max", &s_mb_cur_max);
     reg(sys, "_getrusage", &compat_getrusage);
     reg(sys, "_getprogname", &compat_getprogname);
     reg(sys, "_kill", &compat_kill);
@@ -5243,6 +5779,14 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "_backtrace", &compat_backtrace);
     reg(sys, "_backtrace_from_fp", &compat_backtrace_from_fp);
     reg(sys, "_uuid_generate", &compat_uuid_generate);
+    // By the clock on a Mac (version 1): what counts is that no two are the same, and the network address stays out of it.
+    reg(sys, "_uuid_generate_time", &compat_uuid_generate);
+    reg(sys, "_uuid_generate_random", &compat_uuid_generate);
+    reg(sys, "_uuid_clear", &compat_uuid_clear);
+    reg(sys, "_uuid_copy", &compat_uuid_copy);
+    reg(sys, "_uuid_compare", &compat_uuid_compare);
+    reg(sys, "_uuid_is_null", &compat_uuid_is_null);
+    reg(sys, "_uuid_parse", &compat_uuid_parse);
     reg(sys, "_uuid_unparse", &compat_uuid_unparse);
     reg(sys, "_uuid_unparse_upper", &compat_uuid_unparse);
     reg(sys, "_uuid_unparse_lower", &compat_uuid_unparse_lower);
@@ -5281,6 +5825,15 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         reg(sys, "_CCHmacFinal", &cc::hmac_final);
         reg(sys, "_CCHmac", &cc::hmac);
         reg(sys, "_CCKeyDerivationPBKDF", &cc::pbkdf2);
+        reg(sys, "_CCCrypt", &cc::crypt);
+        reg(sys, "_CCCryptorCreate", &cc::cryptor_create);
+        if (x86::active()) reg(sys, "_CCCryptorCreateWithMode", &cc::cryptor_create_with_mode);
+        else reg(sys, "_CCCryptorCreateWithMode", &cc::cryptor_create_with_mode_arm64);
+        reg(sys, "_CCCryptorUpdate", &cc::cryptor_update);
+        reg(sys, "_CCCryptorFinal", &cc::cryptor_final);
+        reg(sys, "_CCCryptorReset", &cc::cryptor_reset);
+        reg(sys, "_CCCryptorRelease", &cc::cryptor_release);
+        reg(sys, "_CCCryptorGetOutputLength", &cc::cryptor_output_length);
         reg(sys, "_CC_SHA512_Final", &cc::sha512_final);
     }
     reg(sys, "_OSAtomicEnqueue", &compat_osatomic_enqueue);
@@ -5343,6 +5896,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "__dyld_get_image_name", &compat_dyld_get_image_name);
     reg(sys, "__dyld_register_func_for_add_image", &compat_dyld_register_add_image);
     reg(sys, "__dyld_register_func_for_remove_image", &compat_dyld_register_remove_image);
+    reg(sys, "__dyld_bind_fully_image_containing_address", +[](const void* at) -> bool { return at != nullptr; });  // bound as it was loaded
     // IL2CPP (GameAssembly.dylib +0x18d1f8 .. +0x18d2b4, il2cpp::os::Image): the slide of its own image and its
     // __TEXT,__text section, read from the mapped header (addr + slide = where the code is).
     reg(sys, "__dyld_get_image_vmaddr_slide", +[](uint32_t idx) -> intptr_t {
@@ -5350,30 +5904,32 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         return g_dyld->image_vmaddr_slide(dyld_public_to_internal(idx));
     });
     reg(sys, "_getsectbynamefromheader_64", +[](const uint8_t* mh, const char* seg, const char* sect) -> const void* {
-        if (!mh || !seg || !sect) return nullptr;
-        uint32_t magic = 0, ncmds = 0;
-        std::memcpy(&magic, mh, 4);
-        std::memcpy(&ncmds, mh + 16, 4);
-        if (magic != 0xfeedfacfu) return nullptr;
-        const uint8_t* p = mh + 32;
-        for (uint32_t i = 0; i < ncmds; ++i) {
-            uint32_t cmd = 0, size = 0;
-            std::memcpy(&cmd, p, 4);
-            std::memcpy(&size, p + 4, 4);
-            if (cmd == 0x19) {  // LC_SEGMENT_64: section_64 entries of 80 bytes follow the 72-byte command
-                uint32_t nsects = 0;
-                std::memcpy(&nsects, p + 64, 4);
-                for (uint32_t s = 0; s < nsects; ++s) {
-                    const uint8_t* sc = p + 72 + 80 * s;
-                    if (std::strncmp(reinterpret_cast<const char*>(sc), sect, 16) == 0 &&
-                        std::strncmp(reinterpret_cast<const char*>(sc + 16), seg, 16) == 0) {
-                        return sc;
-                    }
-                }
-            }
-            if (size == 0) break;
-            p += size;
-        }
+        return seg && sect ? part_of_file(mh, seg, sect) : nullptr;
+    });
+    // The same in the program itself. What they give is a piece of its load commands, whose addresses are those of the file:
+    // the caller adds the slide. Rise of the Tomb Raider looks for the code of its memory functions in an initializer
+    // (log of 2026-12-30: SIGSEGV at 0x18, vmaddr of the segment it was not given).
+    reg(sys, "_getsegbyname", +[](const char* seg) -> const void* {
+        return seg ? part_of_file(static_cast<const uint8_t*>(compat_dyld_get_image_header(0)), seg, nullptr) : nullptr;
+    });
+    reg(sys, "_getsectbyname", +[](const char* seg, const char* sect) -> const void* {
+        return seg && sect ? part_of_file(static_cast<const uint8_t*>(compat_dyld_get_image_header(0)), seg, sect) : nullptr;
+    });
+    // The section's address in the file and its size; null and 0 without one.
+    static constexpr auto section_data = +[](const uint8_t* mh, const char* seg, const char* sect, uint64_t* size) -> char* {
+        const auto* s = static_cast<const uint8_t*>(seg && sect ? part_of_file(mh, seg, sect) : nullptr);
+        uint64_t at[2] = {0, 0};  // section_64: addr, size
+        if (s) std::memcpy(at, s + 32, sizeof(at));
+        if (size) *size = at[1];
+        return reinterpret_cast<char*>(at[0]);
+    };
+    reg(sys, "_getsectdata", +[](const char* seg, const char* sect, uint64_t* size) -> char* {
+        return section_data(static_cast<const uint8_t*>(compat_dyld_get_image_header(0)), seg, sect, size);
+    });
+    reg(sys, "_getsectdatafromheader_64", section_data);
+    // The 32-bit form of it: a program of 64 bits that calls it is given nothing by macOS either.
+    reg(sys, "_getsectdatafromheader", +[](const void*, const char*, const char*, uint32_t* size) -> char* {
+        if (size) *size = 0;
         return nullptr;
     });
     // Mach
@@ -5431,14 +5987,38 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "_vm_protect", &compat_vm_protect);
     reg(sys, "_mach_vm_protect", &compat_vm_protect);
     reg(sys, "_mach_vm_map", &compat_mach_vm_map);
+    reg(sys, "_vm_map", &compat_mach_vm_map);  // the same function in a 64-bit program
+    // vm_purgable_control(task, address, control, *state): memory the system may empty while it is VOLATILE. None is
+    // emptied here, so the state before is always NONVOLATILE (0).
+    static auto purgable = +[](uint32_t, uint64_t, int, int* state) -> int {
+        if (state) *state = 0;
+        return kKernSuccess;
+    };
+    reg(sys, "_vm_purgable_control", purgable);
+    reg(sys, "_mach_vm_purgable_control", purgable);
     reg(sys, "_mach_vm_region", &compat_mach_vm_region);
     reg(sys, "_vm_region_64", &compat_mach_vm_region);
     reg(sys, "_vm_region_recurse_64", &compat_vm_region_recurse_64);
+    reg(sys, "_mach_vm_region_recurse", &compat_vm_region_recurse_64);
     reg(sys, "_mach_make_memory_entry_64", &compat_mach_make_memory_entry_64);
     reg(sys, "_mach_vm_read_overwrite", &compat_mach_vm_read_overwrite);
     // malloc zones
     reg(sys, "_malloc_create_zone", &compat_malloc_create_zone);
     reg(sys, "_malloc_default_zone", &compat_malloc_default_zone);
+    // A program that brings its own zone keeps it and calls it by itself; malloc stays the phone's.
+    for (const char* name : {"_malloc_zone_register", "_malloc_zone_unregister"}) reg(sys, name, +[](void*) {});
+    reg(sys, "_malloc_default_purgeable_zone", &compat_malloc_default_zone);
+    reg(sys, "__dyld_present", +[]() -> uint8_t { return 1; });
+    // The machine's own number: the same on every start, made from nothing of the phone.
+    reg(sys, "_gethostuuid", +[](uint8_t* id, const timespec*) -> int {
+        static const uint8_t kId[16] = {0x4d, 0x4c, 0x52, 0x00, 0x00, 0x00, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
+        if (id) std::memcpy(id, kId, sizeof(kId));
+        return 0;
+    });
+    reg(sys, "_exchangedata", +[](const char*, const char*, uint32_t) -> int {  // the caller renames the files then
+        set_errno_darwin(45);  // ENOTSUP
+        return -1;
+    });
     reg(sys, "_malloc_destroy_zone", &compat_malloc_destroy_zone);
     reg(sys, "_malloc_size", &compat_malloc_size);
     reg(sys, "_malloc_zone_check", &compat_malloc_zone_check);
@@ -5553,6 +6133,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cf, "_CFRunLoopRun", &cf_runloop_run);
     reg(cf, "_CFRunLoopStop", &cf_runloop_stop);
     reg(cf, "_CFRunLoopObserverCreateWithHandler", &compat_cf_runloop_observer_create_with_handler);
+    reg(cf, "_CFRunLoopObserverCreate", &compat_cf_runloop_observer_create);
     reg(cf, "_CFRunLoopAddObserver", &compat_cf_runloop_add_observer);
     reg(cf, "_CFRunLoopRemoveObserver", &compat_cf_runloop_remove_observer);
     reg(cf, "_CFRunLoopObserverInvalidate", &compat_cf_runloop_observer_invalidate);
@@ -5560,6 +6141,20 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cf, "_CFRunLoopTimerCreate", &compat_cf_runloop_timer_create);
     reg(cf, "_CFRunLoopAddTimer", &compat_cf_runloop_add_timer);
     reg(cf, "_CFRunLoopTimerInvalidate", &compat_cf_runloop_timer_invalidate);
+    reg(cf, "_CFRunLoopRemoveTimer", &compat_cf_runloop_remove_timer);
+    reg(cf, "_CFRunLoopTimerSetNextFireDate", &compat_cf_runloop_timer_set_next);
+    reg(cf, "_CFRunLoopTimerGetNextFireDate", &compat_cf_runloop_timer_get_next);
+    reg(cf, "_CFRunLoopTimerIsValid", &compat_cf_runloop_timer_is_valid);
+    reg(cf, "_CFRunLoopContainsTimer", &compat_cf_runloop_contains_timer);
+    static const double s_since_1970 = kCfAbsoluteEpochOffset, s_since_1904 = 3061152000.0;
+    reg(cf, "_kCFAbsoluteTimeIntervalSince1970", &s_since_1970);
+    reg(cf, "_kCFAbsoluteTimeIntervalSince1904", &s_since_1904);
+    // Every language name is taken as it comes; one locale, the phone's, answers for all.
+    reg(cf, "_CFLocaleCreateCanonicalLanguageIdentifierFromString", +[](void*, void* name) -> void* {
+        if (name) objc::retain_object(static_cast<objc::ObjcObject*>(name));
+        return name;
+    });
+    reg(cf, "_CFLocaleCreate", +[](void*, void*) -> void* { return compat_cf_locale_copy_current(); });
     reg(cf, "_CFBundleGetMainBundle", &compat_cf_bundle_get_main);
     reg(cf, "_CFBundleGetValueForInfoDictionaryKey", &compat_cf_bundle_get_info_value);
     reg(cf, "_CFBundleCopyResourceURL", &compat_cf_bundle_copy_resource_url);
@@ -5629,26 +6224,30 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
 
     // --- Geometry -----------------------------------------------------------------------------------------------------
     struct Affine { double a, b, c, d, tx, ty; };
-    struct Transform3D { double m[16]; };  // CATransform3D: rows of 4, vectors are rows (v' = v * M)
-    struct RectD { double x, y, w, h; };
+    using Transform3D = CaTransform3D;  // CATransform3D: rows of 4, vectors are rows (v' = v * M)
+    using RectD = NSRectD;
     const char* geo = "CoreGraphics";
+    static const Affine s_identity{1, 0, 0, 1, 0, 0};
+    reg(geo, "_CGAffineTransformIdentity", &s_identity);
     reg(geo, "_CGAffineTransformMakeScale", +[](double sx, double sy) -> Affine { return {sx, 0, 0, sy, 0, 0}; });
     reg(geo, "_CGAffineTransformMakeTranslation", +[](double tx, double ty) -> Affine { return {1, 0, 0, 1, tx, ty}; });
     reg(geo, "_CGAffineTransformMakeRotation", +[](double t) -> Affine {
         return {std::cos(t), std::sin(t), -std::sin(t), std::cos(t), 0, 0};
     });
     // The rectangle made smaller by dx, dy on each side; one with no size left is CGRectNull.
-    reg(geo, "_CGRectInset", +[](double x, double y, double w, double h, double dx, double dy) -> RectD {
+    reg(geo, "_CGRectInset", +[](RectD from, double dx, double dy) -> RectD {
+        auto [x, y, w, h] = from;
         if (w < 0) { x += w; w = -w; }
         if (h < 0) { y += h; h = -h; }
         const RectD r{x + dx, y + dy, w - 2 * dx, h - 2 * dy};
         return r.w < 0 || r.h < 0 ? RectD{HUGE_VAL, HUGE_VAL, 0, 0} : r;
     });
     reg(geo, "_CGSizeEqualToSize", +[](double aw, double ah, double bw, double bh) -> bool { return aw == bw && ah == bh; });
-    reg(geo, "_CGRectGetMinX", +[](double x, double, double w, double) -> double { return w < 0 ? x + w : x; });
-    reg(geo, "_CGRectGetMinY", +[](double, double y, double, double h) -> double { return h < 0 ? y + h : y; });
-    reg(geo, "_CGRectGetWidth", +[](double, double, double w, double) -> double { return w < 0 ? -w : w; });
-    reg(geo, "_CGRectContainsPoint", +[](double x, double y, double w, double h, double px, double py) -> bool {
+    reg(geo, "_CGRectGetMinX", +[](RectD r) -> double { return r.w < 0 ? r.x + r.w : r.x; });
+    reg(geo, "_CGRectGetMinY", +[](RectD r) -> double { return r.h < 0 ? r.y + r.h : r.y; });
+    reg(geo, "_CGRectGetWidth", +[](RectD r) -> double { return r.w < 0 ? -r.w : r.w; });
+    reg(geo, "_CGRectContainsPoint", +[](RectD r, double px, double py) -> bool {
+        auto [x, y, w, h] = r;
         if (w < 0) { x += w; w = -w; }
         if (h < 0) { y += h; h = -h; }
         return px >= x && px < x + w && py >= y && py < y + h;
@@ -5675,7 +6274,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         }
         return r;
     });
-    reg(geo, "_CGPathCreateWithEllipseInRect", +[](double, double, double, double, const void*) -> void* { return nullptr; });
+    reg(geo, "_CGPathCreateWithEllipseInRect", +[](RectD, const void*) -> void* { return nullptr; });
     reg(geo, "_CGPathRelease", +[](void*) {});
     reg(geo, "_CGDataProviderCreateWithData", +[](void*, const void*, size_t, void*) -> void* {
         UE4_ONCE("CGDataProviderCreateWithData", "data providers are not available: NULL");
@@ -5689,6 +6288,12 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg("IOKit", "_IOHIDCheckAccess", +[](uint32_t) -> uint32_t { return 0; });
     reg("IOKit", "_IOHIDRequestAccess", +[](uint32_t) -> bool { return true; });
     reg("AppKit", "_NSBeep", +[]() {});
+    // Who is logged in: the player at the screen (sessionHasGraphicAccess | sessionHasTTY).
+    reg("Security", "_SessionGetInfo", +[](uint32_t, uint32_t* id, uint32_t* attributes) -> int32_t {
+        if (id) *id = 100000;
+        if (attributes) *attributes = 0x10 | 0x20;
+        return 0;
+    });
     reg("Security", "_SSLSetError", +[](void*, int32_t) -> int32_t { return 0; });
 
     // --- Video decoding by VideoToolbox (video_toolbox.cpp) ------------------------------------------------------------
@@ -5772,7 +6377,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
                 }
                 if (block) {
                     using Invoke = void (*)(void*, void*);
-                    reinterpret_cast<Invoke>(*reinterpret_cast<void**>(static_cast<uint8_t*>(block) + 16))(block, s_path);
+                    x86::callable(reinterpret_cast<Invoke>(*reinterpret_cast<void**>(static_cast<uint8_t*>(block) + 16)))(block, s_path);
                     darwin_Block_release(block);
                 }
                 objc::release_object(mon);
@@ -5892,7 +6497,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cg, "_CGRectInfinite", s_rect_infinite);
     reg(cg, "_CGPointZero", s_point_zero);
     reg(cg, "_CGSizeZero", s_point_zero);  // two zeros as well, and constant
-    reg(cg, "_CGRectIsNull", +[](double x, double y, double, double) -> bool { return x == HUGE_VAL || y == HUGE_VAL; });
+    reg(cg, "_CGRectIsNull", +[](RectD r) -> bool { return r.x == HUGE_VAL || r.y == HUGE_VAL; });
 
     // --- CoreVideo --------------------------------------------------------------------------------------------------
     const char* cv = "CoreVideo";
@@ -5912,21 +6517,18 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cv, "_CVMetalTextureCacheCreateTextureFromImage", &av::metal_texture_from_image);
     reg(cv, "_CVMetalTextureCacheFlush", &av::metal_texture_cache_flush);
     reg(cv, "_CVMetalTextureGetTexture", &av::metal_texture_of);
-    // The same for OpenGL, not here: kCVReturnUnsupported and no texture. Unresolved, the 0 of both calls meant success
-    // and the results were never written. Unity's player links to them.
-    reg(cv, "_CVOpenGLTextureCacheCreate", +[](void*, void*, void*, void*, void*, void** cache) -> int32_t {
-        UE4_ONCE("CVOpenGLTextureCacheCreate", "not available (kCVReturnUnsupported)");
-        if (cache) *cache = nullptr;
-        return -6663;
-    });
-    reg(cv, "_CVOpenGLTextureCacheCreateTextureFromImage", +[](void*, void*, void*, void*, void** texture) -> int32_t {
-        if (texture) *texture = nullptr;
-        return -6663;
-    });
-    reg(cv, "_CVOpenGLTextureCacheFlush", +[](void*, uint64_t) {});
-    reg(cv, "_CVOpenGLTextureCacheRelease", +[](void*) {});
-    reg(cv, "_CVOpenGLTextureGetName", +[](void*) -> uint32_t { return 0; });
-    reg(cv, "_CVOpenGLTextureGetTarget", +[](void*) -> uint32_t { return 0; });
+    reg(cv, "_CVMetalTextureIsFlipped", +[](void*) -> uint8_t { return 1; });  // its first row is the picture's upper one
+    // The same for OpenGL (Unity's player): refused up to 0.6.63, and a movie in an OpenGL game had sound and no picture
+    // (Legion TD 2).
+    reg(cv, "_CVOpenGLTextureCacheCreate", &av::gl_texture_cache_create);
+    reg(cv, "_CVOpenGLTextureCacheCreateTextureFromImage", &av::gl_texture_from_image);
+    reg(cv, "_CVOpenGLTextureCacheFlush", &av::metal_texture_cache_flush);
+    reg(cv, "_CVOpenGLTextureCacheRelease", &compat_cv_release);
+    reg(cv, "_CVOpenGLTextureRelease", &compat_cv_release);
+    reg(cv, "_CVOpenGLTextureGetName", &av::gl_texture_name);
+    reg(cv, "_CVOpenGLTextureGetTarget", +[](void* texture) -> uint32_t { return av::gl_texture_name(texture) ? gfx::gl::kVideoTextureTarget : 0; });
+    reg(cv, "_CVOpenGLTextureIsFlipped", +[](void*) -> uint8_t { return 1; });
+    reg(cv, "_CVOpenGLTextureGetCleanTexCoords", &av::gl_texture_corners);
     // Pixel buffers of AVPlayerItemVideoOutput (frameworks/av_media): NV12 (plane 0 luma, plane 1 CbCr) or BGRA (not
     // planar), as the output was asked for. Anything else (no other source of pixel buffers here) reads as an empty one.
     static auto view = +[](const void* pb) -> av::PixelBufferView {
@@ -5987,13 +6589,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         if (notifier) *notifier = 0;
         return 0;
     });
-    reg(io, "_IONotificationPortGetRunLoopSource", &compat_io_null1);
-    // Devices neither come nor go here: the notification is accepted, its iterator holds nothing. The iterator was left
-    // unwritten before, and the callers (SDL's HID device watch, libusb) walk it.
-    reg(io, "_IOServiceAddMatchingNotification", +[](void*, const char*, void*, void*, void*, uint32_t* it) -> int32_t {
-        if (it) *it = io_make_iterator({});
-        return 0;
-    });
+    // IONotificationPort* and IOServiceAddMatchingNotification: iokit_hid.cpp, whose pad is the one device that comes.
     reg(io, "_IONotificationPortGetMachPort", +[](void*) -> uint32_t { return 0; });  // MACH_PORT_NULL
     reg(io, "_IODispatchCalloutFromMessage", +[](void*, void*, void*) {});
     reg(io, "_IOIteratorIsValid", +[](uint32_t) -> int32_t { return 1; });
@@ -6013,7 +6609,19 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(io, "_IOBSDNameMatching", &compat_io_bsd_name_matching);
     reg(io, "_IORegistryEntryCreateCFProperty", &compat_io_registry_create_property);
     reg(io, "_IOServiceGetMatchingServices", &compat_io_service_get_matching_services);
+    reg(io, "_IOServiceGetMatchingService", +[](uint32_t port, void* matching) -> uint32_t {
+        uint32_t it = 0;
+        return compat_io_service_get_matching_services(port, matching, &it) == 0 && it ? compat_io_iterator_next(it) : 0;
+    });
+    // The old way to a HID device, through a plug-in's table of functions: none here, so that the caller takes another.
+    reg(io, "_IOCreatePlugInInterfaceForService", +[](uint32_t, void*, void*, void** plugin, int32_t* score) -> int32_t {
+        if (plugin) *plugin = nullptr;
+        if (score) *score = 0;
+        UE4_ONCE("IOCreatePlugInInterfaceForService", "refused (kIOReturnUnsupported)");
+        return static_cast<int32_t>(0xE00002C7);
+    });
     reg(io, "_IOIteratorNext", &compat_io_iterator_next);
+    reg(io, "_IOIteratorReset", &compat_io_iterator_reset);
     reg(io, "_IOObjectRelease", &compat_io_object_release);
     reg(io, "_IOObjectRetain", &io_object_retain);
     reg(io, "_IOObjectGetClass", &io_object_get_class);
@@ -6147,6 +6755,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sec, "_SecCodeCheckValidity", &sec_code_check);
     reg(sec, "_SecCodeCheckValidityWithErrors", &sec_code_check_with_errors);
     reg(sec, "_SecCodeCopySelf", &sec_code_copy_self);
+    reg(sec, "_SecCodeCopyStaticCode", &sec_code_copy_static);
     // A program that is not signed for the sandbox has no entitlements: no task object, nothing to copy.
     reg(sec, "_SecTaskCreateFromSelf", +[](const void*) -> void* { return nullptr; });
     reg(sec, "_SecTaskCopyValueForEntitlement", +[](const void*, const void*, void** error) -> void* {
@@ -6373,6 +6982,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamAPI_ISteamUser_BLoggedOn", &compat_steam_drm_true_v);
     reg(st, "_SteamAPI_ISteamUser_GetAuthSessionTicket", &compat_steam_drm_auth_ticket);
     reg(st, "_SteamAPI_ISteamFriends_GetPersonaName", &compat_steam_drm_name);
+    reg(st, "_SteamAPI_ISteamFriends_GetFriendPersonaName", &compat_steam_drm_friend_name);
     reg(st, "_SteamAPI_ISteamFriends_SetRichPresence", &compat_steam_drm_set_rich);
     reg(st, "_SteamAPI_ISteamFriends_GetFriendCount", &compat_steam_drm_zero_v);
     reg(st, "_SteamAPI_ISteamApps_GetCurrentGameLanguage", &compat_steam_drm_lang);
@@ -6401,6 +7011,25 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamAPI_ISteamRemoteStorage_EndFileWriteBatch", &compat_steam_drm_true_v);
     // SteamManager.Awake() calls this right after init; offline -> availability "unknown" (0), no auth attempted.
     reg(st, "_SteamAPI_ISteamNetworkingSockets_InitAuthentication", &compat_steam_drm_zero_v);
+    // What Slay the Spire 2 asks for as it starts, through Steamworks.NET: a name that is missing is an
+    // EntryPointNotFoundException there, and the game's start ended with it. The relay network, the Workshop's items (mods),
+    // Steam's language (the game's own is GetCurrentGameLanguage), the statistics of all players, the name of the beta branch.
+    reg(st, "_SteamAPI_ISteamNetworkingUtils_InitRelayNetworkAccess", &compat_steam_drm_void_v);
+    reg(st, "_SteamAPI_ISteamUGC_GetNumSubscribedItems", &compat_steam_drm_ugc_num_items);
+    reg(st, "_SteamAPI_ISteamUGC_GetSubscribedItems", &compat_steam_drm_ugc_items);
+    reg(st, "_SteamAPI_ISteamUtils_GetSteamUILanguage", &compat_steam_drm_ui_lang);
+    reg(st, "_SteamAPI_ISteamUserStats_RequestGlobalStats", &compat_steam_drm_request_global_stats);
+    reg(st, "_SteamAPI_ISteamApps_GetCurrentBetaName", &compat_steam_drm_beta_name);
+    // The cloud's files, to list, look at and delete them: a game with a copy of its saves there does it at any time.
+    reg(st, "_SteamAPI_ISteamRemoteStorage_GetFileCount", &compat_steam_drm_zero_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_GetFileNameAndSize", &compat_steam_drm_file_name_and_size);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_GetFileSize", &compat_steam_drm_zero_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_GetFileTimestamp", &compat_steam_drm_file_timestamp);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_FilePersisted", &compat_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_FileForget", &compat_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_FileDelete", &compat_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_GetQuota", &compat_steam_drm_quota);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_SetCloudEnabledForApp", &compat_steam_drm_void_v);
     }
 
     // --- Run loops and threads --------------------------------------------------------------------------------------
@@ -6408,12 +7037,25 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     if (!g_cls_runloop) g_cls_runloop = objc::register_class("NSRunLoop", nsobj);
     g_main_rl = new_run_loop(true);
     set_main_run_loop_extra_tick(&main_loop_extra_tick);
-    objc::register_class_method(g_cls_runloop, "currentRunLoop", reinterpret_cast<objc::IMP>(&nsrl_current));
-    objc::register_class_method(g_cls_runloop, "mainRunLoop", reinterpret_cast<objc::IMP>(&nsrl_main));
-    objc::register_method(g_cls_runloop, "getCFRunLoop", reinterpret_cast<objc::IMP>(&nsrl_get_cf));
-    objc::register_method(g_cls_runloop, "runMode:beforeDate:", reinterpret_cast<objc::IMP>(&nsrl_run_mode_before_date));
-    objc::register_method(g_cls_runloop, "run", reinterpret_cast<objc::IMP>(&nsrl_run));
-    objc::register_method(g_cls_runloop, "currentMode", reinterpret_cast<objc::IMP>(&nsrl_current_mode));
+    objc::register_class_method(g_cls_runloop, "currentRunLoop", ::machlator::x86::host_fn(&nsrl_current));
+    objc::register_class_method(g_cls_runloop, "mainRunLoop", ::machlator::x86::host_fn(&nsrl_main));
+    objc::register_method(g_cls_runloop, "getCFRunLoop", ::machlator::x86::host_fn(&nsrl_get_cf));
+    objc::register_method(g_cls_runloop, "runMode:beforeDate:", ::machlator::x86::host_fn(&nsrl_run_mode_before_date));
+    objc::register_method(g_cls_runloop, "run", ::machlator::x86::host_fn(&nsrl_run));
+    objc::register_method(g_cls_runloop, "currentMode", ::machlator::x86::host_fn(&nsrl_current_mode));
+    // A port nobody sends to: programs put one into a loop so that it waits rather than ends, which ours does anyway.
+    objc::ObjcClass* const port = objc::register_class("NSPort", nsobj);
+    objc::ObjcClass* const mach_port = objc::register_class("NSMachPort", port);
+    for (objc::ObjcClass* const c : {port, mach_port}) {
+        resolver.register_host_symbol(std::string("_OBJC_CLASS_$_") + c->name, c);
+        resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + c->name, c->isa);
+        objc::register_class_method(c, "port", ::machlator::x86::host_fn(+[](objc::ObjcClass* cls, objc::SEL) -> void* {
+            return objc::autorelease_object(objc::alloc_object(cls, sizeof(objc::ObjcObject)));
+        }));
+    }
+    for (const char* sel : {"addPort:forMode:", "removePort:forMode:"}) {
+        objc::register_method(g_cls_runloop, sel, ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*, void*) {}));
+    }
 
     g_cls_nsthread = objc::lookup_class("NSThread");
     if (!g_cls_nsthread) {
@@ -6422,40 +7064,40 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         resolver.register_host_symbol("_OBJC_METACLASS_$_NSThread", g_cls_nsthread->isa);
     }
     register_compat_appkit_extras(resolver, nsobj);
-    objc::register_class_method(g_cls_nsthread, "currentThread", reinterpret_cast<objc::IMP>(&nsthread_current));
-    objc::register_class_method(g_cls_nsthread, "mainThread", reinterpret_cast<objc::IMP>(&nsthread_main_thread));
-    objc::register_class_method(g_cls_nsthread, "isMainThread", reinterpret_cast<objc::IMP>(&nsthread_cls_is_main));
+    objc::register_class_method(g_cls_nsthread, "currentThread", ::machlator::x86::host_fn(&nsthread_current));
+    objc::register_class_method(g_cls_nsthread, "mainThread", ::machlator::x86::host_fn(&nsthread_main_thread));
+    objc::register_class_method(g_cls_nsthread, "isMainThread", ::machlator::x86::host_fn(&nsthread_cls_is_main));
     objc::register_class_method(g_cls_nsthread, "detachNewThreadSelector:toTarget:withObject:",
-                                reinterpret_cast<objc::IMP>(&nsthread_detach_new));
-    objc::register_class_method(g_cls_nsthread, "sleepForTimeInterval:", reinterpret_cast<objc::IMP>(&nsthread_sleep));
-    objc::register_method(g_cls_nsthread, "init", reinterpret_cast<objc::IMP>(&nsthread_init));
+                                ::machlator::x86::host_fn(&nsthread_detach_new));
+    objc::register_class_method(g_cls_nsthread, "sleepForTimeInterval:", ::machlator::x86::host_fn(&nsthread_sleep));
+    objc::register_method(g_cls_nsthread, "init", ::machlator::x86::host_fn(&nsthread_init));
     objc::register_method(g_cls_nsthread, "initWithTarget:selector:object:",
-                          reinterpret_cast<objc::IMP>(&nsthread_init_target));
-    objc::register_method(g_cls_nsthread, "setStackSize:", reinterpret_cast<objc::IMP>(&nsthread_set_stack_size));
-    objc::register_method(g_cls_nsthread, "stackSize", reinterpret_cast<objc::IMP>(&nsthread_stack_size));
-    objc::register_method(g_cls_nsthread, "setName:", reinterpret_cast<objc::IMP>(&nsthread_set_name));
-    objc::register_method(g_cls_nsthread, "name", reinterpret_cast<objc::IMP>(&nsthread_name));
-    objc::register_method(g_cls_nsthread, "start", reinterpret_cast<objc::IMP>(&nsthread_start));
-    objc::register_method(g_cls_nsthread, "main", reinterpret_cast<objc::IMP>(&nsthread_main));
-    objc::register_method(g_cls_nsthread, "cancel", reinterpret_cast<objc::IMP>(&nsthread_cancel));
-    objc::register_method(g_cls_nsthread, "isCancelled", reinterpret_cast<objc::IMP>(&nsthread_is_cancelled));
-    objc::register_method(g_cls_nsthread, "isFinished", reinterpret_cast<objc::IMP>(&nsthread_is_finished));
-    objc::register_method(g_cls_nsthread, "isExecuting", reinterpret_cast<objc::IMP>(&nsthread_is_executing));
-    objc::register_method(g_cls_nsthread, "isMainThread", reinterpret_cast<objc::IMP>(&nsthread_is_main));
-    objc::register_method(g_cls_nsthread, "threadDictionary", reinterpret_cast<objc::IMP>(&nsthread_thread_dictionary));
+                          ::machlator::x86::host_fn(&nsthread_init_target));
+    objc::register_method(g_cls_nsthread, "setStackSize:", ::machlator::x86::host_fn(&nsthread_set_stack_size));
+    objc::register_method(g_cls_nsthread, "stackSize", ::machlator::x86::host_fn(&nsthread_stack_size));
+    objc::register_method(g_cls_nsthread, "setName:", ::machlator::x86::host_fn(&nsthread_set_name));
+    objc::register_method(g_cls_nsthread, "name", ::machlator::x86::host_fn(&nsthread_name));
+    objc::register_method(g_cls_nsthread, "start", ::machlator::x86::host_fn(&nsthread_start));
+    objc::register_method(g_cls_nsthread, "main", ::machlator::x86::host_fn(&nsthread_main));
+    objc::register_method(g_cls_nsthread, "cancel", ::machlator::x86::host_fn(&nsthread_cancel));
+    objc::register_method(g_cls_nsthread, "isCancelled", ::machlator::x86::host_fn(&nsthread_is_cancelled));
+    objc::register_method(g_cls_nsthread, "isFinished", ::machlator::x86::host_fn(&nsthread_is_finished));
+    objc::register_method(g_cls_nsthread, "isExecuting", ::machlator::x86::host_fn(&nsthread_is_executing));
+    objc::register_method(g_cls_nsthread, "isMainThread", ::machlator::x86::host_fn(&nsthread_is_main));
+    objc::register_method(g_cls_nsthread, "threadDictionary", ::machlator::x86::host_fn(&nsthread_thread_dictionary));
 
     if (objc::ObjcClass* bundle = objc::lookup_class("NSBundle")) {
         objc::register_method(bundle, "objectForInfoDictionaryKey:",
-                              reinterpret_cast<objc::IMP>(&nsbundle_object_for_info_key));
-        objc::register_method(bundle, "infoDictionary", reinterpret_cast<objc::IMP>(&nsbundle_info_dictionary));
+                              ::machlator::x86::host_fn(&nsbundle_object_for_info_key));
+        objc::register_method(bundle, "infoDictionary", ::machlator::x86::host_fn(&nsbundle_info_dictionary));
         // The Info.plist with the bundle's InfoPlist.strings applied; the plist's own values (the development
         // language's) stand in for it. RE Village reads it at start (0x10815ece8); until 0.2.17 it got nil.
-        objc::register_method(bundle, "localizedInfoDictionary", reinterpret_cast<objc::IMP>(&nsbundle_info_dictionary));
-        objc::register_method(bundle, "pathForResource:ofType:",reinterpret_cast<objc::IMP>(&nsbundle_path_for_resource));
+        objc::register_method(bundle, "localizedInfoDictionary", ::machlator::x86::host_fn(&nsbundle_info_dictionary));
+        objc::register_method(bundle, "pathForResource:ofType:",::machlator::x86::host_fn(&nsbundle_path_for_resource));
         objc::register_method(bundle, "pathForResource:ofType:inDirectory:",
-                              reinterpret_cast<objc::IMP>(&nsbundle_path_for_resource_dir));
+                              ::machlator::x86::host_fn(&nsbundle_path_for_resource_dir));
         objc::register_method(bundle, "URLForResource:withExtension:",
-                              reinterpret_cast<objc::IMP>(&nsbundle_url_for_resource));
+                              ::machlator::x86::host_fn(&nsbundle_url_for_resource));
     }
 
     // The libSystem calls with macOS behaviour (darwin_libsystem_ext.cpp): they replace the fallbacks above of the same
@@ -6464,6 +7106,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     darwin::register_swift_support(resolver, &dyld, app_executable_name());
     register_core_haptics(resolver);
 
+    cf_more::register_all(resolver);
     MLR_LOGI(kTag, "Darwin compatibility shims registered: libSystem / Mach / malloc zones, CFRunLoop + NSThread (main thread tid "
              "%d), CoreVideo display link, IOKit, Carbon, CoreMedia, Security, Steam API (%s)",
              static_cast<int>(gettid()), g_steam_drm_free ? "offline, DRM-free" : "offline");
@@ -6502,12 +7145,16 @@ bool set_mac_address(const std::string& text) {
 
 void set_free_display_link(bool on) { g_free_display_link.store(on, std::memory_order_relaxed); }
 
-void set_steam_drm_free(bool on) {
+void set_steam_drm_free(bool on, uint64_t steam_id, const std::string& language) {
     g_steam_drm_free = on;
-    if (on) {
-        steam_drm_init_fake_object();
-        MLR_LOGI(kTag, "Steam DRM-free: the offline Steam API shim will pretend init succeeded");
-    }
+    if (!on) return;
+    const bool own = steam_id == 0 || steam_id == g_steam_offline_id;
+    if (!own) g_steam_offline_id = steam_id;
+    if (!language.empty()) g_steam_offline_language = language;
+    steam_drm_init_fake_object();
+    // The number itself stays out of the log: players publish these.
+    MLR_LOGI(kTag, "Steam DRM-free: the offline Steam API shim will pretend init succeeded; the game gets %s and Steam's language %s",
+             own ? "the runtime's own Steam ID" : "the player's Steam ID", g_steam_offline_language.c_str());
 }
 
 bool guest_image_loaded(const char* needle) {

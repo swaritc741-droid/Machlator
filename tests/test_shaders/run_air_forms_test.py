@@ -717,7 +717,56 @@ declare void @llvm.experimental.noalias.scope.decl(metadata)''').replace("%b) {"
 !22 = distinct !{!22}
 '''
 
+# Addresses of locals kept in a structure of the function, as an older Metal compiler leaves a helper with many reference
+# arguments; SPIR-V has no address to keep. Read back on two paths and met again: the same one, or the same field of it.
+KEPT_ADDRESSES = '''entry:
+  %x = alloca [4 x i32], align 4
+  %keep = alloca { ptr, i32 }, align 8
+  %f0 = getelementptr inbounds { ptr, i32 }, ptr %keep, i64 0, i32 0
+  store ptr %x, ptr %f0, align 8
+  %x0 = getelementptr inbounds [4 x i32], ptr %x, i64 0, i64 0
+  store i32 7, ptr %x0, align 4
+  %a = load i32, ptr addrspace(1) %b, align 4
+  %c = icmp eq i32 %a, 0
+  br i1 %c, label %one, label %two
+one:
+  %p1 = load ptr, ptr %f0, align 8
+  %q1 = getelementptr inbounds [4 x i32], ptr %p1, i64 0, i64 1
+  store i32 5, ptr %q1, align 4
+  %g1 = getelementptr inbounds { ptr, i32 }, ptr %keep, i64 0, i32 0
+  br label %out
+two:
+  %p2 = load ptr, ptr %f0, align 8
+  %q2 = getelementptr inbounds [4 x i32], ptr %p2, i64 0, i64 1
+  store i32 6, ptr %q2, align 4
+  %g2 = getelementptr inbounds { ptr, i32 }, ptr %keep, i64 0, i32 0
+  br label %out
+out:
+  %g = phi ptr [ %g1, %one ], [ %g2, %two ]
+  %q = phi ptr [ %q1, %one ], [ %q2, %two ]
+  %v = load i32, ptr %q, align 4
+  %p = load ptr, ptr %g, align 8
+  %r0 = getelementptr inbounds [4 x i32], ptr %p, i64 0, i64 0
+  %w = load i32, ptr %r0, align 4
+  %s = add i32 %v, %w
+  store i32 %s, ptr addrspace(1) %b, align 4
+  ret void'''
+# ... and one that nothing reads back.
+UNREAD_ADDRESS = '''entry:
+  %x = alloca i32, align 4
+  %keep = alloca { ptr, i32 }, align 8
+  %f0 = getelementptr inbounds { ptr, i32 }, ptr %keep, i64 0, i32 0
+  store ptr %x, ptr %f0, align 8
+  %a = load i32, ptr addrspace(1) %b, align 4
+  store i32 %a, ptr %x, align 4
+  %v = load i32, ptr %x, align 4
+  %s = add i32 %v, 1
+  store i32 %s, ptr addrspace(1) %b, align 4
+  ret void'''
+
 VALID = {
+    "kept_addresses": ("cs", kernel(KEPT_ADDRESSES)),
+    "unread_address": ("cs", kernel(UNREAD_ADDRESS)),
     "half_derivatives": ("fs", HALF_DERIVATIVES),
     "short_texels": ("cs", SHORT_TEXELS),
     "compare_grad": ("fs", COMPARE_GRAD),

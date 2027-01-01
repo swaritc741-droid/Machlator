@@ -32,8 +32,8 @@ void register_ordered_set() {
     static ObjcClass* s_mutable = nullptr;
     s_plain = objc::register_class("NSOrderedSet", objc::lookup_class("NSObject"));
     s_mutable = objc::register_class("NSMutableOrderedSet", s_plain);
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
     static const auto with = [](ObjcClass* c, const std::vector<void*>& objects) -> void* {
         auto* s = objc::make_object<O>(c);
         for (void* o : objects) s->insert(o, s->items.size());

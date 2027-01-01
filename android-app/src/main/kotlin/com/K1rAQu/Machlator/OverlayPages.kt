@@ -175,6 +175,12 @@ internal object GamePage {
             h.save()
             h.onPanelPrefs()
         }
+        h.switchRow(str(R.string.stop_the_game_in_the_background),
+            str(R.string.stop_the_game_in_the_background_note),
+            prefs.stillWhenHidden) { on ->
+            prefs.stillWhenHidden = on
+            h.save()
+        }
         h.selectRow(str(R.string.panel_side), "", listOf(str(R.string.left), str(R.string.right)),
             if (prefs.leftSide) 0 else 1) { i ->
             prefs.leftSide = i == 0

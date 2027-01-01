@@ -71,7 +71,6 @@ object NfruFile {
             if (size > bytes) throw IOException("another file on the server")
             if (size < bytes) throw IOException("the answer ends too early")
             if (sum.digest().joinToString("") { "%02x".format(it) } != sha256) throw IOException("damaged on the way")
-            to.delete()
             if (!tmp.renameTo(to)) throw IOException("cannot rename ${tmp.name}")
         } finally {
             tmp.delete()

@@ -75,13 +75,17 @@ class MainActivity : Activity(), TurnedScreen {
         super.onCreate(savedInstanceState)
         latest = java.lang.ref.WeakReference(this)
         L10n.load(this)
+        if (OldProcessorActivity.instead(this)) return
         // Opened by a game that quit and asked for another app of its own ([Relaunch]): that app's page, started at once.
         val relaunchExe = intent.getStringExtra(Relaunch.EXTRA_EXE)
         if (relaunchExe != null) {
             intent.removeExtra(Relaunch.EXTRA_EXE)
             val target = if (savedInstanceState == null) GameLibrary.forProgram(this, relaunchExe, intent.getStringExtra(Relaunch.EXTRA_FROM)) else null
             if (target != null) {
-                intent.putExtra(EXTRA_GAME_ID, target.id)
+                // One of several programs of a game: that game's page, and this program without a question.
+                val whole = GameLibrary.gameOf(this, target)
+                if (GameLibrary.programsBeside(this, whole).isNotEmpty()) launchOverride = target.exePath
+                intent.putExtra(EXTRA_GAME_ID, whole.id)
                 intent.putExtra(EXTRA_AUTOSTART, true)
                 relaunchArgs = intent.getStringArrayExtra(Relaunch.EXTRA_ARGS) ?: emptyArray()
                 relaunchDataDir = intent.getStringExtra(Relaunch.EXTRA_DATA_DIR)?.takeIf { it.isNotEmpty() }
@@ -299,6 +303,11 @@ class MainActivity : Activity(), TurnedScreen {
         setup.save()
     }
 
+    override fun onDestroy() {
+        if (::saves.isInitialized) saves.onDestroyed()
+        super.onDestroy()
+    }
+
     // ---------------------------------------------------------------- the page
 
     private val listHost = object : GameSettingsList.Host {
@@ -309,6 +318,7 @@ class MainActivity : Activity(), TurnedScreen {
         override fun rebuild() = page.refresh()
         override fun compileNow() = launchGame(psoWarmupOnly = true)
         override fun clearCache() = clearCacheDialog()
+        override fun deleteTranslatedCode() = deleteTranslatedCodeDialog()
         override fun installDriver() = Components.pickDriver(this@MainActivity, REQ_PICK_DRIVER)
         override fun deleteDriver(d: DriverStore.Driver) = Components.confirmDeleteDriver(this@MainActivity, d) {
             chooseDriver(applicationContext, game.id, if (DriverStore.find(applicationContext, d.id) == null) DriverStore.SYSTEM_ID else d.id)
@@ -372,13 +382,15 @@ class MainActivity : Activity(), TurnedScreen {
             if (found != null) StoreLog.i("MLR_STEAM", "branch ${b.name} of ${steam.name}: ${found.describe()}")
             runOnUiThread {
                 if (isFinishing || isDestroyed || !dialog.isShowing) return@runOnUiThread
+                val translated = found != null && found.result == StoreListing.INTEL_ONLY &&
+                    StoreListing.state(found.result, "", found.reason, false, false, MachO.intelRuns) == StoreListing.State.TRANSLATED
                 dialog.setMessage(note + "\n\n" + str(when (found?.result) {
                     null -> R.string.no_answer_from_steam
                     StoreListing.ARM64 -> R.string.branch_will_run
-                    StoreListing.INTEL_ONLY -> R.string.branch_is_for_intel
+                    StoreListing.INTEL_ONLY -> if (translated) R.string.intel_note else R.string.branch_is_for_intel
                     else -> R.string.branch_has_no_mac_program
                 }))
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = found?.result == StoreListing.ARM64
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = found?.result == StoreListing.ARM64 || translated
             }
         }, "mlr-steam-branch").start()
     }
@@ -447,13 +459,23 @@ class MainActivity : Activity(), TurnedScreen {
         val app = File(game.appDir)
         val mainExe = setup.exe()
         Thread({
-            val targets = runCatching { MacBundles.launchTargets(app, mainExe) }.getOrDefault(emptyList())
+            val targets = whatStarts(app, mainExe)
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 setup.launchTargets = targets
                 if (targets.size > 1) page.update()
             }
         }, "mlr-launch-targets").start()
+    }
+
+    /** What the game's bundle has to start, and the programs that stand beside it in its installation. */
+    private fun whatStarts(app: File, mainExe: File): List<MacBundles.LaunchTarget> {
+        val own = runCatching { MacBundles.launchTargets(app, mainExe) }.getOrDefault(emptyList())
+        if (own.isEmpty()) return own
+        return own + GameLibrary.programsBeside(applicationContext, game).filter { it.exePath.isNotEmpty() }.map {
+            MacBundles.LaunchTarget(File(it.exePath).absoluteFile, File(it.appDir).name.removeSuffix(".app"), main = false,
+                helper = LibraryIds.isHelper(it.appDir), app = it.appDir)
+        }
     }
 
     /** The game's folder: the library entry's (another folder = add the game again in the library). */
@@ -541,7 +563,7 @@ class MainActivity : Activity(), TurnedScreen {
         if (launchOverride != null) return true
         // What the page found when it opened; a start that comes before that answer (the library's "Play") looks
         // itself, with the executable the library already knows (no second read of the whole bundle).
-        val targets = setup.launchTargets ?: runCatching { MacBundles.launchTargets(File(game.appDir), setup.exe()) }.getOrDefault(emptyList())
+        val targets = setup.launchTargets ?: whatStarts(File(game.appDir), setup.exe())
         if (targets.size < 2) return true
         val saved = setup.launchTarget
         if (saved != null && targets.any { it.file.absolutePath == saved }) { launchOverride = saved; return true }
@@ -713,7 +735,8 @@ class MainActivity : Activity(), TurnedScreen {
             putExtra(GameActivity.EXTRA_GAME_ID, game.id)
             putExtra(GameActivity.EXTRA_PROFILE_ID, game.profileId)
             putExtra(GameActivity.EXTRA_ART, launchSplash.hasArt)
-            putExtra(GameActivity.EXTRA_APP_BUNDLE, game.appDir)
+            putExtra(GameActivity.EXTRA_APP_BUNDLE, GameLibrary.programsBeside(this@MainActivity, game)
+                .firstOrNull { File(it.exePath).absolutePath == exe.absolutePath }?.appDir ?: game.appDir)
             putExtra(GameActivity.EXTRA_EXE_PATH, exe.absolutePath)
             putExtra(GameActivity.EXTRA_DATA_DIR, dataDir.absolutePath)
             putExtra(GameActivity.EXTRA_LOG_PATH, logFile.absolutePath)
@@ -751,7 +774,11 @@ class MainActivity : Activity(), TurnedScreen {
             putExtra(GameActivity.EXTRA_LSFG_DLL, setup.lsfgDll().takeIf { it.exists() }?.absolutePath ?: "")
             putExtra(GameActivity.EXTRA_GAME_RAM_MB, setup.gameRamMb)
             putExtra(GameActivity.EXTRA_DISCORD_STUB, setup.discordStub)
-            putExtra(GameActivity.EXTRA_STEAM_DRM_FREE, setup.steamDrmFree && steamApp == 0)
+            if (setup.steamDrmFree && steamApp == 0) {
+                putExtra(GameActivity.EXTRA_STEAM_DRM_FREE, true)
+                putExtra(GameActivity.EXTRA_STEAM_OFFLINE_ID, SteamOffline.steamId(dataDir, SteamHost.steamId(this@MainActivity)))
+                putExtra(GameActivity.EXTRA_STEAM_OFFLINE_LANGUAGE, SteamOffline.language(L10n.playerLocale()))
+            }
             putExtra(GameActivity.EXTRA_MAC_ADDRESS, if (setup.isAppStoreGame()) setup.macAddress else "")
             if (!psoWarmupOnly) relaunchArgs?.let { putExtra(GameActivity.EXTRA_GAME_ARGS, it) }
         }
@@ -834,6 +861,35 @@ class MainActivity : Activity(), TurnedScreen {
                 page.update()
             }
         }.start()
+    }
+
+    /** An Intel game's code translated in earlier runs (user, 2026-12-30). */
+    private fun deleteTranslatedCodeDialog() {
+        if (GameRemoval.gameRunning(this)) {
+            Toast.makeText(this, str(R.string.a_game_is_running_close_it), Toast.LENGTH_LONG).show()
+            return
+        }
+        val bytes = setup.translatedCodeBytes
+        if (bytes == 0L) {
+            Toast.makeText(this, str(R.string.translated_code_none), Toast.LENGTH_LONG).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle(str(R.string.translated_code_ask))
+            .setMessage(str(R.string.translated_code_note, sizeText(bytes)))
+            .setPositiveButton(str(R.string.delete)) { _, _ ->
+                Thread {
+                    val ok = GameRemoval.deleteTree(setup.translatedCodeDir()) == 0
+                    runOnUiThread {
+                        Toast.makeText(this, str(if (ok) R.string.translated_code_deleted else R.string.some_cache_files_could_not_be),
+                            Toast.LENGTH_SHORT).show()
+                        setup.lookAgain()
+                        page.update()
+                    }
+                }.start()
+            }
+            .setNegativeButton(str(R.string.cancel), null)
+            .show()
     }
 
     // ---------------------------------------------------------------- activity results

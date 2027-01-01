@@ -90,7 +90,7 @@ object GameRemoval {
     fun targetFor(ctx: Context, e: GameEntry, library: List<GameEntry> = GameLibrary.load(ctx)): Target {
         val app = File(e.appDir)
         if (!app.isDirectory) return Target(null, false, str(R.string.the_game_s_files_are_not, e.appDir))
-        val ids = setOf(e.id)
+        val ids = GameLibrary.goesWith(ctx, e, library).toSet()
         var why: String? = null
         // The folder Machlator's installation made for it.
         if (e.installDir.isNotEmpty()) {
@@ -286,7 +286,7 @@ class RemoveDialog(private val activity: Activity, private val ui: UiKit, privat
         val name = e?.name ?: left!!.name
         // A bundle the library does not list: what was filed under its bundle id, or under the key it had beside another
         // bundle of that id ([LibraryIds]) - but never under a key a listed game has now (that game's data).
-        val ids = e?.let { listOf(it.id) } ?: left!!.bundles
+        val ids = e?.let { GameLibrary.goesWith(ctx, it, library) } ?: left!!.bundles
             .flatMap { listOf(it.bundleId, "${it.bundleId}${LibraryIds.TAG}${LibraryIds.tagOf(it.appDir.absolutePath)}") }
             .distinct().filter { id -> library.none { it.id == id } }
         // What would be deleted, decided once, here.
@@ -447,7 +447,7 @@ class RemoveDialog(private val activity: Activity, private val ui: UiKit, privat
         val ctx = activity.applicationContext
         val name = e?.name ?: left!!.name
         val ownData = {
-            if (e != null) GameLibrary.remove(ctx, e.id, deleteData, deleteSaves)
+            if (e != null) for (id in ids) GameLibrary.remove(ctx, id, deleteData, deleteSaves)
             else if (deleteData) for (id in ids) GameLibrary.deleteOwnData(ctx, id, deleteSaves)
         }
         if (dir == null) {
@@ -458,7 +458,7 @@ class RemoveDialog(private val activity: Activity, private val ui: UiKit, privat
         }
         // The checks again, at the moment of the press.
         val why = GameRemoval.busy(ctx, dir) ?: GameRemoval.refusal(ctx, dir,
-            e?.let { listOf(File(it.appDir)) } ?: left!!.bundles.map { it.appDir }, GameLibrary.load(ctx), e?.let { setOf(it.id) } ?: emptySet())
+            e?.let { listOf(File(it.appDir)) } ?: left!!.bundles.map { it.appDir }, GameLibrary.load(ctx), if (e != null) ids.toSet() else emptySet())
         if (why != null) {
             Toast.makeText(activity, why, Toast.LENGTH_LONG).show()
             return

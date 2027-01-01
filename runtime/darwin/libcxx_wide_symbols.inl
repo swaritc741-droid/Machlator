@@ -435,3 +435,217 @@ MLR_CXX_DATA("_ZTVNSt6__ndk19basic_iosIwNS_11char_traitsIwEEEE", "__ZTVNSt3__19b
 MLR_CXX_DATA("_ZTVSt12bad_any_cast", "__ZTVSt12bad_any_cast")
 MLR_CXX_DATA("_ZTVSt14overflow_error", "__ZTVSt14overflow_error")
 MLR_CXX_DATA("_ZTVSt15underflow_error", "__ZTVSt15underflow_error")
+
+// The converters for char16_t and char32_t (std::wstring_convert, std::codecvt_utf8_utf16: Deus Ex: Mankind Divided) and the
+// type information of the simple types.
+MLR_CXX_FN("_ZNKSt6__ndk114__codecvt_utf8IDiE10do_unshiftER" MLR_MBSTATE "PcS4_RS4_",
+           "__ZNKSt3__114__codecvt_utf8IDiE10do_unshiftER11__mbstate_tPcS4_RS4_")
+MLR_CXX_FN("_ZNKSt6__ndk114__codecvt_utf8IDiE11do_encodingEv", "__ZNKSt3__114__codecvt_utf8IDiE11do_encodingEv")
+MLR_CXX_FN("_ZNKSt6__ndk114__codecvt_utf8IDiE13do_max_lengthEv", "__ZNKSt3__114__codecvt_utf8IDiE13do_max_lengthEv")
+MLR_CXX_FN("_ZNKSt6__ndk114__codecvt_utf8IDiE16do_always_noconvEv",
+           "__ZNKSt3__114__codecvt_utf8IDiE16do_always_noconvEv")
+MLR_CXX_FN("_ZNKSt6__ndk114__codecvt_utf8IDiE5do_inER" MLR_MBSTATE "PKcS5_RS5_PDiS7_RS7_",
+           "__ZNKSt3__114__codecvt_utf8IDiE5do_inER11__mbstate_tPKcS5_RS5_PDiS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk114__codecvt_utf8IDiE6do_outER" MLR_MBSTATE "PKDiS5_RS5_PcS7_RS7_",
+           "__ZNKSt3__114__codecvt_utf8IDiE6do_outER11__mbstate_tPKDiS5_RS5_PcS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk114__codecvt_utf8IDiE9do_lengthER" MLR_MBSTATE "PKcS5_m",
+           "__ZNKSt3__114__codecvt_utf8IDiE9do_lengthER11__mbstate_tPKcS5_m")
+MLR_CXX_FN("_ZNKSt6__ndk114__codecvt_utf8IDsE10do_unshiftER" MLR_MBSTATE "PcS4_RS4_",
+           "__ZNKSt3__114__codecvt_utf8IDsE10do_unshiftER11__mbstate_tPcS4_RS4_")
+MLR_CXX_FN("_ZNKSt6__ndk114__codecvt_utf8IDsE11do_encodingEv", "__ZNKSt3__114__codecvt_utf8IDsE11do_encodingEv")
+MLR_CXX_FN("_ZNKSt6__ndk114__codecvt_utf8IDsE13do_max_lengthEv", "__ZNKSt3__114__codecvt_utf8IDsE13do_max_lengthEv")
+MLR_CXX_FN("_ZNKSt6__ndk114__codecvt_utf8IDsE16do_always_noconvEv",
+           "__ZNKSt3__114__codecvt_utf8IDsE16do_always_noconvEv")
+MLR_CXX_FN("_ZNKSt6__ndk114__codecvt_utf8IDsE5do_inER" MLR_MBSTATE "PKcS5_RS5_PDsS7_RS7_",
+           "__ZNKSt3__114__codecvt_utf8IDsE5do_inER11__mbstate_tPKcS5_RS5_PDsS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk114__codecvt_utf8IDsE6do_outER" MLR_MBSTATE "PKDsS5_RS5_PcS7_RS7_",
+           "__ZNKSt3__114__codecvt_utf8IDsE6do_outER11__mbstate_tPKDsS5_RS5_PcS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk114__codecvt_utf8IDsE9do_lengthER" MLR_MBSTATE "PKcS5_m",
+           "__ZNKSt3__114__codecvt_utf8IDsE9do_lengthER11__mbstate_tPKcS5_m")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDiLb0EE10do_unshiftER" MLR_MBSTATE "PcS4_RS4_",
+           "__ZNKSt3__115__codecvt_utf16IDiLb0EE10do_unshiftER11__mbstate_tPcS4_RS4_")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDiLb0EE11do_encodingEv",
+           "__ZNKSt3__115__codecvt_utf16IDiLb0EE11do_encodingEv")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDiLb0EE13do_max_lengthEv",
+           "__ZNKSt3__115__codecvt_utf16IDiLb0EE13do_max_lengthEv")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDiLb0EE16do_always_noconvEv",
+           "__ZNKSt3__115__codecvt_utf16IDiLb0EE16do_always_noconvEv")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDiLb0EE5do_inER" MLR_MBSTATE "PKcS5_RS5_PDiS7_RS7_",
+           "__ZNKSt3__115__codecvt_utf16IDiLb0EE5do_inER11__mbstate_tPKcS5_RS5_PDiS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDiLb0EE6do_outER" MLR_MBSTATE "PKDiS5_RS5_PcS7_RS7_",
+           "__ZNKSt3__115__codecvt_utf16IDiLb0EE6do_outER11__mbstate_tPKDiS5_RS5_PcS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDiLb0EE9do_lengthER" MLR_MBSTATE "PKcS5_m",
+           "__ZNKSt3__115__codecvt_utf16IDiLb0EE9do_lengthER11__mbstate_tPKcS5_m")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDiLb1EE10do_unshiftER" MLR_MBSTATE "PcS4_RS4_",
+           "__ZNKSt3__115__codecvt_utf16IDiLb1EE10do_unshiftER11__mbstate_tPcS4_RS4_")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDiLb1EE11do_encodingEv",
+           "__ZNKSt3__115__codecvt_utf16IDiLb1EE11do_encodingEv")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDiLb1EE13do_max_lengthEv",
+           "__ZNKSt3__115__codecvt_utf16IDiLb1EE13do_max_lengthEv")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDiLb1EE16do_always_noconvEv",
+           "__ZNKSt3__115__codecvt_utf16IDiLb1EE16do_always_noconvEv")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDiLb1EE5do_inER" MLR_MBSTATE "PKcS5_RS5_PDiS7_RS7_",
+           "__ZNKSt3__115__codecvt_utf16IDiLb1EE5do_inER11__mbstate_tPKcS5_RS5_PDiS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDiLb1EE6do_outER" MLR_MBSTATE "PKDiS5_RS5_PcS7_RS7_",
+           "__ZNKSt3__115__codecvt_utf16IDiLb1EE6do_outER11__mbstate_tPKDiS5_RS5_PcS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDiLb1EE9do_lengthER" MLR_MBSTATE "PKcS5_m",
+           "__ZNKSt3__115__codecvt_utf16IDiLb1EE9do_lengthER11__mbstate_tPKcS5_m")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDsLb0EE10do_unshiftER" MLR_MBSTATE "PcS4_RS4_",
+           "__ZNKSt3__115__codecvt_utf16IDsLb0EE10do_unshiftER11__mbstate_tPcS4_RS4_")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDsLb0EE11do_encodingEv",
+           "__ZNKSt3__115__codecvt_utf16IDsLb0EE11do_encodingEv")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDsLb0EE13do_max_lengthEv",
+           "__ZNKSt3__115__codecvt_utf16IDsLb0EE13do_max_lengthEv")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDsLb0EE16do_always_noconvEv",
+           "__ZNKSt3__115__codecvt_utf16IDsLb0EE16do_always_noconvEv")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDsLb0EE5do_inER" MLR_MBSTATE "PKcS5_RS5_PDsS7_RS7_",
+           "__ZNKSt3__115__codecvt_utf16IDsLb0EE5do_inER11__mbstate_tPKcS5_RS5_PDsS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDsLb0EE6do_outER" MLR_MBSTATE "PKDsS5_RS5_PcS7_RS7_",
+           "__ZNKSt3__115__codecvt_utf16IDsLb0EE6do_outER11__mbstate_tPKDsS5_RS5_PcS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDsLb0EE9do_lengthER" MLR_MBSTATE "PKcS5_m",
+           "__ZNKSt3__115__codecvt_utf16IDsLb0EE9do_lengthER11__mbstate_tPKcS5_m")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDsLb1EE10do_unshiftER" MLR_MBSTATE "PcS4_RS4_",
+           "__ZNKSt3__115__codecvt_utf16IDsLb1EE10do_unshiftER11__mbstate_tPcS4_RS4_")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDsLb1EE11do_encodingEv",
+           "__ZNKSt3__115__codecvt_utf16IDsLb1EE11do_encodingEv")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDsLb1EE13do_max_lengthEv",
+           "__ZNKSt3__115__codecvt_utf16IDsLb1EE13do_max_lengthEv")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDsLb1EE16do_always_noconvEv",
+           "__ZNKSt3__115__codecvt_utf16IDsLb1EE16do_always_noconvEv")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDsLb1EE5do_inER" MLR_MBSTATE "PKcS5_RS5_PDsS7_RS7_",
+           "__ZNKSt3__115__codecvt_utf16IDsLb1EE5do_inER11__mbstate_tPKcS5_RS5_PDsS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDsLb1EE6do_outER" MLR_MBSTATE "PKDsS5_RS5_PcS7_RS7_",
+           "__ZNKSt3__115__codecvt_utf16IDsLb1EE6do_outER11__mbstate_tPKDsS5_RS5_PcS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IDsLb1EE9do_lengthER" MLR_MBSTATE "PKcS5_m",
+           "__ZNKSt3__115__codecvt_utf16IDsLb1EE9do_lengthER11__mbstate_tPKcS5_m")
+MLR_CXX_FN("_ZNKSt6__ndk120__codecvt_utf8_utf16IDiE10do_unshiftER" MLR_MBSTATE "PcS4_RS4_",
+           "__ZNKSt3__120__codecvt_utf8_utf16IDiE10do_unshiftER11__mbstate_tPcS4_RS4_")
+MLR_CXX_FN("_ZNKSt6__ndk120__codecvt_utf8_utf16IDiE11do_encodingEv",
+           "__ZNKSt3__120__codecvt_utf8_utf16IDiE11do_encodingEv")
+MLR_CXX_FN("_ZNKSt6__ndk120__codecvt_utf8_utf16IDiE13do_max_lengthEv",
+           "__ZNKSt3__120__codecvt_utf8_utf16IDiE13do_max_lengthEv")
+MLR_CXX_FN("_ZNKSt6__ndk120__codecvt_utf8_utf16IDiE16do_always_noconvEv",
+           "__ZNKSt3__120__codecvt_utf8_utf16IDiE16do_always_noconvEv")
+MLR_CXX_FN("_ZNKSt6__ndk120__codecvt_utf8_utf16IDiE5do_inER" MLR_MBSTATE "PKcS5_RS5_PDiS7_RS7_",
+           "__ZNKSt3__120__codecvt_utf8_utf16IDiE5do_inER11__mbstate_tPKcS5_RS5_PDiS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk120__codecvt_utf8_utf16IDiE6do_outER" MLR_MBSTATE "PKDiS5_RS5_PcS7_RS7_",
+           "__ZNKSt3__120__codecvt_utf8_utf16IDiE6do_outER11__mbstate_tPKDiS5_RS5_PcS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk120__codecvt_utf8_utf16IDiE9do_lengthER" MLR_MBSTATE "PKcS5_m",
+           "__ZNKSt3__120__codecvt_utf8_utf16IDiE9do_lengthER11__mbstate_tPKcS5_m")
+MLR_CXX_FN("_ZNKSt6__ndk120__codecvt_utf8_utf16IDsE10do_unshiftER" MLR_MBSTATE "PcS4_RS4_",
+           "__ZNKSt3__120__codecvt_utf8_utf16IDsE10do_unshiftER11__mbstate_tPcS4_RS4_")
+MLR_CXX_FN("_ZNKSt6__ndk120__codecvt_utf8_utf16IDsE11do_encodingEv",
+           "__ZNKSt3__120__codecvt_utf8_utf16IDsE11do_encodingEv")
+MLR_CXX_FN("_ZNKSt6__ndk120__codecvt_utf8_utf16IDsE13do_max_lengthEv",
+           "__ZNKSt3__120__codecvt_utf8_utf16IDsE13do_max_lengthEv")
+MLR_CXX_FN("_ZNKSt6__ndk120__codecvt_utf8_utf16IDsE16do_always_noconvEv",
+           "__ZNKSt3__120__codecvt_utf8_utf16IDsE16do_always_noconvEv")
+MLR_CXX_FN("_ZNKSt6__ndk120__codecvt_utf8_utf16IDsE5do_inER" MLR_MBSTATE "PKcS5_RS5_PDsS7_RS7_",
+           "__ZNKSt3__120__codecvt_utf8_utf16IDsE5do_inER11__mbstate_tPKcS5_RS5_PDsS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk120__codecvt_utf8_utf16IDsE6do_outER" MLR_MBSTATE "PKDsS5_RS5_PcS7_RS7_",
+           "__ZNKSt3__120__codecvt_utf8_utf16IDsE6do_outER11__mbstate_tPKDsS5_RS5_PcS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk120__codecvt_utf8_utf16IDsE9do_lengthER" MLR_MBSTATE "PKcS5_m",
+           "__ZNKSt3__120__codecvt_utf8_utf16IDsE9do_lengthER11__mbstate_tPKcS5_m")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDiDu" MLR_MBSTATE "E10do_unshiftERS1_PDuS4_RS4_",
+           "__ZNKSt3__17codecvtIDiDu11__mbstate_tE10do_unshiftERS1_PDuS4_RS4_")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDiDu" MLR_MBSTATE "E11do_encodingEv",
+           "__ZNKSt3__17codecvtIDiDu11__mbstate_tE11do_encodingEv")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDiDu" MLR_MBSTATE "E13do_max_lengthEv",
+           "__ZNKSt3__17codecvtIDiDu11__mbstate_tE13do_max_lengthEv")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDiDu" MLR_MBSTATE "E16do_always_noconvEv",
+           "__ZNKSt3__17codecvtIDiDu11__mbstate_tE16do_always_noconvEv")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDiDu" MLR_MBSTATE "E5do_inERS1_PKDuS5_RS5_PDiS7_RS7_",
+           "__ZNKSt3__17codecvtIDiDu11__mbstate_tE5do_inERS1_PKDuS5_RS5_PDiS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDiDu" MLR_MBSTATE "E6do_outERS1_PKDiS5_RS5_PDuS7_RS7_",
+           "__ZNKSt3__17codecvtIDiDu11__mbstate_tE6do_outERS1_PKDiS5_RS5_PDuS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDiDu" MLR_MBSTATE "E9do_lengthERS1_PKDuS5_m",
+           "__ZNKSt3__17codecvtIDiDu11__mbstate_tE9do_lengthERS1_PKDuS5_m")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDic" MLR_MBSTATE "E10do_unshiftERS1_PcS4_RS4_",
+           "__ZNKSt3__17codecvtIDic11__mbstate_tE10do_unshiftERS1_PcS4_RS4_")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDic" MLR_MBSTATE "E11do_encodingEv",
+           "__ZNKSt3__17codecvtIDic11__mbstate_tE11do_encodingEv")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDic" MLR_MBSTATE "E13do_max_lengthEv",
+           "__ZNKSt3__17codecvtIDic11__mbstate_tE13do_max_lengthEv")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDic" MLR_MBSTATE "E16do_always_noconvEv",
+           "__ZNKSt3__17codecvtIDic11__mbstate_tE16do_always_noconvEv")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDic" MLR_MBSTATE "E5do_inERS1_PKcS5_RS5_PDiS7_RS7_",
+           "__ZNKSt3__17codecvtIDic11__mbstate_tE5do_inERS1_PKcS5_RS5_PDiS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDic" MLR_MBSTATE "E6do_outERS1_PKDiS5_RS5_PcS7_RS7_",
+           "__ZNKSt3__17codecvtIDic11__mbstate_tE6do_outERS1_PKDiS5_RS5_PcS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDic" MLR_MBSTATE "E9do_lengthERS1_PKcS5_m",
+           "__ZNKSt3__17codecvtIDic11__mbstate_tE9do_lengthERS1_PKcS5_m")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDsDu" MLR_MBSTATE "E10do_unshiftERS1_PDuS4_RS4_",
+           "__ZNKSt3__17codecvtIDsDu11__mbstate_tE10do_unshiftERS1_PDuS4_RS4_")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDsDu" MLR_MBSTATE "E11do_encodingEv",
+           "__ZNKSt3__17codecvtIDsDu11__mbstate_tE11do_encodingEv")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDsDu" MLR_MBSTATE "E13do_max_lengthEv",
+           "__ZNKSt3__17codecvtIDsDu11__mbstate_tE13do_max_lengthEv")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDsDu" MLR_MBSTATE "E16do_always_noconvEv",
+           "__ZNKSt3__17codecvtIDsDu11__mbstate_tE16do_always_noconvEv")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDsDu" MLR_MBSTATE "E5do_inERS1_PKDuS5_RS5_PDsS7_RS7_",
+           "__ZNKSt3__17codecvtIDsDu11__mbstate_tE5do_inERS1_PKDuS5_RS5_PDsS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDsDu" MLR_MBSTATE "E6do_outERS1_PKDsS5_RS5_PDuS7_RS7_",
+           "__ZNKSt3__17codecvtIDsDu11__mbstate_tE6do_outERS1_PKDsS5_RS5_PDuS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDsDu" MLR_MBSTATE "E9do_lengthERS1_PKDuS5_m",
+           "__ZNKSt3__17codecvtIDsDu11__mbstate_tE9do_lengthERS1_PKDuS5_m")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDsc" MLR_MBSTATE "E10do_unshiftERS1_PcS4_RS4_",
+           "__ZNKSt3__17codecvtIDsc11__mbstate_tE10do_unshiftERS1_PcS4_RS4_")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDsc" MLR_MBSTATE "E11do_encodingEv",
+           "__ZNKSt3__17codecvtIDsc11__mbstate_tE11do_encodingEv")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDsc" MLR_MBSTATE "E13do_max_lengthEv",
+           "__ZNKSt3__17codecvtIDsc11__mbstate_tE13do_max_lengthEv")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDsc" MLR_MBSTATE "E16do_always_noconvEv",
+           "__ZNKSt3__17codecvtIDsc11__mbstate_tE16do_always_noconvEv")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDsc" MLR_MBSTATE "E5do_inERS1_PKcS5_RS5_PDsS7_RS7_",
+           "__ZNKSt3__17codecvtIDsc11__mbstate_tE5do_inERS1_PKcS5_RS5_PDsS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDsc" MLR_MBSTATE "E6do_outERS1_PKDsS5_RS5_PcS7_RS7_",
+           "__ZNKSt3__17codecvtIDsc11__mbstate_tE6do_outERS1_PKDsS5_RS5_PcS7_RS7_")
+MLR_CXX_FN("_ZNKSt6__ndk17codecvtIDsc" MLR_MBSTATE "E9do_lengthERS1_PKcS5_m",
+           "__ZNKSt3__17codecvtIDsc11__mbstate_tE9do_lengthERS1_PKcS5_m")
+MLR_CXX_THIS("_ZNSt6__ndk17codecvtIDiDu" MLR_MBSTATE "ED1Ev", "__ZNSt3__17codecvtIDiDu11__mbstate_tED1Ev")
+MLR_CXX_THIS("_ZNSt6__ndk17codecvtIDiDu" MLR_MBSTATE "ED2Ev", "__ZNSt3__17codecvtIDiDu11__mbstate_tED2Ev")
+MLR_CXX_THIS("_ZNSt6__ndk17codecvtIDic" MLR_MBSTATE "ED1Ev", "__ZNSt3__17codecvtIDic11__mbstate_tED1Ev")
+MLR_CXX_THIS("_ZNSt6__ndk17codecvtIDic" MLR_MBSTATE "ED2Ev", "__ZNSt3__17codecvtIDic11__mbstate_tED2Ev")
+MLR_CXX_THIS("_ZNSt6__ndk17codecvtIDsDu" MLR_MBSTATE "ED1Ev", "__ZNSt3__17codecvtIDsDu11__mbstate_tED1Ev")
+MLR_CXX_THIS("_ZNSt6__ndk17codecvtIDsDu" MLR_MBSTATE "ED2Ev", "__ZNSt3__17codecvtIDsDu11__mbstate_tED2Ev")
+MLR_CXX_THIS("_ZNSt6__ndk17codecvtIDsc" MLR_MBSTATE "ED1Ev", "__ZNSt3__17codecvtIDsc11__mbstate_tED1Ev")
+MLR_CXX_THIS("_ZNSt6__ndk17codecvtIDsc" MLR_MBSTATE "ED2Ev", "__ZNSt3__17codecvtIDsc11__mbstate_tED2Ev")
+MLR_CXX_DATA("_ZNSt6__ndk17codecvtIDiDu" MLR_MBSTATE "E2idE", "__ZNSt3__17codecvtIDiDu11__mbstate_tE2idE")
+MLR_CXX_DATA("_ZNSt6__ndk17codecvtIDsDu" MLR_MBSTATE "E2idE", "__ZNSt3__17codecvtIDsDu11__mbstate_tE2idE")
+MLR_CXX_DATA("_ZTIDu", "__ZTIDu")
+MLR_CXX_DATA("_ZTINSt6__ndk114__codecvt_utf8IDiEE", "__ZTINSt3__114__codecvt_utf8IDiEE")
+MLR_CXX_DATA("_ZTINSt6__ndk114__codecvt_utf8IDsEE", "__ZTINSt3__114__codecvt_utf8IDsEE")
+MLR_CXX_DATA("_ZTINSt6__ndk115__codecvt_utf16IDiLb0EEE", "__ZTINSt3__115__codecvt_utf16IDiLb0EEE")
+MLR_CXX_DATA("_ZTINSt6__ndk115__codecvt_utf16IDiLb1EEE", "__ZTINSt3__115__codecvt_utf16IDiLb1EEE")
+MLR_CXX_DATA("_ZTINSt6__ndk115__codecvt_utf16IDsLb0EEE", "__ZTINSt3__115__codecvt_utf16IDsLb0EEE")
+MLR_CXX_DATA("_ZTINSt6__ndk115__codecvt_utf16IDsLb1EEE", "__ZTINSt3__115__codecvt_utf16IDsLb1EEE")
+MLR_CXX_DATA("_ZTINSt6__ndk115__codecvt_utf16IwLb0EEE", "__ZTINSt3__115__codecvt_utf16IwLb0EEE")
+MLR_CXX_DATA("_ZTINSt6__ndk115__codecvt_utf16IwLb1EEE", "__ZTINSt3__115__codecvt_utf16IwLb1EEE")
+MLR_CXX_DATA("_ZTINSt6__ndk120__codecvt_utf8_utf16IDiEE", "__ZTINSt3__120__codecvt_utf8_utf16IDiEE")
+MLR_CXX_DATA("_ZTINSt6__ndk120__codecvt_utf8_utf16IDsEE", "__ZTINSt3__120__codecvt_utf8_utf16IDsEE")
+MLR_CXX_DATA("_ZTINSt6__ndk17codecvtIDiDu" MLR_MBSTATE "EE", "__ZTINSt3__17codecvtIDiDu11__mbstate_tEE")
+MLR_CXX_DATA("_ZTINSt6__ndk17codecvtIDic" MLR_MBSTATE "EE", "__ZTINSt3__17codecvtIDic11__mbstate_tEE")
+MLR_CXX_DATA("_ZTINSt6__ndk17codecvtIDsDu" MLR_MBSTATE "EE", "__ZTINSt3__17codecvtIDsDu11__mbstate_tEE")
+MLR_CXX_DATA("_ZTINSt6__ndk17codecvtIDsc" MLR_MBSTATE "EE", "__ZTINSt3__17codecvtIDsc11__mbstate_tEE")
+MLR_CXX_DATA("_ZTIPDi", "__ZTIPDi")
+MLR_CXX_DATA("_ZTIPDn", "__ZTIPDn")
+MLR_CXX_DATA("_ZTIPDs", "__ZTIPDs")
+MLR_CXX_DATA("_ZTIPDu", "__ZTIPDu")
+MLR_CXX_DATA("_ZTIPKDi", "__ZTIPKDi")
+MLR_CXX_DATA("_ZTIPKDn", "__ZTIPKDn")
+MLR_CXX_DATA("_ZTIPKDs", "__ZTIPKDs")
+MLR_CXX_DATA("_ZTIPKDu", "__ZTIPKDu")
+MLR_CXX_DATA("_ZTIPKe", "__ZTIPKe")
+MLR_CXX_DATA("_ZTIPKn", "__ZTIPKn")
+MLR_CXX_DATA("_ZTIPKo", "__ZTIPKo")
+MLR_CXX_DATA("_ZTIPe", "__ZTIPe")
+MLR_CXX_DATA("_ZTIPn", "__ZTIPn")
+MLR_CXX_DATA("_ZTIPo", "__ZTIPo")
+MLR_CXX_DATA("_ZTIe", "__ZTIe")
+MLR_CXX_DATA("_ZTIn", "__ZTIn")
+MLR_CXX_DATA("_ZTIo", "__ZTIo")
+MLR_CXX_DATA("_ZTVN10__cxxabiv123__fundamental_type_infoE", "__ZTVN10__cxxabiv123__fundamental_type_infoE")
+MLR_CXX_DATA("_ZTVNSt6__ndk17codecvtIDiDu" MLR_MBSTATE "EE", "__ZTVNSt3__17codecvtIDiDu11__mbstate_tEE")
+MLR_CXX_DATA("_ZTVNSt6__ndk17codecvtIDic" MLR_MBSTATE "EE", "__ZTVNSt3__17codecvtIDic11__mbstate_tEE")
+MLR_CXX_DATA("_ZTVNSt6__ndk17codecvtIDsDu" MLR_MBSTATE "EE", "__ZTVNSt3__17codecvtIDsDu11__mbstate_tEE")
+MLR_CXX_DATA("_ZTVNSt6__ndk17codecvtIDsc" MLR_MBSTATE "EE", "__ZTVNSt3__17codecvtIDsc11__mbstate_tEE")

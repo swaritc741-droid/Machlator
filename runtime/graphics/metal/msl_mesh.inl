@@ -9,6 +9,7 @@ std::vector<Compiler::MeshField> Compiler::mesh_fields(int st, bool primitive, s
     const std::vector<StructInfo::Member> members = structs_[static_cast<size_t>(ty(st).sid)].members;
     uint32_t data = 0;
     for (size_t i = 0; i < members.size(); ++i) {
+        if (members[i].gap()) continue;
         const StructMember& mb = *members[i].decl;
         const int t = members[i].type;
         MeshField f;

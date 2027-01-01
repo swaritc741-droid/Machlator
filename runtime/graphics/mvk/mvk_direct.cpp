@@ -819,7 +819,7 @@ bool exports_vulkan(const loader::ParsedImage& p) {
 
 }  // namespace
 
-std::string find_in_bundle(const std::string& exe_path, const std::string& bundle_dir) {
+std::string find_in_bundle(const std::string& exe_path, const std::string& bundle_dir, const std::vector<std::string>& more) {
     namespace fs = std::filesystem;
     auto has = [](const std::string& path) {
         loader::ParsedImage p;
@@ -827,8 +827,16 @@ std::string find_in_bundle(const std::string& exe_path, const std::string& bundl
         return loader::parse_macho_file(path, p, err) && exports_vulkan(p);
     };
     if (!exe_path.empty() && has(exe_path)) return exe_path;
-    if (bundle_dir.empty()) return {};
     std::error_code ec;
+    for (const std::string& dir : more) {
+        for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+            const std::string file = it->path().filename().string();
+            if (!file.ends_with(".dylib") || (file.find("MoltenVK") == std::string::npos && !file.starts_with("libvulkan"))) continue;
+            if (has(it->path().string())) return it->path().string();
+        }
+        ec.clear();
+    }
+    if (bundle_dir.empty()) return {};
     uint32_t looked = 0, entries = 0;
     for (const char* sub : {"/Contents/MacOS", "/Contents/Frameworks"}) {
         const bool programs = std::strcmp(sub, "/Contents/MacOS") == 0;

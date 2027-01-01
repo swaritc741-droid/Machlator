@@ -35,7 +35,10 @@ public:
     const char* bundle_name() const override { return "NBA 2K26 Arcade Edition.app"; }
     const char* executable_name() const override { return "NBA 2K26 Arcade Edition"; }
 
-    void prepare(const game::RunnerConfig&) override { ::setenv("MACHLATOR_CPU_COPY", "auto", /*overwrite=*/0); }
+    void prepare(const game::RunnerConfig&) override {
+        ::setenv("MACHLATOR_CPU_COPY", "auto", /*overwrite=*/0);
+        ::setenv("MACHLATOR_CPU_COPY_SMALL", "1", /*overwrite=*/0);
+    }
 };
 
 Nba2kProfile g_profile;

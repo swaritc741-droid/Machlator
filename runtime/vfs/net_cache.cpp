@@ -892,7 +892,7 @@ void NetCache::close_cache_fd(File* f) {
 bool NetCache::ensure(File* f, uint64_t off, uint64_t len, bool pin) {
     if (pin) f->pinned = true;
     if (len == 0 || off >= f->size) return true;
-    const uint64_t end = std::min(f->size, off + len);
+    const uint64_t end = off + std::min(len, f->size - off);
     const uint32_t b0 = static_cast<uint32_t>(off / kBlock);
     const uint32_t b1 = static_cast<uint32_t>((end - 1) / kBlock);
     std::vector<uint32_t> missing;
@@ -949,7 +949,8 @@ ssize_t NetCache::read_guarded(File* f, int fd, void* buf, size_t n, int64_t off
             std::shared_lock lk(f->rw);
             bool all = true;
             if (n > 0 && off >= 0 && static_cast<uint64_t>(off) < f->size) {
-                const uint64_t end = std::min<uint64_t>(f->size, static_cast<uint64_t>(off) + n);
+                const uint64_t at = static_cast<uint64_t>(off);
+                const uint64_t end = at + std::min<uint64_t>(n, f->size - at);
                 for (uint32_t b = static_cast<uint32_t>(off / kBlock); b <= (end - 1) / kBlock; ++b) {
                     if (f->state[b].load(std::memory_order_acquire) != 2) {
                         all = false;
@@ -973,7 +974,7 @@ ssize_t NetCache::read_guarded(File* f, int fd, void* buf, size_t n, int64_t off
 
 void NetCache::prefetch(File* f, uint64_t off, uint64_t len) {
     if (len == 0 || off >= f->size) return;
-    const uint64_t end = std::min(f->size, off + len);
+    const uint64_t end = off + std::min(len, f->size - off);
     std::lock_guard lk(pf_mu_);
     for (uint32_t b = static_cast<uint32_t>(off / kBlock); b <= (end - 1) / kBlock; ++b) {
         if (pf_queue_.size() >= 256) break;

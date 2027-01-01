@@ -15,20 +15,37 @@
 #define MLR_MBSTATE "11__mbstate_t"
 #endif
 
+// The bridge exists twice: for an arm64 program, and for an Intel one (libcxx_bridge_x86.cpp, libcxx_wide_x86.cpp define
+// MLR_LIBCXX_X86_64), whose std::string is laid out the ordinary way. Everything else in it is the same.
+#ifdef MLR_LIBCXX_X86_64
+#define MLR_LIBCXX_NS darwin_x86
+namespace machlator::darwin {}
+namespace machlator::darwin_x86 {
+using namespace machlator::darwin;
+}
+#else
+#define MLR_LIBCXX_NS darwin
+#endif
+#if defined(MLR_LIBCXX_X86_64) || defined(MLR_TEST_GUEST_X86_64)  // tests/test_swift runs x86-64 images as they are
+#define MLR_LIBCXX_X86_LAYOUT 1
+#endif
+
 namespace machlator::loader {
 class SymbolResolver;
 }
 
-namespace machlator::darwin {
+namespace machlator::MLR_LIBCXX_NS {
 
 // The game's operator new / delete: a buffer the bridge allocates is freed by the game, and the other way round.
 void* guest_alloc(size_t sz);
 void guest_free(void* p);
 
-// Exact Apple ARM64 std::__1::basic_string<char> layout (_LIBCPP_ABI_ALTERNATE_STRING_LAYOUT, 24 bytes)
+// std::__1::basic_string<char>, 24 bytes: Apple's arm64 layout (_LIBCPP_ABI_ALTERNATE_STRING_LAYOUT), or the ordinary one of
+// an Intel program
 struct alignas(8) DarwinString {
     static constexpr size_t kShortCap = 22;
-#ifdef MLR_TEST_GUEST_X86_64  // tests/test_swift: x86-64 images, whose string is libc++'s ordinary one
+    static constexpr const char* kNotation = "{LLL}";  // x86/x86_sig.hpp
+#ifdef MLR_LIBCXX_X86_LAYOUT
     static constexpr uint64_t kLongFlag64 = 1;
     static constexpr uint8_t kLongFlagByte = 1;
     static constexpr int kShortShift = 1;
@@ -124,6 +141,7 @@ static_assert(sizeof(DarwinString) == 24);
 // std::fpos<mbstate_t>: Darwin's mbstate_t is 128 bytes (Android's is 8), so it is returned through x8 and passed by
 // reference, where the NDK's 16-byte fpos travels in registers.
 struct DarwinFpos {
+    static constexpr const char* kNotation = "{LLLLLLLLLLLLLLLLL}";
     uint8_t st[128];
     int64_t off;
 };
@@ -160,4 +178,4 @@ void add_host_streambuf_vtable(const void* vptr);
 // expect them. Called by register_libcxx_symbols.
 void register_libcxx_wide_symbols(loader::SymbolResolver& resolver);
 
-}  // namespace machlator::darwin
+}  // namespace machlator::MLR_LIBCXX_NS

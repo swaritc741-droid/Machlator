@@ -353,37 +353,37 @@ void register_property_list_files() {
     using objc::ObjcClass;
     using objc::SEL;
     for (const char* sel : {"dictionaryWithContentsOfFile:", "dictionaryWithContentsOfURL:"}) {
-        objc::register_class_method(g_cls_nsdict, sel, reinterpret_cast<IMP>(+[](ObjcClass* c, SEL, void* where) -> void* {
+        objc::register_class_method(g_cls_nsdict, sel, ::machlator::x86::host_fn(+[](ObjcClass* c, SEL, void* where) -> void* {
             return list_with_contents(c, where, CfKind::kDictionary, nullptr);
         }));
     }
     objc::register_class_method(g_cls_nsdict, "dictionaryWithContentsOfURL:error:",
-        reinterpret_cast<IMP>(+[](ObjcClass* c, SEL, void* where, void** error) -> void* {
+        ::machlator::x86::host_fn(+[](ObjcClass* c, SEL, void* where, void** error) -> void* {
             return list_with_contents(c, where, CfKind::kDictionary, error);
         }));
     for (const char* sel : {"arrayWithContentsOfFile:", "arrayWithContentsOfURL:"}) {
-        objc::register_class_method(g_cls_nsarray, sel, reinterpret_cast<IMP>(+[](ObjcClass* c, SEL, void* where) -> void* {
+        objc::register_class_method(g_cls_nsarray, sel, ::machlator::x86::host_fn(+[](ObjcClass* c, SEL, void* where) -> void* {
             return list_with_contents(c, where, CfKind::kArray, nullptr);
         }));
     }
     objc::register_class_method(g_cls_nsarray, "arrayWithContentsOfURL:error:",
-        reinterpret_cast<IMP>(+[](ObjcClass* c, SEL, void* where, void** error) -> void* {
+        ::machlator::x86::host_fn(+[](ObjcClass* c, SEL, void* where, void** error) -> void* {
             return list_with_contents(c, where, CfKind::kArray, error);
         }));
     for (const char* sel : {"initWithContentsOfFile:", "initWithContentsOfURL:"}) {
-        objc::register_method(g_cls_nsdict, sel, reinterpret_cast<IMP>(+[](CFDictObj* self, SEL, void* where) -> void* {
+        objc::register_method(g_cls_nsdict, sel, ::machlator::x86::host_fn(+[](CFDictObj* self, SEL, void* where) -> void* {
             return init_dict_with_contents(self, where, nullptr);
         }));
-        objc::register_method(g_cls_nsarray, sel, reinterpret_cast<IMP>(+[](CFArrayObj* self, SEL, void* where) -> void* {
+        objc::register_method(g_cls_nsarray, sel, ::machlator::x86::host_fn(+[](CFArrayObj* self, SEL, void* where) -> void* {
             return init_array_with_contents(self, where, nullptr);
         }));
     }
     objc::register_method(g_cls_nsdict, "initWithContentsOfURL:error:",
-        reinterpret_cast<IMP>(+[](CFDictObj* self, SEL, void* where, void** error) -> void* {
+        ::machlator::x86::host_fn(+[](CFDictObj* self, SEL, void* where, void** error) -> void* {
             return init_dict_with_contents(self, where, error);
         }));
     objc::register_method(g_cls_nsarray, "initWithContentsOfURL:error:",
-        reinterpret_cast<IMP>(+[](CFArrayObj* self, SEL, void* where, void** error) -> void* {
+        ::machlator::x86::host_fn(+[](CFArrayObj* self, SEL, void* where, void** error) -> void* {
             return init_array_with_contents(self, where, error);
         }));
 }
@@ -643,7 +643,7 @@ void register_property_lists(loader::SymbolResolver& resolver) {
     using objc::IMP;
     using objc::ObjcClass;
     using objc::SEL;
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
     ObjcClass* c = objc::lookup_class("NSPropertyListSerialization");
     if (!c) c = objc::register_class("NSPropertyListSerialization", objc::lookup_class("NSObject"), sizeof(objc::ObjcObject));
     resolver.register_host_symbol("_OBJC_CLASS_$_NSPropertyListSerialization", c);
@@ -692,7 +692,7 @@ void register_property_lists(loader::SymbolResolver& resolver) {
     // reader; in spite of its name it takes a binary list too, as on macOS. The mutability values are the options above.
     // The caller releases the list and, when there is none, the reason in *errorString.
     resolver.register_host_library_symbol("CoreFoundation", "_CFPropertyListCreateFromXMLData",
-        reinterpret_cast<void*>(+[](void*, void* data, uint64_t options, void** error) -> void* {
+        ::machlator::x86::host_fn(+[](void*, void* data, uint64_t options, void** error) -> void* {
         if (error) *error = nullptr;
         std::string bytes, why;
         if (data && cf_kind_of(data) == CfKind::kData) {

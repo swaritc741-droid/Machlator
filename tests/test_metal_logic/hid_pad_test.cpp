@@ -200,6 +200,14 @@ static void the_descriptor_describes_the_report() {
     int32_t lmin = 0, lmax = 0;
     std::vector<uint32_t> usages;
     size_t buttons = 0, axes = 0;
+    // The collections it opens are those of the list of elements, and each input is in the same one.
+    const std::vector<hid_pad::Node> tree = hid_pad::tree(Order::kDriver, false);
+    std::vector<int> open{-1};
+    int last = -1;
+    const auto parent_of = [&](size_t input) {
+        for (const hid_pad::Node& n : tree) if (n.input == static_cast<int>(input)) return n.parent;
+        return -2;
+    };
     const uint8_t* p = hid_pad::kDescriptor;
     const uint8_t* const end = p + sizeof(hid_pad::kDescriptor);
     while (p < end) {
@@ -215,18 +223,26 @@ static void the_descriptor_describes_the_report() {
             case 0x24: lmax = value; break;
             case 0x74: size = raw; break;
             case 0x94: count = raw; break;
-            case 0xA0: usages.clear(); break;
+            case 0xA0:
+                for (++last; last < static_cast<int>(tree.size()) && tree[last].input >= 0;) ++last;
+                CHECK(last < static_cast<int>(tree.size()) && tree[last].parent == open.back() && tree[last].collection == raw);
+                CHECK(page == 1 && usages.size() == 1 && usages[0] == tree[last].usage);
+                open.push_back(last);
+                usages.clear();
+                break;
+            case 0xC0: open.pop_back(); break;
             case 0x80:
                 CHECK((raw & 1u) || usages.size() == count);
                 for (uint32_t i = 0; i < count; ++i, bit += size) {
                     if (raw & 1u) continue;  // constant
                     if (page == 9) {
                         CHECK(size == 1 && hid_pad::kButtons[buttons].usage == usages[i] && hid_pad::kButtons[buttons].bit == bit);
+                        CHECK(parent_of(buttons) == open.back());
                         ++buttons;
                     } else {
                         const hid_pad::AxisDef& a = hid_pad::kAxes[axes];
                         CHECK(page == 1 && a.usage == usages[i] && a.size == size && a.lmin == lmin && a.lmax == lmax);
-                        CHECK(hid_pad::kAxisBit[axes] == bit);
+                        CHECK(hid_pad::kAxisBit[axes] == bit && parent_of(hid_pad::kButtonCount + axes) == open.back());
                         ++axes;
                     }
                 }
@@ -236,7 +252,42 @@ static void the_descriptor_describes_the_report() {
         }
     }
     CHECK(p == end && buttons == hid_pad::kButtonCount && axes == hid_pad::kAxisCount);
+    CHECK(open.size() == 1);
     CHECK(bit == hid_pad::kReportSize * 8);
+}
+
+// The numbers a library gives the axes and the buttons by their place in the list of elements.
+static void the_list_of_elements() {
+    const auto listed = [](Order o, bool java, std::vector<uint32_t>& axes, std::vector<uint32_t>& buttons) {
+        const std::vector<hid_pad::Node> t = hid_pad::tree(o, java);
+        std::vector<int> seen;
+        CHECK(t[0].parent == -1 && t[0].input == -1 && t[0].collection == hid_pad::kApplication && t[0].usage == 5);
+        for (size_t i = 1; i < t.size(); ++i) {
+            CHECK(t[i].parent >= 0 && t[i].parent < static_cast<int>(i) && t[t[i].parent].input == -1);
+            // Depth first: what follows a collection's last element is not in it any more.
+            CHECK(t[i].parent == static_cast<int>(i) - 1 || t[i].parent == t[i - 1].parent || t[i].parent == t[t[i - 1].parent].parent);
+            if (t[i].input < 0) continue;
+            seen.push_back(t[i].input);
+            const auto n = static_cast<size_t>(t[i].input);
+            if (n < hid_pad::kButtonCount) buttons.push_back(hid_pad::buttons(o)[n].usage);
+            else axes.push_back(n - hid_pad::kButtonCount < hid_pad::axis_count(o) ? hid_pad::axes(o)[n - hid_pad::kButtonCount].usage : 0x39);
+        }
+        std::sort(seen.begin(), seen.end());
+        CHECK(seen.size() == hid_pad::values(o, {}).count - (java ? 0 : 1));  // each value once; the hat switch for Java only
+        for (size_t i = 0; i < seen.size(); ++i) CHECK(seen[i] == static_cast<int>(i));
+    };
+    using List = std::vector<uint32_t>;
+    const List pad{12, 13, 14, 15, 9, 10, 7, 8, 5, 6, 11, 1, 2, 3, 4};
+    List axes, buttons;
+    listed(Order::kDriver, false, axes, buttons);
+    CHECK((axes == List{0x30, 0x31, 0x33, 0x34, 0x32, 0x35}) && buttons == pad);  // the sticks, then the triggers
+    axes.clear(), buttons.clear();
+    listed(Order::kDriver, true, axes, buttons);
+    CHECK((axes == List{0x32, 0x35, 0x30, 0x31, 0x33, 0x34, 0x39}) && buttons == pad);
+    axes.clear(), buttons.clear();
+    listed(Order::kXInput, false, axes, buttons);
+    CHECK((axes == List{0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36}) && buttons.size() == hid_pad::kButtonCount && buttons[0] == 1);
+    CHECK(hid_pad::tree(Order::kXInput, true).size() == 1 + hid_pad::values(Order::kXInput, {}).count);
 }
 
 static void which_games() {
@@ -266,6 +317,7 @@ int main() {
     the_macs_order_is_as_before();
     the_order_of_windows();
     the_descriptor_describes_the_report();
+    the_list_of_elements();
     which_games();
     std::printf("hid_pad: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

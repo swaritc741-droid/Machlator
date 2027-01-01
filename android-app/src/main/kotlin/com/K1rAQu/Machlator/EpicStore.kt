@@ -285,7 +285,7 @@ object EpicStore {
     fun stateOf(g: EpicSession.Game): StoreListing.State? {
         val c = verified[g.appName]
         if (g.mac == EpicSession.MAC_NO || c?.result == StoreListing.NO_MAC || (c == null && g.mac == EpicSession.MAC_UNKNOWN)) return null
-        return StoreListing.state(c?.result, c?.wrapper.orEmpty(), c?.evidence.orEmpty(), false, failures.containsKey(g.appName))
+        return StoreListing.state(c?.result, c?.wrapper.orEmpty(), c?.evidence.orEmpty(), false, failures.containsKey(g.appName), MachO.intelRuns)
     }
 
     /**

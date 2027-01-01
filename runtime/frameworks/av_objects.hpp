@@ -36,5 +36,10 @@ int32_t metal_texture_from_image(void* allocator, void* cache, void* image, void
                                  size_t width, size_t height, size_t plane, void** out);
 void* metal_texture_of(void* cv_texture);
 void metal_texture_cache_flush(void* cache, uint64_t options);
+// The same for OpenGL: `context` is a CGLContextObj; only BGRA pictures, as a Mac's own.
+int32_t gl_texture_cache_create(void* allocator, void* cache_attrs, void* context, void* pixel_format, void* texture_attrs, void** out);
+int32_t gl_texture_from_image(void* allocator, void* cache, void* image, void* attrs, void** out);
+uint32_t gl_texture_name(void* cv_texture);
+void gl_texture_corners(void* cv_texture, float* lower_left, float* lower_right, float* upper_right, float* upper_left);
 
 }  // namespace machlator::frameworks::av

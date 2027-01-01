@@ -14,6 +14,9 @@ namespace machlator::loader {
 // their final protections.
 void register_image_unwind(const LoadedImage& img);
 
+// Code that is in no image: [start, start + size) with one frame description for all of it (the translator's, x86/exceptions.cpp).
+void add_code_unwind(uintptr_t start, size_t size, uintptr_t fde);
+
 // The system's dl_iterate_phdr: the process's ELF modules alone. Inside this library plain dl_iterate_phdr also shows the
 // Mach-O images, for libunwind (macho_unwind.cpp).
 int iterate_host_modules(int (*cb)(dl_phdr_info*, size_t, void*), void* data);

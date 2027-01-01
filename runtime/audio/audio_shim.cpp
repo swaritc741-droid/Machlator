@@ -41,6 +41,7 @@
 #include "audio_converter.hpp"
 #include "audio_mixer.hpp"
 #include "av_graph.hpp"
+#include "hidden_sound.hpp"
 #include "pi_mutex.hpp"
 
 namespace machlator::frameworks {
@@ -161,7 +162,12 @@ std::atomic<float> g_output_gain{2.0f};
 // the game is about to free the objects those callbacks read while the AAudio threads are still running.
 std::atomic<bool> g_audio_exit{false};
 
+// The last step of every output: the gain, or silence while the game's screen is hidden (hidden_sound.hpp).
 void apply_output_gain(float* buf, size_t n) {
+    if (hidden_sound() != HiddenSound::kHeard) {
+        std::memset(buf, 0, n * sizeof(float));
+        return;
+    }
     const float g = g_output_gain.load(std::memory_order_relaxed);
     if (g == 1.0f) return;
     constexpr float kKnee = 0.8f;
@@ -274,6 +280,10 @@ aaudio_data_callback_result_t aaudio_callback(
     }
     const RenderMark mark(g);
     if (g) g->buffer.callback(stream);
+    if (g && hidden_sound() == HiddenSound::kHeld) {
+        std::memset(audio_data, 0, out_bytes);
+        return g->disposed.load() ? AAUDIO_CALLBACK_RESULT_STOP : AAUDIO_CALLBACK_RESULT_CONTINUE;
+    }
     MixerUnit* const mixer = g ? g->source.load() : nullptr;
     if (!g || (!g->callback && !mixer) || !g->running.load()) {
         std::memset(audio_data, 0, out_bytes);
@@ -665,6 +675,11 @@ int32_t au_graph_stop(AUGraphInstance* g) {
     return 0;
 }
 
+struct HostOutput {
+    void (*render)(void*, float*, uint32_t);
+    void* user;
+};
+
 // --- CoreAudio HAL (AudioObject*) ---
 // One system object (kAudioObjectSystemObject = 1) and one output device: the AAudio stream (stereo
 // float32 @ 48 kHz). Answers follow the CoreAudio property contract (type and size per selector); an
@@ -1013,6 +1028,10 @@ aaudio_data_callback_result_t aq_aaudio_callback(AAudioStream*, void* user, void
     }
     float* out = static_cast<float*>(audio_data);
     const uint32_t ch = q->channels;
+    if (hidden_sound() == HiddenSound::kHeld) {
+        if (num_frames > 0) std::memset(audio_data, 0, static_cast<size_t>(num_frames) * ch * sizeof(float));
+        return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    }
     uint32_t written = 0;
     bool returned_any = false;
     {
@@ -1261,6 +1280,21 @@ int32_t aq_reset(void* aq) {
     }
     q->cv.notify_one();
     MLR_LOGI(kTag, "AudioQueueReset #%u: %zu queued buffers returned", q->id, n);
+    return 0;
+}
+
+// The buffers stay queued: AudioQueueStart goes on where it was.
+int32_t aq_pause(void* aq) {
+    auto* q = static_cast<AudioQueueObj*>(aq);
+    if (!q) return -50;
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
+    {
+        std::lock_guard slock(g_aq_streams_mtx);
+        if (q->stream) AAudioStream_requestPause(q->stream);
+    }
+#endif
+    std::lock_guard lock(q->mtx);
+    q->started = false;
     return 0;
 }
 
@@ -1536,6 +1570,10 @@ aaudio_data_callback_result_t av_aaudio_callback(
     auto& st = av_audio_state();
     float* out = static_cast<float*>(audio_data);
     if (num_frames <= 0) return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    if (hidden_sound() == HiddenSound::kHeld) {
+        std::memset(audio_data, 0, static_cast<size_t>(num_frames) * kAvOutChannels * sizeof(float));
+        return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    }
     g_av_buffer.callback(stream);
     // Timed from before the lock: a wait for st.mtx is part of what this callback costs the device's deadline.
     const int64_t t0 = monotonic_ns();
@@ -1577,7 +1615,7 @@ aaudio_data_callback_result_t av_aaudio_callback(
                     abl.mBuffers[c].mData = plane;
                 }
             }
-            const int32_t rc = src.block->invoke(src.block, &is_silence, &ts, chunk, &abl);
+            const int32_t rc = ::machlator::x86::callable(src.block->invoke)(src.block, &is_silence, &ts, chunk, &abl);
             ++pulls;
             if (rc != 0 || is_silence) continue;
             for (uint32_t c = 0; c < sch; ++c) {
@@ -2155,6 +2193,13 @@ void set_output_gain_percent(int percent) {
 
 void note_output_mode(const char* text) { g_mode_note.store(text, std::memory_order_relaxed); }
 
+void set_screen_hidden(HiddenSound sound) {
+    if (!set_hidden_sound(sound, monotonic_ns() / 1000)) return;
+    MLR_LOGI(kTag, "Audio output: %s", sound == HiddenSound::kHeard   ? "heard again, the game's screen is back"
+                                       : sound == HiddenSound::kMuted ? "silent, the game's screen is hidden; the game goes on"
+                                                                      : "held, the game's screen is hidden and the game stands still");
+}
+
 // --- AudioUnit properties (AUHAL output unit) ---
 constexpr uint32_t kAUPropLatency = 12;
 constexpr uint32_t kAUPropMaxFramesPerSlice = 14;
@@ -2362,9 +2407,30 @@ void audio_shutdown_for_exit() {
 #endif
 }
 
+void* host_output_open(uint32_t rate, void (*render)(void* user, float* out, uint32_t frames), void* user) {
+    AUGraphInstance* const g = new_au_instance();
+    g->format = default_stream_desc();
+    g->format.mSampleRate = rate;
+    g->format.mFormatID = kFormatLpcm;
+    g->format.mFormatFlags = kFmtFlagFloat | kFmtFlagPacked;
+    g->format.mChannelsPerFrame = 2;
+    g->format.mBitsPerChannel = 32;
+    g->format.mBytesPerFrame = g->format.mBytesPerPacket = 8;
+    g->format.mFramesPerPacket = 1;
+    g->refcon = new HostOutput{render, user};
+    g->callback = [](void* p, uint32_t*, const AudioTimeStamp*, uint32_t, uint32_t frames, AudioBufferList* abl) -> int32_t {
+        const auto* const o = static_cast<const HostOutput*>(p);
+        o->render(o->user, static_cast<float*>(abl->mBuffers[0].mData), frames);
+        return 0;
+    };
+    au_graph_start(g);
+    return g;
+}
+
 void register_audio_shims(loader::SymbolResolver& resolver) {
+    register_openal(resolver);
     auto reg_at = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("AudioToolbox", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("AudioToolbox", name, ::machlator::x86::host_fn(ptr));
     };
     reg_at("_NewAUGraph", &new_au_graph);
     reg_at("_DisposeAUGraph", &dispose_au_graph);
@@ -2424,6 +2490,25 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
         return 0;
     });
     reg_at("_AudioComponentInstanceDispose", &dispose_au_graph);
+    // The same by the Component Manager, which was the way before 10.6 (Torchlight II). A ComponentDescription begins with
+    // the type; the units' types are 'au..'.
+    const auto reg_old = [&](const char* name, auto ptr) {
+        resolver.register_host_library_symbol("CoreServices", name, ::machlator::x86::host_fn(ptr));
+    };
+    reg_old("_FindNextComponent", +[](void* prev, const uint32_t* wanted) -> void* {
+        const bool unit = wanted && (*wanted == 0 || *wanted >> 16 == 0x6175);
+        return prev || !unit ? nullptr : reinterpret_cast<void*>(1);
+    });
+    reg_old("_CountComponents", +[](const uint32_t* wanted) -> long {
+        return wanted && (*wanted == 0 || *wanted >> 16 == 0x6175) ? 1 : 0;
+    });
+    reg_old("_OpenAComponent", +[](void* component, void** out_unit) -> int32_t {
+        if (!component || !out_unit) return -50;
+        *out_unit = new_au_instance();
+        return 0;
+    });
+    reg_old("_OpenComponent", +[](void* component) -> void* { return component ? new_au_instance() : nullptr; });
+    reg_old("_CloseComponent", &dispose_au_graph);
     // The one component AudioComponentFindNext gives. Its version, 0xMMMMmmbb, is a plain 1.7.0.
     reg_at("_AudioComponentInstanceGetComponent", +[](void* unit) -> void* {
         return unit ? reinterpret_cast<void*>(1) : nullptr;
@@ -2445,6 +2530,7 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
     reg_at("_AudioQueueEnqueueBufferWithParameters", &aq_enqueue_buffer_with_params);
     reg_at("_AudioQueueStart", &aq_start);
     reg_at("_AudioQueueStop", &aq_stop);
+    reg_at("_AudioQueuePause", &aq_pause);
     reg_at("_AudioQueueFlush", &aq_flush);
     reg_at("_AudioQueueReset", &aq_reset);
     reg_at("_AudioQueueDispose", &aq_dispose);
@@ -2460,7 +2546,7 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
     });
 
     auto reg_ca = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("CoreAudio", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("CoreAudio", name, ::machlator::x86::host_fn(ptr));
     };
     reg_ca("_AudioObjectGetPropertyDataSize", &audio_object_get_size);
     reg_ca("_AudioObjectGetPropertyData", &audio_object_get_data);

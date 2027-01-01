@@ -67,8 +67,23 @@ object LibraryIds {
         return id
     }
 
-    /** What of a library entry [partsOf] needs: its key, its .app and the folder its installation made ("" for none). */
-    class Tile(val id: String, val appDir: String, val installDir: String)
+    /**
+     * What of a library entry [partsOf] needs: its key, its .app and the folder its installation made ("" for none).
+     * [store]: the store and its id of the game ("" when no store installed it). [native]: runs without translation.
+     * [fits]: nothing is known that keeps it from starting.
+     */
+    class Tile(val id: String, val appDir: String, val installDir: String, val store: String = "", val native: Boolean = true,
+               val fits: Boolean = true)
+
+    private val HELPER = Regex("launcher|easy.?anti.?cheat|battl.?eye|[_ -]eac$|_be$|server|config|settings|setup|install|crash|report|" +
+        "updat|editor|benchmark|diagnos|helper|bootstrap", RegexOption.IGNORE_CASE)
+
+    /** Whether a program beside a game looks like a tool of it (its launcher, its copy for an anti-cheat), by its name. */
+    fun isHelper(appDir: String): Boolean = HELPER.containsMatchIn(norm(appDir).substringAfterLast('/').removeSuffix(".app"))
+
+    /** Of the programs side by side in one installation, the game: no tool, one that can start, one made for ARM, the short name. */
+    private fun gameOf(top: List<Tile>): Tile = top.minWith(compareBy({ isHelper(it.appDir) }, { !it.fits }, { !it.native },
+        { norm(it.appDir).substringAfterLast('/').length }, { it.appDir.lowercase() }))
 
     /**
      * The entries that are further programs of a game and not games of their own, each with the key of its game:
@@ -77,16 +92,21 @@ object LibraryIds {
      * the top starts the other two from its own menu (and they start it), and Steam itself offers only "tld.app" to
      * start. The library showed three tiles for it up to 0.3.64.
      *
-     * An installation with no bundle at its top (only an add-on was downloaded) or with several has no such entries:
-     * every tile stays. Games the player added from a folder have no installation folder and are never parts.
+     * Several bundles side by side at the top are one game too when one download of a store brought them: 7 Days to Die from
+     * Steam is "7DaysToDie.app", "7DaysToDie_EAC.app" and "7dLauncher.app", three tiles up to 0.6.68. One of them stands for
+     * the game ([gameOf]), and the others are chosen in its settings.
+     *
+     * An installation with no bundle at its top (only an add-on was downloaded), and one of several that no store made, has
+     * no such entries: every tile stays. Games the player added from a folder have no installation folder and are never parts.
      */
     fun partsOf(entries: List<Tile>): Map<String, String> {
         val out = HashMap<String, String>()
         for ((dir, group) in entries.filter { it.installDir.isNotEmpty() }.groupBy { norm(it.installDir) }) {
             if (group.size < 2) continue
             val top = group.filter { norm(it.appDir).substringBeforeLast('/', "") == dir }
-            if (top.size != 1) continue
-            for (e in group) if (e.id != top[0].id) out[e.id] = top[0].id
+            if (top.isEmpty() || (top.size > 1 && (top[0].store.isEmpty() || group.any { it.store != top[0].store }))) continue
+            val game = gameOf(top)
+            for (e in group) if (e.id != game.id) out[e.id] = game.id
         }
         return out
     }

@@ -8,6 +8,8 @@
 #include <utility>
 #include <vector>
 
+#include "../core/memory_fault_hook.hpp"
+
 // The game's memory that lies unused goes to a file on the phone's storage (MACHLATOR_COLD_MEMORY=1).
 //
 // A Mac writes such memory to its disk. Android has no swap on storage: what the kernel takes out of memory it compresses
@@ -77,15 +79,24 @@ inline void forget(const void* addr, size_t len) {
     if (on()) forget_range(addr, len);
 }
 
-// Around a system call that writes into [buf, buf + len).
+// Around a system call that writes into [buf, buf + len). The CPU copies of GPU buffers are told as well
+// (core::g_mirror_kernel_write_hook): their pages sleep read-only while the game does not write there.
 class KernelWrite {
 public:
     KernelWrite() = default;
     KernelWrite(const void* buf, size_t len) { announce(buf, len); }
     void announce(const void* buf, size_t len) {  // once
-        if (on() && buf && len) begin(buf, len);
+        if (!buf || !len) return;
+        if (on()) begin(buf, len);
+        if (const auto told = core::g_mirror_kernel_write_hook.load(std::memory_order_acquire)) {
+            told(buf, len, true);
+            told_ = told;
+            buf_ = buf;
+            len_ = len;
+        }
     }
     ~KernelWrite() {
+        if (told_) told_(buf_, len_, false);
         if (slot_ >= 0) end();
     }
     KernelWrite(const KernelWrite&) = delete;
@@ -95,6 +106,9 @@ private:
     void begin(const void* buf, size_t len);
     void end();
     int slot_ = -1;
+    core::MemoryKernelWriteHook told_ = nullptr;
+    const void* buf_ = nullptr;
+    size_t len_ = 0;
 };
 
 // Around a system call that fills several buffers (iovec: recvmsg). Those past the eighth are not announced.
@@ -102,7 +116,7 @@ class KernelWrites {
 public:
     template <class Iovec>
     KernelWrites(const Iovec* v, size_t count) {
-        if (!on() || !v) return;
+        if (!v || (!on() && !core::g_mirror_kernel_write_hook.load(std::memory_order_acquire))) return;
         for (size_t i = 0; i < count && i < kMost; ++i) parts_[i].announce(v[i].iov_base, v[i].iov_len);
     }
 

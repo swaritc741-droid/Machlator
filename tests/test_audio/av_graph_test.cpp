@@ -307,13 +307,13 @@ void test_effect() {
 
 void test_rates() {
     // A sound of 24 kHz on a stream of 48 kHz: the same pitch, and the buffers follow each other without a gap.
+    std::vector<Sound> parts;  // before the graph: it gives back what is still queued when it goes
     NodeGraph g;
     Player p;
     g.add_player(kA, p.level, p.state);
     g.attach(kEngine, kA);
     g.connect(kEngine, kA, kMain, stereo(24000));
     g.set_running(kEngine, true);
-    std::vector<Sound> parts;
     constexpr double kPi = 3.14159265358979323846;
     int at = 0;
     for (int i = 0; i < 12; ++i) {

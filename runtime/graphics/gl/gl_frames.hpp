@@ -1,5 +1,8 @@
 #pragma once
 
+#include <fcntl.h>
+#include <linux/sync_file.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -73,6 +76,20 @@ inline bool import_memory_fd(const Egl* e, const LinearImage& image, uint32_t w,
     return ok;
 }
 
+// A dma-buf with rows of RGBA, `pitch` bytes apart, as the storage of the texture bound to GL_TEXTURE_2D. nullptr: refused
+// (eglGetError says why); else the EGL image, the caller's to destroy.
+inline EGLImage import_dma_buf(const Egl* e, int fd, uint64_t offset, uint64_t pitch, uint32_t w, uint32_t h) {
+    const intptr_t attrs[] = {EGL_WIDTH, static_cast<intptr_t>(w), EGL_HEIGHT, static_cast<intptr_t>(h),
+                              EGL_LINUX_DRM_FOURCC_EXT, kDrmFormatAbgr8888, EGL_DMA_BUF_PLANE0_FD_EXT, fd,
+                              EGL_DMA_BUF_PLANE0_OFFSET_EXT, static_cast<intptr_t>(offset),
+                              EGL_DMA_BUF_PLANE0_PITCH_EXT, static_cast<intptr_t>(pitch),
+                              EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, 0, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0,
+                              EGL_NONE};
+    const EGLImage image = e->CreateImage(e->dpy, nullptr, EGL_LINUX_DMA_BUF_EXT, nullptr, attrs);
+    if (image) e->EGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
+    return image;
+}
+
 // Zink's glFinish now and then returns about half a millisecond before the GPU is done (1 frame in 100 on a PC, Mesa
 // 26.0.8 with its driver thread): what is looked for in the mapped memory may still be on its way.
 template <typename Arrived>
@@ -130,6 +147,29 @@ inline bool layout_matches(const Egl* e, const LinearImage& image, uint32_t w, u
                is(mx, my, kMiddle) && is(mx + bw - 1, my + bh - 1, kMiddle) && is(mx - 1, my, kGround) &&
                is(mx + bw, my + bh - 1, kGround) && is(mx, my - 1, kGround);
     });
+}
+
+// A file of the kernel's (sync_file) that is ready when the GPU has done all the current context asked for so far; the
+// work is on its way to the GPU when this returns. The caller closes it. -1: refused, or done already.
+inline int gpu_done_fence(const Egl* e) {
+    if (!e->CreateSync) return -1;
+    void* const sync = e->CreateSync(e->dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
+    if (!sync) return -1;
+    const int fd = e->DupNativeFenceFD(e->dpy, sync);
+    e->DestroySync(e->dpy, sync);
+    return fd;
+}
+
+// When such a file became ready, on CLOCK_MONOTONIC; 0: not yet, or not to be learned.
+inline int64_t ready_since_ns(int fd) {
+    sync_fence_info part[4] = {};
+    sync_file_info info = {};
+    info.num_fences = 4;
+    info.sync_fence_info = reinterpret_cast<uintptr_t>(part);
+    if (::ioctl(fd, SYNC_IOC_FILE_INFO, &info) != 0 || info.status != 1) return 0;
+    uint64_t at = 0;
+    for (uint32_t i = 0; i < info.num_fences && i < 4; ++i) at = std::max<uint64_t>(at, part[i].timestamp_ns);
+    return static_cast<int64_t>(at);
 }
 
 // The back buffer of framebuffer 0 into the mapped image, its top row first. The game's pixel store state is put back; its

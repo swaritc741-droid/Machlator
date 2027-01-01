@@ -214,6 +214,9 @@ private class ApfsFs(private val vol: ApfsVolume) : ImageFs() {
  * followed (absolute, leading out of the bundle, dangling, or pointing at a folder they lie in) are reported, by name.
  */
 object BundleLinks {
+    private const val COPY_NAME = ".link-copy"
+    private const val COPY_END = ".part"
+
     /** [path] is to become a copy of [target]; both relative to the bundle, [target] a real file or folder. */
     class Link(val path: String, val target: String)
 
@@ -306,7 +309,8 @@ object BundleLinks {
         if (depth > 128) throw java.io.IOException("folders nested too deep under ${from.path}")
         if (from.isDirectory) {
             to.mkdirs()
-            for (child in from.listFiles().orEmpty()) copyTree(child, java.io.File(to, child.name), depth + 1)
+            val children = from.listFiles() ?: throw java.io.IOException("cannot list the folder ${from.path}")
+            for (child in children) copyTree(child, java.io.File(to, child.name), depth + 1)
         } else {
             copyFile(from, to)
         }
@@ -315,22 +319,40 @@ object BundleLinks {
     /**
      * Makes the copies under [dest] (the installed bundle). A link whose target folder still waits for a link of its
      * own inside it is made after that one, so the copy is complete. Running it again makes every copy anew (an
-     * interrupted run leaves nothing half-made behind). Returns the paths that could not be made.
+     * interrupted run leaves nothing half-made behind). Returns the paths that could not be made; [why] gets the reason
+     * of those whose copy failed. A full disk ends it with the system's error: the caller can go on once there is room.
      */
-    fun materialize(dest: java.io.File, links: List<Link>): List<String> {
+    fun materialize(dest: java.io.File, links: List<Link>, why: MutableMap<String, String> = HashMap()): List<String> {
+        // What a run that was killed in the middle of a copy left behind.
+        for (dir in links.mapNotNull { java.io.File(dest, it.path).parentFile }.distinct()) {
+            for (old in dir.listFiles { f -> f.name.startsWith(COPY_NAME) && f.name.endsWith(COPY_END) }.orEmpty()) old.deleteRecursively()
+        }
         val pending = ArrayList(links)
         var progress = true
         while (pending.isNotEmpty() && progress) {
             progress = false
             for (l in pending.toList()) {
+                if (l.path in why) continue
                 val from = java.io.File(dest, l.target)
                 if (!from.exists()) continue
                 if (pending.any { it !== l && (it.path == l.target || it.path.startsWith(l.target + "/")) }) continue
                 val to = java.io.File(dest, l.path)
-                if (to.exists()) to.deleteRecursively()
-                copyTree(from, to, 0)
-                pending.remove(l)
-                progress = true
+                var part: java.io.File? = null
+                try {
+                    to.parentFile?.mkdirs()
+                    val copy = java.io.File.createTempFile(COPY_NAME, COPY_END, to.parentFile)
+                    part = copy
+                    if (!copy.delete()) throw java.io.IOException("cannot prepare ${copy.path}")
+                    copyTree(from, copy, 0)
+                    if (to.exists() && !to.deleteRecursively()) throw java.io.IOException("cannot replace ${to.path}")
+                    if (!copy.renameTo(to)) throw java.io.IOException("cannot move the copy to ${to.path}")
+                    pending.remove(l)
+                    progress = true
+                } catch (e: java.io.IOException) {
+                    part?.deleteRecursively()
+                    if (e.message.orEmpty().let { "ENOSPC" in it || "No space left" in it }) throw e
+                    why[l.path] = e.message ?: e.javaClass.simpleName
+                }
             }
         }
         return pending.map { it.path }

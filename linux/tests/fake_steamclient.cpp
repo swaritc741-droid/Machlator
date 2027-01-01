@@ -9,13 +9,16 @@
 // first file upload), kill_after_commit, stop_in_put (Steam's Stop as a file's upload is answered), stop_in_wait (an
 // upload never answered, Steam's Stop while it is awaited), complete_lost (no answer to a batch's completion),
 // refuse_delete (every deletion in the cloud), windows_only (its files are listed as Windows's).
-// FAKE_ACCOUNT: the signed-in account (1). FAKE_FREE: the cloud's free bytes.
+// FAKE_ACCOUNT: the signed-in account (1). FAKE_FREE: the cloud's free bytes. FAKE_TLS=1: the files' addresses are https.
+// FAKE_SLOW: milliseconds until a Cloud service call is answered. Two threads in the pipe's calls at once: noted in calls.
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +28,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -39,8 +43,27 @@ std::vector<char> load(const char* name) {
 }
 bool exists(const char* name) { return std::ifstream(path(name)).good(); }
 void note(const std::string& s) { std::ofstream(path("calls"), std::ios::app) << s << "\n"; }
+std::string site() { return std::getenv("FAKE_TLS") ? "https://fake" : "http://fake"; }
 
+// A call of the pipe: Steam takes one at a time.
+class Inside {
+public:
+    Inside() { if (n_++) note("two threads in the pipe"); }
+    ~Inside() { --n_; }
+private:
+    static inline std::atomic<int> n_{0};
+};
+
+// $FAKE_REMOTE_DIR: the client's own folder of the game's Remote Storage, apart from the cloud.
 bool rs_write(void*, const char* name, const void* d, int32_t n) {
+    if (mode() == "write_fail") return false;
+    if (const char* own = std::getenv("FAKE_REMOTE_DIR")) {
+        const fs::path to = fs::path(own) / name;
+        std::error_code ec;
+        fs::create_directories(to.parent_path(), ec);
+        std::ofstream(to, std::ios::binary | std::ios::trunc).write(static_cast<const char*>(d), n);
+        return true;
+    }
     std::ofstream(path(name), std::ios::binary | std::ios::trunc).write(static_cast<const char*>(d), n);
     return true;
 }
@@ -52,7 +75,24 @@ int32_t rs_read(void*, const char* name, void* out, int32_t n) {
     std::memcpy(out, d.data(), c);
     return c;
 }
-bool rs_exists(void*, const char* name) { return exists(name); }
+bool rs_exists(void*, const char* name) {
+    if (const char* own = std::getenv("FAKE_REMOTE_DIR")) {
+        std::error_code ec;
+        return mode() == "elsewhere" || fs::is_regular_file(fs::path(own) / name, ec);
+    }
+    return exists(name);
+}
+int32_t rs_count(void*) {
+    int32_t n = 0;
+    std::error_code ec;
+    if (const char* own = std::getenv("FAKE_REMOTE_DIR")) {
+        for (auto it = fs::recursive_directory_iterator(own, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            std::error_code e2;
+            n += it->is_regular_file(e2);
+        }
+    }
+    return n;
+}
 int32_t rs_size(void*, const char* name) { return static_cast<int32_t>(load(name).size()); }
 bool rs_quota(void*, uint64_t* total, uint64_t* avail) {
     const char* f = std::getenv("FAKE_FREE");
@@ -149,6 +189,7 @@ struct Upload {
     uint64_t time = 0;
 };
 std::map<std::string, Upload> g_uploads;  // by put path
+std::mutex g_uploads_mu;                  // the phone's own requests (FakeRequest) come from other threads
 int g_commits = 0;
 
 std::string handle(const std::string& method, const Msg& in, int32_t& result) {
@@ -169,7 +210,7 @@ std::string handle(const std::string& method, const Msg& in, int32_t& result) {
             struct stat st {};
             ::stat(p.c_str(), &st);
             out += str(1, str(3, name) + num(4, static_cast<uint64_t>(st.st_mtime)) + num(5, d.size()) +
-                              str(6, "http://fake/get/" + name) + str(9, mode() == "windows_only" ? "Windows" : "All") +
+                              str(6, site() + "/get/" + name) + str(9, mode() == "windows_only" ? "Windows" : "All") +
                               str(10, sha1_hex(d)));
         }
         if (mode() == "dotdot") {
@@ -199,20 +240,23 @@ std::string handle(const std::string& method, const Msg& in, int32_t& result) {
             result = 2;
             return "";
         }
-        const std::string put = "/put/" + std::to_string(g_uploads.size());
+        static int puts = 0;
+        const std::string put = "/put/" + std::to_string(puts++);
         std::string sha;
         for (unsigned char c : in.t(4)) {
             static const char* d = "0123456789abcdef";
             sha += d[c >> 4];
             sha += d[c & 15];
         }
+        const std::lock_guard<std::mutex> lock(g_uploads_mu);
         g_uploads[put] = {in.t(6), sha, "", in.u(5)};
-        return str(2, str(1, "fake") + str(2, put) + num(3, 0) + num(4, 4) +
+        return str(2, str(1, "fake") + str(2, put) + num(3, std::getenv("FAKE_TLS") ? 1 : 0) + num(4, 4) +
                           str(5, str(1, "x-ms-blob-type") + str(2, "BlockBlob")) +
                           str(5, str(1, "Content-Type") + str(2, "application/octet-stream")) + num(6, 0) +
                           num(7, in.u(2)));
     }
     if (method == "Cloud.ClientCommitFileUpload#1") {
+        const std::lock_guard<std::mutex> lock(g_uploads_mu);
         for (auto u = g_uploads.begin(); u != g_uploads.end(); ++u) {
             const Upload up = u->second;
             if (up.name != in.t(4) || !in.u(1) || sha1_hex(up.data) != up.sha || in.t(3) != raw_sha(up.sha)) continue;
@@ -252,37 +296,47 @@ std::string handle(const std::string& method, const Msg& in, int32_t& result) {
     return "";
 }
 
+using Clock = std::chrono::steady_clock;
 struct Pending {
     std::string answer;
     int32_t result;
+    Clock::time_point at;  // answered from then on
 };
 std::map<uint64_t, Pending> g_calls;
 uint64_t g_next = 1;
 uint64_t um_send(void*, const char* method, const void* body, uint32_t size, uint64_t) {
+    const Inside inside;
     if (mode() == "complete_lost" && std::strcmp(method, "Cloud.CompleteAppUploadBatchBlocking#1") == 0) {
         note("complete lost");
         return 0;
     }
     Pending p;
     p.answer = handle(method, parse(std::string(static_cast<const char*>(body), size)), p.result);
+    const char* slow = std::getenv("FAKE_SLOW");
+    p.at = Clock::now() + std::chrono::milliseconds(slow ? std::atoi(slow) : 0);
     g_calls[g_next] = p;
     return g_next++;
 }
 bool um_info(void*, uint64_t h, uint32_t* size, int32_t* result) {
+    const Inside inside;
     const auto it = g_calls.find(h);
-    if (it == g_calls.end()) return false;
+    if (it == g_calls.end() || Clock::now() < it->second.at) return false;
     *size = static_cast<uint32_t>(it->second.answer.size());
     *result = it->second.result;
     return true;
 }
 bool um_data(void*, uint64_t h, void* out, uint32_t size, bool release) {
+    const Inside inside;
     const auto it = g_calls.find(h);
     if (it == g_calls.end()) return false;
     std::memcpy(out, it->second.answer.data(), std::min<size_t>(size, it->second.answer.size()));
     if (release) g_calls.erase(it);
     return true;
 }
-bool um_release(void*, uint64_t h) { return g_calls.erase(h) > 0; }
+bool um_release(void*, uint64_t h) {
+    const Inside inside;
+    return g_calls.erase(h) > 0;
+}
 
 struct Request {
     int method;
@@ -292,6 +346,7 @@ struct Request {
 std::map<uint32_t, Request> g_requests;
 uint32_t g_next_request = 1;
 uint32_t http_create(void*, int method, const char* url) {
+    const Inside inside;
     g_requests[g_next_request] = {method, url, "", "", 0};
     return g_next_request++;
 }
@@ -312,7 +367,10 @@ bool http_body(void*, uint32_t h, void* out, uint32_t size) {
     std::memcpy(out, g_requests[h].answer.data(), std::min<size_t>(size, g_requests[h].answer.size()));
     return true;
 }
-bool http_release(void*, uint32_t h) { return g_requests.erase(h) > 0; }
+bool http_release(void*, uint32_t h) {
+    const Inside inside;
+    return g_requests.erase(h) > 0;
+}
 bool http_raw(void*, uint32_t h, const char*, const void* body, uint32_t size) {
     g_requests[h].body.assign(static_cast<const char*>(body), size);
     return true;
@@ -377,6 +435,7 @@ struct { void** vt; } client{c_vt};
 
 extern "C" void* CreateInterface(const char*, int* rc) {
     rs_vt[0] = (void*)rs_write; rs_vt[1] = (void*)rs_read; rs_vt[13] = (void*)rs_exists; rs_vt[15] = (void*)rs_size;
+    rs_vt[18] = (void*)rs_count;
     rs_vt[20] = (void*)rs_quota; rs_vt[21] = (void*)rs_on; rs_vt[22] = (void*)rs_on;
     um_vt[0] = (void*)um_send; um_vt[1] = (void*)um_info; um_vt[2] = (void*)um_data; um_vt[3] = (void*)um_release;
     http_vt[0] = (void*)http_create; http_vt[2] = (void*)http_stall; http_vt[3] = (void*)http_header;
@@ -391,32 +450,48 @@ extern "C" void* CreateInterface(const char*, int* rc) {
     return &client;
 }
 
-// The HTTP request is done when its result is asked for: HTTPRequestCompleted_t, packed to 4.
-extern "C" bool Steam_GetAPICallResult(int32_t, uint64_t call, void* out, int size, int id, bool* failed) {
-    const auto it = g_requests.find(static_cast<uint32_t>(call));
-    if (it == g_requests.end() || id != 2101 || size < 24) return false;
-    Request& r = it->second;
-    const std::string get = "http://fake/get/", put = "http://fake/put/";
+// What the server does with a request; false: it does not answer.
+static bool serve(Request& r) {
+    const std::string get = site() + "/get/", put = site() + "/put/";
     if (r.url.rfind(get, 0) == 0 && r.method == 1) {
         const fs::path p = auto_dir() / r.url.substr(get.size());
         r.status = mode() == "get_fail" || !fs::exists(p) ? 500 : 200;
         if (r.status == 200) r.answer = read_all(p);
-        static int gets = 0;
+        static std::atomic<int> gets{0};
         if ((mode() == "corrupt" || (mode() == "corrupt_second" && ++gets == 2)) && !r.answer.empty()) r.answer[0] ^= 1;
     } else if (r.url.rfind(put, 0) == 0 && r.method == 4) {
         if (mode() == "stop_in_wait") {
-            static bool stopped = false;
-            if (!stopped) raise(SIGUSR1);  // cloud_driver.cpp
-            stopped = true;
+            static std::atomic<bool> stopped{false};
+            if (!stopped.exchange(true)) raise(SIGUSR1);  // cloud_driver.cpp
             return false;
         }
-        const auto up = g_uploads.find(r.url.substr(std::strlen("http://fake")));
+        const std::lock_guard<std::mutex> lock(g_uploads_mu);
+        const auto up = g_uploads.find(r.url.substr(site().size()));
         r.status = up == g_uploads.end() ? 404 : 201;
         if (mode() == "stop_in_put") raise(SIGUSR1);  // Steam's Stop during the upload (cloud_driver.cpp)
         if (up != g_uploads.end()) up->second.data = r.body;
     } else {
         r.status = 400;
     }
+    return true;
+}
+
+// The same request from a phone's own HTTP stack (steam_cloud_driver.cpp), on any thread.
+extern "C" bool FakeRequest(int method, const char* url, const char* body, size_t size, int* status, std::string* answer) {
+    Request r{method, url, std::string(body, size), "", 0};
+    if (!serve(r)) return false;
+    *status = r.status;
+    *answer = r.answer;
+    return true;
+}
+
+// The HTTP request is done when its result is asked for: HTTPRequestCompleted_t, packed to 4.
+extern "C" bool Steam_GetAPICallResult(int32_t, uint64_t call, void* out, int size, int id, bool* failed) {
+    const Inside inside;
+    const auto it = g_requests.find(static_cast<uint32_t>(call));
+    if (it == g_requests.end() || id != 2101 || size < 24) return false;
+    Request& r = it->second;
+    if (!serve(r)) return false;
     uint8_t* b = static_cast<uint8_t*>(out);
     std::memset(b, 0, 24);
     std::memcpy(b, &it->first, 4);
@@ -427,5 +502,8 @@ extern "C" bool Steam_GetAPICallResult(int32_t, uint64_t call, void* out, int si
     *failed = false;
     return true;
 }
-extern "C" bool Steam_BGetCallback(int32_t, void*) { return false; }
+extern "C" bool Steam_BGetCallback(int32_t, void*) {
+    const Inside inside;
+    return false;
+}
 extern "C" bool Steam_FreeLastCallback(int32_t) { return true; }

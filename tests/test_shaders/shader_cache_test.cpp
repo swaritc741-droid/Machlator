@@ -10,6 +10,7 @@
 
 #include "core/logger.hpp"
 #include "graphics/metal/constexpr_sampler.hpp"
+#include "graphics/metal/metal_runtime_compiler_crash.hpp"
 #include "graphics/metal/metal_shaders.hpp"
 #include "graphics/metal/msl_to_air.hpp"
 #include "graphics/metal/shader_facts.hpp"
@@ -290,6 +291,29 @@ int main(int argc, char** argv) {
     put("translator_msl.id", "0123456789abcdef\n");
     init_shader_disk_cache(argv[1], "test");
     check(count() == 0, "an entry that cannot be read goes with them");
+
+    // A shader the driver's compiler crashed on: careful once, then a stub, and with that driver only.
+    fs::remove(at / "gpu_faults.txt");
+    const auto start = [&](const char* driver) { compiler_crash::open(init_shader_disk_cache(argv[1], driver), driver); };
+    const auto crash = [](const char* tag) {  // what the crash handler does
+        char line[15 + sizeof(compiler_crash::g_rest)];
+        const size_t n = compiler_crash::entry(tag, line);
+        if (n != 0) std::ofstream(compiler_crash::g_file, std::ios::binary | std::ios::app).write(line, static_cast<std::streamsize>(n));
+        return n != 0;
+    };
+    start("test");
+    check(!compiler_crash::on("fs:0123456789ab"), "no crash, nothing is known");
+    check(crash("fs_0123456789ab") && !crash("") && !crash("fs_0123456789ab(stub)"), "the crash handler writes it down");
+    start("test");
+    check(compiler_crash::on("fs:0123456789ab") && !compiler_crash::on("fs:0123456789ac") && gpu_fault_stub_count() == 0,
+          "the next run compiles that shader with care");
+    start("another");
+    check(!compiler_crash::on("fs:0123456789ab") && gpu_fault_stub_count() == 0, "another driver knows nothing of it");
+    start("test");
+    check(crash("fs_0123456789ab"), "it crashes that way too");
+    start("test");
+    check(gpu_fault_stub_count() == 1, "the run after that leaves it out");
+    fs::remove(at / "gpu_faults.txt");
     std::printf(g_failed ? "%d FAILED\n" : "all passed\n", g_failed);
     return g_failed ? 1 : 0;
 }

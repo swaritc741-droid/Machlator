@@ -147,7 +147,15 @@ bool list_folder(Walk& w, Node& of, std::vector<std::unique_ptr<Node>>& out) {
         if (name == "." || name == "..") n->e->info = 5;  // FTS_DOT
         out.push_back(std::move(n));
     }
+    const int read_err = errno;
     darwin_closedir(dir);
+    if (read_err) {
+        // A cut listing is no listing. closedir may write its own errno; fts_read reports the read's.
+        out.clear();
+        errno = read_err;
+        sync_darwin_errno_from_host();
+        return false;
+    }
     order(w, out);
     return true;
 }

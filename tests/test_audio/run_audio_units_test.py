@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks of the mixer units, AudioConverter, the nodes of an AVAudioEngine (runtime/audio) and the recorder's sound track (runtime/media) on this PC, no phone and no WSL (zig c++).
+"""Checks of the mixer units, AudioConverter, the nodes of an AVAudioEngine, OpenAL (runtime/audio) and the recorder's sound track (runtime/media) on this PC, no phone and no WSL (zig c++).
 
     python tests/test_audio/run_audio_units_test.py
 """
@@ -23,7 +23,7 @@ def main() -> int:
     WORK.mkdir(parents=True, exist_ok=True)
     failed = 0
     for name, sources in (("audio_units_test", [ROOT / "runtime" / "audio" / "audio_converter.cpp"]), ("recorder_time_test", []),
-                          ("av_graph_test", [])):
+                          ("av_graph_test", []), ("openal_test", [])):
         exe = WORK / (name + (".exe" if sys.platform == "win32" else ""))
         # zig c++ turns the undefined behaviour checks on by itself without optimisation; asked for here with it.
         subprocess.run([zig, "c++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-fsanitize=undefined",

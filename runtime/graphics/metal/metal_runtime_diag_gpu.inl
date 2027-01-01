@@ -191,6 +191,13 @@ std::string trace_fn_tag(const MlrMTLFunction* fn) {
     return shader_stage_tag(fn->meta.stage) + std::string(":") + shader_hash_hex(fn->meta, 6) +
            (fn->is_fallback ? "(stub)" : "");
 }
+// For a pipeline of these functions: the driver's compiler does as little as it can with one it crashed on before
+// (metal_runtime_compiler_crash.hpp).
+VkPipelineCreateFlags careful_flags(const MlrMTLFunction* a, const MlrMTLFunction* b = nullptr) {
+    if (!compiler_crash::g_any.load(std::memory_order_acquire)) [[likely]] return 0;
+    const auto crashed = [](const MlrMTLFunction* fn) { return fn && compiler_crash::on(trace_fn_tag(fn)); };
+    return crashed(a) || crashed(b) ? VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT : 0;
+}
 
 // GPU breadcrumbs: after every compute dispatch, render pass and acceleration-structure operation (build, refit, copy,
 // compacted-size query; since 2026-12-01) the GPU writes that unit's sequence number into its own slot of a

@@ -516,13 +516,14 @@ long cf_string_get_bytes(void* s, long loc, long len, uint32_t enc, uint8_t loss
         loc = std::min(std::max(loc, 0L), size);
         len = std::min(std::max(len, 0L), size - loc);
     }
-    enum class Out { kUtf8, kAscii, kLatin1, kMacRoman, kUtf16Le, kUtf16Be, kUtf32Le, kUtf32Be };
+    enum class Out { kUtf8, kAscii, kLatin1, kWindows, kMacRoman, kUtf16Le, kUtf16Be, kUtf32Le, kUtf32Be };
     Out mode = Out::kUtf8;
     bool bom = false;
     switch (enc) {
         case 0x08000100: mode = Out::kUtf8; break;                     // kCFStringEncodingUTF8
         case 0x0600: mode = Out::kAscii; break;                        // kCFStringEncodingASCII
         case 0x0201: mode = Out::kLatin1; break;                       // kCFStringEncodingISOLatin1
+        case 0x0500: mode = Out::kWindows; break;                      // kCFStringEncodingWindowsLatin1 (1252)
         // kCFStringEncodingMacRoman, what CFStringGetSystemEncoding answers; an absolute path stays UTF-8.
         case 0: mode = !u.empty() && u[0] == u'/' ? Out::kUtf8 : Out::kMacRoman; break;
         case 0x0100: mode = Out::kUtf16Le; bom = external; break;     // kCFStringEncodingUnicode / UTF16, host order
@@ -591,6 +592,19 @@ long cf_string_get_bytes(void* s, long loc, long len, uint32_t enc, uint8_t loss
                 case Out::kLatin1:
                     if (c < 0x100) bytes[n++] = static_cast<uint8_t>(c);
                     break;
+                case Out::kWindows: {
+                    static constexpr char16_t kHigh[33] =  // 0x80 - 0x9f; five of them mean nothing and stand for themselves
+                        u"\u20ac\u0081\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\u008d\u017d\u008f"
+                        u"\u0090\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\u009d\u017e\u0178";
+                    if (c < 0x80 || (c >= 0xa0 && c < 0x100)) {
+                        bytes[n++] = static_cast<uint8_t>(c);
+                    } else {
+                        for (int b = 0; b < 32 && n == 0; ++b) {
+                            if (kHigh[b] == c) bytes[n++] = static_cast<uint8_t>(0x80 + b);
+                        }
+                    }
+                    break;
+                }
                 case Out::kMacRoman:
                     if (const int b = mac_roman_byte(c); b >= 0) bytes[n++] = static_cast<uint8_t>(b);
                     break;
@@ -708,7 +722,7 @@ const char* cg_transfer_name(CgTransfer t) {
 void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     // CoreFoundation
     auto reg_cf = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("CoreFoundation", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("CoreFoundation", name, ::machlator::x86::host_fn(ptr));
     };
     reg_cf("_CFRetain", &cf_retain);
     reg_cf("_CFGetRetainCount", +[](const void* obj) -> long {
@@ -725,6 +739,34 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
         if (cf_is_foreign(d, CfKind::kData)) tell<void>(d, "appendBytes:length:", bytes, len);
         else d->bytes.insert(d->bytes.end(), bytes, bytes + len);
     });
+    struct DataRange {
+        long at, length;
+    };
+    reg_cf("_CFDataSetLength", +[](CFMutableData* d, long len) {
+        if (!d || len < 0) return;
+        if (cf_is_foreign(d, CfKind::kData)) tell<void>(d, "setLength:", len);
+        else d->bytes.resize(static_cast<size_t>(len));  // what is new is zero
+    });
+    reg_cf("_CFDataIncreaseLength", +[](CFMutableData* d, long more) {
+        if (!d || more <= 0) return;
+        if (cf_is_foreign(d, CfKind::kData)) tell<void>(d, "increaseLengthBy:", more);
+        else d->bytes.resize(d->bytes.size() + static_cast<size_t>(more));
+    });
+    static void (*const s_replace)(CFMutableData*, DataRange, const uint8_t*, long) =
+        +[](CFMutableData* d, DataRange r, const uint8_t* with, long len) {
+            if (!d || r.at < 0 || r.length < 0 || len < 0) return;
+            if (cf_is_foreign(d, CfKind::kData)) {
+                tell<void>(d, "replaceBytesInRange:withBytes:length:", r.at, r.length, with, len);
+                return;
+            }
+            const long size = static_cast<long>(d->bytes.size());
+            if (r.at > size) return;
+            const std::vector<uint8_t> what(with, with ? with + len : with);  // may lie in the data itself
+            const auto from = d->bytes.begin() + r.at;
+            d->bytes.insert(d->bytes.erase(from, from + std::min(r.length, size - r.at)), what.begin(), what.end());
+        };
+    reg_cf("_CFDataReplaceBytes", s_replace);
+    reg_cf("_CFDataDeleteBytes", +[](CFMutableData* d, DataRange r) { s_replace(d, r, nullptr, 0); });
     reg_cf("_CFDataGetMutableBytePtr", +[](CFMutableData* d) -> uint8_t* {
         if (cf_is_foreign(d, CfKind::kData)) return tell<uint8_t*>(d, "mutableBytes");
         return d && !d->bytes.empty() ? d->bytes.data() : nullptr;
@@ -866,7 +908,7 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
 
     // Foundation string constants & geometry helpers
     auto reg_fd = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("Foundation", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("Foundation", name, ::machlator::x86::host_fn(ptr));
     };
     for (const char* s : {
              "_NSBundleDidLoadNotification", "_NSBundleResourceRequestLowDiskSpaceNotification",
@@ -894,21 +936,24 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_fd("_NSZeroSize", g_ns_rect_zero);
     reg_fd("_NSZeroPoint", g_ns_rect_zero);
     reg_fd("_NSEqualSizes", +[](double w1, double h1, double w2, double h2) -> bool { return w1 == w2 && h1 == h2; });
-    reg_fd("_NSIsEmptyRect", +[](double, double, double w, double h) -> bool { return w <= 0 || h <= 0; });
-    reg_fd("_NSPointInRect", +[](double px, double py, double rx, double ry, double rw, double rh) -> bool {
-        return px >= rx && px < rx + rw && py >= ry && py < ry + rh;  // the far edges belong to the next rectangle
+    // a rectangle is a structure here: an Intel program gives it in memory, not in registers
+    struct Rect { double x, y, w, h; };
+    reg_fd("_NSIsEmptyRect", +[](Rect r) -> bool { return r.w <= 0 || r.h <= 0; });
+    reg_fd("_NSPointInRect", +[](double px, double py, Rect r) -> bool {
+        return px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h;  // the far edges belong to the next rectangle
     });
     // NSMouseInRect(point, rect, flipped): x in [minX, maxX); y in [minY, maxY) when flipped, else (minY, maxY].
     // SDL2's Cocoa_WindowListener mouseDown: drops a click outside the content view's frame with it: unresolved
     // until 0.2.85, every click in Civilization VI was dropped (hover worked: mouseMoved: does not ask).
-    reg_fd("_NSMouseInRect", +[](double px, double py, double rx, double ry, double rw, double rh, bool flipped) -> bool {
+    reg_fd("_NSMouseInRect", +[](double px, double py, Rect r, bool flipped) -> bool {
+        const auto [rx, ry, rw, rh] = r;
         if (rw <= 0 || rh <= 0 || px < rx || px >= rx + rw) return false;
         return flipped ? (py >= ry && py < ry + rh) : (py > ry && py <= ry + rh);
     });
 
     // AppKit constants
     auto reg_ak = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("AppKit", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("AppKit", name, ::machlator::x86::host_fn(ptr));
     };
     for (const char* s : {
              "_NSApplicationDidChangeScreenParametersNotification", "_NSApplicationDidResignActiveNotification",
@@ -922,6 +967,7 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
              "_NSApplicationWillResignActiveNotification", "_NSApplicationWillFinishLaunchingNotification",
              "_NSApplicationDidFinishLaunchingNotification",
              "_NSViewBoundsDidChangeNotification", "_NSViewFrameDidChangeNotification",
+             "_NSViewGlobalFrameDidChangeNotification",  // LWJGL 2 reads it without a look at whether it is there
              "_NSWindowDidEndLiveResizeNotification", "_NSWindowDidEnterFullScreenNotification",
              "_NSWindowDidExitFullScreenNotification", "_NSWindowDidMoveNotification", "_NSWindowWillMoveNotification",
              "_NSWindowWillStartLiveResizeNotification", "_NSWindowWillEnterFullScreenNotification",
@@ -942,11 +988,17 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
              "_NSTextInputContextKeyboardSelectionDidChangeNotification"}) {
         reg_ak(s, new void*(framework_string_constant(s + 1)));
     }
-    reg_ak("_NSRectFill", +[](double, double, double, double) {});
+    reg_ak("_NSRectFill", +[](Rect) {});
+    reg_ak("_NSRectClip", +[](Rect) {});
+    resolver.register_host_library_symbol("Foundation", "_NSOffsetRect", ::machlator::x86::host_fn(+[](Rect r, double dx, double dy) -> Rect {
+        r.x += dx;
+        r.y += dy;
+        return r;
+    }));
 
     // CoreGraphics remaining constants/funcs
     auto reg_cg = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("CoreGraphics", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("CoreGraphics", name, ::machlator::x86::host_fn(ptr));
     };
     static void* g_cg_color_black_ptr = g_cg_color_black;
     reg_cg("_kCGColorBlack", &g_cg_color_black_ptr);
@@ -1008,27 +1060,28 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
         static void* s_enc = make_cf_const("--------RRRRRRRRGGGGGGGGBBBBBBBB");
         return s_enc;
     });
+    reg_cg("_CGDisplayRestoreColorSyncSettings", +[]() {});
+    reg_cg("_CGDisplayBitsPerPixel", +[](uint32_t) -> uint64_t { return 32; });
+    reg_cg("_CGDisplayBitsPerSample", +[](uint32_t) -> uint64_t { return 8; });
+    reg_cg("_CGDisplaySamplesPerPixel", +[](uint32_t) -> uint64_t { return 3; });
     reg_cg("_CGEventSourceCreate", +[](int32_t) -> void* { return reinterpret_cast<void*>(1); });
     reg_cg("_CGEventSourceSetLocalEventsSuppressionInterval", +[](void*, double) {});
 
     // IOKit remaining funcs
     auto reg_io = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("IOKit", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("IOKit", name, ::machlator::x86::host_fn(ptr));
     };
     reg_io("_IOServiceGetMatchingService", +[](uint32_t, void*) -> uint32_t { return 0; });
     reg_io("_IORegistryEntryIDMatching", +[](uint64_t) -> void* { return nullptr; });
     reg_io("_IORegistryEntryCreateCFProperty", +[](uint32_t, void*, void*, uint32_t) -> void* { return nullptr; });
     reg_io("_IORegistryEntrySearchCFProperty", +[](uint32_t, const char*, void*, void*, uint32_t) -> void* { return nullptr; });
-    reg_io("_IONotificationPortCreate", +[](uint32_t) -> void* { return reinterpret_cast<void*>(1); });
-    reg_io("_IONotificationPortDestroy", +[](void*) {});
-    reg_io("_IONotificationPortSetDispatchQueue", +[](void*, void*) {});
     reg_io("_IOServiceAddInterestNotification", +[](void*, uint32_t, const char*, void*, void*, uint32_t*) -> int { return 0; });
     reg_io("_IODisplayCreateInfoDictionary", +[](uint32_t, uint32_t) -> void* { return nullptr; });
     reg_io("_IODisplayGetFloatParameter", +[](uint32_t, uint32_t, void*, float*) -> int { return -1; });
 
     // libcurl (offline-safe)
     auto reg_curl = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("libcurl.4.dylib", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("libcurl.4.dylib", name, ::machlator::x86::host_fn(ptr));
     };
     reg_curl("_curl_global_init_mem", +[](long, void*, void*, void*, void*, void*) -> int { return 0; });
     reg_curl("_curl_global_cleanup", +[]() {});
@@ -1056,34 +1109,37 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     // host name ("machlator"), encoded UTF-8 (kCFStringEncodingUTF8). RE Village, DREDGE, Road Redemption, Disco
     // Elysium ask it at start (a +1 string the caller releases).
     resolver.register_host_library_symbol("SystemConfiguration", "_SCDynamicStoreCopyComputerName",
-                                          reinterpret_cast<void*>(+[](void*, uint32_t* encoding) -> void* {
+                                          ::machlator::x86::host_fn(+[](void*, uint32_t* encoding) -> void* {
                                               if (encoding) *encoding = 0x08000100u;
                                               return cf_make_string("Machlator");
                                           }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilityCreateWithAddress",
-                                          reinterpret_cast<void*>(+[](void*, const void*) -> void* { return reachability_object(); }));
+                                          ::machlator::x86::host_fn(+[](void*, const void*) -> void* { return reachability_object(); }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilityCreateWithName",
-                                          reinterpret_cast<void*>(+[](void*, const char*) -> void* { return reachability_object(); }));
+                                          ::machlator::x86::host_fn(+[](void*, const char*) -> void* { return reachability_object(); }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilityGetFlags",
-                                          reinterpret_cast<void*>(+[](void*, uint32_t* flags) -> bool { if (flags) *flags = has_route() ? 2u : 0u; return true; }));
+                                          ::machlator::x86::host_fn(+[](void*, uint32_t* flags) -> bool { if (flags) *flags = has_route() ? 2u : 0u; return true; }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilitySetCallback",
-                                          reinterpret_cast<void*>(+[](void*, void*, void*) -> bool { return false; }));
+                                          ::machlator::x86::host_fn(+[](void*, void*, void*) -> bool { return false; }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilityScheduleWithRunLoop",
-                                          reinterpret_cast<void*>(+[](void*, void*, void*) -> bool { return false; }));
+                                          ::machlator::x86::host_fn(+[](void*, void*, void*) -> bool { return false; }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilityUnscheduleFromRunLoop",
-                                          reinterpret_cast<void*>(+[](void*, void*, void*) -> bool { return true; }));
+                                          ::machlator::x86::host_fn(+[](void*, void*, void*) -> bool { return true; }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilitySetDispatchQueue",
-                                          reinterpret_cast<void*>(+[](void*, void*) -> bool { return false; }));
+                                          ::machlator::x86::host_fn(+[](void*, void*) -> bool { return false; }));
 
-    resolver.register_host_symbol("_CCRandomGenerateBytes", reinterpret_cast<void*>(+[](void* bytes, size_t count) -> int32_t {
+    resolver.register_host_symbol("_CCRandomGenerateBytes", ::machlator::x86::host_fn(+[](void* bytes, size_t count) -> int32_t {
         if (!bytes && count > 0) return -4300;
         auto* out = static_cast<uint8_t*>(bytes);
         size_t got = 0;
         int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
+            // Through a buffer of our own: the kernel does not write into watched memory of the game.
+            uint8_t piece[256];
             while (got < count) {
-                ssize_t n = ::read(fd, out + got, count - got);
+                const ssize_t n = ::read(fd, piece, std::min(sizeof piece, count - got));
                 if (n <= 0) break;
+                std::memcpy(out + got, piece, static_cast<size_t>(n));
                 got += static_cast<size_t>(n);
             }
             ::close(fd);
@@ -1094,39 +1150,9 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
         }
         return 0;
     }));
-    resolver.register_host_symbol("_CCCrypt", reinterpret_cast<void*>(
-        +[](uint32_t, uint32_t, uint32_t, const void*, size_t, const void*, const void*, size_t, void*, size_t, size_t* moved) -> int32_t {
-            if (moved) *moved = 0;
-            return -4304;  // kCCUnimplemented
-        }));
-    // The incremental form, refused the same way: no cryptor is made, so Update / Final / Release get NULL. Unresolved
-    // until 0.4.63 (stubs returning 0 = kCCSuccess with the out pointer left as it was; Assassin's Creed Shadows).
-    // CCCryptorCreateWithMode has 12 arguments: the last four (tweakLength, numRounds, options, cryptorRef) are on the
-    // stack, packed by their size on Darwin (cryptorRef at sp+16) and in 8-byte slots here: the out pointer is not
-    // written (it would be read from the wrong place); the caller is told to give up.
-    resolver.register_host_symbol("_CCCryptorCreateWithMode", reinterpret_cast<void*>(
-        +[](uint32_t, uint32_t, uint32_t, uint32_t, const void*, const void*, size_t, const void*) -> int32_t {
-            return -4304;
-        }));
-    resolver.register_host_symbol("_CCCryptorCreate", reinterpret_cast<void*>(
-        +[](uint32_t, uint32_t, uint32_t, const void*, size_t, const void*, void** cryptor) -> int32_t {
-            if (cryptor) *cryptor = nullptr;
-            return -4304;
-        }));
-    resolver.register_host_symbol("_CCCryptorUpdate", reinterpret_cast<void*>(
-        +[](void*, const void*, size_t, void*, size_t, size_t* moved) -> int32_t {
-            if (moved) *moved = 0;
-            return -4301;  // kCCParamError: no cryptor
-        }));
-    resolver.register_host_symbol("_CCCryptorFinal", reinterpret_cast<void*>(
-        +[](void*, void*, size_t, size_t* moved) -> int32_t {
-            if (moved) *moved = 0;
-            return -4301;
-        }));
-    resolver.register_host_symbol("_CCCryptorRelease", reinterpret_cast<void*>(+[](void*) -> int32_t { return 0; }));
 
     auto reg_sec = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("Security", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("Security", name, ::machlator::x86::host_fn(ptr));
     };
     static void* g_sec_kSecAttrLabel = make_cf_const("labl");
     static void* g_sec_kSecClass = make_cf_const("class");
@@ -1157,12 +1183,12 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_sec("_SecTrustSetAnchorCertificatesOnly", +[](const void*, uint8_t) -> int32_t { return 0; });
     reg_sec("_SecTrustCopyPublicKey", +[](const void*) -> void* { return nullptr; });
     reg_sec("_SecTrustEvaluate", +[](const void*, uint32_t* res) -> int32_t { if (res) *res = 5u; return 0; });
-    resolver.register_host_symbol("_DNSServiceRegister", reinterpret_cast<void*>(
+    resolver.register_host_symbol("_DNSServiceRegister", ::machlator::x86::host_fn(
         +[](void** sd, uint32_t, uint32_t, const char*, const char*, const char*, const char*, uint16_t, uint16_t, const void*, void*, void*) -> int32_t {
             if (sd) *sd = nullptr;
             return -65563;
         }));
-    resolver.register_host_symbol("_DNSServiceRefDeallocate", reinterpret_cast<void*>(+[](void*) {}));
+    resolver.register_host_symbol("_DNSServiceRefDeallocate", ::machlator::x86::host_fn(+[](void*) {}));
 
     // QuartzCore & Metal constants
     // Strings with the text macOS gives them ("linear", "resizeAspect").
@@ -1179,24 +1205,24 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     // Seconds on the mach_absolute_time clock (CLOCK_MONOTONIC here). Was a constant 0.0: any frame pacing
     // or delta-time logic built on it saw time standing still.
     resolver.register_host_library_symbol("QuartzCore", "_CACurrentMediaTime",
-                                          reinterpret_cast<void*>(+[]() -> double {
+                                          ::machlator::x86::host_fn(+[]() -> double {
                                               timespec ts{};
                                               clock_gettime(CLOCK_MONOTONIC, &ts);
                                               return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
                                           }));
     resolver.register_host_library_symbol("QuartzCore", "_CAFrameRateRangeMake",
-                                          reinterpret_cast<void*>(+[](float min, float max, float pref) {
+                                          ::machlator::x86::host_fn(+[](float min, float max, float pref) {
                                               struct Range { float a, b, c; };
                                               return Range{min, max, pref};
                                           }));
 
     // libbz2
     resolver.register_host_library_symbol("libbz2.1.0.dylib", "_BZ2_bzDecompressInit",
-                                          reinterpret_cast<void*>(+[](void*, int, int) -> int { return -5 /* BZ_MEM_ERROR */; }));
+                                          ::machlator::x86::host_fn(+[](void*, int, int) -> int { return -5 /* BZ_MEM_ERROR */; }));
     resolver.register_host_library_symbol("libbz2.1.0.dylib", "_BZ2_bzDecompress",
-                                          reinterpret_cast<void*>(+[](void*) -> int { return -5; }));
+                                          ::machlator::x86::host_fn(+[](void*) -> int { return -5; }));
     resolver.register_host_library_symbol("libbz2.1.0.dylib", "_BZ2_bzDecompressEnd",
-                                          reinterpret_cast<void*>(+[](void*) -> int { return 0; }));
+                                          ::machlator::x86::host_fn(+[](void*) -> int { return 0; }));
 }
 
 void* framework_string_constant(const char* name) {

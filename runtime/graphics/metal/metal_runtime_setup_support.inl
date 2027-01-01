@@ -21,25 +21,25 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
     g_cls_fx_spatial = objc::register_class("MlrMTLFXSpatialScaler", nsobj, sizeof(S));
     // MTLFXSpatialScaler / MTLFXTemporalScaler declare -device, as the classes in setup_register do.
     for (objc::ObjcClass* c : {g_cls_fx_temporal, g_cls_fx_spatial}) {
-        objc::register_method(c, "device", reinterpret_cast<objc::IMP>(+[](S*, objc::SEL) -> void* { return g_default_device; }));
+        objc::register_method(c, "device", ::machlator::x86::host_fn(+[](S*, objc::SEL) -> void* { return g_default_device; }));
     }
 
 #define MLR_FX_U64(cls, T, getter, setter, field)                                                                    \
-    objc::register_method(cls, setter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL, uint64_t v) { if (d) d->field = v; })); \
-    objc::register_method(cls, getter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL) -> uint64_t { return d ? d->field : 0; }))
+    objc::register_method(cls, setter, ::machlator::x86::host_fn(+[](T* d, objc::SEL, uint64_t v) { if (d) d->field = v; })); \
+    objc::register_method(cls, getter, ::machlator::x86::host_fn(+[](T* d, objc::SEL) -> uint64_t { return d ? d->field : 0; }))
 #define MLR_FX_BOOL(cls, T, getter, getter2, setter, field)                                                          \
-    objc::register_method(cls, setter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL, bool v) { if (d) d->field = v; })); \
-    objc::register_method(cls, getter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL) -> bool { return d && d->field; })); \
-    objc::register_method(cls, getter2, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL) -> bool { return d && d->field; }))
+    objc::register_method(cls, setter, ::machlator::x86::host_fn(+[](T* d, objc::SEL, bool v) { if (d) d->field = v; })); \
+    objc::register_method(cls, getter, ::machlator::x86::host_fn(+[](T* d, objc::SEL) -> bool { return d && d->field; })); \
+    objc::register_method(cls, getter2, ::machlator::x86::host_fn(+[](T* d, objc::SEL) -> bool { return d && d->field; }))
 #define MLR_FX_F32(cls, T, getter, setter, field)                                                                    \
-    objc::register_method(cls, setter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL, float v) { if (d) d->field = v; })); \
-    objc::register_method(cls, getter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL) -> float { return d ? d->field : 0.0f; }))
+    objc::register_method(cls, setter, ::machlator::x86::host_fn(+[](T* d, objc::SEL, float v) { if (d) d->field = v; })); \
+    objc::register_method(cls, getter, ::machlator::x86::host_fn(+[](T* d, objc::SEL) -> float { return d ? d->field : 0.0f; }))
 #define MLR_FX_OBJ(cls, T, FT, getter, setter, field)                                                                \
-    objc::register_method(cls, setter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL, FT* v) { if (d) d->field = v; })); \
-    objc::register_method(cls, getter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL) -> void* { return d ? d->field : nullptr; }))
+    objc::register_method(cls, setter, ::machlator::x86::host_fn(+[](T* d, objc::SEL, FT* v) { if (d) d->field = v; })); \
+    objc::register_method(cls, getter, ::machlator::x86::host_fn(+[](T* d, objc::SEL) -> void* { return d ? d->field : nullptr; }))
 #define MLR_FX_TEX(cls, T, getter, setter, field)  /* a texture the object holds */                                    \
-    objc::register_method(cls, setter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL, MlrMTLTexture* v) { if (d) hold(d->field, v); })); \
-    objc::register_method(cls, getter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL) -> void* { return d ? d->field : nullptr; }))
+    objc::register_method(cls, setter, ::machlator::x86::host_fn(+[](T* d, objc::SEL, MlrMTLTexture* v) { if (d) hold(d->field, v); })); \
+    objc::register_method(cls, getter, ::machlator::x86::host_fn(+[](T* d, objc::SEL) -> void* { return d ? d->field : nullptr; }))
 
     for (objc::ObjcClass* cls : {g_cls_fx_temporal_desc, g_cls_fx_spatial_desc}) {
         objc::register_method(cls, "init", default_init_imp<D>());
@@ -63,18 +63,18 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
         MLR_FX_F32(cls, D, "inputContentMinScale", "setInputContentMinScale:", min_scale);
         MLR_FX_F32(cls, D, "inputContentMaxScale", "setInputContentMaxScale:", max_scale);
         objc::register_class_method(cls, "supportsDevice:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void*) -> bool { return true; }));
+            ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, void*) -> bool { return true; }));
         objc::register_class_method(cls, "supportsMetal4FX:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, void*) -> bool {
+            ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, void*) -> bool {
                 return (c == g_cls_fx_spatial_desc && g_fx_metal4_spatial.load(std::memory_order_relaxed)) ||
                        (c == g_cls_fx_temporal_desc && g_fx_metal4_temporal.load(std::memory_order_relaxed));
             }));
         objc::register_class_method(cls, "supportedInputContentMinScaleForDevice:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void*) -> float { return kFxSupportedMinScale; }));
+            ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, void*) -> float { return kFxSupportedMinScale; }));
         objc::register_class_method(cls, "supportedInputContentMaxScaleForDevice:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void*) -> float { return kFxSupportedMaxScale; }));
+            ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, void*) -> float { return kFxSupportedMaxScale; }));
         objc::register_class_method(cls, "methodSignatureForSelector:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, objc::SEL s) -> void* {
+            ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, objc::SEL s) -> void* {
                 if (s && (std::strcmp(s, "supportedInputContentMinScaleForDevice:") == 0 ||
                           std::strcmp(s, "supportedInputContentMaxScaleForDevice:") == 0)) {
                     return c;  // 0x103a74140 / 0x103a741bc only check non-nil before calling the selector directly
@@ -142,13 +142,13 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
         return s;
     };
     objc::register_method(g_cls_fx_temporal_desc, "newTemporalScalerWithDevice:",
-        reinterpret_cast<objc::IMP>(+[](D* d, objc::SEL, void*) -> void* { return make_scaler(d, true); }));
+        ::machlator::x86::host_fn(+[](D* d, objc::SEL, void*) -> void* { return make_scaler(d, true); }));
     objc::register_method(g_cls_fx_temporal_desc, "newTemporalScalerWithDevice:compiler:",
-        reinterpret_cast<objc::IMP>(+[](D* d, objc::SEL, void*, void*) -> void* { return make_scaler(d, true); }));
+        ::machlator::x86::host_fn(+[](D* d, objc::SEL, void*, void*) -> void* { return make_scaler(d, true); }));
     objc::register_method(g_cls_fx_spatial_desc, "newSpatialScalerWithDevice:",
-        reinterpret_cast<objc::IMP>(+[](D* d, objc::SEL, void*) -> void* { return make_scaler(d, false); }));
+        ::machlator::x86::host_fn(+[](D* d, objc::SEL, void*) -> void* { return make_scaler(d, false); }));
     objc::register_method(g_cls_fx_spatial_desc, "newSpatialScalerWithDevice:compiler:",
-        reinterpret_cast<objc::IMP>(+[](D* d, objc::SEL, void*, void*) -> void* { return make_scaler(d, false); }));
+        ::machlator::x86::host_fn(+[](D* d, objc::SEL, void*, void*) -> void* { return make_scaler(d, false); }));
 
     for (objc::ObjcClass* cls : {g_cls_fx_temporal, g_cls_fx_spatial}) {
         MLR_FX_TEX(cls, S, "colorTexture", "setColorTexture:", color);
@@ -167,25 +167,25 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
         MLR_FX_BOOL(cls, S, "isDepthReversed", "depthReversed", "setDepthReversed:", depth_reversed);
         MLR_FX_U64(cls, S, "inputContentWidth", "setInputContentWidth:", content_w);
         MLR_FX_U64(cls, S, "inputContentHeight", "setInputContentHeight:", content_h);
-        objc::register_method(cls, "inputWidth", reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL) -> uint64_t { return s ? s->desc.in_w : 0; }));
-        objc::register_method(cls, "inputHeight", reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL) -> uint64_t { return s ? s->desc.in_h : 0; }));
-        objc::register_method(cls, "outputWidth", reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL) -> uint64_t { return s ? s->desc.out_w : 0; }));
-        objc::register_method(cls, "outputHeight", reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL) -> uint64_t { return s ? s->desc.out_h : 0; }));
-        objc::register_method(cls, "colorTextureFormat", reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL) -> uint64_t { return s ? s->desc.color_fmt : 0; }));
-        objc::register_method(cls, "depthTextureFormat", reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL) -> uint64_t { return s ? s->desc.depth_fmt : 0; }));
-        objc::register_method(cls, "motionTextureFormat", reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL) -> uint64_t { return s ? s->desc.motion_fmt : 0; }));
-        objc::register_method(cls, "outputTextureFormat", reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL) -> uint64_t { return s ? s->desc.output_fmt : 0; }));
-        objc::register_method(cls, "inputContentMinScale", reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL) -> float { return s ? s->desc.min_scale : 1.0f; }));
-        objc::register_method(cls, "inputContentMaxScale", reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL) -> float { return s ? s->desc.max_scale : 1.0f; }));
-        objc::register_method(cls, "colorProcessingMode", reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL) -> uint64_t { return s ? s->desc.color_processing_mode : 0; }));
+        objc::register_method(cls, "inputWidth", ::machlator::x86::host_fn(+[](S* s, objc::SEL) -> uint64_t { return s ? s->desc.in_w : 0; }));
+        objc::register_method(cls, "inputHeight", ::machlator::x86::host_fn(+[](S* s, objc::SEL) -> uint64_t { return s ? s->desc.in_h : 0; }));
+        objc::register_method(cls, "outputWidth", ::machlator::x86::host_fn(+[](S* s, objc::SEL) -> uint64_t { return s ? s->desc.out_w : 0; }));
+        objc::register_method(cls, "outputHeight", ::machlator::x86::host_fn(+[](S* s, objc::SEL) -> uint64_t { return s ? s->desc.out_h : 0; }));
+        objc::register_method(cls, "colorTextureFormat", ::machlator::x86::host_fn(+[](S* s, objc::SEL) -> uint64_t { return s ? s->desc.color_fmt : 0; }));
+        objc::register_method(cls, "depthTextureFormat", ::machlator::x86::host_fn(+[](S* s, objc::SEL) -> uint64_t { return s ? s->desc.depth_fmt : 0; }));
+        objc::register_method(cls, "motionTextureFormat", ::machlator::x86::host_fn(+[](S* s, objc::SEL) -> uint64_t { return s ? s->desc.motion_fmt : 0; }));
+        objc::register_method(cls, "outputTextureFormat", ::machlator::x86::host_fn(+[](S* s, objc::SEL) -> uint64_t { return s ? s->desc.output_fmt : 0; }));
+        objc::register_method(cls, "inputContentMinScale", ::machlator::x86::host_fn(+[](S* s, objc::SEL) -> float { return s ? s->desc.min_scale : 1.0f; }));
+        objc::register_method(cls, "inputContentMaxScale", ::machlator::x86::host_fn(+[](S* s, objc::SEL) -> float { return s ? s->desc.max_scale : 1.0f; }));
+        objc::register_method(cls, "colorProcessingMode", ::machlator::x86::host_fn(+[](S* s, objc::SEL) -> uint64_t { return s ? s->desc.color_processing_mode : 0; }));
         // MTLTextureUsage the textures need: inputs ShaderRead (1), output ShaderRead|ShaderWrite|RenderTarget (7).
         for (const char* sel : {"colorTextureUsage", "depthTextureUsage", "motionTextureUsage", "reactiveTextureUsage",
                                 "exposureTextureUsage"}) {
-            objc::register_method(cls, sel, reinterpret_cast<objc::IMP>(+[](S*, objc::SEL) -> uint64_t { return 1; }));
+            objc::register_method(cls, sel, ::machlator::x86::host_fn(+[](S*, objc::SEL) -> uint64_t { return 1; }));
         }
-        objc::register_method(cls, "outputTextureUsage", reinterpret_cast<objc::IMP>(+[](S*, objc::SEL) -> uint64_t { return 7; }));
+        objc::register_method(cls, "outputTextureUsage", ::machlator::x86::host_fn(+[](S*, objc::SEL) -> uint64_t { return 7; }));
         objc::register_method(cls, "encodeToCommandBuffer:",
-            reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL, MlrMTLCommandBuffer* cb) { note_other_work(cb); note_beyond_compute(cb); if (s) mtlfx::encode(s, cb); }));
+            ::machlator::x86::host_fn(+[](S* s, objc::SEL, MlrMTLCommandBuffer* cb) { note_other_work(cb); note_beyond_compute(cb); if (s) mtlfx::encode(s, cb); }));
     }
 
     // MTLFXFrameInterpolatorDescriptor / frame interpolator (docs/metalfx_frame_interpolation.md, stage 1).
@@ -193,7 +193,7 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
     using FI = MlrMTLFXFrameInterpolator;
     g_cls_fx_interp_desc = objc::register_class("MTLFXFrameInterpolatorDescriptor", nsobj, sizeof(FD));
     g_cls_fx_interp = objc::register_class("MlrMTLFXFrameInterpolator", nsobj, sizeof(FI));
-    objc::register_method(g_cls_fx_interp, "device", reinterpret_cast<objc::IMP>(+[](FI*, objc::SEL) -> void* { return g_default_device; }));
+    objc::register_method(g_cls_fx_interp, "device", ::machlator::x86::host_fn(+[](FI*, objc::SEL) -> void* { return g_default_device; }));
     objc::register_method(g_cls_fx_interp_desc, "init", default_init_imp<FD>());
     MLR_FX_U64(g_cls_fx_interp_desc, FD, "colorTextureFormat", "setColorTextureFormat:", color_fmt);
     MLR_FX_U64(g_cls_fx_interp_desc, FD, "depthTextureFormat", "setDepthTextureFormat:", depth_fmt);
@@ -206,9 +206,9 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
     MLR_FX_U64(g_cls_fx_interp_desc, FD, "outputHeight", "setOutputHeight:", out_h);
     MLR_FX_OBJ(g_cls_fx_interp_desc, FD, MlrMTLFXScaler, "scaler", "setScaler:", scaler);
     objc::register_class_method(g_cls_fx_interp_desc, "supportsDevice:",
-        reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void*) -> bool { return true; }));
+        ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, void*) -> bool { return true; }));
     objc::register_class_method(g_cls_fx_interp_desc, "supportsMetal4FX:",
-        reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void*) -> bool { return false; }));
+        ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, void*) -> bool { return false; }));
     static auto make_interpolator = [](FD* d) -> void* {
         if (!d) return nullptr;
         FI* f = alloc_with_defaults<FI>(g_cls_fx_interp);
@@ -243,9 +243,9 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
         return f;
     };
     objc::register_method(g_cls_fx_interp_desc, "newFrameInterpolatorWithDevice:",
-        reinterpret_cast<objc::IMP>(+[](FD* d, objc::SEL, void*) -> void* { return make_interpolator(d); }));
+        ::machlator::x86::host_fn(+[](FD* d, objc::SEL, void*) -> void* { return make_interpolator(d); }));
     objc::register_method(g_cls_fx_interp_desc, "newFrameInterpolatorWithDevice:compiler:",
-        reinterpret_cast<objc::IMP>(+[](FD* d, objc::SEL, void*, void*) -> void* { return make_interpolator(d); }));
+        ::machlator::x86::host_fn(+[](FD* d, objc::SEL, void*, void*) -> void* { return make_interpolator(d); }));
 
     MLR_FX_TEX(g_cls_fx_interp, FI, "colorTexture", "setColorTexture:", color);
     MLR_FX_TEX(g_cls_fx_interp, FI, "prevColorTexture", "setPrevColorTexture:", prev_color);
@@ -273,33 +273,33 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
         mlr_float4 c[4];
     };
     objc::register_method(g_cls_fx_interp, "setWorldToViewMatrix:",
-        reinterpret_cast<objc::IMP>(+[](FI* f, objc::SEL, MlrFloat4x4 m) {
+        ::machlator::x86::host_fn_any(reinterpret_cast<void*>(+[](FI* f, objc::SEL, MlrFloat4x4 m) {
             if (!f) return;
             std::memcpy(f->world_to_view, &m, sizeof(f->world_to_view));
             f->has_world_to_view = true;
-        }));
+        })));
     objc::register_method(g_cls_fx_interp, "setViewToClipMatrix:",
-        reinterpret_cast<objc::IMP>(+[](FI* f, objc::SEL, MlrFloat4x4 m) {
+        ::machlator::x86::host_fn_any(reinterpret_cast<void*>(+[](FI* f, objc::SEL, MlrFloat4x4 m) {
             if (!f) return;
             std::memcpy(f->view_to_clip, &m, sizeof(f->view_to_clip));
             f->has_view_to_clip = true;
-        }));
-    objc::register_method(g_cls_fx_interp, "inputWidth", reinterpret_cast<objc::IMP>(+[](FI* f, objc::SEL) -> uint64_t { return f ? mtlfx::interp_in_w(f) : 0; }));
-    objc::register_method(g_cls_fx_interp, "inputHeight", reinterpret_cast<objc::IMP>(+[](FI* f, objc::SEL) -> uint64_t { return f ? mtlfx::interp_in_h(f) : 0; }));
-    objc::register_method(g_cls_fx_interp, "outputWidth", reinterpret_cast<objc::IMP>(+[](FI* f, objc::SEL) -> uint64_t { return f ? mtlfx::interp_out_w(f) : 0; }));
-    objc::register_method(g_cls_fx_interp, "outputHeight", reinterpret_cast<objc::IMP>(+[](FI* f, objc::SEL) -> uint64_t { return f ? mtlfx::interp_out_h(f) : 0; }));
-    objc::register_method(g_cls_fx_interp, "colorTextureFormat", reinterpret_cast<objc::IMP>(+[](FI* f, objc::SEL) -> uint64_t { return f ? f->desc.color_fmt : 0; }));
-    objc::register_method(g_cls_fx_interp, "depthTextureFormat", reinterpret_cast<objc::IMP>(+[](FI* f, objc::SEL) -> uint64_t { return f ? f->desc.depth_fmt : 0; }));
-    objc::register_method(g_cls_fx_interp, "motionTextureFormat", reinterpret_cast<objc::IMP>(+[](FI* f, objc::SEL) -> uint64_t { return f ? f->desc.motion_fmt : 0; }));
-    objc::register_method(g_cls_fx_interp, "outputTextureFormat", reinterpret_cast<objc::IMP>(+[](FI* f, objc::SEL) -> uint64_t { return f ? f->desc.output_fmt : 0; }));
-    objc::register_method(g_cls_fx_interp, "uiTextureFormat", reinterpret_cast<objc::IMP>(+[](FI* f, objc::SEL) -> uint64_t { return f ? f->desc.ui_fmt : 0; }));
+        })));
+    objc::register_method(g_cls_fx_interp, "inputWidth", ::machlator::x86::host_fn(+[](FI* f, objc::SEL) -> uint64_t { return f ? mtlfx::interp_in_w(f) : 0; }));
+    objc::register_method(g_cls_fx_interp, "inputHeight", ::machlator::x86::host_fn(+[](FI* f, objc::SEL) -> uint64_t { return f ? mtlfx::interp_in_h(f) : 0; }));
+    objc::register_method(g_cls_fx_interp, "outputWidth", ::machlator::x86::host_fn(+[](FI* f, objc::SEL) -> uint64_t { return f ? mtlfx::interp_out_w(f) : 0; }));
+    objc::register_method(g_cls_fx_interp, "outputHeight", ::machlator::x86::host_fn(+[](FI* f, objc::SEL) -> uint64_t { return f ? mtlfx::interp_out_h(f) : 0; }));
+    objc::register_method(g_cls_fx_interp, "colorTextureFormat", ::machlator::x86::host_fn(+[](FI* f, objc::SEL) -> uint64_t { return f ? f->desc.color_fmt : 0; }));
+    objc::register_method(g_cls_fx_interp, "depthTextureFormat", ::machlator::x86::host_fn(+[](FI* f, objc::SEL) -> uint64_t { return f ? f->desc.depth_fmt : 0; }));
+    objc::register_method(g_cls_fx_interp, "motionTextureFormat", ::machlator::x86::host_fn(+[](FI* f, objc::SEL) -> uint64_t { return f ? f->desc.motion_fmt : 0; }));
+    objc::register_method(g_cls_fx_interp, "outputTextureFormat", ::machlator::x86::host_fn(+[](FI* f, objc::SEL) -> uint64_t { return f ? f->desc.output_fmt : 0; }));
+    objc::register_method(g_cls_fx_interp, "uiTextureFormat", ::machlator::x86::host_fn(+[](FI* f, objc::SEL) -> uint64_t { return f ? f->desc.ui_fmt : 0; }));
     for (const char* sel : {"colorTextureUsage", "prevColorTextureUsage", "depthTextureUsage", "motionTextureUsage",
                             "uiTextureUsage"}) {
-        objc::register_method(g_cls_fx_interp, sel, reinterpret_cast<objc::IMP>(+[](FI*, objc::SEL) -> uint64_t { return 1; }));
+        objc::register_method(g_cls_fx_interp, sel, ::machlator::x86::host_fn(+[](FI*, objc::SEL) -> uint64_t { return 1; }));
     }
-    objc::register_method(g_cls_fx_interp, "outputTextureUsage", reinterpret_cast<objc::IMP>(+[](FI*, objc::SEL) -> uint64_t { return 7; }));
+    objc::register_method(g_cls_fx_interp, "outputTextureUsage", ::machlator::x86::host_fn(+[](FI*, objc::SEL) -> uint64_t { return 7; }));
     objc::register_method(g_cls_fx_interp, "encodeToCommandBuffer:",
-        reinterpret_cast<objc::IMP>(+[](FI* f, objc::SEL, MlrMTLCommandBuffer* cb) { note_other_work(cb); note_beyond_compute(cb); if (f) mtlfx::interpolate_encode(f, cb); }));
+        ::machlator::x86::host_fn(+[](FI* f, objc::SEL, MlrMTLCommandBuffer* cb) { note_other_work(cb); note_beyond_compute(cb); if (f) mtlfx::interpolate_encode(f, cb); }));
 #undef MLR_FX_U64
 #undef MLR_FX_BOOL
 #undef MLR_FX_F32

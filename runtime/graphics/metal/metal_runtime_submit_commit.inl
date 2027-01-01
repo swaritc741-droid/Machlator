@@ -236,7 +236,11 @@ void cb_commit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
 void cb_commit(MlrMTLCommandBuffer* cb, objc::SEL) {
     if (!cb || !g_vk || cb->committed.exchange(true, std::memory_order_acq_rel)) return;
     cb->commit_call_ns = mono_now_ns();
-    mirrors::flush();
+    if (cb->cmd.raw != VK_NULL_HANDLE || cb->chunk_n > 0 || cb->readback != nullptr ||
+        cb->has_render.load(std::memory_order_relaxed) || cb->has_compute.load(std::memory_order_relaxed) ||
+        cb->signals_event) {
+        mirrors::flush();
+    }
     cb->status.store(2, std::memory_order_release);  // MTLCommandBufferStatusCommitted, also while it is held below
     // Behind a buffer the game enqueued earlier and has not committed yet: submitted when that one is (enqueue_order).
     const bool held = enqueue_order::hold(cb) || !cb_commit_now(cb);
@@ -314,6 +318,7 @@ void cb_number_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_submit_mtx) {
     cb->submit_ns = mono_now_ns();
     mirrors::on_commit(cb, cb->submit_seq);
     host_read_on_commit(cb);  // its copies for the CPU now carry this number (getBytes: waits for it)
+    surface_pictures::numbered(cb);
     low_latency::note_commit(cb->submit_seq, cb->submit_ns, cb->pending_present != nullptr);
     queue_ahead::on_number(cb);
     frame_probe::on_commit(cb);

@@ -11,6 +11,8 @@
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../x86/exceptions.hpp"
+#include "../x86/guest.hpp"
 
 // LLVM libunwind (linked into this library with libc++abi): registration of frame information that no loaded ELF
 // module describes.
@@ -199,6 +201,11 @@ using IterateFn = int (*)(int (*)(dl_phdr_info*, size_t, void*), void*);
 
 }  // namespace
 
+void add_code_unwind(uintptr_t start, size_t size, uintptr_t fde) {
+    std::vector<std::pair<uintptr_t, uintptr_t>> fdes{{start, fde}};
+    if (!add_image_module(start, size, fdes)) __unw_add_dynamic_fde(fde);
+}
+
 int iterate_host_modules(int (*cb)(dl_phdr_info*, size_t, void*), void* data) {
     static const auto system = reinterpret_cast<IterateFn>(::dlsym(::dlopen("libdl.so", RTLD_NOW), "dl_iterate_phdr"));
     return system ? system(cb, data) : 0;
@@ -223,6 +230,29 @@ void register_image_unwind(const LoadedImage& img) {
     std::vector<Func> funcs;
     std::vector<uint32_t> pers_got;
     uint32_t end_off = 0;
+    if (x86::active()) {  // its frames are on the program's own stack: x86/exceptions.cpp goes over them
+        x86::UnwindImage own;
+        own.name = name;
+        own.base = img.base;
+        own.lo = img.span_start;
+        own.hi = span_end;
+        if (ui && read_compact_table(Reader{ui, static_cast<size_t>(us->size)}, funcs, pers_got, end_off)) {
+            own.functions.reserve(funcs.size());
+            for (const Func& f : funcs) own.functions.push_back({f.off, f.enc, (f.enc & kHasLsda) ? f.lsda : 0});
+            own.end = end_off;
+            for (uint32_t got : pers_got) own.personalities.push_back(img.base + got);
+        }
+        if (const ParsedSection* es = img.parsed.find_section("__TEXT", "__eh_frame")) {
+            if (const uint8_t* eh = host(es->addr, es->size)) {
+                own.eh_frame = reinterpret_cast<uintptr_t>(eh);
+                own.eh_frame_size = es->size;
+            }
+        }
+        MLR_LOGI(kTag, "Unwind tables for %s: %zu compact entries, %llu bytes of __eh_frame (Intel)", name, own.functions.size(),
+                 static_cast<unsigned long long>(own.eh_frame_size));
+        if (!own.functions.empty() || own.eh_frame) x86::add_unwind_image(std::move(own));
+        return;
+    }
     if (ui && read_compact_table(Reader{ui, static_cast<size_t>(us->size)}, funcs, pers_got, end_off)) {
         compact_entries = funcs.size();
         // Personality routines: the image's GOT slots, already bound by the loader.

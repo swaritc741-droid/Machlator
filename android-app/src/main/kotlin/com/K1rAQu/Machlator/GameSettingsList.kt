@@ -24,6 +24,7 @@ class GameSettingsList(private val activity: Activity, private val ui: UiKit, pr
         fun rebuild()
         fun compileNow()
         fun clearCache()
+        fun deleteTranslatedCode()
         fun installDriver()
         fun deleteDriver(d: DriverStore.Driver)
         /** Leaves for a page of the library's screen. */
@@ -419,6 +420,10 @@ class GameSettingsList(private val activity: Activity, private val ui: UiKit, pr
             LiveSettings.COMPILE_BALANCED, { live.compileMode }) { live.compileMode = it }
         add("now", str(R.string.compile_now), Control.Action { host.compileNow() })
         add("cache", str(R.string.clear_cache), Control.Action(danger = true) { host.clearCache() })
+        add("x86c", str(R.string.translated_code_delete), Control.Action(danger = true) { host.deleteTranslatedCode() }, {
+            val bytes = setup.translatedCodeBytes
+            if (bytes == 0L) str(R.string.translated_code_none) else str(R.string.translated_code_note, sizeText(bytes))
+        }) { game.intelOnly }
         fun stubs() = setup.gpuFaults.any { it.value >= 2 }
         fun faults() = str(if (stubs()) R.string.shaders_disabled_after_gpu_faults_the_2 else R.string.shaders_suspected_in_gpu_faults) +
             str(R.string.a_reset_brings_them_back_if, setup.gpuFaults.entries.joinToString("\n") { (k, n) ->

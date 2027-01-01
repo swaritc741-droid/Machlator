@@ -103,9 +103,13 @@ static std::vector<game::ImageHook>& image_hooks() {
 static std::vector<std::pair<uintptr_t, uintptr_t>> g_fault_ranges;
 namespace game {
 void register_launch_args_hook(LaunchArgsHook hook) { launch_hooks().push_back(hook); }
-void register_image_hook(ImageHook hook) { image_hooks().push_back(hook); }
+void register_image_hook(ImageHook hook, HookFor) { image_hooks().push_back(hook); }
 }  // namespace game
 namespace darwin {
+namespace detail {
+std::atomic<void (*)() noexcept> g_before_sleep{nullptr};
+std::atomic<bool> g_count_waits{false};
+}
 void add_guest_fault_range(uintptr_t start, uintptr_t end) { g_fault_ranges.emplace_back(start, end); }
 void set_dlsym_hook(const std::string& image, DlsymHookFn fn) { g_dlsym_hooks.emplace_back(image, fn); }
 std::string remap_darwin_path(const char* p) { return p ? p : ""; }
@@ -272,6 +276,108 @@ struct Block {
 };
 
 // ---------------------------------------------------------------------------------------------------------------------
+// StoreKit without a store: an answer to every request, in StoreKit's order and on the main queue, and nothing sold.
+static std::vector<std::string> g_store_said;
+static void* g_store_response = nullptr;  // the game keeps it
+static void* store_delegate() {
+    static objc::ObjcClass* c = [] {
+        auto* k = objc::register_class("TestStoreDelegate", static_cast<objc::ObjcClass*>(cls("NSObject")), sizeof(objc::ObjcObject));
+        objc::register_method(k, "productsRequest:didReceiveResponse:", reinterpret_cast<objc::IMP>(+[](void*, SEL, void*, void* r) {
+            g_store_said.push_back("response " + std::to_string(msg<uint64_t>(msg(r, "products"), "count")) + "/" +
+                                   std::to_string(msg<uint64_t>(msg(r, "invalidProductIdentifiers"), "count")));
+            g_store_response = msg(r, "retain");
+        }));
+        objc::register_method(k, "requestDidFinish:", reinterpret_cast<objc::IMP>(+[](void*, SEL, void*) { g_store_said.push_back("finish"); }));
+        objc::register_method(k, "request:didFailWithError:", reinterpret_cast<objc::IMP>(+[](void*, SEL, void*, void* e) {
+            g_store_said.push_back("fail " + text(msg(e, "domain")) + " " + std::to_string(msg<int64_t>(e, "code")));
+        }));
+        return k;
+    }();
+    return objc::alloc_object(c, sizeof(objc::ObjcObject));
+}
+static std::string store_said() {
+    std::string o;
+    for (auto& x : g_store_said) o += (o.empty() ? "" : ", ") + x;
+    g_store_said.clear();
+    return o;
+}
+static void* products_request(void* ids, void* delegate) {
+    void* r = msg(msg(cls("SKProductsRequest"), "alloc"), "initWithProductIdentifiers:", ids);
+    msg<void>(r, "setDelegate:", delegate);
+    return r;
+}
+static void test_storekit() {
+    const void* two[2] = {str("a.one"), str("a.two")};
+    void* ids = msg(cls("NSSet"), "setWithArray:", msg(cls("NSArray"), "arrayWithObjects:count:", static_cast<const void*>(two), uint64_t{2}));
+    msg(ids, "retain");
+    const int64_t ids_held = objc::retain_count(static_cast<objc::ObjcObject*>(ids));
+    void* d = store_delegate();
+
+    void* r = products_request(ids, d);
+    CHECK(msg(r, "delegate") == d);
+    msg<void>(r, "start");
+    CHECK_TEXT(store_said(), "");  // not inside -start
+    msg<void>(r, "release");       // a game that keeps no request of its own still gets the answer
+    darwin_dispatch_drain_main_queue();
+    CHECK_TEXT(store_said(), "response 0/2, finish");
+    CHECK(objc::retain_count(static_cast<objc::ObjcObject*>(ids)) == ids_held);  // the request and its set are gone
+    CHECK(objc::retain_count(static_cast<objc::ObjcObject*>(g_store_response)) == 1);  // the game's reference alone
+    msg<void>(g_store_response, "release");
+
+    r = products_request(ids, d);
+    msg<void>(r, "start");
+    msg<void>(r, "cancel");
+    darwin_dispatch_drain_main_queue();
+    CHECK_TEXT(store_said(), "");
+    msg<void>(r, "release");
+
+    // A receipt refresh says that it failed: a game told "done" would read the same receipt and ask again.
+    r = msg(msg(cls("SKReceiptRefreshRequest"), "alloc"), "initWithReceiptProperties:", static_cast<void*>(nullptr));
+    msg<void>(r, "setDelegate:", d);
+    msg<void>(r, "start");
+    darwin_dispatch_drain_main_queue();
+    CHECK_TEXT(store_said(), "fail SKErrorDomain 0");
+    msg<void>(r, "release");
+
+    CHECK(!msg<bool>(cls("SKPaymentQueue"), "canMakePayments"));
+    CHECK(msg<uint64_t>(msg(msg(cls("SKPaymentQueue"), "defaultQueue"), "transactions"), "count") == 0);
+    void* pay = msg(msg(cls("SKMutablePayment"), "alloc"), "init");
+    msg<void>(pay, "setProductIdentifier:", const_cast<void*>(two[0]));
+    CHECK_TEXT(text(msg(pay, "productIdentifier")), "a.one");
+    CHECK(msg<int64_t>(pay, "quantity") == 1);
+    msg<void>(pay, "release");
+
+    // An ARC program keeps the response past the pool of the answer: its lists are still there.
+    objc::set_arc_program(true);
+    {
+        objc::AutoreleasePoolScope inner;
+        r = products_request(ids, d);
+        msg<void>(r, "start");
+        darwin_dispatch_drain_main_queue();
+        msg<void>(r, "release");
+    }
+    std::vector<void*> fill;
+    for (int i = 0; i < 64; ++i) fill.push_back(msg(msg(cls("NSMutableArray"), "alloc"), "init"));
+    void* kept = msg(g_store_response, "invalidProductIdentifiers");
+    CHECK(std::find(fill.begin(), fill.end(), kept) == fill.end());
+    CHECK(msg<uint64_t>(kept, "count") == 2);
+    for (void* a : fill) msg<void>(a, "release");
+    msg<void>(g_store_response, "release");
+    objc::set_arc_program(false);
+    CHECK_TEXT(store_said(), "response 0/2, finish");
+
+    // The delegate goes while the answer is on its way.
+    void* gone = store_delegate();
+    r = products_request(ids, gone);
+    msg<void>(r, "start");
+    msg<void>(gone, "release");
+    CHECK(msg(r, "delegate") == nullptr);
+    darwin_dispatch_drain_main_queue();
+    CHECK_TEXT(store_said(), "");
+    msg<void>(r, "release");
+    msg<void>(d, "release");
+}
+
 static void test_literals() {
     // __objc_arrayobj of an image, with the class pointer already bound.
     static void* objects[] = {str("one"), str("two"), str("three")};
@@ -1620,6 +1726,38 @@ static int form_id_of_kind(const char* kind) {
     const size_t id = at == std::string::npos ? at : g_form.rfind("{\"id\":", at);
     return id == std::string::npos ? -1 : std::atoi(g_form.c_str() + id + 6);
 }
+// SDL's window, asked for at another size than the screen's: SDL hears inside -setFrame:display: that it is the screen all
+// the same. Another program's window hears nothing, nor does one that asks for the screen's size, and one that never stops
+// asking is answered eight times.
+static int g_sdl_resizes = 0;
+static Rect g_sdl_size{};
+static void test_sdl_window() {
+    ObjcClass* listener = game_class("Test_WindowListener", "NSObject");
+    objc::register_method(listener, "windowDidResize:", reinterpret_cast<IMP>(+[](void*, SEL, void* note) {
+        ++g_sdl_resizes;
+        void* const w = msg(note, "object");  // the method called straight: see the top of this file
+        const SEL frame = objc::register_selector("frame");
+        g_sdl_size = reinterpret_cast<Rect (*)(void*, SEL)>(mlr_objc_lookup_imp(w, frame))(w, frame);
+    }));
+    game_class("SDLTestWindow", "NSWindow");
+    game_class("OtherTestWindow", "NSWindow");
+    const Rect screen{0.0, 0.0, 2560.0, 1440.0};
+    void* delegate = msg(msg(cls("Test_WindowListener"), "alloc"), "init");
+    void* sdl = msg(msg(cls("SDLTestWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:", screen, uint64_t{3}, uint64_t{2}, false);
+    void* other = msg(msg(cls("OtherTestWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:", screen, uint64_t{3}, uint64_t{2}, false);
+    msg<void>(sdl, "setDelegate:", delegate);
+    msg<void>(other, "setDelegate:", delegate);
+    msg<void>(other, "setFrame:display:", Rect{100.0, 100.0, 800.0, 600.0}, true);
+    msg<void>(sdl, "setFrame:display:", screen, true);
+    CHECK(g_sdl_resizes == 0);
+    msg<void>(sdl, "setFrame:display:", Rect{100.0, 100.0, 800.0, 600.0}, true);
+    CHECK(g_sdl_resizes == 1);
+    CHECK(g_sdl_size.w == 2560.0 && g_sdl_size.h == 1440.0);
+    for (int i = 0; i < 40; ++i) msg<void>(sdl, "setFrame:display:", Rect{100.0, 100.0, 800.0, 600.0}, true);
+    CHECK(g_sdl_resizes >= 8 && g_sdl_resizes <= 16);  // 16: the ten seconds ended in between
+    msg<void>(sdl, "setMouseConfinementRect:", Rect{0.0, 0.0, 10.0, 10.0});
+}
+
 static void test_forms() {
     fw::set_ui_form_sink(+[](const char* json) {
         g_form = json;
@@ -1788,6 +1926,105 @@ static void test_polled_pad() {
     turns({});
     CHECK(!msg<bool>(msg(pad(), "buttonA"), "isPressed"));
     msg<void>(keys, "setKeyChangedHandler:", static_cast<void*>(nullptr));
+}
+
+// The pad as UE4 of Oceanhorn 2 reads it (issue 251): one -capture taken when the pad appears, the live elements compared with
+// it at every frame, then the capture told what they were. A stick let go has to be a change as well.
+static void test_kept_pad_state() {
+    const auto turns = [](const fw::VirtualGamepadState& st) {
+        fw::set_virtual_gamepad_state(st);
+        for (int i = 0; i < 40; ++i) {
+            objc::AutoreleasePoolScope pool;
+            fw::main_run_loop_tick();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    };
+    const auto x_of = [](void* gamepad) { return msg<float>(msg(msg(gamepad, "leftThumbstick"), "xAxis"), "value"); };
+    const auto a_of = [](void* gamepad) { return msg<bool>(msg(gamepad, "buttonA"), "isPressed"); };
+    void* const pad = msg(msg(cls("GCController"), "controllers"), "firstObject");
+    void* const live = msg(pad, "extendedGamepad");
+    turns({});
+    void* const taken = msg(msg(pad, "capture"), "retain");
+    void* const kept = msg(taken, "extendedGamepad");
+    CHECK(kept && kept != live && x_of(kept) == 0.0f && !a_of(kept));
+
+    fw::VirtualGamepadState st{};
+    st.lx = 0.5f;
+    st.buttons = 1u << fw::kVgpA;
+    turns(st);
+    CHECK(x_of(live) == 0.5f && a_of(live) && x_of(kept) == 0.0f && !a_of(kept));
+    st.lx = 1.0f;
+    turns(st);  // came in after the game had read the stick: the next frame's change, not a part of this state
+    msg<void>(kept, "setStateFromExtendedGamepad:", live);
+    CHECK(x_of(kept) == 0.5f && a_of(kept));
+    CHECK(x_of(live) == 1.0f);
+    msg<void>(kept, "setStateFromExtendedGamepad:", live);
+    CHECK(x_of(kept) == 1.0f);
+    turns({});
+    CHECK(x_of(live) == 0.0f && !a_of(live) && x_of(kept) == 1.0f && a_of(kept));
+    // Its values are the game's, however many captures come after it.
+    for (int i = 0; i < 100; ++i) {
+        objc::AutoreleasePoolScope pool;
+        CHECK(msg(pad, "capture") != taken);
+    }
+    CHECK(x_of(kept) == 1.0f && a_of(kept));
+    msg<void>(live, "setStateFromExtendedGamepad:", kept);  // a real pad is not told
+    CHECK(x_of(live) == 0.0f && !a_of(live));
+    void* const own = msg(msg(cls("GCController"), "controllerWithExtendedGamepad"), "extendedGamepad");
+    CHECK(own && own != live && own != kept && x_of(own) == 0.0f);
+    msg<void>(own, "setStateFromExtendedGamepad:", kept);
+    CHECK(x_of(own) == 1.0f && a_of(own));
+    msg<void>(kept, "setStateFromExtendedGamepad:", live);
+    CHECK(x_of(kept) == 0.0f && !a_of(kept) && x_of(own) == 1.0f);
+    msg<void>(taken, "release");
+}
+
+// The parts of a date, a date made of parts, a date written out (all three in the phone's time zone), and a notification the
+// game makes itself.
+static void test_dates_and_own_notifications() {
+    void* const calendar = msg(cls("NSCalendar"), "currentCalendar");
+    const std::time_t at = 1700000000;
+    std::tm tm{};
+    localtime_r(&at, &tm);
+    void* const date = msg(cls("NSDate"), "dateWithTimeIntervalSince1970:", static_cast<double>(at) + 0.25);
+    const uint64_t day = 1u << 2 | 1u << 3 | 1u << 4, clock = 1u << 5 | 1u << 6 | 1u << 7;
+    void* const parts = msg(calendar, "components:fromDate:", day | clock, date);
+    CHECK(msg<int64_t>(parts, "year") == tm.tm_year + 1900 && msg<int64_t>(parts, "month") == tm.tm_mon + 1 &&
+          msg<int64_t>(parts, "day") == tm.tm_mday && msg<int64_t>(parts, "hour") == tm.tm_hour &&
+          msg<int64_t>(parts, "minute") == tm.tm_min && msg<int64_t>(parts, "second") == tm.tm_sec);
+    CHECK(msg<int64_t>(parts, "weekday") == INT64_MAX);  // not asked for
+    CHECK(msg<int64_t>(calendar, "component:fromDate:", uint64_t{1u << 9}, date) == tm.tm_wday + 1);
+    CHECK(msg<double>(msg(calendar, "dateFromComponents:", parts), "timeIntervalSince1970") == static_cast<double>(at));
+    void* const own = msg(msg(cls("NSDateComponents"), "alloc"), "init");
+    CHECK(msg<int64_t>(own, "year") == INT64_MAX);
+    msg<void>(own, "setYear:", int64_t{2001});
+    msg<void>(own, "setMonth:", int64_t{2});
+    msg<void>(own, "setDay:", int64_t{3});
+    void* const made = msg(calendar, "dateFromComponents:", own);
+    CHECK(msg<int64_t>(calendar, "component:fromDate:", uint64_t{1u << 4}, made) == 3 &&
+          msg<int64_t>(calendar, "component:fromDate:", uint64_t{1u << 5}, made) == 0);
+    msg<void>(own, "release");
+    CHECK(msg(calendar, "components:fromDate:", day, static_cast<void*>(nullptr)) == nullptr);
+
+    void* const format = msg(msg(cls("NSDateFormatter"), "alloc"), "init");
+    msg<void>(format, "setDateFormat:", str("yyyy-MM-dd HH:mm:ss"));
+    char want[32];
+    std::strftime(want, sizeof(want), "%Y-%m-%d %H:%M:%S", &tm);
+    CHECK_TEXT(text(msg(format, "stringFromDate:", date)), want);
+    msg<void>(format, "release");
+
+    void* kept = nullptr;
+    void* const object = msg(msg(cls("NSObject"), "alloc"), "init");
+    {
+        objc::AutoreleasePoolScope pool;
+        kept = msg(msg(cls("NSNotification"), "notificationWithName:object:", str("MachlatorTest"), object), "retain");
+    }
+    CHECK_TEXT(text(msg(kept, "name")), "MachlatorTest");
+    CHECK(msg(kept, "object") == object && msg(kept, "userInfo") == nullptr);
+    CHECK(objc::retain_count(static_cast<objc::ObjcObject*>(object)) == 2);
+    msg<void>(kept, "release");
+    CHECK(objc::retain_count(static_cast<objc::ObjcObject*>(object)) == 1);
+    msg<void>(object, "release");
 }
 
 // The pad through -[GCController input] (macOS 14), as NX2Apple's front end takes it: no player index until a press has come,
@@ -2980,8 +3217,9 @@ static void test_sound_nodes() {
     s_buffer = planar;
     static Block again{nullptr, 0, 0, reinterpret_cast<void*>(+[](void* self, int64_t type) {
                            if (type != 1) return;
-                           ++g_unit.handled;
+                           // Counted last: whoever sees the count knows the next buffer is in.
                            if (g_unit.feed) msg<void>(s_player, "scheduleBuffer:completionCallbackType:completionHandler:", s_buffer, int64_t{1}, self);
+                           ++g_unit.handled;
                        }), nullptr};
     for (int i = 0; i < 2; ++i) msg<void>(player, "scheduleBuffer:completionCallbackType:completionHandler:", planar, int64_t{1}, &again);
     CHECK(!msg<bool>(player, "isPlaying"));
@@ -3007,11 +3245,12 @@ static void test_sound_nodes() {
     graph.render(out.data(), 480, 48000);
     CHECK(out[0] == 0.25f && g_unit.renders == 41);
     // A stop hands both buffers back, and the handler that is running may schedule more: those wait for the next play.
+    for (int w = 0; w < 500 && g_unit.handled < 42 * 480 / 1024; ++w) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     g_unit.feed = false;
     const int handled = g_unit.handled;
     msg<void>(player, "stop");
     for (int w = 0; w < 500 && g_unit.handled < handled + 2; ++w) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    CHECK(g_unit.handled == handled + 2);
+    CHECK_TEXT(std::to_string(handled) + " + " + std::to_string(g_unit.handled - handled), "19 + 2");
     msg<void>(engine, "stop");
     CHECK(!graph.active() && !msg<bool>(engine, "isRunning"));
     msg<void>(engine, "detachNode:", player);
@@ -3021,6 +3260,48 @@ static void test_sound_nodes() {
     msg<void>(effect, "release");
     msg<void>(mixer, "release");
     CHECK(!graph.has(effect) && !graph.has(mixer));
+}
+
+// The functions of CoreFoundation and Foundation that programs of older Macs call.
+static void test_older_core_functions() {
+    const char* cf = "CoreFoundation";
+    struct Range {
+        long at, length;
+    };
+    // Data that changes.
+    void* d = sym<void* (*)(void*, long)>(cf, "_CFDataCreateMutable")(nullptr, 0);
+    const auto length = sym<long (*)(const void*)>(cf, "_CFDataGetLength");
+    const auto bytes = sym<const uint8_t* (*)(const void*)>(cf, "_CFDataGetBytePtr");
+    const auto now = [&] { return std::string(reinterpret_cast<const char*>(bytes(d)), static_cast<size_t>(length(d))); };
+    sym<void (*)(void*, const uint8_t*, long)>(cf, "_CFDataAppendBytes")(d, reinterpret_cast<const uint8_t*>("abcdef"), 6);
+    sym<void (*)(void*, Range, const uint8_t*, long)>(cf, "_CFDataReplaceBytes")(d, Range{1, 2}, reinterpret_cast<const uint8_t*>("XYZ"), 3);
+    CHECK_TEXT(now(), "aXYZdef");
+    sym<void (*)(void*, Range)>(cf, "_CFDataDeleteBytes")(d, Range{0, 1});
+    CHECK_TEXT(now(), "XYZdef");
+    sym<void (*)(void*, long)>(cf, "_CFDataSetLength")(d, 2);
+    CHECK_TEXT(now(), "XY");
+    sym<void (*)(void*, long)>(cf, "_CFDataIncreaseLength")(d, 2);
+    CHECK(length(d) == 4 && now() == std::string("XY\0\0", 4));
+
+    // A file on this machine, named the long way.
+    void* url = msg(cls("NSURL"), "URLWithString:", str("file://localhost/Library/A%20B"));
+    CHECK_TEXT(text(msg(url, "path")), "/Library/A B");
+    CHECK_TEXT(text(msg(msg(cls("NSURL"), "URLWithString:", str("file:///Library")), "path")), "/Library");
+    CHECK_TEXT(text(msg(msg(cls("NSURL"), "URLWithString:", str("http://localhost/x")), "host")), "localhost");
+
+    // The only program that runs is this one.
+    void* self = msg(cls("NSRunningApplication"), "currentApplication");
+    void* id = msg(self, "bundleIdentifier");
+    CHECK_TEXT(text(id), text(msg(msg(cls("NSBundle"), "mainBundle"), "bundleIdentifier")));
+    CHECK(msg<uint64_t>(msg(cls("NSRunningApplication"), "runningApplicationsWithBundleIdentifier:", id), "count") == 1);
+    CHECK(msg<uint64_t>(msg(cls("NSRunningApplication"), "runningApplicationsWithBundleIdentifier:", str("some.other")), "count") == 0);
+
+    // No main nib, no menu; what the program sets is kept.
+    void* app = msg(cls("NSApplication"), "sharedApplication");
+    CHECK(msg(app, "mainMenu") == nullptr);
+    void* help = msg(cls("NSMenu"), "new");
+    msg<void>(app, "setHelpMenu:", help);
+    CHECK(msg(app, "helpMenu") == help);
 }
 
 int main(int argc, char** argv) {
@@ -3039,6 +3320,7 @@ int main(int argc, char** argv) {
     fw::register_foundation_extras(g_resolver);
     objc::AutoreleasePoolScope pool;
     test_literals();
+    test_storekit();
     test_nsdata_no_copy();
     test_protocols();
     test_dictionary_keys();
@@ -3061,6 +3343,8 @@ int main(int argc, char** argv) {
     test_quick_clicks();
     test_polled_pad();
     test_live_pad_input();
+    test_kept_pad_state();
+    test_dates_and_own_notifications();
     test_controller_plugin(std::string(argv[1]) + "/..");
     test_cloudkit();
     test_typed_text();
@@ -3075,6 +3359,8 @@ int main(int argc, char** argv) {
     test_own_containers();
     test_arc_program(std::string(argv[1]) + "/..");
     test_steered_rumble();
+    test_sdl_window();
+    test_older_core_functions();
     g_log.clear();
     test_forms();
     test_file_handles(std::string(argv[1]) + "/..");

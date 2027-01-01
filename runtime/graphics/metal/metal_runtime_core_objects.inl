@@ -56,6 +56,7 @@ constexpr uint32_t kTexSwizzleIdentity = 0x05040302u;
 
 struct MlrMTLTexture : objc::ObjcObject {
     MlrMTLDevice* device = nullptr;
+    void* heap = nullptr;  // retained MlrMTLHeap* when allocated from an MTLHeap
     vk::VkAllocatedImage vk_img{};
     VkImageView array_view = VK_NULL_HANDLE;
     uint64_t mtl_pixel_format = 80;  // BGRA8Unorm
@@ -155,6 +156,10 @@ struct MlrMTLTexture : objc::ObjcObject {
     // is such a texture once more, the image is `parent`'s (heap_twin_of). To the game that one is not its parent.
     const void* listed_heap = nullptr;
     bool heap_twin = false;
+    // newTextureWithDescriptor:iosurface:plane: only, not its views: the surface (held) and which of its planes. The image is
+    // `parent`'s, the texture the surface keeps.
+    objc::ObjcObject* iosurface = nullptr;
+    uint64_t iosurface_plane = 0;
     // CPU copy of level 0 / layer 0 of a Shared or Managed texture (Metal: the CPU reads it with getBytes:): filled in
     // the command buffer of every blit copy into the texture, tightly packed rows of cpu_shadow_bpp-byte texels. Created
     // at the first such copy (under g_cpu_shadow_mtx: copies are recorded on several threads), released with the
@@ -188,6 +193,16 @@ inline void tex_cpu_copy_whole(MlrMTLTexture* t) { __atomic_store_n(&t->cpu_shad
 constexpr uint8_t kTexOwnImageRef = 1;     // holds a reference on vk_img.image (g_image_owners)
 constexpr uint8_t kTexOwnSlot = 2;         // gpu_id's bindless slot returns to the free list on release
 constexpr uint8_t kTexOwnTbufBacking = 4;  // holds a reference on tbuf_backing, dropped on release
+
+inline void tex_hold_heap(MlrMTLTexture* t) {
+    if (t && t->heap) objc::retain_object(static_cast<objc::ObjcObject*>(t->heap));
+}
+inline void tex_drop_heap(MlrMTLTexture* t) {
+    if (!t || !t->heap) return;
+    void* h = t->heap;
+    t->heap = nullptr;
+    objc::release_object(static_cast<objc::ObjcObject*>(h));
+}
 
 // Layout a texture rests in between commands (sampling/storage access happen in this layout).
 VkImageLayout tex_home_layout(const MlrMTLTexture* t) {
@@ -505,6 +520,7 @@ struct MlrMTLRenderPipelineState : objc::ObjcObject {
     VkRenderPass render_pass = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;  // g_fetch_pipeline_layout when `fetch`
     bool fetch = false;  // the fragment function reads color attachments (framebuffer fetch): set kFetchSet per draw
+    bool writes_colour = false;  // its draws can change a colour attachment
     // The pipeline for the descriptor's formats. A background thread may still be building it after
     // newRenderPipelineState returned (metal_runtime_pso_compile_pool.inl): read through render_pso_main_pipeline().
     CompileSlot<VkPipeline> main;
@@ -654,6 +670,10 @@ struct CmdHandle {
     bool operator!=(VkCommandBuffer c) const { return raw != c; }
 };
 
+struct SurfaceDraw {  // metal_runtime_surface_picture.inl
+    MlrMTLTexture* tex;  // retained
+    std::shared_ptr<SurfacePicture> picture;
+};
 struct Bg3Frame;  // metal_runtime_bg3fx.inl
 struct MlrMTLCommandBuffer : objc::ObjcObject {
     Bg3Frame* bg3 = nullptr;  // the passes of Baldur's Gate 3 followed in this command buffer (bg3fx); null otherwise
@@ -693,6 +713,7 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     uint32_t pc_known = 0;
     int32_t cur_prim_topology = -1;
     int32_t cur_prim_restart = -1;
+    FetchOrder fetch_order{};  // of the fetch pass being recorded (fetch_order_locked)
     // A draw without rasterization was recorded (its vertex function writes memory) and no barrier since that a vertex
     // function's reads wait for (icb::render_memory_barrier).
     bool vertex_writes = false;
@@ -728,6 +749,8 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // uploads or with compute_finish_pending / xfer_pending: its first copy flushes those, and each of them closes it.
     // Same guard as compute_finish_pending.
     ReadbackRun<VkBufferImageCopy>* readback = nullptr;
+    // IOSurfaces it draws into that OpenGL shows (metal_runtime_surface_picture.inl): made at the first one, freed like that.
+    std::vector<SurfaceDraw>* surface_draws = nullptr;
     bool readback_open() const { return readback && !readback->empty(); }
     uint32_t swap_passes = 0;  // render passes targeting a swapchain image in this command buffer
     // Something was recorded into `cmd` (or an earlier chunk) with a swapchain image's own handles: a pass into it, a

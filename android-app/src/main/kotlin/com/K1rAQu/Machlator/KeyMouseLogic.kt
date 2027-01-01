@@ -38,6 +38,23 @@ object PointerSources {
 }
 
 /**
+ * Whether a device has something of a game controller, by its sources and axes (InputDevice.SOURCE_*, MotionEvent.AXIS_*).
+ * Android calls every device with an absolute axis a joystick, also one whose only axis is the volume (ABS_VOLUME, told as
+ * AXIS_GENERIC_1): the media keys of many USB keyboards and of the receivers of wireless mice. Issue 273: such a receiver was
+ * "a controller", and the mouse behind it, with the same USB numbers, passed for that controller's touchpad and was left out.
+ */
+object PadSources {
+    const val GAMEPAD = 0x401
+    const val JOYSTICK = 0x1000010
+
+    // X, Y, Z, RX, RY, RZ, HAT_X, HAT_Y, LTRIGGER, RTRIGGER, THROTTLE, RUDDER, WHEEL, GAS, BRAKE
+    private val STICKS = intArrayOf(0, 1, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23)
+
+    fun isPad(sources: Int, hasAxis: (Int) -> Boolean): Boolean =
+        sources and GAMEPAD == GAMEPAD || sources and JOYSTICK == JOYSTICK && STICKS.any(hasAxis)
+}
+
+/**
  * The Mac key (MacKeys: kVK_*) at the place of a key. Android passes on the kernel's own code of the key
  * (KeyEvent.getScanCode: KEY_* of linux/input-event-codes.h), which names the place on the keyboard whatever is printed
  * on it, and so does a Mac's key code. The same table as linux/host/host_input.cpp, with the keys only PC and ISO / JIS

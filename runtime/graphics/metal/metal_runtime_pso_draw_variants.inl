@@ -112,6 +112,7 @@ VkPipeline compile_draw_variant(const GfxBuild& b) {
         gpci.pStages = stages;
         gpci.layout = b.layout;
         gpci.renderPass = b.rp;
+        gpci.flags |= careful_flags(b.vs.fn, merged ? b.fs.fn : nullptr);
         InflightPipeline* inflight = inflight_begin();
         if (inflight) {
             std::snprintf(inflight->desc, sizeof(inflight->desc), "%s variant vertex=%s fragment=%s", merged ? "merged draws" : "occlusion mark",

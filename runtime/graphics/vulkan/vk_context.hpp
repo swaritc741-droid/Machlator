@@ -263,6 +263,9 @@ public:
     bool create_dmabuf_image(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
                              VkAllocatedImage& out_img, SharedImage& out);
     bool dma_buf_export() const { return has_dmabuf_export_; }
+    // The next wait for `semaphore` (which no queue uses now) is for the sync_file `fd`, for that once; true: the fd is the
+    // driver's from here on. False, the fd still the caller's: refused, or a driver without it.
+    bool import_ready_fd(VkSemaphore semaphore, int fd);
     // For a driver without dma-bufs (Qualcomm's own): the memory as an opaque fd where the driver exports it (else fd is
     // -1) and mapped where the CPU may see it (else null). False when neither is to be had.
     bool create_linear_shared_image(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
@@ -844,6 +847,7 @@ private:
     bool has_buffer_atomic64_ = false;
     bool has_dmabuf_export_ = false;
     bool has_memory_fd_ = false;  // VK_KHR_external_memory_fd is enabled
+    bool has_ready_fd_ = false;   // VK_KHR_external_semaphore_fd is, and the driver imports sync_files
     bool sparse_heaps_ = false;              // see sparse_heaps()
     bool heap_ranges_ = false;               // see heap_ranges()
     bool heap_ranges_hold(bool bda);         // tried out on the GPU in init(), before the device is made

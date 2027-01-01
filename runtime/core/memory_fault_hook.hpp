@@ -45,6 +45,14 @@ inline bool pages_must_stay(const void* addr, size_t len) {
 using MemoryTwiceHook = bool (*)(void* src, size_t len, void* dst);
 inline std::atomic<MemoryTwiceHook> g_memory_twice_hook{nullptr};
 
+// Cold CPU-copy buffers (graphics/metal mirrors): read-only until the game writes to them again.
+// A SIGSEGV (SEGV_ACCERR) there goes to g_mirror_fault_hook on the faulting thread (async-signal safe). The kernel
+// answers a system call that writes there with EFAULT instead of a fault: each is announced before it starts and once
+// more when it is over (darwin/cold_memory.hpp KernelWrite), and the pages stay writable for as long as it takes.
+inline std::atomic<MemoryFaultHook> g_mirror_fault_hook{nullptr};
+using MemoryKernelWriteHook = void (*)(const void* addr, size_t len, bool begins);
+inline std::atomic<MemoryKernelWriteHook> g_mirror_kernel_write_hook{nullptr};
+
 inline void prepare_memory(const void* addr, size_t len) {
     if (auto h = g_memory_prepare_hook.load(std::memory_order_acquire); h && addr && len) h(addr, len);
 }

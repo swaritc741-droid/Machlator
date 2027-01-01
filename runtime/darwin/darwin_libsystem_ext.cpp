@@ -54,6 +54,7 @@
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../x86/guest.hpp"
 #include "../core/memory_fault_hook.hpp"
 #include "cold_memory.hpp"
 #include "clone_tree.hpp"
@@ -63,8 +64,14 @@
 #include "guest_pthread.hpp"
 #include "icmp_dgram.hpp"
 #include "darwin_libarchive.hpp"
+#include "expat_api.hpp"
 #include "thread_policy.hpp"
 #include "../vfs/net_vfs.hpp"
+#include "no_stop.hpp"
+
+#include <dlfcn.h>
+
+extern "C" int darwin_dladdr(const void* address, void* info);  // darwin_sysctl_env.cpp
 
 extern "C" {  // compiler-rt
 _Complex double __muldc3(double, double, double, double);
@@ -93,7 +100,8 @@ extern "C" void darwin_qos_note_main_thread();
 //   In the machine context: x0 @16, x19..x28 @168.., fp @248, lr @256, sp @264, pc @272, cpsr @280, v8..v15 (their
 //   low halves d8..d15) @416 + 16 * (n - 8).
 // getcontext keeps what a call keeps (x19-x28, fp, lr, sp, d8-d15) and makes the saved x0 zero, so setcontext returns a
-// second time from getcontext with 0. makecontext puts up to 8 int arguments in w0-w7 through _ctx_start, which calls
+// second time from getcontext with 0. swapcontext saves the same into oucp (a resume of it is swapcontext returning 0)
+// and resumes ucp. makecontext puts up to 8 int arguments in w0-w7 through _ctx_start, which calls
 // the function with x19 = the context and x20 = the function; when it returns, uc_link is resumed or, when there is
 // none, the process exits with status 0.
 extern "C" void* mlr_ctx_fill(void* ucp);
@@ -134,6 +142,47 @@ __asm__(
     "    mov x0, #0\n"
     "    ret\n"
     ".size mlr_darwin_getcontext, .-mlr_darwin_getcontext\n"
+    "\n"
+    // swapcontext(oucp, ucp): the saved frame is the caller's, so a resume of oucp is this call returning 0. Then
+    // ucp is taken as in setcontext (a tail call: its error is this call's error).
+    ".globl mlr_darwin_swapcontext\n"
+    ".type mlr_darwin_swapcontext, %function\n"
+    ".p2align 2\n"
+    "mlr_darwin_swapcontext:\n"
+    "    cbz x0, .Lmlr_swapcontext_invalid\n"
+    "    cbz x1, .Lmlr_swapcontext_invalid\n"
+    "    stp x29, x30, [sp, #-32]!\n"
+    "    mov x29, sp\n"
+    "    ldr x2, [x0, #32]\n"  // uc_link is the caller's setting, not a part of the current context
+    "    stp x1, x2, [sp, #16]\n"
+    "    bl mlr_ctx_fill\n"  // x0 = oucp's &__mcontext_data; x19-x28, d8-d15 are kept by the C code
+    "    ldp x1, x2, [sp, #16]\n"
+    "    ldp x29, x30, [sp], #32\n"
+    "    str x2, [x0, #-32]\n"  // uc_link at ucp+32, with x0 = ucp+64
+    "    mov x11, sp\n"
+    "    stp x29, x30, [x0, #248]\n"
+    "    str x11, [x0, #264]\n"
+    "    str x30, [x0, #272]\n"
+    "    stp x19, x20, [x0, #168]\n"
+    "    stp x21, x22, [x0, #184]\n"
+    "    stp x23, x24, [x0, #200]\n"
+    "    stp x25, x26, [x0, #216]\n"
+    "    stp x27, x28, [x0, #232]\n"
+    "    str xzr, [x0, #16]\n"
+    "    str d8, [x0, #416]\n"
+    "    str d9, [x0, #432]\n"
+    "    str d10, [x0, #448]\n"
+    "    str d11, [x0, #464]\n"
+    "    str d12, [x0, #480]\n"
+    "    str d13, [x0, #496]\n"
+    "    str d14, [x0, #512]\n"
+    "    str d15, [x0, #528]\n"
+    "    mov x0, x1\n"
+    "    b mlr_darwin_setcontext\n"
+    ".Lmlr_swapcontext_invalid:\n"
+    "    mov x0, xzr\n"  // setcontext(nullptr) gives EINVAL without touching a context
+    "    b mlr_darwin_setcontext\n"
+    ".size mlr_darwin_swapcontext, .-mlr_darwin_swapcontext\n"
     "\n"
     ".globl mlr_ctx_restore\n"
     ".type mlr_ctx_restore, %function\n"
@@ -223,7 +272,10 @@ __asm__(
 extern "C" int mlr_darwin_execl(const char* path, const char* arg0);
 extern "C" int mlr_darwin_execle(const char* path, const char* arg0);
 extern "C" void mlr_darwin_makecontext();
-extern "C" void* mlr_darwin_sem_open();
+// Declared with its arguments: an Intel program's call is made from the type. As "void*()" it got none of them, sem_open
+// failed, and every named semaphore of such a program with it: Dying Light never started the thread that streams the large
+// levels of its textures, and its file queue ran round and round on a core.
+extern "C" void* mlr_darwin_sem_open(const char* name, int oflag, ...);
 
 namespace machlator::darwin {
 namespace {
@@ -243,6 +295,58 @@ std::string caller_text(const void* caller) {
 }
 
 // A segment (`sect` null) or a section of an image in memory, found through its header.
+// The program's image an address is in (darwin_dladdr knows the host's libraries too, which have no Mach-O header).
+bool image_of_address(const void* address, Dl_info* image) {
+    if (!darwin_dladdr(address, image) || !image->dli_fbase) return false;
+    uint32_t magic = 0;
+    std::memcpy(&magic, image->dli_fbase, 4);
+    return magic == 0xfeedfacfu;
+}
+// keymgr's pointers: a number names each, and a thread holds one from the get to the set. The same thread may get it again.
+struct Keyed {
+    std::recursive_mutex mtx;
+    void* ptr = nullptr;
+    void* lock() {
+        mtx.lock();
+        return ptr;
+    }
+};
+Keyed& keyed(uint32_t key) {
+    static std::mutex s_mtx;
+    static auto& s_all = *new std::unordered_map<uint32_t, Keyed*>;
+    std::lock_guard lock(s_mtx);
+    Keyed*& k = s_all[key];
+    if (!k) k = new Keyed;
+    return *k;
+}
+hostent* ip_node_by_name(const char* name, int family, int, int* error) {
+    constexpr int kDarwinInet6 = 30;
+    const int af = family == kDarwinInet6 ? AF_INET6 : AF_INET;
+    hostent* const h = name ? ::gethostbyname2(name, af) : nullptr;
+    if (!h) {
+        if (error) *error = h_errno ? h_errno : HOST_NOT_FOUND;  // the numbers are the same on both systems
+        return nullptr;
+    }
+    size_t count = 0;
+    while (h->h_addr_list[count]) ++count;
+    const size_t length = static_cast<size_t>(h->h_length), text = std::strlen(h->h_name) + 1;
+    // one block: the structure, the ends of both lists, the addresses, the name
+    char* const block = static_cast<char*>(std::calloc(1, sizeof(hostent) + (count + 2) * sizeof(char*) + count * length + text));
+    if (!block) return nullptr;
+    auto* const out = reinterpret_cast<hostent*>(block);
+    auto** const list = reinterpret_cast<char**>(block + sizeof(hostent));
+    char* const addresses = reinterpret_cast<char*>(list + count + 2);
+    for (size_t i = 0; i < count; ++i) {
+        list[i] = addresses + i * length;
+        std::memcpy(list[i], h->h_addr_list[i], length);
+    }
+    out->h_name = static_cast<char*>(std::memcpy(addresses + count * length, h->h_name, text));
+    out->h_aliases = list + count + 1;
+    out->h_addrtype = family;
+    out->h_length = h->h_length;
+    out->h_addr_list = list;
+    return out;
+}
 uint8_t* mapped_part(const uint8_t* mh, const char* seg, const char* sect, unsigned long* size) {
     if (size) *size = 0;
     if (!mh || !seg) return nullptr;
@@ -655,6 +759,8 @@ struct ThreadSlot {
     // thread_abort / thread_abort_safely made on the thread, counted: a Mach semaphore wait it is in ends with
     // KERN_ABORTED (thread_abort_counter).
     std::atomic<uint32_t> aborts{0};
+    // an Intel program: its registers, in the processor's numbering
+    uint64_t intel[16] = {}, rip = 0;
 };
 constexpr int kMaxSlots = 1024;
 ThreadSlot g_slots[kMaxSlots];
@@ -686,7 +792,8 @@ ThreadSlot* slot_get(int32_t tid) {
 
 #if !defined(__aarch64__)
 // The PC bench (tests/test_swift): a thread parks, its registers are not read.
-void suspend_handler(int, siginfo_t*, void*) {
+void suspend_handler(int sig, siginfo_t* info, void*) {
+    if (stop_put_off(sig, info)) return;
     const int saved_errno = errno;
     ThreadSlot* s = slot_find(static_cast<int32_t>(syscall(SYS_gettid)));
     if (s) {
@@ -701,7 +808,8 @@ void suspend_handler(int, siginfo_t*, void*) {
     errno = saved_errno;
 }
 #else
-void suspend_handler(int, siginfo_t*, void* uc_raw) {
+void suspend_handler(int sig, siginfo_t* info, void* uc_raw) {
+    if (x86::not_now(sig, info) || stop_put_off(sig, info)) return;
     const int saved_errno = errno;
     ThreadSlot* s = slot_find(static_cast<int32_t>(syscall(SYS_gettid)));
     if (!s) {
@@ -716,6 +824,12 @@ void suspend_handler(int, siginfo_t*, void* uc_raw) {
     s->regs[31] = m.sp;
     s->regs[32] = m.pc;
     s->regs[33] = m.pstate;
+    if (x86::active()) {
+        if (!x86::program_state(uc, &s->rip, s->intel)) {
+            std::memset(s->intel, 0, sizeof s->intel);
+            s->rip = 0;
+        }
+    }
     s->have_fp = false;
     // The FP/SIMD record in the signal frame (struct fpsimd_context, magic 0x46508001).
     const auto* rec = reinterpret_cast<const uint8_t*>(m.__reserved);
@@ -987,7 +1101,33 @@ static_assert(sizeof(RecursiveLock) == 8, "os_unfair_recursive_lock is 8 bytes")
 }  // namespace
 
 namespace {
+// x86_THREAD_STATE64 (4), x86_THREAD_STATE (7: {flavor, count} in front), x86_FLOAT_STATE64 (5), x86_EXCEPTION_STATE64 (6)
+constexpr int kX86ThreadState64 = 4, kX86FloatState64 = 5, kX86ExceptionState64 = 6, kX86ThreadState = 7;
+constexpr uint32_t kX86State64Count = 42, kX86Float64Count = 131, kX86Exception64Count = 4;
+bool intel_flavor(int flavor) { return flavor >= kX86ThreadState64 && flavor <= kX86ThreadState; }
+int fill_intel_state(const ThreadSlot& s, int flavor, uint32_t* state, uint32_t* count) {
+    const uint32_t need = flavor == kX86ThreadState64 ? kX86State64Count : flavor == kX86ThreadState ? kX86State64Count + 2
+                          : flavor == kX86FloatState64 ? kX86Float64Count : kX86Exception64Count;
+    if (*count < need) return kKernInvalidArgument;
+    std::memset(state, 0, need * 4);
+    *count = need;
+    if (flavor == kX86FloatState64 || flavor == kX86ExceptionState64) return kKernSuccess;
+    if (flavor == kX86ThreadState) {
+        state[0] = kX86ThreadState64;
+        state[1] = kX86State64Count;
+        state += 2;
+    }
+    uint64_t out[21] = {};  // rax, rbx, rcx, rdx, rdi, rsi, rbp, rsp, r8 .. r15, rip, rflags, cs, fs, gs
+    static constexpr int kOrder[16] = {0, 3, 1, 2, 7, 6, 5, 4, 8, 9, 10, 11, 12, 13, 14, 15};
+    for (int i = 0; i < 16; ++i) out[i] = s.intel[kOrder[i]];
+    out[16] = s.rip;
+    out[17] = 0x202;
+    out[18] = 0x2b;
+    std::memcpy(state, out, sizeof out);
+    return kKernSuccess;
+}
 int fill_state(const ThreadSlot& s, int flavor, uint32_t* state, uint32_t* count) {
+    if (x86::active()) return fill_intel_state(s, flavor, state, count);
     if (flavor == kArmThreadState64 || flavor == kArmThreadState) {
         uint32_t* out = state;
         if (flavor == kArmThreadState) {  // arm_unified_thread_state: {flavor, count} then the 64-bit state
@@ -1025,15 +1165,20 @@ int fill_state(const ThreadSlot& s, int flavor, uint32_t* state, uint32_t* count
 int mach_thread_get_state(uint32_t port, int flavor, uint32_t* state, uint32_t* count) {
     if (!state || !count) return kKernInvalidArgument;
     const auto tid = static_cast<int32_t>(port);
-    if (flavor != kArmThreadState64 && flavor != kArmThreadState && flavor != kArmNeonState64 &&
-        flavor != kArmExceptionState64) {
-        MLR_LOGW(kTag, "thread_get_state(flavor %d) from %s: not a flavor of arm64 (KERN_INVALID_ARGUMENT)", flavor,
+    if (x86::active() ? !intel_flavor(flavor)
+                      : flavor != kArmThreadState64 && flavor != kArmThreadState && flavor != kArmNeonState64 &&
+                            flavor != kArmExceptionState64) {
+        MLR_LOGW(kTag, "thread_get_state(flavor %d) from %s: not a flavor of this processor (KERN_INVALID_ARGUMENT)", flavor,
                  caller_text(__builtin_return_address(0)).c_str());
         return kKernInvalidArgument;
     }
     if (tid == static_cast<int32_t>(gettid())) {
         // The calling thread's own state: what it is at this call (macOS gives the state at the kernel entry).
         ThreadSlot me;
+        if (x86::active()) {
+            x86::program_state(nullptr, &me.rip, me.intel);
+            return fill_state(me, flavor, state, count);
+        }
 #if defined(__aarch64__)
         __asm__ volatile(
             "stp x19, x20, [%0, #152]\n"
@@ -1077,7 +1222,7 @@ int mach_thread_get_state(uint32_t port, int flavor, uint32_t* state, uint32_t* 
 int mach_thread_set_state(uint32_t port, int flavor, const uint32_t* state, uint32_t count) {
     if (!state) return kKernInvalidArgument;
     const auto tid = static_cast<int32_t>(port);
-    if (flavor != kArmThreadState64 && flavor != kArmThreadState && flavor != kArmNeonState64) {
+    if (x86::active() || (flavor != kArmThreadState64 && flavor != kArmThreadState && flavor != kArmNeonState64)) {
         MLR_LOGW(kTag, "thread_set_state(flavor %d, count %u) from %s: not supported (KERN_INVALID_ARGUMENT)", flavor,
                  count, caller_text(__builtin_return_address(0)).c_str());
         return kKernInvalidArgument;
@@ -1388,7 +1533,9 @@ int mach_vm_remap_impl(uint32_t, uint64_t* address, uint64_t size, uint64_t mask
     constexpr int kNoSpace = 3, kInvalidAddress = 1;
     if (!address || size == 0) return kKernInvalidArgument;
     const uint64_t pg = static_cast<uint64_t>(getpagesize());
-    const size_t len = static_cast<size_t>((size + (src & (pg - 1)) + pg - 1) & ~(pg - 1));
+    const uint64_t src_off = src & (pg - 1);
+    if (size > UINT64_MAX - src_off - (pg - 1)) return kKernInvalidArgument;
+    const size_t len = static_cast<size_t>((size + src_off + pg - 1) & ~(pg - 1));
     const uintptr_t src_page = static_cast<uintptr_t>(src & ~(pg - 1));
     void* want = (flags & kAnywhere) ? nullptr : reinterpret_cast<void*>(*address);
     if (want && reinterpret_cast<uintptr_t>(want) < (uintptr_t{1} << 32)) return kNoSpace;  // ART's heap lives there
@@ -1409,7 +1556,7 @@ int mach_vm_remap_impl(uint32_t, uint64_t* address, uint64_t size, uint64_t mask
     // of stubs from its own program, each beside a page of data; Hytale, 2026-12-26: refused, the game took it for a lack of memory
     // and closed). Linux has no second mapping of private memory, and here none is needed.
     MapInfo mi;
-    if (!copy && only_read(src_page, len, &mi.prot)) {
+    if (!copy && only_read(src_page, len, &mi.prot) && !(x86::program_rights(src_page, 0, nullptr, nullptr) & PROT_WRITE)) {
         copy = 1;
     } else if (!find_mapping(src_page, mi) || src_page + len > mi.hi) {
         return kInvalidAddress;
@@ -1440,8 +1587,11 @@ int mach_vm_remap_impl(uint32_t, uint64_t* address, uint64_t size, uint64_t mask
         return kKernFailure;
     }
     change.unmapped();
+    const int rights = x86::program_rights(src_page, mi.prot, nullptr, nullptr);
+    const auto to = reinterpret_cast<uintptr_t>(dst);
+    if (x86::active()) x86::set_code(to, to + len, rights);  // a second place of an Intel program's code is code as well
     *address = reinterpret_cast<uint64_t>(dst) + (src & (pg - 1));
-    if (cur_prot) *cur_prot = mi.prot;
+    if (cur_prot) *cur_prot = rights;
     if (max_prot) *max_prot = PROT_READ | PROT_WRITE | PROT_EXEC;
     return kKernSuccess;
 }
@@ -1936,8 +2086,9 @@ int uname_impl(char* out) {
     std::snprintf(out + 256, 256, "%s", h.nodename[0] ? h.nodename : "localhost");
     std::snprintf(out + 512, 256, "24.5.0");
     std::snprintf(out + 768, 256,
-                  "Darwin Kernel Version 24.5.0: Thu Apr 17 11:00:00 PDT 2025; root:xnu-11417.121.6~2/RELEASE_ARM64_T8132");
-    std::snprintf(out + 1024, 256, "arm64");
+                  "Darwin Kernel Version 24.5.0: Thu Apr 17 11:00:00 PDT 2025; root:xnu-11417.121.6~2/%s",
+                  x86::active() ? "RELEASE_X86_64" : "RELEASE_ARM64_T8132");
+    std::snprintf(out + 1024, 256, "%s", x86::active() ? "x86_64" : "arm64");
     return 0;
 }
 
@@ -2876,8 +3027,10 @@ int exec_error(const char* path, const char* what, const void* caller) {
              caller_text(caller).c_str(), exists ? "ENOEXEC" : "ENOENT");
     return exists ? kDarwinENOEXEC : kDarwinENOENT;
 }
+loader::SymbolResolver* g_resolver = nullptr;
 ExecPrepareFn g_exec_prepare = nullptr;  // set before the game runs
 void (*g_exec_commit)() = nullptr;
+bool (*g_exec_possible)(const std::string&) = nullptr;
 
 std::vector<std::string> string_list(char* const* list) {
     std::vector<std::string> out;
@@ -2955,7 +3108,7 @@ int execvp_impl(const char* path, char* const* argv) {
 }
 int execve_impl(const char* path, char* const* argv, char* const* envp) {
     if (fork_in_place::in_child())
-        return exec_in_fork_child("execve", path, spawn_program(nullptr, path, argv, false, __builtin_return_address(0)));
+        return exec_in_fork_child("execve", path, spawn_program(nullptr, path, argv, false, __builtin_return_address(0), envp));
     if (exec_accepted("execve", path, argv, envp, true, __builtin_return_address(0))) g_exec_commit();
     return -1;
 }
@@ -2972,9 +3125,10 @@ extern "C" int mlr_execle_stk(const char* path, const char* arg0, char* const* s
     if (execl_accepted("execle", path, arg0, stack, true, __builtin_return_address(0))) g_exec_commit();
     return -1;
 }
-void set_exec_handler(ExecPrepareFn prepare, void (*commit)()) {
+void set_exec_handler(ExecPrepareFn prepare, void (*commit)(), bool (*possible)(const std::string& path)) {
     g_exec_prepare = prepare;
     g_exec_commit = commit;
+    g_exec_possible = possible;
 }
 namespace {
 SpawnFn g_spawn = nullptr;
@@ -2982,24 +3136,284 @@ std::atomic<int> g_spawned_pid{70000};  // numbers given out for programs starte
 }  // namespace
 void set_spawn_handler(SpawnFn spawn) { g_spawn = spawn; }
 
-int spawn_program(pid_t* pid, const char* path, char* const* argv, bool search, const void* caller) {
+// --- small programs of a Mac -----------------------------------------------------------------------------------------
+// Some games ask the system who it is by running `uname` or `sw_vers` and reading what they print. ScourgeBringer
+// (0.6.63) looks for its files in Contents/Resources only when uname says Darwin; .NET found Android's own
+// /system/bin/uname in PATH, which could not be started here (and would have said Linux). They are answered in place:
+// the text goes where the child's standard output goes, and wait() finds a child that has ended with 0.
+std::optional<std::string> mac_tool_output(const std::string& path, const std::vector<std::string>& args) {
+    const size_t slash = path.rfind('/');
+    const std::string dir = slash == std::string::npos ? "" : path.substr(0, slash);
+    const std::string tool = slash == std::string::npos ? path : path.substr(slash + 1);
+    static constexpr const char* kFolders[] = {"", "/usr/bin", "/bin", "/usr/sbin", "/sbin", "/system/bin"};
+    if (std::none_of(std::begin(kFolders), std::end(kFolders), [&](const char* f) { return dir == f; })) return std::nullopt;
+    std::vector<std::string> options(args.begin() + (args.empty() ? 0 : 1), args.end());
+    if (tool == "uname") {
+        std::vector<char> n(5 * 256);
+        uname_impl(n.data());
+        std::string letters;
+        for (const std::string& o : options) {
+            if (o.size() < 2 || o[0] != '-') return std::nullopt;
+            letters += o.substr(1);
+        }
+        if (letters.empty()) letters = "s";
+        if (letters.find('a') != std::string::npos) letters = "snrvm";
+        std::string out;
+        // The order is uname's own, whatever order the options came in.
+        for (const auto& [letter, field] : {std::pair{'s', 0}, {'n', 1}, {'r', 2}, {'v', 3}, {'m', 4}, {'p', 5}}) {
+            if (letters.find(letter) == std::string::npos) continue;
+            out += (out.empty() ? "" : " ") + (field == 5 ? std::string(x86::active() ? "i386" : "arm") : std::string(&n[field * 256]));
+        }
+        return out + "\n";
+    }
+    if (tool == "sw_vers") {
+        std::string option = options.empty() ? "" : options[0];
+        if (option.rfind("--", 0) == 0) option.erase(0, 1);
+        if (option.empty()) return "ProductName:\t\tmacOS\nProductVersion:\t\t15.5\nBuildVersion:\t\t24F74\n";
+        if (option == "-productName") return "macOS\n";
+        if (option == "-productVersion") return "15.5\n";
+        if (option == "-buildVersion") return "24F74\n";
+        return std::nullopt;
+    }
+    if (tool == "arch" && options.empty()) return x86::active() ? "i386\n" : "arm64\n";
+    return std::nullopt;
+}
+
+namespace {
+// Children that ended in place, until the parent has waited for them. The status is wait()'s (the exit code << 8).
+struct EndedChild {
+    int pid;
+    int status;
+};
+std::mutex g_children_mtx;
+std::vector<EndedChild> g_children;
+// The child `pid` (0 or less: any), or pid 0. Taken off the list unless `keep`.
+EndedChild ended_child(int pid, bool keep) {
+    std::lock_guard lock(g_children_mtx);
+    const auto it = std::find_if(g_children.begin(), g_children.end(), [&](const EndedChild& c) { return pid <= 0 || c.pid == pid; });
+    if (it == g_children.end()) return {0, 0};
+    const EndedChild found = *it;
+    if (!keep) g_children.erase(it);
+    return found;
+}
+
+// The program that takes this one's place when it has nothing left to do (start_waiting_program). The game's main thread's.
+struct WaitingProgram {
+    std::atomic<int> pid{0};  // 0: none
+    std::string path, cwd;
+    std::vector<std::string> argv, env;
+    bool has_env = false;
+    int fds[3] = {-1, -1, -1};
+    std::chrono::steady_clock::time_point since;
+};
+WaitingProgram& waiting_program() {
+    static auto* p = new WaitingProgram;
+    return *p;
+}
+
+// Whether an image of the program was linked with a library that windows and pictures are made with.
+bool program_has_windows() {
+    using Count = uint32_t (*)();
+    using Header = const uint8_t* (*)(uint32_t);
+    static const auto count = reinterpret_cast<Count>(g_resolver ? g_resolver->find("", "__dyld_image_count") : nullptr);
+    static const auto header = reinterpret_cast<Header>(g_resolver ? g_resolver->find("", "__dyld_get_image_header") : nullptr);
+    if (!count || !header) return true;
+    for (uint32_t i = 0; i < count(); ++i) {
+        const uint8_t* const mh = header(i);
+        if (!mh) continue;
+        uint32_t ncmds;
+        std::memcpy(&ncmds, mh + 16, 4);
+        const uint8_t* p = mh + 32;
+        for (uint32_t k = 0; k < ncmds; ++k) {
+            uint32_t cmd, size;
+            std::memcpy(&cmd, p, 4);
+            std::memcpy(&size, p + 4, 4);
+            if (cmd == 0xc || cmd == 0x80000018 || cmd == 0x8000001f || cmd == 0x80000023) {
+                uint32_t name_off;
+                std::memcpy(&name_off, p + 8, 4);
+                const std::string install(reinterpret_cast<const char*>(p + name_off));
+                const std::string leaf = install.substr(install.rfind('/') + 1);
+                for (const char* const w : {"AppKit", "Cocoa", "Carbon", "Metal", "OpenGL", "QuartzCore", "SwiftUI"}) {
+                    if (leaf == w) return true;
+                }
+            }
+            p += size;
+        }
+    }
+    return false;
+}
+
+// Takes the program for later; false: it cannot take this one's place.
+bool keep_waiting_program(int pid, const std::string& path, const std::vector<std::string>& argv, char* const* envp, const int* fds) {
+    WaitingProgram& w = waiting_program();
+    if (!g_exec_prepare || !g_exec_possible || w.pid.load() != 0 || !on_game_main_thread() || program_has_windows()) return false;
+    for (int i = 0; fds && i < 3; ++i) {
+        struct stat st {};
+        if (fds[i] >= 0 && ::fstat(fds[i], &st) == 0 && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) {
+            MLR_LOGI(kTag, "'%s' would write to the program that starts it: they cannot run one after the other", path.c_str());
+            return false;
+        }
+    }
+    if (!g_exec_possible(path)) return false;
+    char cwd[4096];
+    w.path = path;
+    w.cwd = fork_in_place::in_child() && fork_in_place::state().cwd[0] ? fork_in_place::state().cwd
+            : ::getcwd(cwd, sizeof(cwd))                               ? cwd
+                                                                       : "";
+    w.argv = argv;
+    w.env = string_list(envp);
+    w.has_env = envp != nullptr;
+    for (int i = 0; i < 3; ++i) w.fds[i] = fds && fds[i] >= 0 ? ::fcntl(fds[i], F_DUPFD_CLOEXEC, 3) : -1;
+    w.since = std::chrono::steady_clock::now();
+    w.pid = pid;
+    MLR_LOGI(kTag, "'%s' takes the place of the program that starts it, once that one only waits for it or ends (child %d)",
+             path.c_str(), pid);
+    return true;
+}
+
+// The program `pid` (0 or less: any) is due. True: exec_commit() is to be called, with nothing of ours left on the stack.
+[[gnu::noinline]] bool waiting_program_accepted(int pid) {
+    WaitingProgram& w = waiting_program();
+    const int child = w.pid.load();
+    if (child == 0 || (pid > 0 && pid != child) || !on_game_main_thread()) return false;
+    w.pid = 0;
+    if (!w.cwd.empty()) [[maybe_unused]] const int moved = ::chdir(w.cwd.c_str());
+    const int err = g_exec_prepare(w.path, std::move(w.argv), std::move(w.env), w.has_env);
+    for (int i = 0; i < 3; ++i) {
+        if (w.fds[i] < 0) continue;
+        if (err == 0) ::dup2(w.fds[i], i);
+        ::close(w.fds[i]);
+        w.fds[i] = -1;
+    }
+    if (err == 0) return true;
+    std::lock_guard lock(g_children_mtx);
+    g_children.push_back({child, 127 << 8});  // what a shell says of a program that could not be started
+    return false;
+}
+
+// wait() for a program that has not begun: 0 with WNOHANG while the caller may still have other things to do.
+bool still_to_begin(int pid, int options) {
+    WaitingProgram& w = waiting_program();
+    const int child = w.pid.load();
+    if (child == 0 || (pid > 0 && pid != child) || ended_child(pid, true).pid != 0) return false;
+    if ((options & 1) != 0 && std::chrono::steady_clock::now() - w.since < std::chrono::seconds(1)) return true;
+    if (waiting_program_accepted(pid)) g_exec_commit();
+    return false;
+}
+
+int waitpid_impl(int pid, int* status, int options) {
+    if (still_to_begin(pid, options)) return 0;
+    const EndedChild c = ended_child(pid, false);
+    if (c.pid == 0) {
+        set_err(kDarwinECHILD);
+        return -1;
+    }
+    if (status) *status = c.status;
+    return c.pid;
+}
+// waitid(idtype, id, info, options): P_PID is 1; WNOWAIT 0x20 leaves the child to be waited for again.
+struct ChildInfo {  // the begin of macOS's siginfo_t; the host's headers have macros for its names
+    int32_t signo, error, code, pid;
+    uint32_t uid;
+    int32_t status;
+};
+int waitid_impl(int idtype, uint32_t id, ChildInfo* info, int options) {
+    if (still_to_begin(idtype == 1 ? static_cast<int>(id) : 0, options)) {
+        if (info) *info = {};
+        return 0;
+    }
+    const EndedChild c = ended_child(idtype == 1 ? static_cast<int>(id) : 0, (options & 0x20) != 0);
+    if (c.pid == 0) {
+        set_err(kDarwinECHILD);
+        return -1;
+    }
+    if (info) *info = {20 /* SIGCHLD */, 0, 1 /* CLD_EXITED */, c.pid, ::getuid(), c.status >> 8};
+    return 0;
+}
+// posix_spawn's file actions: only what becomes of descriptors 0 - 2 matters here.
+struct SpawnFiles {
+    int fds[3] = {-1, -1, -1};
+};
+int spawn_files_init_impl(SpawnFiles** files) {
+    if (!files) return kDarwinEINVAL;
+    *files = new SpawnFiles();
+    return 0;
+}
+int spawn_files_destroy_impl(SpawnFiles** files) {
+    if (!files) return kDarwinEINVAL;
+    delete *files;
+    *files = nullptr;
+    return 0;
+}
+int spawn_files_dup2_impl(SpawnFiles** files, int from, int to) {
+    if (!files || !*files) return kDarwinEINVAL;
+    int(&fds)[3] = (*files)->fds;
+    if (to >= 0 && to < 3) fds[to] = from >= 0 && from < 3 && fds[from] >= 0 ? fds[from] : from;
+    return 0;
+}
+// Runs one of the programs above for the child `pid`; false: it is none of them.
+bool run_mac_tool(int pid, const char* path, const std::vector<std::string>& args, int out_fd) {
+    const std::optional<std::string> text = mac_tool_output(path, args);
+    if (!text) return false;
+    std::string line = *text;
+    for (char& c : line) c = c == '\n' || c == '\t' ? ' ' : c;
+    MLR_LOGI(kTag, "'%s' (%zu argument(s)) is answered by the runtime: %s-> fd %d; child %d has ended with 0", path,
+             args.size() - 1, line.c_str(), out_fd, pid);
+    if (out_fd >= 0) [[maybe_unused]] const ssize_t n = ::write(out_fd, text->data(), text->size());
+    std::lock_guard lock(g_children_mtx);
+    g_children.push_back({pid, 0});
+    return true;
+}
+}  // namespace
+
+void start_waiting_program() {
+    if (waiting_program_accepted(0)) g_exec_commit();
+}
+
+int spawn_program(pid_t* pid, const char* path, char* const* argv, bool search, const void* caller, char* const* envp,
+                  const int* fds) {
     if (pid) *pid = 0;
     if (!path || !*path) return kDarwinENOENT;
     std::vector<std::string> args = string_list(argv);
     if (args.empty()) args.emplace_back(path);
+    if (fork_in_place::in_child()) {
+        const fork_in_place::State& child = fork_in_place::state();
+        if (run_mac_tool(child.child_pid, path, args, child.fds[1])) return 0;
+    }
     std::string text;
     for (const std::string& a : args) text += (text.empty() ? "" : " ") + a;
     // `open` (/usr/bin/open, or found in PATH by posix_spawnp) is Launch Services' tool: the handler reads its arguments.
     const char* slash = std::strrchr(path, '/');
     const bool open_tool = std::strcmp(path, "/usr/bin/open") == 0 || (search && !slash && std::strcmp(path, "open") == 0);
-    const std::string host = open_tool ? std::string("open") : remap_darwin_path(path);
+    std::string host = open_tool ? std::string("open") : remap_darwin_path(path);
+    if (!open_tool && host[0] != '/' && fork_in_place::in_child() && fork_in_place::state().cwd[0]) {
+        host = std::string(fork_in_place::state().cwd) + "/" + host;
+    }
+    // A program that asks for a Linux desktop's tools wants to know whether this is one: with any other error Slay the Spire's
+    // launcher takes the Mac for Linux.
+    if (search && !slash) {
+        for (const char* const tool : {"lsb_release", "xdg-open", "xdg-user-dir", "zenity", "kdialog", "gsettings", "xrandr", "systemctl"}) {
+            if (std::strcmp(path, tool) != 0) continue;
+            MLR_LOGI(kTag, "spawn('%s'): no Mac has it (ENOENT)", path);
+            return kDarwinENOENT;
+        }
+    }
     if (!g_spawn) {
         MLR_LOGW(kTag, "spawn('%s': %s) from %s: no runner to take it", path, text.c_str(), caller_text(caller).c_str());
         return exec_error(path, "posix_spawn", caller);
     }
     MLR_LOGI(kTag, "spawn('%s': %s) from %s", path, text.c_str(), caller_text(caller).c_str());
-    const int err = g_spawn(host, args);
-    if (err == 0 && pid) *pid = g_spawned_pid.fetch_add(1, std::memory_order_relaxed);
+    int err = g_spawn(host, args);
+    if (err == 0) {
+        if (pid) *pid = g_spawned_pid.fetch_add(1, std::memory_order_relaxed);
+    } else if (err == kDarwinENOEXEC && !open_tool) {
+        const bool forked = fork_in_place::in_child();
+        const int child = forked ? fork_in_place::state().child_pid : g_spawned_pid.fetch_add(1, std::memory_order_relaxed);
+        if (keep_waiting_program(child, host, args, envp, forked ? fork_in_place::state().fds : fds)) {
+            err = 0;
+            if (pid) *pid = child;
+        }
+    }
     return err;
 }
 
@@ -3015,6 +3429,7 @@ bool in_fork_child() { return fork_in_place::in_child(); }
 void end_fork_child_on_exit(const char* what, int code) {
     if (!fork_in_place::in_child()) return;
     MLR_LOGI(kTag, "%s(%d) in the child's part of fork: the child ends without having started a program", what, code);
+    machlator::flush_log();  // a program that asks another one to show its error may end itself next
     fork_in_place::end_child(false);
 }
 
@@ -3023,7 +3438,9 @@ int fork_impl() {
     const int pid = g_spawned_pid.fetch_add(1, std::memory_order_relaxed);
     MLR_LOGI(kTag, "fork() from %s: no second process here - the child's part of the caller runs first, in this thread, "
              "up to its exec or _exit; then fork returns %d in the parent", caller_text(__builtin_return_address(0)).c_str(), pid);
+    if (fork_in_place::state().tid.load(std::memory_order_relaxed) == 0) x86::keep_for_parent();
     const int r = fork_in_place::begin(pid);
+    if (r != 0 && r != fork_in_place::kNotPossible) x86::back_to_parent();
     if (r < 0) {
         if (r == fork_in_place::kNothingStarted) {
             MLR_LOGI(kTag, "fork(): no program was started, so there is no child: -1 (EAGAIN) in the parent");
@@ -3034,7 +3451,10 @@ int fork_impl() {
         set_err(35);  // EAGAIN
         return -1;
     }
-    if (r > 0) MLR_LOGI(kTag, "fork(): the child's part has ended; the caller goes on as the parent of %d", r);
+    if (r > 0) {
+        MLR_LOGI(kTag, "fork(): the child's part has ended; the caller goes on as the parent of %d", r);
+        if (ended_child(r, true).pid != 0) ::raise(SIGCHLD);  // a program answered in place: its end is news to the parent
+    }
     return r;
 }
 // setsid() in the child's part is the child making a session of its own: nothing to do for a program that is started
@@ -3045,17 +3465,29 @@ int setsid_impl() {
     return -1;
 }
 
-int posix_spawn_impl(pid_t* pid, const char* path, const void*, const void*, char* const* argv, char* const*) {
-    return spawn_program(pid, path, argv, false, __builtin_return_address(0));  // returns the error number
+// One of the runtime's own small programs, started with posix_spawn.
+bool spawn_mac_tool(pid_t* pid, const char* path, SpawnFiles* const* files, char* const* argv) {
+    if (!path || !*path) return false;
+    std::vector<std::string> args = string_list(argv);
+    if (args.empty()) args.emplace_back(path);
+    const int child = g_spawned_pid.fetch_add(1, std::memory_order_relaxed);
+    if (!run_mac_tool(child, path, args, files && *files ? (*files)->fds[1] : -1)) return false;
+    if (pid) *pid = child;
+    ::raise(SIGCHLD);
+    return true;
 }
-int posix_spawnp_impl(pid_t* pid, const char* path, const void*, const void*, char* const* argv, char* const*) {
-    return spawn_program(pid, path, argv, true, __builtin_return_address(0));
+int posix_spawn_impl(pid_t* pid, const char* path, SpawnFiles* const* files, const void*, char* const* argv, char* const* envp) {
+    if (spawn_mac_tool(pid, path, files, argv)) return 0;
+    return spawn_program(pid, path, argv, false, __builtin_return_address(0), envp, files && *files ? (*files)->fds : nullptr);
+}
+int posix_spawnp_impl(pid_t* pid, const char* path, SpawnFiles* const* files, const void*, char* const* argv, char* const* envp) {
+    if (spawn_mac_tool(pid, path, files, argv)) return 0;
+    return spawn_program(pid, path, argv, true, __builtin_return_address(0), envp, files && *files ? (*files)->fds : nullptr);
 }
 
 // --- NSVersionOfLinkTimeLibrary(name): the current_version of the library the main executable was linked with, from
 // its LC_LOAD_DYLIB commands; -1 when it was not linked with it (dyld's rule: the install name's leaf equals the name,
 // or is "lib<name>" followed by '.' or '_').
-loader::SymbolResolver* g_resolver = nullptr;
 int32_t ns_version_of_link_time_library(const char* name) {
     if (!name || !g_resolver) return -1;
     using GetHeader = const void* (*)(uint32_t);
@@ -3257,10 +3689,30 @@ int aio_queue_request(void* cb, bool write) {
     q.work_cv.notify_one();
     return 0;
 }
+// A thread that does nothing but ask (the Chrome engine's file queue does while a read runs) would keep a core busy for the
+// whole read: after a run of questions without a pause between them each further one sleeps for a moment, or until a request
+// is done. One question a frame never waits.
 int aio_error_impl(const void* cb) {
+    using Clock = std::chrono::steady_clock;
+    static thread_local struct {
+        const void* cb = nullptr;
+        int run = 0;
+        Clock::time_point last{};
+    } t_asked;
     AioQueue& q = aio();
-    std::lock_guard lock(q.mtx);
+    std::unique_lock lock(q.mtx);
     auto it = q.state.find(cb);
+    if (it != q.state.end() && !it->second.done) {
+        const auto now = Clock::now();
+        const bool again = t_asked.cb == cb && now - t_asked.last < std::chrono::microseconds(10);
+        t_asked.cb = cb;
+        t_asked.run = again ? t_asked.run + 1 : 0;
+        if (t_asked.run > 64) {
+            q.done_cv.wait_for(lock, std::chrono::microseconds(200));
+            it = q.state.find(cb);
+        }
+        t_asked.last = Clock::now();
+    }
     if (it == q.state.end()) {
         set_err(kDarwinEInval);
         return -1;
@@ -3395,7 +3847,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     g_game_main = pthread_self();
     darwin_qos_note_main_thread();
     auto reg = [&](const char* lib, const char* name, auto fn) {
-        resolver.register_host_library_symbol(lib, name, reinterpret_cast<void*>(fn));
+        resolver.register_host_library_symbol(lib, name, ::machlator::x86::host_fn(fn));
     };
     const char* sys = "libSystem.B.dylib";
 
@@ -3413,6 +3865,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     // Contexts
     reg(sys, "_getcontext", &mlr_darwin_getcontext);
     reg(sys, "_setcontext", &mlr_darwin_setcontext);
+    reg(sys, "_swapcontext", &mlr_darwin_swapcontext);
     reg(sys, "_makecontext", &mlr_darwin_makecontext);
 
     // Mach threads
@@ -3506,14 +3959,53 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
         if (size) *size = 0;
         return sect ? mapped_part(mh, seg, sect, size) : nullptr;
     });
+    // _dyld_find_unwind_sections(address, &sections): the unwind tables of the image an address is in, and the keyed
+    // pointers of the process (keymgr): what an unwinder linked into the program itself finds its frames with. Without them
+    // the first C++ exception of such a program ended it (ScourgeBringer, 2026-12-29).
+    struct UnwindSections {
+        const void* header;
+        const void* dwarf;
+        uint64_t dwarf_size;
+        const void* compact;
+        uint64_t compact_size;
+    };
+    reg(sys, "__dyld_find_unwind_sections", +[](const void* address, UnwindSections* out) -> bool {
+        Dl_info image{};
+        if (!out || !image_of_address(address, &image)) return false;
+        const auto* header = static_cast<const uint8_t*>(image.dli_fbase);
+        unsigned long dwarf = 0, compact = 0;
+        UnwindSections found{};
+        found.header = header;
+        found.dwarf = mapped_part(header, "__TEXT", "__eh_frame", &dwarf);
+        found.compact = mapped_part(header, "__TEXT", "__unwind_info", &compact);
+        found.dwarf_size = dwarf;
+        found.compact_size = compact;
+        *out = found;
+        return true;
+    });
+    reg(sys, "__keymgr_get_and_lock_processwide_ptr", +[](uint32_t key) -> void* { return keyed(key).lock(); });
+    reg(sys, "__keymgr_get_and_lock_processwide_ptr_2", +[](uint32_t key, void** out) -> int {
+        void* const p = keyed(key).lock();
+        if (out) *out = p;
+        return 0;
+    });
+    reg(sys, "__keymgr_set_and_unlock_processwide_ptr", +[](uint32_t key, void* p) -> int {
+        keyed(key).ptr = p;
+        keyed(key).mtx.unlock();
+        return 0;
+    });
+    reg(sys, "__keymgr_unlock_processwide_ptr", +[](uint32_t key) -> int {
+        keyed(key).mtx.unlock();
+        return 0;
+    });
+    // getipnodebyname(name, family, flags, &error), an answer of its own that freehostent gives back
+    reg(sys, "_getipnodebyname", &ip_node_by_name);
+    reg(sys, "_freehostent", +[](hostent* h) { std::free(h); });
     // What a crash reporter in the game asks of the process (Assassin's Creed Shadows, 2026-12-18). Unresolved, each
     // returned 0 = KERN_SUCCESS with its outputs left unset. Refused instead: the reporter has nothing to inspect.
     reg(sys, "_pid_for_task", +[](uint32_t, int* pid) -> int {
         if (pid) *pid = getpid();
         return kKernSuccess;
-    });
-    reg(sys, "_mach_vm_region_recurse", +[](uint32_t, uint64_t*, uint64_t*, uint32_t*, void*, uint32_t*) -> int {
-        return 1;  // KERN_INVALID_ADDRESS: no region past the one asked
     });
     reg(sys, "_mach_vm_read", +[](uint32_t, uint64_t, uint64_t, uint64_t* data, uint32_t* count) -> int {
         if (data) *data = 0;
@@ -3578,22 +4070,24 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
         uint8_t* lo = nullptr;
         size_t size = 0;
         const pthread_t h = t ? guest_to_host(t) : pthread_self();
+        if (uintptr_t low = 0, high = 0; h && x86::program_stack(h, &low, &high)) return reinterpret_cast<void*>(high);
         return h && thread_stack(h, &lo, &size) ? lo + size : nullptr;
     });
     reg(sys, "_pthread_get_stacksize_np", +[](pthread_t t) -> size_t {
         uint8_t* lo = nullptr;
         size_t size = 0;
         const pthread_t h = t ? guest_to_host(t) : pthread_self();
+        if (uintptr_t low = 0, high = 0; h && x86::program_stack(h, &low, &high)) return high - low;
         return h && thread_stack(h, &lo, &size) ? size : 0;
     });
     reg(sys, "_pthread_attr_set_qos_class_np", &darwin_pthread_attr_set_qos_class_np);
     reg(sys, "_pthread_get_qos_class_np", &darwin_pthread_get_qos_class_np);
-    // The thread's scheduling: SCHED_OTHER (1) at the priority of its QoS class, as macOS reports it.
-    reg(sys, "_pthread_getschedparam", +[](pthread_t t, int* policy, int* param) -> int {
-        int qos = 0x15;
-        darwin_pthread_get_qos_class_np(t, &qos, nullptr);
+    // The thread's scheduling: SCHED_OTHER (1) at 31, the priority of every thread that was given none. A class of service
+    // does not change this answer on a Mac. Up to 0.6.60 the main thread had 47 here, the highest there is, and PopcornFX
+    // stopped at its own check of it (Legion TD 2, log of 2026-12-29).
+    reg(sys, "_pthread_getschedparam", +[](pthread_t, int* policy, int* param) -> int {
         if (policy) *policy = 1;
-        if (param) *param = qos == 0x21 ? 47 : qos == 0x19 ? 37 : qos == 0x11 ? 20 : qos == 0x09 ? 4 : 31;
+        if (param) *param = 31;
         return 0;
     });
 
@@ -3608,6 +4102,13 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     // vm_write(task, address, data, count): into the process itself; memory that cannot be written is an answer here,
     // not a fault.
     const auto vm_write_impl = +[](uint32_t, uint64_t addr, uint64_t data, uint32_t count) -> int {
+        // Code an Intel program made is write-protected once it has been translated. A write of ours is taken for the
+        // program's own and lifts that; the kernel's would be refused.
+        uintptr_t lo = addr, hi = addr + count;
+        if (count && (x86::program_rights(addr, 0, &lo, &hi) & PROT_WRITE) && hi >= addr + count) {
+            std::memcpy(reinterpret_cast<void*>(addr), reinterpret_cast<const void*>(data), count);
+            return kKernSuccess;
+        }
         iovec local{reinterpret_cast<void*>(data), count};
         iovec remote{reinterpret_cast<void*>(addr), count};
         return ::process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(count)
@@ -3647,7 +4148,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     // qsort_b / bsearch_b: the comparison is a block (its function at +16 takes the block first).
     reg(sys, "_qsort_b", +[](void* base, size_t count, size_t width, void* block) {
         if (!base || width == 0 || !block || count < 2) return;
-        const auto compare = *reinterpret_cast<int (**)(void*, const void*, const void*)>(static_cast<uint8_t*>(block) + 16);
+        const auto compare = x86::callable(*reinterpret_cast<int (**)(void*, const void*, const void*)>(static_cast<uint8_t*>(block) + 16));
         auto* const bytes = static_cast<uint8_t*>(base);
         const std::vector<uint8_t> from(bytes, bytes + count * width);
         std::vector<size_t> at(count);
@@ -3659,7 +4160,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     });
     reg(sys, "_bsearch_b", +[](const void* key, const void* base, size_t count, size_t width, void* block) -> const void* {
         if (!base || !block) return nullptr;
-        const auto compare = *reinterpret_cast<int (**)(void*, const void*, const void*)>(static_cast<uint8_t*>(block) + 16);
+        const auto compare = x86::callable(*reinterpret_cast<int (**)(void*, const void*, const void*)>(static_cast<uint8_t*>(block) + 16));
         size_t lo = 0, hi = count;
         while (lo < hi) {
             const size_t mid = lo + (hi - lo) / 2;
@@ -3784,7 +4285,6 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_fsetattrlist", &fsetattrlist_impl);
     // A dispatch queue's thread may get a signal meant for the process: always so here.
     reg(sys, "_dispatch_allow_send_signals", +[](int) -> int { return 0; });
-    reg(sys, "_CCCryptorReset", +[](void*, const void*) -> int { return -4301; });  // no cryptor is ever made (kCCParamError)
     // The compiler's helpers for complex numbers.
     reg(sys, "___muldc3", &__muldc3);
     reg(sys, "___mulsc3", &__mulsc3);
@@ -3867,6 +4367,10 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_fopen$DARWIN_EXTSN", &darwin_fopen);
     reg(sys, "_readv", &readv_impl);  // struct iovec is the same on both systems
     reg(sys, "_mkfifo", &mkfifo_impl);
+    reg(sys, "_mknod", +[](const char*, uint16_t, int32_t) -> int {
+        errno = EPERM;  // as for a user who is not root
+        return fail_host();
+    });
     reg(sys, "_getxattr", +[](const char* path, const char*, void*, size_t, uint32_t, int) -> ssize_t {
         return no_xattr(path);
     });
@@ -3964,6 +4468,14 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_setsid", &setsid_impl);
     reg(sys, "_posix_spawn", &posix_spawn_impl);
     reg(sys, "_posix_spawnp", &posix_spawnp_impl);
+    reg(sys, "_posix_spawn_file_actions_init", &spawn_files_init_impl);
+    reg(sys, "_posix_spawn_file_actions_destroy", &spawn_files_destroy_impl);
+    reg(sys, "_posix_spawn_file_actions_adddup2", &spawn_files_dup2_impl);
+    reg(sys, "_waitpid", &waitpid_impl);
+    reg(sys, "_waitid", &waitid_impl);
+    reg(sys, "_wait", +[](int* status) -> int { return waitpid_impl(-1, status, 0); });
+    reg(sys, "_wait3", +[](int* status, int options, void*) -> int { return waitpid_impl(-1, status, options); });
+    reg(sys, "_wait4", +[](int pid, int* status, int options, void*) -> int { return waitpid_impl(pid, status, options); });
     reg(sys, "_posix_spawn_file_actions_addopen", +[](void*, int, const char*, int, mode_t) -> int { return 0; });
     reg(sys, "_posix_spawn_file_actions_addclose", +[](void*, int) -> int { return 0; });
     // libproc: which processes have a file open, and what a descriptor of a process is. An app sees only itself here.
@@ -4019,6 +4531,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     // sources / dependencies into a tar.bz2 in memory): darwin_libarchive.cpp.
     reg("libbz2.1.0.dylib", "_BZ2_bzBuffToBuffCompress", &mlr_bz2_buff_to_buff_compress);
     reg("libbz2.1.0.dylib", "_BZ2_bzBuffToBuffDecompress", &mlr_bz2_buff_to_buff_decompress);
+    register_expat(resolver);
     const char* la = "libarchive.2.dylib";
     reg(la, "_archive_write_new", &mlr_archive_write_new);
     reg(la, "_archive_write_set_format_pax_restricted", &mlr_archive_write_set_format_pax_restricted);

@@ -3,8 +3,8 @@
 //
 // A game that reads the pad element by element (Unity's player) numbers buttons and axes by their place in the list, so the
 // list comes in two orders:
-//  - kDriver: the 360Controller driver's on a Mac, what a game made for the Mac knows. The d-pad first, A B X Y last;
-//    both triggers, then the sticks;
+//  - kDriver: the 360Controller driver's on a Mac, what a game made for the Mac knows. The left stick, the right stick, the
+//    buttons (the d-pad first, A B X Y last), both triggers (tree());
 //  - kXInput: that of an Xbox 360 pad on Windows as Unity numbers it there, for a Windows game converted to a Mac build,
 //    whose input library still has the numbers of Windows. A B X Y LB RB Back Start LS RS; the left stick, both triggers
 //    as one axis, the right stick, the d-pad as two axes.
@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <vector>
 
 #include "frameworks_core.hpp"
 
@@ -99,8 +100,8 @@ inline int64_t axis_value(const AxisDef& a, float v) {
     return std::clamp<int64_t>(std::lround(x * span), a.lmin, a.lmax);
 }
 
-// The values of all elements, in the order they are listed: the buttons, the axes, the hat switch (which only Java games
-// are shown; it is a second form of the d-pad and not in the report).
+// The values of all inputs: the buttons, the axes, the hat switch (which only Java games are shown; it is a second form of
+// the d-pad and not in the report). tree() says where each of them is listed.
 struct Values {
     std::array<int64_t, kButtonCount + std::max(kAxisCount, kAxisCountXInput) + 1> v{};
     size_t count = 0;
@@ -149,26 +150,71 @@ inline Report report(const VirtualGamepadState& st) {
     return r;
 }
 
-// The descriptor of the report (kIOHIDReportDescriptorKey), whatever the order the elements are listed in.
+// IOHIDElementCollectionType.
+constexpr uint32_t kPhysical = 0, kApplication = 1, kLogical = 2;
+
+// One element of the device, in the order IOKit lists them: a collection, then what is in it.
+struct Node {
+    int parent;           // its place in the list; -1: the first one has none
+    int input;            // its place in values(); -1: a collection
+    uint32_t collection;  // the type of a collection
+    uint32_t usage;       // and its usage (Generic Desktop)
+};
+// The driver's collections (kDescriptor): each stick is in one of its own and they come before the buttons, the triggers after
+// them. A library that numbers the axes by their place gets X, Y, Rx, Ry, Z, Rz: Unity's player (read in its code: the buttons are
+// counted by themselves, collections not at all) and InControl, whose profile of this driver took the resting triggers for
+// a stick pushed to its corner as long as they were listed first (DREDGE turned by itself).
+// The order of Windows, and Java's, which reads the pad through GLFW: all in the one collection, as values() has them.
+inline std::vector<Node> tree(Order o, bool java) {
+    std::vector<Node> t{{-1, -1, kApplication, 0x05}};
+    const int axis = static_cast<int>(kButtonCount);
+    if (o == Order::kXInput || java) {
+        const int inputs = axis + static_cast<int>(axis_count(o)) + (java ? 1 : 0);
+        for (int i = 0; i < inputs; ++i) t.push_back({0, i, 0, 0});
+        return t;
+    }
+    t.push_back({0, -1, kLogical, 0x3A});
+    for (int stick : {2, 4}) {  // LX, LY and RX, RY of kAxes
+        const int at = static_cast<int>(t.size());
+        t.push_back({1, -1, kPhysical, 0x01});
+        t.push_back({at, axis + stick, 0, 0});
+        t.push_back({at, axis + stick + 1, 0, 0});
+    }
+    for (int i = 0; i < axis; ++i) t.push_back({1, i, 0, 0});
+    t.push_back({1, axis, 0, 0});
+    t.push_back({1, axis + 1, 0, 0});
+    return t;
+}
+
+// The descriptor of the report (kIOHIDReportDescriptorKey), whatever the order the elements are listed in, with the
+// collections of tree(Order::kDriver). The triggers come before the sticks here: this is the order of the report's bytes.
 constexpr uint8_t kDescriptor[] = {
     0x05, 0x01, 0x09, 0x05, 0xA1, 0x01,              // Generic Desktop, Game Pad, Collection (Application)
-    0x75, 0x08, 0x95, 0x02, 0x81, 0x01,              //   2 bytes constant: report type, length
-    0x05, 0x09, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01,  //   Button page, logical 0..1, 1 bit
-    0x09, 0x0C, 0x09, 0x0D, 0x09, 0x0E, 0x09, 0x0F,  //   dpad up, down, left, right
-    0x09, 0x09, 0x09, 0x0A, 0x09, 0x07, 0x09, 0x08,  //   start, back, left stick, right stick
-    0x09, 0x05, 0x09, 0x06, 0x09, 0x0B,              //   LB, RB, guide
-    0x95, 0x0B, 0x81, 0x02,                          //   11 x Input (Data, Var, Abs)
-    0x95, 0x01, 0x81, 0x01,                          //   1 bit constant
-    0x09, 0x01, 0x09, 0x02, 0x09, 0x03, 0x09, 0x04,  //   A, B, X, Y
-    0x95, 0x04, 0x81, 0x02,                          //   4 x Input
-    0x05, 0x01, 0x15, 0x00, 0x26, 0xFF, 0x00,        //   Generic Desktop, logical 0..255
-    0x75, 0x08, 0x95, 0x01, 0x09, 0x32, 0x81, 0x02,  //   Z (left trigger)
-    0x09, 0x35, 0x81, 0x02,                          //   Rz (right trigger)
-    0x16, 0x00, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10,  //   logical -32768..32767, 16 bits
-    0x09, 0x30, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02,  //   X, Y (left stick, +Y down)
-    0x09, 0x33, 0x81, 0x02, 0x09, 0x34, 0x81, 0x02,  //   Rx, Ry (right stick)
-    0x75, 0x08, 0x95, 0x06, 0x81, 0x01,              //   6 bytes constant
-    0xC0,                                            // End Collection
+    0x05, 0x01, 0x09, 0x3A, 0xA1, 0x02,              //   Generic Desktop, Counted Buffer, Collection (Logical)
+    0x75, 0x08, 0x95, 0x02, 0x81, 0x01,              //     2 bytes constant: report type, length
+    0x05, 0x09, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01,  //     Button page, logical 0..1, 1 bit
+    0x09, 0x0C, 0x09, 0x0D, 0x09, 0x0E, 0x09, 0x0F,  //     dpad up, down, left, right
+    0x09, 0x09, 0x09, 0x0A, 0x09, 0x07, 0x09, 0x08,  //     start, back, left stick, right stick
+    0x09, 0x05, 0x09, 0x06, 0x09, 0x0B,              //     LB, RB, guide
+    0x95, 0x0B, 0x81, 0x02,                          //     11 x Input (Data, Var, Abs)
+    0x95, 0x01, 0x81, 0x01,                          //     1 bit constant
+    0x09, 0x01, 0x09, 0x02, 0x09, 0x03, 0x09, 0x04,  //     A, B, X, Y
+    0x95, 0x04, 0x81, 0x02,                          //     4 x Input
+    0x05, 0x01, 0x15, 0x00, 0x26, 0xFF, 0x00,        //     Generic Desktop, logical 0..255
+    0x75, 0x08, 0x95, 0x01, 0x09, 0x32, 0x81, 0x02,  //     Z (left trigger)
+    0x09, 0x35, 0x81, 0x02,                          //     Rz (right trigger)
+    0x16, 0x00, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10,  //     logical -32768..32767, 16 bits
+    0x05, 0x01, 0x09, 0x01, 0xA1, 0x00,              //     Generic Desktop, Pointer, Collection (Physical)
+    0x95, 0x02, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31,  //       2 values
+    0x81, 0x02,                                      //       X, Y (left stick, +Y down)
+    0xC0,                                            //     End Collection
+    0x05, 0x01, 0x09, 0x01, 0xA1, 0x00,              //     Generic Desktop, Pointer, Collection (Physical)
+    0x95, 0x02, 0x05, 0x01, 0x09, 0x33, 0x09, 0x34,  //       2 values
+    0x81, 0x02,                                      //       Rx, Ry (right stick)
+    0xC0,                                            //     End Collection
+    0x75, 0x08, 0x95, 0x06, 0x81, 0x01,              //     6 bytes constant
+    0xC0,                                            //   End Collection (Logical)
+    0xC0,                                            // End Collection (Application)
 };
 
 }  // namespace machlator::frameworks::hid_pad

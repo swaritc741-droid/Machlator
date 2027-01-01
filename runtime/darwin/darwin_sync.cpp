@@ -22,6 +22,7 @@ namespace machlator::darwin {
 
 namespace detail {
 std::atomic<bool> g_legacy_sync{false};
+std::atomic<void (*)() noexcept> g_before_sleep{nullptr};
 std::atomic<bool> g_wake_chain{true};
 }  // namespace detail
 
@@ -146,6 +147,7 @@ uint64_t ticks_to_ns(uint64_t ticks) { return ticks * 1000000000ULL / spin_hz();
 // Private futexes: the game shares no memory with another process. errno is the runtime's (bionic) errno, which the
 // game never reads (it has its own ___error()), but runtime code around these calls may, so it is preserved.
 long futex_wait(uint32_t* word, uint32_t expected, const timespec* abs_monotonic_deadline) {
+    before_sleep();
     if (abs_monotonic_deadline) {
         // FUTEX_WAIT_BITSET takes an absolute CLOCK_MONOTONIC deadline: retries after EINTR do not stretch the wait.
         return syscall(SYS_futex, word, FUTEX_WAIT_BITSET_PRIVATE, expected, abs_monotonic_deadline, nullptr,
@@ -317,8 +319,91 @@ uint32_t* FutexSemaphore::futex_word() noexcept {
     return reinterpret_cast<uint32_t*>(&state_);
 }
 
+// --- What each thread waits for ----------------------------------------------------------------------------------------
+namespace detail {
+std::atomic<bool> g_count_waits{false};
+}
+namespace {
+struct Ledger {
+    std::atomic<int> tid{0};
+    std::atomic<uint64_t> ns[kWaitKinds]{};
+    std::atomic<uint32_t> count[kWaitKinds]{};
+    struct {
+        std::atomic<int> tid{0};
+        std::atomic<uint64_t> ns{0};
+    } by[6];
+};
+Ledger g_ledgers[256];  // a thread's from its first wait on; the reader frees those of threads that ended
+thread_local Ledger* t_ledger = nullptr;
+thread_local bool t_in_wait = false;
+
+Ledger* my_ledger() noexcept {
+    if (t_ledger) return t_ledger;
+    const int tid = gettid();
+    for (Ledger& l : g_ledgers) {
+        int none = 0;
+        if (l.tid.load(std::memory_order_relaxed) == 0 && l.tid.compare_exchange_strong(none, tid)) return t_ledger = &l;
+    }
+    return nullptr;
+}
+}  // namespace
+
+void set_count_waits(bool on) { detail::g_count_waits.store(on, std::memory_order_relaxed); }
+
+void WaitNote::begin(WaitFor kind) noexcept {
+    if (t_in_wait) return;
+    t_in_wait = on_ = true;
+    kind_ = kind;
+    from_ = spin_clock();
+}
+
+void WaitNote::end() noexcept {
+    t_in_wait = false;
+    Ledger* const l = my_ledger();
+    if (!l) return;
+    const uint64_t ns = ticks_to_ns(spin_clock() - from_);
+    const auto k = static_cast<size_t>(kind_);
+    l->ns[k].fetch_add(ns, std::memory_order_relaxed);
+    l->count[k].fetch_add(1, std::memory_order_relaxed);
+    if (!by_) return;
+    for (auto& b : l->by) {
+        const int had = b.tid.load(std::memory_order_relaxed);
+        if (had != 0 && had != by_) continue;
+        b.tid.store(by_, std::memory_order_relaxed);
+        b.ns.fetch_add(ns, std::memory_order_relaxed);
+        return;
+    }
+}
+
+std::vector<ThreadWaits> take_thread_waits() {
+    std::vector<ThreadWaits> out;
+    for (Ledger& l : g_ledgers) {
+        ThreadWaits w;
+        w.tid = l.tid.load(std::memory_order_acquire);
+        if (w.tid == 0) continue;
+        uint32_t all = 0;
+        for (size_t k = 0; k < kWaitKinds; ++k) {
+            w.ns[k] = l.ns[k].exchange(0, std::memory_order_relaxed);
+            all += w.count[k] = l.count[k].exchange(0, std::memory_order_relaxed);
+        }
+        size_t n = 0;
+        for (auto& b : l.by) {
+            const int tid = b.tid.exchange(0, std::memory_order_relaxed);
+            const uint64_t ns = b.ns.exchange(0, std::memory_order_relaxed);
+            if (tid && ns) w.by[n++] = {tid, ns};
+        }
+        if (all) {
+            out.push_back(w);
+        } else if (syscall(SYS_tgkill, getpid(), w.tid, 0) != 0 && errno == ESRCH) {
+            l.tid.store(0, std::memory_order_release);
+        }
+    }
+    return out;
+}
+
 bool FutexSemaphore::signal() noexcept {
     uint64_t s = state_.load(std::memory_order_relaxed);
+    if (counting_waits() && count_of(s) < 0) signalled_by_.store(gettid(), std::memory_order_relaxed);
     for (;;) {
         const int32_t c = count_of(s);
         if (c == INT32_MAX) {
@@ -507,6 +592,7 @@ void FutexSemaphore::note_wait(uint64_t ns) noexcept {
 }
 
 bool FutexSemaphore::wait_registered(const timespec* deadline, AbortWatch* abort) noexcept {
+    WaitNote note(WaitFor::kSemaphore);
     SemCounters& st = g_sem_counters[kind()];
     bump(st.slow_waits);
 
@@ -536,6 +622,7 @@ bool FutexSemaphore::wait_registered(const timespec* deadline, AbortWatch* abort
     if (caught) {
         bump(st.spin_hits);
         note_wait(ticks_to_ns(spent));
+        note.ended_by(signalled_by_.load(std::memory_order_relaxed));
         return true;
     }
 
@@ -591,6 +678,7 @@ bool FutexSemaphore::wait_registered(const timespec* deadline, AbortWatch* abort
     errno = saved_errno;
     note_wait(ticks_to_ns(spin_clock() - t0));
     if (got) {
+        note.ended_by(signalled_by_.load(std::memory_order_relaxed));
         if (expired) bump(st.late_handoffs);  // the kernel timed out, but a handoff was there when it looked again
         return true;
     }
@@ -651,6 +739,7 @@ int CondVar::wait(pthread_mutex_t* m, clockid_t clock, const timespec* deadline)
     if (deadline && deadline->tv_sec < 0) deadline = &past;
     const uint32_t number = number_of(state_.load(std::memory_order_seq_cst));
     if (const int r = pthread_mutex_unlock(m)) return r;
+    WaitNote note(WaitFor::kCondition);
     CondCounters& st = g_cond_counters[my_counter_set()];
     bump(st.waits);
     const int saved_errno = errno;
@@ -680,6 +769,7 @@ int CondVar::wait(pthread_mutex_t* m, clockid_t clock, const timespec* deadline)
     if (signalled) {
         note_cond_wait(ticks_to_ns(spin_clock() - t0));
     } else {
+        before_sleep();
         state_.fetch_add(1, std::memory_order_seq_cst);  // from here on a signal makes the call
         bool counted = true;                             // ... until a thread that wakes this one has taken it off again
         while (number_of(state_.load(std::memory_order_seq_cst)) == number) {
@@ -702,6 +792,7 @@ int CondVar::wait(pthread_mutex_t* m, clockid_t clock, const timespec* deadline)
         note_cond_wait(result == 0 ? ns - std::min(ns, kCondWokenNs) : kSemInPlaceNs);
     }
 
+    if (result == 0) note.ended_by(signalled_by_.load(std::memory_order_relaxed));
     int r = pthread_mutex_trylock(m);
     if (r == EBUSY) {
         const uint64_t from = spin_clock(), budget = ns_to_ticks(kCondLockSpinNs);
@@ -721,6 +812,7 @@ int CondVar::wait(pthread_mutex_t* m, clockid_t clock, const timespec* deadline)
 void CondVar::wake(int count) noexcept {
     bump(my_signal_counter());
     uint32_t* const word = futex_word();
+    if (counting_waits()) signalled_by_.store(gettid(), std::memory_order_relaxed);
     const uint64_t before = state_.fetch_add(kNumberOne, std::memory_order_seq_cst);
     if (static_cast<uint32_t>(before) == 0) return;
     bump(g_cond_wakes.wake_calls);

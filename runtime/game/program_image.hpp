@@ -23,7 +23,8 @@ enum class ProgramKind {
     kMissing,      // no such file
     kNotAFile,     // a folder, a device
     kArm64,        // a Mach-O executable with arm64 code: can be started
-    kOtherCpu,     // a Mach-O executable without arm64 code
+    kX86_64,       // a Mach-O executable whose only code is x86_64: runs through libocerz.so
+    kOtherCpu,     // a Mach-O executable without arm64 or x86_64 code
     kScript,       // "#!..."
     kUnknown,      // anything else, a Mach-O library included
 };

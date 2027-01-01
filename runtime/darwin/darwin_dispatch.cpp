@@ -22,6 +22,7 @@
 
 #include "../core/logger.hpp"
 #include "../objc/objc_runtime.hpp"
+#include "../x86/guest.hpp"
 #include "darwin_libsystem_ext.hpp"
 #include "darwin_sync.hpp"
 #include "memory_pressure.hpp"
@@ -47,7 +48,7 @@ struct BlockLiteral {
     void* isa;
     int flags;
     int reserved;
-    void (*invoke)(void*, ...);
+    void (*invoke)(void*);  // more arguments by its own kind
     BlockDescriptor* descriptor;
 };
 
@@ -169,7 +170,7 @@ void* block_copy_impl(void* blk_raw) {
     copy->flags &= ~(kBlockRefcountMask | kBlockDeallocating);
     copy->flags |= kBlockNeedsFree | 2;  // refcount 1
     if ((blk->flags & kBlockHasCopyDispose) && blk->descriptor && blk->descriptor->copy_helper) {
-        blk->descriptor->copy_helper(copy, blk);
+        x86::callable(blk->descriptor->copy_helper)(copy, blk);
     }
     return copy;
 }
@@ -181,7 +182,7 @@ void block_release_impl(void* blk_raw) {
     if ((flags & kBlockIsGlobal) || !(flags & kBlockNeedsFree)) return;
     if (latching_decr_is_zero(&blk->flags)) {
         if ((blk->flags & kBlockHasCopyDispose) && blk->descriptor && blk->descriptor->dispose_helper) {
-            blk->descriptor->dispose_helper(blk);
+            x86::callable(blk->descriptor->dispose_helper)(blk);
         }
         std::free(blk);
     }
@@ -192,7 +193,7 @@ void invoke_and_release_block(void* blk_raw) {
     objc::AutoreleasePoolScope pool;
     auto* blk = static_cast<BlockLiteral*>(blk_raw);
     if (blk && blk->invoke) {
-        blk->invoke(blk);
+        x86::callable(blk->invoke)(blk);
     }
     block_release_impl(blk);
 }
@@ -399,7 +400,7 @@ struct DispatchData : objc::ObjcObject {
     ~DispatchData() {
         if (whole) objc::release_object(whole);
         if (auto* blk = static_cast<BlockLiteral*>(destructor)) {
-            if (blk->invoke) blk->invoke(blk);
+            if (blk->invoke) x86::callable(blk->invoke)(blk);
             block_release_impl(blk);
         }
     }
@@ -436,6 +437,8 @@ DispatchQueue& get_global_queue_singleton() {
 }
 
 }  // namespace
+
+bool on_dispatch_worker() noexcept { return t_worker_of_queue != nullptr; }
 
 // Global ABI symbols for Blocks and GCD main queue
 extern "C" void* darwin_NSConcreteGlobalBlock[32] = {};
@@ -526,7 +529,7 @@ extern "C" void darwin_dispatch_once(std::atomic<intptr_t>* predicate, void* blo
     auto* blk = static_cast<BlockLiteral*>(block);
     darwin_dispatch_once_f(predicate, blk, [](void* ctx) {
         auto* b = static_cast<BlockLiteral*>(ctx);
-        if (b && b->invoke) b->invoke(b);
+        if (b && b->invoke) x86::callable(b->invoke)(b);
     });
 }
 
@@ -808,7 +811,7 @@ struct FnBlock {
     void (*fn)(void*);
 };
 BlockDescriptor g_fn_block_descriptor{0, sizeof(FnBlock), nullptr, nullptr};
-void fn_block_invoke(void* raw, ...) {
+void fn_block_invoke(void* raw) {
     auto* b = static_cast<FnBlock*>(raw);
     if (b->fn) b->fn(b->context);
 }
@@ -1089,7 +1092,7 @@ struct SourceFireBlock {
     DispatchSource* src;
 };
 void fire_source(DispatchSource* src, std::unique_lock<std::mutex>& lock);
-void source_fire_invoke(void* raw, ...) {
+void source_fire_invoke(void* raw) {
     auto* src = static_cast<SourceFireBlock*>(raw)->src;
     void* handler = nullptr;
     void (*handler_f)(void*) = nullptr;
@@ -1105,7 +1108,7 @@ void source_fire_invoke(void* raw, ...) {
     }
     if (handler) {
         auto* blk = static_cast<BlockLiteral*>(handler);
-        if (blk->invoke) blk->invoke(blk);
+        if (blk->invoke) x86::callable(blk->invoke)(blk);
         block_release_impl(handler);
     } else if (handler_f) {
         handler_f(context);
@@ -1125,7 +1128,7 @@ void source_fire_invoke(void* raw, ...) {
     }
     if (cancel) {  // cancelled during or just before this firing: its handler comes after the event handler, never beside
         auto* blk = static_cast<BlockLiteral*>(cancel);
-        if (blk->invoke) blk->invoke(blk);
+        if (blk->invoke) x86::callable(blk->invoke)(blk);
         block_release_impl(cancel);
     }
     objc::release_object(src);  // the reference the firing took
@@ -1658,7 +1661,7 @@ extern "C" bool darwin_dispatch_data_apply(void* data, void* applier) {
     DispatchData* d = as_dispatch_data(data);
     if (!d || d->size == 0 || !applier) return true;  // nothing to visit: "not stopped"
     using Fn = bool (*)(void*, void*, size_t, const void*, size_t);
-    return reinterpret_cast<Fn>(static_cast<BlockLiteral*>(applier)->invoke)(applier, d, 0, d->ptr, d->size);
+    return x86::callable(reinterpret_cast<Fn>(static_cast<BlockLiteral*>(applier)->invoke))(applier, d, 0, d->ptr, d->size);
 }
 
 namespace {
@@ -1769,11 +1772,11 @@ struct BlockObject {
     void* inner;               // the program's block, copied
     BlockObjectState* state;
 };
-void block_object_run(void* self, ...) {
+void block_object_run(void* self) {
     auto* b = static_cast<BlockObject*>(self);
     BlockObjectState* s = b->state;
     if (!s->cancelled.load(std::memory_order_acquire)) {
-        if (auto* in = static_cast<BlockLiteral*>(b->inner); in && in->invoke) in->invoke(in);
+        if (auto* in = static_cast<BlockLiteral*>(b->inner); in && in->invoke) x86::callable(in->invoke)(in);
     }
     std::vector<std::pair<void*, void*>> notify;
     {
@@ -1990,7 +1993,7 @@ extern "C" void darwin_dispatch_sync(void* queue, void* block) {
     if (!block) return;
     run_sync(queue, __builtin_return_address(0), false, [block] {
         using Fn = void (*)(void*);
-        reinterpret_cast<Fn>(static_cast<BlockLiteral*>(block)->invoke)(block);
+        x86::callable(reinterpret_cast<Fn>(static_cast<BlockLiteral*>(block)->invoke))(block);
     });
 }
 
@@ -1998,7 +2001,7 @@ extern "C" void darwin_dispatch_barrier_sync(void* queue, void* block) {
     if (!block) return;
     run_sync(queue, __builtin_return_address(0), true, [block] {
         using Fn = void (*)(void*);
-        reinterpret_cast<Fn>(static_cast<BlockLiteral*>(block)->invoke)(block);
+        x86::callable(reinterpret_cast<Fn>(static_cast<BlockLiteral*>(block)->invoke))(block);
     });
 }
 extern "C" void darwin_dispatch_barrier_sync_f(void* queue, void* context, void (*fn)(void*)) {
@@ -2082,7 +2085,7 @@ extern "C" void darwin_dispatch_apply(size_t iterations, void* queue, void* bloc
     if (!block) return;
     darwin_dispatch_apply_f(iterations, queue, block, +[](void* b, size_t i) {
         using Fn = void (*)(void*, size_t);
-        reinterpret_cast<Fn>(static_cast<BlockLiteral*>(b)->invoke)(b, i);
+        x86::callable(reinterpret_cast<Fn>(static_cast<BlockLiteral*>(b)->invoke))(b, i);
     });
 }
 

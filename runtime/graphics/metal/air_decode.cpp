@@ -1318,6 +1318,11 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                 auto pointee_of = [&](uint32_t id) -> uint32_t {
                     for (auto it = mod.insts.rbegin(); it != mod.insts.rend(); ++it) {
                         if (it->val_idx != id) continue;
+                        // One of two GEPs (which carry no pointer type here): the first one's.
+                        if ((it->rec_code == 5 || it->rec_code == 29) /* SELECT */ && !it->args.empty() && it->args[0] < id) {
+                            id = it->args[0];
+                            continue;
+                        }
                         if (it->rec_code == 19 /* ALLOCA */) {
                             return id < mod.values.size() ? mod.values[id].local_alloca_elem_air_type : kUnknown;
                         }

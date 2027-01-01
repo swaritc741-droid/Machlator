@@ -15,17 +15,23 @@
 
 #include "../loader/macho_mapper.hpp"
 #include "../loader/symbol_resolver.hpp"
+#include "../x86/guest.hpp"
 
 namespace machlator::objc {
 
 using SEL = const char*;
 using IMP = void*;
 struct ObjcClass;
+struct ObjcObject;
 
 struct ObjcObject {
     ObjcClass* isa = nullptr;
     // Host-managed objects carry refcount/magic; guest subclasses follow isa layout.
 };
+
+// Whether the method cache has the answer for this receiver's class: a method looked up while its class is still in
+// +initialize is not kept, and neither is one that follows from more than the isa.
+bool lookup_is_cached(const ObjcObject* self, SEL sel);
 
 // Selector-name hash for the method tables: heterogeneous lookup (find(const char*) / find(string_view)) without
 // building a std::string per lookup, which allocated for every selector longer than 22 characters.
@@ -101,6 +107,7 @@ struct ObjcClass {
     bool host_alloc = false;
     bool from_game = false;  // registered from a game image (register_macho_objc_metadata)
     bool game_memory = false;  // its instances lie in memory of the game's own allocator (add_game_memory_root)
+    bool dealloc_always = false;  // the last release sends -dealloc whatever the life cycle switch says (add_dealloc_root)
     // Programs written in Swift (set_raw_class_identity): the class object in the image, which is what the program sees
     // of this class; whether its objects count their references themselves (Swift's own do); a class made at run time
     // whose name is asked for when it is needed.
@@ -141,6 +148,10 @@ ObjcClass* register_class(
     const char* name,
     ObjcClass* superclass,
     size_t instance_size = sizeof(ObjcObject));
+
+// The class of a name nobody provides (AppKit's NSTouchBar ...), for a program that cannot start without one: below
+// NSObject, without methods. A program that asks whether there is such a class at all (a weak import) hears no.
+ObjcClass* register_placeholder_class(const char* name);
 
 // An instance of `cls`, and of the runtime's classes below it, has at least `instance_size` bytes.
 void widen_class(ObjcClass* cls, size_t instance_size);
@@ -201,6 +212,8 @@ ObjcClass* lookup_class(const char* name);
 // Classes of the game's images whose own instance methods include `sel` (not inherited), in name order.
 std::vector<ObjcClass*> game_classes_implementing(const char* sel);
 SEL register_selector(const char* name);
+// Whether anything loaded so far names this selector (a program's code that sends it has it in its list).
+bool selector_known(std::string_view name);
 
 // Protocols. One is told by its name: every image of a program has its own copy of @protocol(X). A class of the game
 // conforms to what its metadata lists; a class of the runtime to what add_protocols says, and one named Mlr<X>, the
@@ -259,9 +272,9 @@ template <typename T>
 void set_object_type(ObjcClass* cls) {
     if (!cls) return;
     widen_class(cls, sizeof(T));
-    register_class_method(cls, "alloc", reinterpret_cast<IMP>(+[](ObjcClass* c, SEL) -> void* { return make_object<T>(c); }));
+    register_class_method(cls, "alloc", ::machlator::x86::host_fn(+[](ObjcClass* c, SEL) -> void* { return make_object<T>(c); }));
     register_class_method(cls, "allocWithZone:",
-                          reinterpret_cast<IMP>(+[](ObjcClass* c, SEL, void*) -> void* { return make_object<T>(c); }));
+                          ::machlator::x86::host_fn(+[](ObjcClass* c, SEL, void*) -> void* { return make_object<T>(c); }));
 }
 
 // --- Autorelease pools --------------------------------------------------------------------------------------------
@@ -358,6 +371,14 @@ ObjcObject* autorelease_fresh(ObjcObject* obj);
 void add_game_memory_root(const char* class_name);
 // For the registration and the tests: instances of `cls` are such objects. Before any instance exists.
 void mark_game_memory_class(ObjcClass* cls);
+
+// Classes of a game whose -dealloc its program cannot do without: the named root and the game's classes derived from it. The
+// last release of an object of theirs sends -dealloc and runs the destructors, whatever the switch says. Only objects in the
+// runtime's memory: a class with an +alloc / +allocWithZone: of its own is left out, for its -dealloc gives the memory to the
+// game's allocator, which does not know it. Call before the game's images are registered.
+void add_dealloc_root(const char* class_name);
+// For the registration and the tests; false for a class that is left out. Before any instance exists.
+bool mark_dealloc_class(ObjcClass* cls);
 
 // --- Frame autorelease pool (0.1.74; switched on by an engine module) ----------------------------------------------
 // A thread that presents frames gets a pool of the runtime's own, nested in the game's pools and renewed after each

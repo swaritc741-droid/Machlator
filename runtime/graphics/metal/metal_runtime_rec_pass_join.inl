@@ -18,6 +18,8 @@
 namespace pass_join {
 
 std::atomic<uint64_t> g_passes{0}, g_joined{0}, g_parted{0};
+// Passes on the attachments of the one before them that did not go on with it, by the first reason.
+std::atomic<uint64_t> g_was_ended{0}, g_not_loaded{0}, g_asks{0}, g_other{0};
 
 bool on() {
     static const bool s_on = [] {
@@ -41,17 +43,20 @@ bool stores(const VkAttachmentDescription& ad) {
            (!ds || !vk_format_has_stencil(ad.format) || ad.stencilStoreOp == VK_ATTACHMENT_STORE_OP_STORE);
 }
 
-// Passes nothing but draws goes into or behind: no queries, copies, secondary command buffers, diagnostics.
+// Passes nothing but draws goes into or behind: no copies, secondary command buffers, diagnostics. Queries: vis_slots.hpp.
 bool plain(const MlrMTLRenderCommandEncoder* enc) {
-    return !enc->overlap_blind && !enc->probe_pass && !enc->split && !enc->vis_buf && !enc->is_swapchain_pass &&
+    return !enc->overlap_blind && !enc->probe_pass && !enc->split && !enc->is_swapchain_pass &&
            !enc->active_sig.fetch && enc->shadow3d_n == 0 && enc->resolve_n == 0 && enc->cpu_fill_n == 0 && !trail::g_on &&
            !bc_wanted(enc->cmd_buf);
 }
 
+bool expected_to_ask(uint64_t att_hash);  // for visibility results; metal_runtime_rec_render_encoder.inl
+
 // vkCmdEndRenderPass, or not yet. The caller holds the recording lock, as for every use of the handle.
 void end_or_leave_open_locked(MlrMTLRenderCommandEncoder* enc) {
     MlrMTLCommandBuffer* cb = enc->cmd_buf;
-    if (on() && enc->join_kept && !enc->join_wrote && plain(enc)) {
+    if (on() && enc->join_kept && !enc->join_wrote && plain(enc) &&
+        vis_may_stay_open(enc->vis_next.load(std::memory_order_relaxed), enc->vis_slots != nullptr)) {
         cb->open_area = enc->overlap_area;
         cb->open_layers = enc->join_layers;
         cb->open_sig = enc->active_sig;
@@ -68,9 +73,10 @@ bool go_on_locked(MlrMTLRenderCommandEncoder* enc, uint64_t att_hash, bool all_l
     MlrMTLCommandBuffer* cb = enc->cmd_buf;
     const VkRect2D &a = cb->open_area, &b = enc->overlap_area;
     // The hash names the views, the signature the slots they are bound to.
-    enc->joined = cb->cmd.left_open && all_loaded && plain(enc) && cb->last_rp_att_hash == att_hash &&
-                  cb->open_sig == enc->active_sig && cb->open_layers == enc->join_layers && a.offset.x == b.offset.x &&
-                  a.offset.y == b.offset.y && a.extent.width == b.extent.width && a.extent.height == b.extent.height;
+    const bool same = cb->last_rp_att_hash == att_hash, open = cb->cmd.left_open;
+    const bool vis_ok = !same || !open || vis_may_go_on(enc->vis_buf != nullptr, enc->vis_buf && expected_to_ask(att_hash));
+    enc->joined = open && all_loaded && plain(enc) && same && vis_ok && cb->open_sig == enc->active_sig &&
+                  cb->open_layers == enc->join_layers && a.offset.x == b.offset.x && a.offset.y == b.offset.y && a.extent.width == b.extent.width && a.extent.height == b.extent.height;
     if (enc->joined) {
         cb->cmd.left_open = false;
         // pass_overlap: a pass of its own would begin with the wait; until then what the open pass did counts, so that a
@@ -79,12 +85,19 @@ bool go_on_locked(MlrMTLRenderCommandEncoder* enc, uint64_t att_hash, bool all_l
         enc->overlapping = cb->open_overlap_again != VK_NULL_HANDLE;
         enc->overlap_again = cb->open_overlap_again;
         g_joined.fetch_add(1, std::memory_order_relaxed);
+    } else if (same) {
+        (!open ? g_was_ended : !all_loaded ? g_not_loaded : !vis_ok ? g_asks : g_other).fetch_add(1, std::memory_order_relaxed);
     }
     const uint64_t n = g_passes.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n >= 1024 && (n & (n - 1)) == 0) {
-        MLR_LOGI(kTag, "Joined passes: %llu of %llu went on with the pass before them, %llu of those had to part again",
+        MLR_LOGI(kTag, "Joined passes: %llu of %llu went on with the pass before them, %llu of those had to part again | on "
+                 "the same attachments and not joined: %llu (the pass before had ended), %llu (not all loaded), %llu (asks for visibility), %llu (other)",
                  static_cast<unsigned long long>(g_joined.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(n), static_cast<unsigned long long>(g_parted.load(std::memory_order_relaxed)));
+                 static_cast<unsigned long long>(n), static_cast<unsigned long long>(g_parted.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_was_ended.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_not_loaded.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_asks.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_other.load(std::memory_order_relaxed)));
     }
     return enc->joined;
 }

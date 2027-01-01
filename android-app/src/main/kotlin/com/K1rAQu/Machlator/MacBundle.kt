@@ -289,10 +289,18 @@ object MachO {
     const val CPU_ARM64 = 0x0100000C
     const val CPU_X86_64 = 0x01000007
 
+    /** Programs built only for Intel Macs may run too, their code translated (IntelGames.kt sets it from the player's switch). */
+    @Volatile
+    var intelRuns = false
+
     /** [cpuTypes] is empty when the file is not a Mach-O executable or a universal binary. */
     class Info(val cpuTypes: List<Int>, val universal: Boolean) {
         val isMachO: Boolean get() = cpuTypes.isNotEmpty()
         val hasArm64: Boolean get() = CPU_ARM64 in cpuTypes
+        val hasX86_64: Boolean get() = CPU_X86_64 in cpuTypes
+
+        /** Which of its code runs here: arm64 before all; x86_64 only where that is switched on; null for none. */
+        val runs: Int? get() = if (hasArm64) CPU_ARM64 else if (hasX86_64 && intelRuns) CPU_X86_64 else null
 
         fun describe(): String = when {
             !isMachO -> "not a Mach-O executable"
@@ -352,12 +360,12 @@ object MachO {
     const val MH_EXECUTE = 2
 
     /**
-     * The Mach-O file type (MH_EXECUTE, MH_DYLIB ...) of [file]'s arm64 code: the thin file's header, or the header of
-     * a universal file's arm64 slice; null when there is no arm64 code or it cannot be read.
+     * The Mach-O file type (MH_EXECUTE, MH_DYLIB ...) of [file]'s code that runs here ([Info.runs]): the thin file's
+     * header, or the header of a universal file's slice; null when there is no such code or it cannot be read.
      */
-    fun arm64FileType(file: File): Int? = try {
+    fun fileType(file: File): Int? = try {
         RandomAccessFile(file, "r").use { f ->
-            val sliceAt = arm64Slice(f) ?: return null
+            val sliceAt = sliceThatRuns(f) ?: return null
             val h = ByteArray(16)
             f.seek(sliceAt)
             if (f.read(h) < 16 || Integer.reverseBytes(be32(h, 0)) != 0xFEEDFACF.toInt()) return null
@@ -367,16 +375,16 @@ object MachO {
         null
     }
 
-    /** Where [f]'s arm64 code begins: 0 in a thin file; null when it has none. */
-    private fun arm64Slice(f: RandomAccessFile): Long? {
+    /** Where [f]'s code that runs here begins: 0 in a thin file; null when it has none. */
+    private fun sliceThatRuns(f: RandomAccessFile): Long? {
         val head = ByteArray(4096)
         val n = f.read(head)
         val info = probe(head, n)
-        if (!info.hasArm64) return null
+        val cpu = info.runs ?: return null
         if (!info.universal) return 0L
         val wide = be32(head, 0) == 0xCAFEBABF.toInt()
         val record = if (wide) 32 else 20
-        val i = info.cpuTypes.indexOf(CPU_ARM64)
+        val i = info.cpuTypes.indexOf(cpu)
         val o = 8 + i * record + 8  // cputype, cpusubtype, then the slice's offset
         return if (wide) (be32(head, o).toLong() shl 32) or (be32(head, o + 4).toLong() and 0xFFFFFFFFL)
         else be32(head, o).toLong() and 0xFFFFFFFFL
@@ -391,13 +399,13 @@ object MachO {
     private const val MAX_NAMES = 1L shl 27
 
     /**
-     * Whether [file]'s arm64 code is linked with a library whose path holds [library] and names a symbol that begins
+     * Whether [file]'s code that runs here is linked with a library whose path holds [library] and names a symbol that begins
      * with [symbol]. The load commands are read; the names (the chained fixups' or the symbol table's) only when the
      * library is among them.
      */
     fun imports(file: File, library: String, symbol: String): Boolean = try {
         RandomAccessFile(file, "r").use { f ->
-            val at = arm64Slice(f) ?: return false
+            val at = sliceThatRuns(f) ?: return false
             f.seek(at)
             val h = ByteArray(32).also { f.readFully(it) }
             fun le(b: ByteArray, o: Int) = Integer.reverseBytes(be32(b, o))
@@ -426,6 +434,65 @@ object MachO {
         }
     } catch (_: Exception) {
         false
+    }
+
+    /**
+     * Whether the code of [file] that runs here is encrypted, so that nothing here can run it: a copy protection whose key is
+     * given to the program from outside (Metro 2033 Redux from Steam: it crashed at its first instruction). Such bytes look
+     * like noise, 7.5 bits of each 8 and more; the code of 67 programs and libraries of games has 6.8 at the most. Read
+     * where the program begins and in the middle, both must be so: a program that opens itself begins with plain code.
+     */
+    fun isEncrypted(file: File): Boolean = try {
+        RandomAccessFile(file, "r").use { f ->
+            val at = sliceThatRuns(f) ?: return false
+            f.seek(at)
+            val h = ByteArray(32).also { f.readFully(it) }
+            fun le(b: ByteArray, o: Int) = Integer.reverseBytes(be32(b, o))
+            val size = le(h, 20)
+            if (le(h, 0) != 0xFEEDFACF.toInt() || size !in 8..MAX_COMMANDS) return false
+            val c = ByteArray(size).also { f.readFully(it) }
+            var entry = -1L
+            var text = -1L
+            var textSize = 0L
+            var o = 0
+            while (o + 8 <= size) {
+                val len = le(c, o + 4)
+                if (len < 8 || len > size - o) return false
+                when (le(c, o)) {
+                    LC_MAIN -> if (len >= 24) entry = le(c, o + 8).toLong() and 0xFFFFFFFFL
+                    LC_SEGMENT_64 -> if (len >= 72) for (i in 0 until le(c, o + 64)) {
+                        val s = o + 72 + i * 80
+                        if (s + 80 > o + len) break
+                        if (String(c, s, 16, Charsets.ISO_8859_1).trimEnd('\u0000') != "__text") continue
+                        textSize = (le(c, s + 40).toLong() and 0xFFFFFFFFL) or (le(c, s + 44).toLong() shl 32)
+                        text = le(c, s + 48).toLong() and 0xFFFFFFFFL
+                    }
+                }
+                o += len
+            }
+            if (text < 0 || textSize < (1L shl 20) || entry !in text until text + textSize) return false
+            noise(f, at + minOf(entry, text + textSize - NOISE_SAMPLE)) && noise(f, at + text + textSize / 2)
+        }
+    } catch (_: Exception) {
+        false
+    }
+
+    private const val LC_SEGMENT_64 = 0x19
+    private const val LC_MAIN = 0x80000028.toInt()
+    private const val NOISE_SAMPLE = 1 shl 16
+
+    private fun noise(f: RandomAccessFile, at: Long): Boolean {
+        val b = ByteArray(NOISE_SAMPLE)
+        f.seek(at)
+        f.readFully(b)
+        val count = IntArray(256)
+        for (v in b) count[v.toInt() and 0xFF]++
+        var bits = 0.0
+        for (n in count) if (n != 0) {
+            val p = n.toDouble() / b.size
+            bits -= p * (Math.log(p) / Math.log(2.0))
+        }
+        return bits > 7.2
     }
 
     /** Whether [what] stands in the [bytes] bytes of [f] from [at]. */
@@ -529,9 +596,10 @@ object MacBundles {
 
     /**
      * Something of a bundle that can be started: [main] is the one Info.plist names; [helper] marks what looks like a
-     * tool of the game rather than the game (a crash reporter, an updater), by its name.
+     * tool of the game rather than the game (a crash reporter, an updater), by its name. [app]: the .app it belongs to when
+     * that is another one, beside the game's ([GameLibrary.programsBeside]).
      */
-    class LaunchTarget(val file: File, val name: String, val main: Boolean, val helper: Boolean)
+    class LaunchTarget(val file: File, val name: String, val main: Boolean, val helper: Boolean, val app: String = "")
 
     private val HELPER_WORDS = listOf("crash", "report", "updat", "helper", "uninstall", "install", "setup", "diagnos", "bootstrap")
 
@@ -555,8 +623,8 @@ object MacBundles {
             if (!f.isFile || out.containsKey(f.absolutePath) || f.absoluteFile == guideLauncher) return
             // Programs only: Contents/MacOS also holds libraries (Civilization VI: libtbb.dylib, GameCore_XP2.dll).
             if (f.absoluteFile == mainExe) {
-                if (!runCatching { MachO.probe(f).hasArm64 }.getOrDefault(false)) return
-            } else if (runCatching { MachO.arm64FileType(f) }.getOrNull() != MachO.MH_EXECUTE) return
+                if (runCatching { MachO.probe(f).runs }.getOrNull() == null) return
+            } else if (runCatching { MachO.fileType(f) }.getOrNull() != MachO.MH_EXECUTE) return
             val lower = name.lowercase()
             out[f.absolutePath] = LaunchTarget(f.absoluteFile, name, f.absoluteFile == mainExe, HELPER_WORDS.any { lower.contains(it) })
         }
@@ -586,7 +654,7 @@ object MacBundles {
                 rel.split('/').filter { it.isNotEmpty() && it != "." }
                     .fold(app as File?) { dir, part -> if (part == "..") null else child(dir, part) }
             }
-            .firstOrNull { it.isFile && MachO.probe(it).hasArm64 }
+            .firstOrNull { it.isFile && MachO.probe(it).runs != null }
     }
 
     /** The executable Info.plist names (CFBundleExecutable) when [app] has a Game Guide launcher that is not the game. */
@@ -614,7 +682,7 @@ object MacBundles {
      * this does not see through still works: the runtime carries the exec out (game_runner.cpp).
      */
     private fun startedProgram(app: File, launcher: File): File? {
-        if (launcher.length() !in 1L..STUB_MAX_BYTES || MachO.arm64FileType(launcher) != MachO.MH_EXECUTE) return null
+        if (launcher.length() !in 1L..STUB_MAX_BYTES || MachO.fileType(launcher) != MachO.MH_EXECUTE) return null
         val text = runCatching { String(launcher.readBytes(), Charsets.ISO_8859_1) }.getOrNull() ?: return null
         if (!STARTS_PROGRAM.containsMatchIn(text)) return null
         val named = APP_PROGRAM.findAll(text).map { it.groupValues[1] to it.groupValues[2] }.distinct().toList()
@@ -728,10 +796,13 @@ object MacBundles {
                 "немає виконуваного файлу Contents/MacOS/$exeName")
             !arch.isMachO -> Triple("$shownExe is not a Mach-O executable", "$shownExe — не исполняемый файл Mach-O",
                 "$shownExe — не виконуваний файл Mach-O")
-            !arch.hasArm64 -> Triple("the executable${if (script != null) " $shownExe (started by ${script.name})" else ""} is ${arch.describe()} only: an Apple Silicon (arm64) build is needed",
+            arch.runs == null -> Triple("the executable${if (script != null) " $shownExe (started by ${script.name})" else ""} is ${arch.describe()} only: an Apple Silicon (arm64) build is needed",
                 "исполняемый файл${if (script != null) " $shownExe (его запускает ${script.name})" else ""} собран только под ${arch.describe()}: нужна сборка для Apple Silicon (arm64)",
                 "виконуваний файл${if (script != null) " $shownExe (його запускає ${script.name})" else ""} зібрано лише під ${arch.describe()}: потрібна збірка для Apple Silicon (arm64)")
             wrapper != null && !wrapper.translatesForArm -> Triple(WrapperCheck.problemText(wrapper), null, null)
+            MachO.isEncrypted(exe) -> Triple("$shownExe is encrypted: this game's copy protection keeps its code closed, so it cannot be started here",
+                "код программы $shownExe зашифрован: так устроена защита этой игры от копирования, поэтому запустить её здесь нельзя",
+                "код програми $shownExe зашифровано: так влаштований захист цієї гри від копіювання, тому запустити її тут не можна")
             isSwiftUiProgram(app, exe) -> Triple("this is a Mac program with a window made by SwiftUI, not a game: SwiftUI is a part of macOS that Machlator does not have, so there is nothing to show. If it starts or installs a game, add that game's own .app",
                 "это программа для Mac с окном на SwiftUI, а не игра: SwiftUI — часть macOS, которой в Machlator нет, поэтому показать её окно нельзя. Если она запускает или устанавливает игру, добавьте .app самой игры",
                 "це програма для Mac з вікном на SwiftUI, а не гра: SwiftUI — частина macOS, якої в Machlator немає, тому показати її вікно неможливо. Якщо вона запускає або встановлює гру, додайте .app самої гри")

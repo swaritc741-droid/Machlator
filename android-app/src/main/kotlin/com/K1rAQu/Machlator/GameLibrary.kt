@@ -73,11 +73,17 @@ class GameEntry(
     /** The bundle's CFBundleIdentifier: what the game itself, its profile and its save archives go by. */
     val bundleId: String get() = LibraryIds.bundleIdOf(id)
 
+    /** Built for Intel Macs only: started where such games are switched on ([MachO.intelRuns]), its code translated. */
+    val intelOnly: Boolean get() = "x86_64" in arch && "arm64" !in arch
+
     /** [problem] for the player, in the interface language. */
     fun shownProblem(): String = when {
         wrapper.isNotEmpty() -> str(R.string.a_windows_game_in_a_wrapper, wrapper)
-        else -> localizedProblem(problem, problemRu, problemUk)
+        else -> localizedProblem(problem, problemRu, problemUk) + if (intelOnly && !MachO.intelRuns) "\n" + str(R.string.intel_can_be_tried) else ""
     }
+
+    /** What stands in the entry of a game for Intel Macs is not what the switch says now: it is read again. */
+    fun intelSwitched(): Boolean = intelOnly && problem.contains("(arm64) build is needed") == MachO.intelRuns
 
     enum class Verdict { SUPPORTED, TRY, BROKEN, MISSING }
 
@@ -88,7 +94,7 @@ class GameEntry(
     fun verdict(): Verdict = when {
         !File(appDir).isDirectory -> Verdict.MISSING
         problem.isNotEmpty() -> Verdict.BROKEN
-        GameLibrary.isConfirmed(this) -> Verdict.SUPPORTED
+        GameLibrary.isConfirmed(this) && !intelOnly -> Verdict.SUPPORTED
         else -> Verdict.TRY
     }
 
@@ -110,6 +116,11 @@ class GameEntry(
     fun withStoreAppId(appId: String): GameEntry = GameEntry(id, name, version, appDir, exePath, dataRoot, engine, store,
         arch, problem, profileId, exeSize, exeMtime, plistMtime, updated, wrapper, checks, installedBy, installDir,
         netHost, netRoot, netBase, storeTitle, appId, launchArgs, launchEnv, launchCwd, problemRu, problemUk)
+
+    /** This program started as a part of [game]: with that game's key, so its settings and saves, and under its name. */
+    fun startedFor(game: GameEntry): GameEntry = GameEntry(game.id, game.name, version, appDir, exePath, dataRoot, engine, store,
+        arch, problem, game.profileId, exeSize, exeMtime, plistMtime, updated, wrapper, checks, installedBy, installDir,
+        netHost, netRoot, netBase, game.storeTitle, storeAppId, launchArgs, launchEnv, launchCwd, problemRu, problemUk)
 
     /** The entry named as the store names the game ([storeTitle]). */
     fun withStoreTitle(title: String): GameEntry = GameEntry(id, title, version, appDir, exePath, dataRoot, engine, store,
@@ -256,9 +267,15 @@ object GameLibrary {
 
     fun find(ctx: Context, id: String?): GameEntry? = if (id.isNullOrEmpty()) null else load(ctx).firstOrNull { it.id == id }
 
-    /** Makes [id] the game this process works on (and the one the launcher reopens). Null when it is not in the library. */
-    fun select(ctx: Context, id: String?): GameEntry? {
-        val e = find(ctx, id)
+    /**
+     * Makes [id] the game this process works on (and the one the launcher reopens). Null when it is not in the library.
+     * [program]: the .app that is started, when it may be another one of the game's ([programsBeside]).
+     */
+    fun select(ctx: Context, id: String?, program: String? = null): GameEntry? {
+        val e = find(ctx, id)?.let { g ->
+            if (program.isNullOrEmpty() || program == g.appDir) g
+            else programsBeside(ctx, g).firstOrNull { it.appDir == program }?.startedFor(g) ?: g
+        }
         current = e
         if (e != null) {
             ctx.getSharedPreferences(LogStorage.PREFS_NAME, Context.MODE_PRIVATE).edit().putString(KEY_LAST_GAME, e.id).apply()
@@ -402,7 +419,23 @@ object GameLibrary {
      * that game's key. The library shows no tile for them unless the player asked to see them ([showsParts]).
      */
     fun partsOf(games: List<GameEntry>): Map<String, String> =
-        LibraryIds.partsOf(games.map { LibraryIds.Tile(it.id, it.appDir, it.installDir) })
+        LibraryIds.partsOf(games.map { LibraryIds.Tile(it.id, it.appDir, it.installDir,
+            if (it.installedBy in TITLED_STORES && it.storeAppId.isNotEmpty()) it.installedBy + ":" + it.storeAppId else "",
+            native = !it.intelOnly, fits = it.problem.isEmpty()) })
+
+    /** The programs that stand beside [e] in its installation and are started from its page: they have no tile. */
+    fun programsBeside(ctx: Context, e: GameEntry, games: List<GameEntry> = load(ctx)): List<GameEntry> {
+        val parts = partsOf(games)
+        return if (e.id !in parts.values || showsParts(ctx, e.id)) emptyList()
+        else games.filter { parts[it.id] == e.id && File(it.appDir).parent == File(e.appDir).parent }.sortedBy { it.appDir.lowercase() }
+    }
+
+    /** The game that [e] is started for: the one it stands beside without a tile, or itself. */
+    fun gameOf(ctx: Context, e: GameEntry): GameEntry {
+        val games = load(ctx)
+        val game = games.firstOrNull { it.id == partsOf(games)[e.id] } ?: return e
+        return if (programsBeside(ctx, game, games).any { it.id == e.id }) game else e
+    }
 
     private fun partsKey(gameId: String) = "library_parts_shown_" + gameId
 
@@ -417,6 +450,10 @@ object GameLibrary {
     /** The keys of the games that have no tile: parts of a game whose player did not ask to see them. */
     fun hiddenParts(ctx: Context, games: List<GameEntry>): Set<String> =
         partsOf(games).filter { (_, game) -> !showsParts(ctx, game) }.keys
+
+    /** The keys of the entries that go when [e] goes: its own and its further programs' that have no tile. */
+    fun goesWith(ctx: Context, e: GameEntry, games: List<GameEntry>): List<String> =
+        listOf(e.id) + if (showsParts(ctx, e.id)) emptyList() else partsOf(games).filterValues { it == e.id }.keys
 
     /**
      * What tells apart bundles of one installation (one store download, several .app): the folder that holds the bundle,
@@ -553,7 +590,7 @@ object GameLibrary {
             val exe = File(e.exePath)
             val same = plist != null && plist.lastModified() == e.plistMtime &&
                 (e.exePath.isEmpty() || (exe.length() == e.exeSize && exe.lastModified() == e.exeMtime)) &&
-                e.profileId == profileFor(e.bundleId) && e.checks == CHECKS
+                e.profileId == profileFor(e.bundleId) && e.checks == CHECKS && !e.intelSwitched()
             if (same) return@mapNotNull null
             val b = MacBundles.inspect(app) ?: return@mapNotNull null
             b.wrapper?.let { StoreLog.i("MLR_STORE", "library: ${b.name} is a Windows game in a wrapper: ${it.describe()}") }
@@ -643,6 +680,7 @@ object GameLibrary {
     fun applyStoreTitles(ctx: Context): Boolean {
         val games = load(ctx)
         val perDir = games.filter { it.installDir.isNotEmpty() }.groupingBy { it.installDir }.eachCount()
+        val parts = partsOf(games)
         val renamed = ArrayList<String>()
         val out = games.map { e ->
             // Several bundles of one installation (The Long Dark: WINTERMUTE from Steam, its Episode 5 build and its
@@ -651,10 +689,11 @@ object GameLibrary {
             if (e.installedBy in TITLED_STORES && e.installDir.isNotEmpty() && (perDir[e.installDir] ?: 0) > 1) {
                 val label = bundleLabel(e.appDir, e.installDir)
                 // The one bundle at the top of the installation is the game the store names (The Long Dark's tld.app,
-                // shown as "tld" up to 0.3.60); several bundles there keep their own names, which tell them apart; where they
-                // do not, the names of the .app (Arma 3: "ArmA3" and "ArmA3 AS Native").
+                // shown as "tld" up to 0.3.60), and so is the one of several there that stands for the game; the others keep
+                // their own names, which tell them apart; where they do not, the names of the .app (Arma 3: "ArmA3" and
+                // "ArmA3 AS Native").
                 val atTop = games.filter { it.installDir == e.installDir && bundleLabel(it.appDir, it.installDir).isEmpty() }
-                if (label.isEmpty() && e.name.isNotEmpty() && atTop.size > 1) {
+                if (label.isEmpty() && e.name.isNotEmpty() && atTop.size > 1 && e.id !in parts.values) {
                     val file = File(e.appDir).name.removeSuffix(".app")
                     if (file == e.name || atTop.count { it.name == e.name } < 2) return@map e
                     renamed += "${e.name} -> $file"

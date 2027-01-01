@@ -611,6 +611,12 @@ object StoreJob {
                     log("download: ${job.store} ${job.id}: the servers do not answer; trying again in ${RETRY_AFTER_OUTAGE_MS / 60000} min")
                 }
                 if (outcome == StoreDownload.Outcome.DONE) {
+                    // A game that is a plain folder gets its .NET and an .app before it is looked for.
+                    FolderGames.inFolder(plan.dest)?.let { g ->
+                        job.note = str(R.string.fetching_dotnet)
+                        onProgress?.invoke()
+                        try { FolderGames.prepare(plan.dest, g, ::fileAt, NpuPacks::entries, ::log) } finally { job.note = null }
+                    }
                     // The game goes into the library here, so that it is there even if no screen is open.
                     val all = runCatching { MacBundles.scan(plan.dest) }.getOrDefault(emptyList())
                     // A folder may hold several games: The Long Dark: WINTERMUTE from Steam holds its Episode 5 build
@@ -663,8 +669,16 @@ object StoreJob {
         }, "mlr-store-download").start()
     }
 
+    private fun fileAt(url: String): java.io.InputStream {
+        val c = Https.open(url)
+        c.connectTimeout = 15_000
+        c.readTimeout = 60_000
+        if (c.responseCode != 200) throw java.io.IOException("${java.net.URL(url).host}: HTTP ${c.responseCode}")
+        return c.inputStream
+    }
+
     /** The folder a store's installed game really is in; null when it is not installed from that store. */
-    private fun installedDir(ctx: Context, store: String, id: String): File? = runCatching { GameLibrary.load(ctx) }.getOrDefault(emptyList())
+    fun installedDir(ctx: Context, store: String, id: String): File? = runCatching { GameLibrary.load(ctx) }.getOrDefault(emptyList())
         .firstOrNull { it.installedBy == store && it.storeAppId == id && it.installDir.isNotEmpty() }
         ?.let { File(it.installDir) }?.takeIf { it.isDirectory }
 

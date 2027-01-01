@@ -192,7 +192,7 @@ void on_draw(MlrMTLRenderCommandEncoder* enc) {
     bool blend = false;
     std::string key = trace_fn_tag(pso->vertex_fn) + " " + (pso->fragment_fn ? trace_fn_tag(pso->fragment_fn) : "fs:none");
     if (!pso->rasterization_enabled) key += " NORASTER";
-    if (!(pso->sig == sig)) key += " (pso built for other formats: variant)";
+    if (!(pso->sig == enc->sig_for(pso))) key += " (pso built for other formats: variant)";
     for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
         if (sig.color[i] == VK_FORMAT_UNDEFINED) continue;
         blend_text(key, i, pso->blend[i]);

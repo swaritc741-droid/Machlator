@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.K1rAQu.Machlator"
-    android:versionCode="552"
-    android:versionName="0.6.51">
+    android:versionCode="573"
+    android:versionName="0.6.72">
 
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
@@ -90,6 +90,11 @@
             android:launchMode="singleTask"
             android:theme="@android:style/Theme.NoDisplay" />
 
+        <!-- A phone whose processor cannot run Mac games: what the launcher says instead of closing (CpuFeatures.kt). -->
+        <activity
+            android:name=".OldProcessorActivity"
+            android:exported="false" />
+
         <!-- The editor of a game's on-screen layout, without the game: always on its side, as the layout is used. -->
         <activity
             android:name=".LayoutEditActivity"
@@ -130,11 +135,18 @@
             android:name=".AppUpdateReceiver"
             android:exported="false" />
 
+        <!-- The speed test of translated code (IntelGames.kt): bound by the launcher, ends with the test. -->
+        <service
+            android:name=".SpeedTestService"
+            android:exported="false"
+            android:process=":speed" />
+
         <!-- Steam host: Valve's Android Steam client (downloaded by the player) signed in with the launcher's session. -->
         <service
             android:name=".SteamHostService"
             android:exported="false"
-            android:process=":steam" />
+            android:process=":steam"
+            android:foregroundServiceType="mediaPlayback" />
 
         <!-- authorities = "<package>.logs" (LogFileProvider.authority): tools/build_apk.py rewrites it for the variant
              built under another package name. -->

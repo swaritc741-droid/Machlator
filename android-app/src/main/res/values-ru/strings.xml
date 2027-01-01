@@ -15,7 +15,6 @@
     <string name="closing_it_here_loses">Если её картинки уже нет, она зависла. Закрытие отсюда завершит её сразу: несохранённый прогресс пропадёт.</string>
     <string name="close_the_game">Закрыть игру</string>
     <string name="a_game_is_running_close_it">Запущена игра. Сначала закройте её.</string>
-    <string name="a_game_protected_by_steam_s">Игра, защищённая обёрткой Steam DRM, загрузится, но не запустится; обёртка не снимается.</string>
     <string name="a_game_thread_that_waits_for">Поток игры, который ждёт следующего кадра, непрерывно спрашивая время, занимает ядро целиком, как раньше; без этого он спит короткими шагами. Чтобы сравнить нагрузку и плавность.</string>
     <string name="a_large_game_takes_a_minute">Большая игра запускается минуту-две.</string>
     <string name="a_reset_brings_them_back_if">Сброс вернёт их; если шейдер действительно роняет GPU, после двух сбоев он отключится снова.\n%1$s</string>
@@ -154,6 +153,39 @@
     <string name="delete_the_nfru_network">Удалить сеть NFRU?</string>
     <string name="download_the_nfru_network">Скачать сеть NFRU?</string>
     <string name="downloading_the_nfru_network">Скачиваю сеть NFRU</string>
+    <string name="fetching_dotnet">Загружается .NET с сайта Microsoft</string>
+    <string name="folder_game_dotnet">%1$s работает на .NET от Microsoft: для него с сайта Microsoft скачается ещё около 30 МБ.</string>
+    <string name="folder_game_needs">%1$s не запустится без %2$s: установите %2$s в ту же папку (%3$s).</string>
+    <string name="free_game_add">Добавить</string>
+    <string name="free_game_not_added">Steam не добавил %1$s на ваш аккаунт: %2$s</string>
+    <string name="free_game_to_account">%1$s в Steam бесплатно, но на вашем аккаунте его пока нет. Machlator добавит его на аккаунт, как это делает кнопка «Установить» в Steam, и затем скачает.</string>
+    <string name="intel_can_be_tried">Такие игры можно попробовать: Настройки → Игры для Mac на Intel.</string>
+    <string name="intel_games">Игры для Mac на Intel</string>
+    <string name="intel_note">Собрана только для Mac на Intel: её код переводится на ходу. Это экспериментально.</string>
+    <string name="intel_speed">Скорость переведённого кода</string>
+    <string name="intel_speed_average">В среднем</string>
+    <string name="intel_speed_failed">Тест прервался: %1$s</string>
+    <string name="intel_speed_legend">100 % — так же быстро, как родной код телефона. Первое число — как работают игры; второе — без соблюдения порядка обращений к памяти (переключатель в разделе «Отладка» игры: быстрее, но игра может вылететь).</string>
+    <string name="intel_speed_measure">Тест скорости</string>
+    <string name="intel_speed_note">Выполняет одни и те же задачи кодом телефона и кодом Intel. Займёт около 20 секунд.</string>
+    <string name="intel_speed_running">Измеряю…</string>
+    <string name="intel_speed_start">Начать</string>
+    <string name="intel_store_mark">Для Mac на Intel: код переводится, экспериментально</string>
+    <string name="intel_switch">Игры для Mac на Intel (экспериментально)</string>
+    <string name="intel_switch_note">Показывает и запускает игры, собранные только для Mac на Intel. Их код переводится на ходу, поэтому они медленнее, а некоторые не запустятся. Игры для Apple Silicon работают как раньше.</string>
+    <string name="intel_task_back">Системная сортировка</string>
+    <string name="intel_task_calls">Вызовы функций</string>
+    <string name="intel_task_double">Двойная точность</string>
+    <string name="intel_task_float">Дробные числа</string>
+    <string name="intel_task_locks">Блокировки между потоками</string>
+    <string name="intel_task_numbers">Целые числа</string>
+    <string name="intel_task_objects">Объекты и виртуальные вызовы</string>
+    <string name="intel_task_small">Много мелких функций</string>
+    <string name="intel_task_sorting">Сортировка</string>
+    <string name="intel_task_system">Системные функции</string>
+    <string name="intel_task_unpacking">Распаковка данных</string>
+    <string name="intel_task_vectors">Векторы и матрицы</string>
+    <string name="intel_verdict">Intel, экспериментально</string>
     <string name="nfru_files_are_in_components">Установить файлы NFRU в «Компонентах»</string>
     <string name="nfru_in_short">NFRU (тест): как FSR 3.1, но кадр собирает небольшая нейросеть Arm на NPU телефона. Нужны MetalFX в игре, а в «Компонентах» — сама сеть и файлы для NPU.</string>
     <string name="nfru_needs_its_files">Для NFRU нужны сеть и файлы для NPU, установленные в лаунчере («Компоненты») до запуска игры</string>
@@ -166,6 +198,8 @@
     <string name="switch_shaders_steady">Игры, упакованные nxnative: шейдеры заранее компилируются по одному-два и не на самых быстрых ядрах, поэтому телефон греется меньше. «0» = до четырёх сразу на любых ядрах.</string>
     <string name="switch_limit_at_present">Игры, упакованные nxnative: ограничение частоты кадров действует там, где кадр показывается, поэтому кадры идут ровно. «0» = там, где игра просит следующую картинку, как раньше.</string>
     <string name="switch_factory_objects">Игры, упакованные nxnative: прочитанные для игры файлы, тексты и описания шейдеров освобождаются после использования. «0» = остаются в памяти до конца игры.</string>
+    <string name="switch_fetch_readers">Включено по умолчанию, только с Turnip: в играх, шейдеры которых читают рисуемый кадр (Sniper Elite 4, Paralives, Saleblazers), рисования перед собой ждут только те отрисовки, которые его читают. Без галочки ждут все отрисовки такого прохода, как до 0.6.51 включительно, и это медленнее. Снимите галочку, если свет, небо или предметы выглядят неправильно, и сравните. В других играх не действует.</string>
+    <string name="switch_gl_wait">Включено по умолчанию, для игр на OpenGL: игра готовит следующий кадр, пока видеочип ещё рисует этот. Без галочки она в конце каждого кадра ждёт видеочип, как до 0.6.62 включительно, и это медленнее. Снимите галочку, если картинка мигает или на ней видны куски прошлого кадра.</string>
     <string name="switch_mesh_shaders">Включено само: то, что игра рисует mesh-шейдерами (трава, листья, в некоторых играх земля), рисуется mesh-шейдерами самого драйвера видеокарты, если он поддерживает VK_EXT_mesh_shader. «0» = это считают вычислительные шейдеры, как на драйверах без такой поддержки (см. MACHLATOR_MESH_FALLBACK).</string>
     <string name="switch_mesh_fallback">Включено само: если у драйвера видеокарты нет mesh-шейдеров (VK_EXT_mesh_shader) или MACHLATOR_MESH_SHADERS равен «0», то, что игра рисует ими, считают вычислительные шейдеры перед проходом отрисовки. «0» = такие отрисовки пропускаются, как до 0.6.10 включительно.</string>
     <string name="switch_metal4_scaler">Игры, упакованные nxnative, в настройках которых выбран MetalFX: картинку увеличивает MetalFX. «0» = игра его не находит и увеличивает картинку сама.</string>
@@ -195,13 +229,24 @@
     <string name="switch_on_with_turnip">Для этой игры включено само с драйвером Turnip (измерено на одном устройстве с Adreno 830). Снимите галочку для сравнения.</string>
     <string name="switch_on_with_turnip_830">Для этой игры включено само с драйвером Turnip на Adreno 830, и только там. Снимите галочку для сравнения.</string>
     <string name="switch_helper_tex_off">Для этой игры с драйвером Turnip выключено само, ради скорости. Если игра закрывается с ошибкой видеокарты, поставьте галочку.</string>
+    <string name="switch_x86_order">Обращения к памяти в переведённом коде игры идут без соблюдения порядка. Быстрее, но игра может вылететь или зависнуть.</string>
+    <string name="switch_x86_store">Код игры переводится заново при каждом запуске и не сохраняется. Чтобы понять, не в сохранённом ли переводе причина ошибки.</string>
+    <string name="switch_x86_tier">Самые загруженные части переведённого кода игры не собираются вместе. Чтобы сравнить скорость или если игра стала вылетать.</string>
+    <string name="translated_code_ask">Удалить переведённый код?</string>
+    <string name="translated_code_delete">Удалить переведённый код</string>
+    <string name="translated_code_deleted">Переведённый код удалён</string>
+    <string name="translated_code_none">Пока ничего не сохранено. То, что будет переведено при первом запуске игры, сохранится, и дальше она будет запускаться быстрее.</string>
+    <string name="translated_code_note">Intel-код игры, переведённый в прошлых запусках, чтобы она запускалась быстрее: %1$s. После удаления он переведётся заново при следующем запуске. Сохранения и настройки останутся.</string>
     <string name="switch_zone_blocks">Крупные куски памяти игра берёт у Android по одному, как раньше. Включайте, только если игра стала вылетать после обновления: в долгой игре такие куски могут закончиться.</string>
     <string name="switch_bc_small">На Mali включено сразу: карты света, карты нормалей и картинки неба (BC4, BC5 и BC6H) хранятся в компактных форматах, которые видеочип читает сам. Без этого они распакованы и занимают в 2–8 раз больше памяти, как было до 0.6.40 включительно. Попробуйте, если такая поверхность выглядит неправильно. На Adreno не действует.</string>
     <string name="switch_bc_decode">Проверка картинки для телефонов с Adreno: текстуры игры переводятся в те же форматы, что и на Mali. Так на этом телефоне видно, правильно ли они выглядят там. Загрузка идёт дольше. На Mali так всегда.</string>
     <string name="switch_arm_fixes">На Mali с собственным драйвером телефона включено сразу: обход известных ошибок этого драйвера в рисовании, в ожидании видеочипа и в шейдерах. Попробуйте, если с версией 0.6.41 игра стала работать хуже. Следующий запуск собирает шейдеры заново. На других видеочипах не действует.</string>
     <string name="switch_uncached_atomics">Включено по умолчанию на телефонах с Xclipse, а также с Mali и другими чипами, где процессор видит видеопамять без кэша: с блокировками и счётчиками, которые игра держит в ней, работа идёт безопасным способом. Без него NBA 2K и другие игры могут закрываться или перезагружать телефон, как до 0.6.42 включительно. Отключайте, только если игра стала медленнее с 0.6.43. На Snapdragon не действует.</string>
     <string name="switch_cpu_copy">Проверка для игр, которые медленно работают на телефонах с Xclipse или Mali, где процессор видит видеопамять без кэша: большие общие буферы игры (от 32 МБ) лежат в обычной памяти, а видеочипу передаётся только изменённое. Занимает в памяти до двух размеров этих буферов. Игра, чьи шейдеры сами пишут в такой буфер, может работать неправильно.</string>
+    <string name="switch_cpu_copy_cold">Части этих копий, куда игра давно не писала, пропускаются, пока она не запишет туда снова: на каждый кадр приходится сравнивать намного меньше. Без него каждый раз просматриваются все. Работает только вместе с MACHLATOR_CPU_COPY.</string>
     <string name="switch_cpu_copy_on">Включено по умолчанию в NBA 2K на телефонах без Snapdragon, где процессор видит видеопамять без кэша: объекты игры лежат в обычной памяти, а видеочипу передаётся только изменённое. Без него игра работает прямо в видеопамяти, как до 0.6.43 включительно.</string>
+    <string name="switch_cpu_copy_small">Проверка вместе с MACHLATOR_CPU_COPY для игр, которые остаются медленными, хотя их большие буферы уже лежат в обычной памяти: туда переносятся все общие буферы игры, а не только большие. Занимает примерно на 200 МБ больше памяти.</string>
+    <string name="switch_cpu_copy_small_on">Включено по умолчанию в NBA 2K на телефонах без Snapdragon: в обычной памяти лежат все общие буферы игры, а не только большой. Занимает примерно на 200 МБ больше памяти. Без него там только большой, как до 0.6.66 включительно.</string>
     <string name="switch_mali_counters">Только для Mali: загрузка и частота видеочипа пишутся в лог из его собственных счётчиков. Их разрешают читать немногие телефоны; если нельзя, об этом будет строка в логе. На других видеочипах не действует.</string>
     <string name="switch_mali_const_hoist">Проверка скорости для Mali с собственным драйвером телефона. Шейдеры читают константы там, где они нужны, а не все сразу в начале; с PanVK так всегда. Сравните FPS в одном и том же месте с ней и без неё. Первый запуск с ней собирает шейдеры заново.</string>
     <string name="blue">Голубой</string>
@@ -1020,7 +1065,7 @@
     <string name="mali_drivers_note">В этом телефоне видеочип Mali: пока игры работают на нём лишь частично. Если игра закрывается, когда появляется сцена, попробуйте драйвер PanVK. Эти драйверы делают сторонние авторы, они экспериментальные; скачайте пакет для adrenotools и установите его здесь.</string>
     <string name="map">Карта</string>
     <string name="marked_buttons">С кнопками</string>
-    <string name="marked_buttons_only_while_a_button">«С кнопками»: только пока зажата кнопка с отметкой «Гироскоп, пока включена», например прицел. С подключённым геймпадом: пока зажат его левый курок. Используется гироскоп самого геймпада, если он есть; если камера плывёт сама, положите геймпад на две секунды, и он запомнит покой.</string>
+    <string name="marked_buttons_only_while_a_button">«С кнопками»: только пока зажата кнопка с отметкой «Гироскоп, пока включена», например прицел. С подключённым геймпадом: пока зажат его левый курок. Используется гироскоп самого геймпада, а если его нет, то телефона; если камера плывёт сама, положите геймпад на две секунды, и он запомнит покой.</string>
     <string name="max_clock">Макс. частота</string>
     <string name="max_clock_the_highest_clock_heat">«Макс. частота»: самая высокая частота, какую позволяет нагрев. «Не спать»: GPU не выключается. Оба греют сильнее.</string>
     <string name="may_need_a_restart">может потребовать перезапуска</string>
@@ -1151,6 +1196,7 @@
     <string name="nothing_is_being_downloaded">Сейчас ничего не загружается.</string>
     <string name="nothing_to_enlarge_in_this_run">В этом запуске увеличивать нечего</string>
     <string name="nothing_yet">(пока пусто)</string>
+    <string name="notice_closing">Сохраняется и закрывается…</string>
     <string name="notice_game_running">Игра запущена</string>
     <string name="notice_running_in">Запущена в %1$s</string>
     <string name="now">"Сейчас: "</string>
@@ -1274,6 +1320,8 @@
     <string name="presses_per_second">Нажатий в секунду</string>
     <string name="probe">Снять</string>
     <string name="processor">Процессор</string>
+    <string name="processor_too_old">Процессор этого телефона слишком старый</string>
+    <string name="processor_too_old_about">Игры для Mac сделаны под Apple M1 и новее и используют команды процессора (атомарные команды ARMv8.1), которых у %1$s нет. Поэтому ни одна из них здесь не запустится, и сам Machlator тоже. Настройки и драйверы этого не меняют. Нужен телефон с более новым процессором: например, у Snapdragon 845 и новее эти команды есть.</string>
     <string name="profile">Профиль</string>
     <string name="profile_section_note">Настройки именно для этой игры</string>
     <string name="profiled_times_every_pass_on_the">profiled меряет время GPU каждого пасса в обоих режимах и оставляет быстрый. Флаги sysmem / gmem в TU_DEBUG перекрывают этот выбор.</string>
@@ -1364,6 +1412,7 @@
     <string name="saves_exported">"Сохранения выгружены: "</string>
     <string name="saves_import_failed">Импорт не удался: %1$s</string>
     <string name="saves_imported">"Сохранения импортированы: "</string>
+    <string name="saves_import_running">Импорт сохранений уже идёт</string>
     <string name="saves_memory_in_games_that_keep">Экономит память в играх, которые держат текстуры в собственных пулах памяти (Metal placement heaps): такая текстура кладётся внутрь пула, туда, куда её поставила игра, как на Mac, а не получает отдельную память рядом с пулом. В Assassin\'s Creed Shadows это до полугигабайта. Эти текстуры теряют сжатие GPU, поэтому игра может работать чуть медленнее. Если видны квадраты мусора или неправильные текстуры, выключите. Сколько сэкономлено, видно в логе в строке \"Placement heap textures in heap memory\".</string>
     <string name="saves_none_to_export">У этой игры пока нет сохранений</string>
     <string name="saves_not_imported">Не импортировано: %1$s</string>
@@ -1488,12 +1537,15 @@
     <string name="steam_cloud_sync">Синхронизация сохранений</string>
     <string name="steam_cloud_sync_note">Перед запуском через Steam более новые сохранения берутся из Steam Cloud, а после выхода изменённые выгружаются обратно. Если изменились и те и другие, Machlator спросит, какие оставить. Заменённая копия остаётся на телефоне. Выключено: сохранения не трогаются.</string>
     <string name="steam_cloud_which_saves_to_keep">Steam Cloud: какие сохранения оставить?</string>
+    <string name="steam_could_not_reach_a_server">Не удалось связаться с сервером Steam. Проверьте сеть и попробуйте ещё раз.</string>
     <string name="steam_did_not_answer_in_time">Steam не ответил вовремя. Попробуйте ещё раз через минуту.</string>
     <string name="steam_did_not_let_in">"Steam не пустил: "</string>
     <string name="steam_drm_free">Steam без DRM</string>
     <string name="steam_for_games">Steam для игр</string>
     <string name="steam_guard_code">Код Steam Guard</string>
     <string name="steam_host">"Хост Steam: "</string>
+    <string name="steam_host_running">Хост Steam работает</string>
+    <string name="steam_host_running_note">Клиент Steam от Valve вошёл в аккаунт для игр. Нажмите, чтобы открыть Machlator.</string>
     <string name="steam_is_waiting">Steam ждёт подтверждения</string>
     <string name="steam_named_no_content_server">Steam не назвал серверов с файлами</string>
     <string name="steam_persona_away">Нет на месте</string>
@@ -1515,6 +1567,8 @@
     <string name="stick_mouse">Стик: мышь</string>
     <string name="stick_wasd">Стик: WASD</string>
     <string name="sticks_and_d_pads">Стики и крестовины</string>
+    <string name="stop_the_game_in_the_background">Останавливать игру в фоне</string>
+    <string name="stop_the_game_in_the_background_note">Пока открыто другое приложение или экран выключен, игра стоит на месте до вашего возвращения. Сетевые игры могут потерять соединение, загрузка тоже останавливается. Если выключено, игра продолжает работать без звука.</string>
     <string name="stop_the_steam_host">Остановить хост Steam</string>
     <string name="stopped">Остановлена</string>
     <string name="stopped_2">"Остановлена: "</string>
@@ -1674,6 +1728,7 @@
     <string name="the_game_starts_as_soon_as">Игра запустится, как только достроятся текущие шейдеры и пайплайны.</string>
     <string name="the_game_starts_signed_in_to">Игра запускается со входом в аккаунт: нужны сеть и действующий вход на вкладке «Магазины». Без входа игра, которой нужна сеть, дальше не пустит.</string>
     <string name="the_game_starts_them_from_its">Игра запускает их из своего меню, поэтому отдельных плиток в библиотеке у них нет.</string>
+    <string name="chosen_in_what_to_start">Их можно выбрать в «Что запускать», поэтому отдельных плиток в библиотеке у них нет.</string>
     <string name="the_game_stays_on_the_pc">Игра остаётся на ПК. Её кэш и файлы, которые она записала на телефоне, удаляются.</string>
     <string name="the_game_waits_for">игра ждёт</string>
     <string name="the_gamepad_moves_the_cursor_and">Геймпад двигает курсор и камеру и нажимает клавиши.</string>
@@ -1756,6 +1811,9 @@
     <string name="theme_note">Панель поверх игры всегда тёмная и берёт выбранный цвет. «Цвета телефона» берутся с обоев Android.</string>
     <string name="theme_system">Как в системе</string>
     <string name="there_is_no_mac_app_app">Среди файлов игры нет приложения для Mac (.app)</string>
+    <string name="store_gives_linux_files">Магазин отдаёт версию игры для Linux.</string>
+    <string name="store_gives_no_mac_program">Среди файлов нет приложения для Mac (.app): запустить игру здесь нельзя, и в «Играх» она не появится.</string>
+    <string name="store_program_is_32_bit">Проверено только что: файл %1$s в магазине — старая 32-битная программа (%2$s). Здесь игра НЕ запустится: 32-битные программы для Mac не работают и на новых компьютерах Mac.</string>
     <string name="thermal_guard">Тепловая защита</string>
     <string name="these_saves_are_from_another_game">"Эти сохранения от другой игры: %1$s (%2$s).\n\n"</string>
     <string name="this_copy_is_built_under_another">Эта копия собрана под другим именем приложения, релизы её не обновляют.</string>

@@ -130,6 +130,8 @@ struct MlrMTLRenderCommandEncoder {
     VkDescriptorSet fetch_set = VK_NULL_HANDLE;
     VkRenderPass active_render_pass = VK_NULL_HANDLE;
     RtSignature active_sig{};  // attachment formats of the open render pass
+    RtSignature plain_sig{};   // what a pipeline that reads none of them is made for: the same without `fetch` (g_fetch_readers)
+    const RtSignature& sig_for(const MlrMTLRenderPipelineState* pso) const { return pso->fetch ? active_sig : plain_sig; }
     EncoderRasterState raster{};  // objects are calloc'ed: cb_render_encoder assigns the defaults explicitly
     uint64_t att_hash = 0;  // attachment views + extent of the pass (render pass statistics)
     bool in_render_pass = false;
@@ -542,7 +544,7 @@ template <class R, class... A, R (*Fn)(objc::ObjcObject*, objc::SEL, A...)>
 struct EncMethod<Fn> {
     static constexpr auto imp = Fn;
 };
-#define MLR_ENC_IMP(...) reinterpret_cast<objc::IMP>(EncMethod<(__VA_ARGS__)>::imp)
+#define MLR_ENC_IMP(...) ::machlator::x86::host_fn(EncMethod<(__VA_ARGS__)>::imp)
 
 void render_encoder_gone(MlrMTLRenderCommandEncoder* enc);  // metal_runtime_rec_render_encoder.inl
 

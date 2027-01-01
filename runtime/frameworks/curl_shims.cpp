@@ -24,6 +24,7 @@
 
 #include "../core/logger.hpp"
 #include "../darwin/darwin_abi.hpp"
+#include "../x86/guest.hpp"
 #include "../loader/symbol_resolver.hpp"
 #include "host_net_util.hpp"
 
@@ -1249,7 +1250,7 @@ extern "C" int mlr_curl_formadd_args(void** first, void** last, const uint64_t* 
 
 void register_curl_shims(loader::SymbolResolver& resolver) {
     const auto reg = [&](const char* name, auto fn) {
-        resolver.register_host_library_symbol("libcurl.4.dylib", name, reinterpret_cast<void*>(fn));
+        resolver.register_host_library_symbol("libcurl.4.dylib", name, ::machlator::x86::host_fn(fn));
     };
     reg("_curl_easy_init", &easy_init);
     reg("_curl_easy_cleanup", &easy_cleanup);

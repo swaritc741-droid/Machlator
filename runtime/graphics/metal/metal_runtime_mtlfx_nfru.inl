@@ -99,13 +99,49 @@ VkQueryPool g_times = VK_NULL_HANDLE;
 double g_tick_ms = 0;
 uint64_t g_tick_mask = 0;
 
+void forget_pipelines() {
+    for (uint32_t p = 0; p < kProgs; ++p) {
+        g_set_layout[p] = VK_NULL_HANDLE;
+        g_pipe_layout[p] = VK_NULL_HANDLE;
+        g_pipes[p] = VK_NULL_HANDLE;
+        for (VkDescriptorSet& set : g_set[p]) set = VK_NULL_HANDLE;
+    }
+    g_set_pool = VK_NULL_HANDLE;
+    g_camera = {};
+    g_times = VK_NULL_HANDLE;
+    g_tick_ms = 0;
+    g_tick_mask = 0;
+}
+
+// Only for handles of the context's present device: g_vk->destroy_buffer destroys with it.
+void destroy_pipelines(VkDevice dev) {
+    for (uint32_t p = 0; p < kProgs; ++p) {
+        if (g_pipes[p] != VK_NULL_HANDLE) vkDestroyPipeline(dev, g_pipes[p], nullptr);
+        if (g_pipe_layout[p] != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev, g_pipe_layout[p], nullptr);
+        if (g_set_layout[p] != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(dev, g_set_layout[p], nullptr);
+    }
+    if (g_set_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev, g_set_pool, nullptr);
+    if (g_camera.buffer != VK_NULL_HANDLE) g_vk->destroy_buffer(g_camera);
+    if (g_times != VK_NULL_HANDLE) vkDestroyQueryPool(dev, g_times, nullptr);
+    forget_pipelines();
+}
+
 // On the network's own thread (nfru::open), after fsrfg's ensure(). Null = they are there, else why not.
 const char* pipelines() {
     std::lock_guard lock(g_make_mtx);
     const VkDevice dev = g_vk->device();
     if (g_made && g_of == dev) return nullptr;
+    if (g_of == dev) {
+        destroy_pipelines(dev);
+    } else {
+        forget_pipelines();  // another device: the old handles died with theirs, none is destroyed with this one
+    }
     g_of = dev;
     g_made = false;
+    const auto failed = [dev](const char* why) {
+        destroy_pipelines(dev);
+        return why;
+    };
     uint32_t counts[kKinds]{};
     for (std::vector<Bound>& b : g_bound) b.clear();
     for (const Binding& b : kBindings) {
@@ -113,7 +149,7 @@ const char* pipelines() {
                                          [&](const NamedRes& x) { return std::strcmp(x.name, b.name) == 0; });
         if (n == std::end(kNames)) {
             MLR_LOGE(kTag, "NFRU: pass %u binding %u '%s' is not mapped to a resource", b.pass, b.binding, b.name);
-            return "its passes have a binding nobody knows";
+            return failed("its passes have a binding nobody knows");
         }
         g_bound[b.pass].push_back({b.binding, b.kind, n->res});
         ++counts[b.kind];
@@ -125,7 +161,12 @@ const char* pipelines() {
         VkDescriptorSetLayoutBinding lb[16]{};
         VkDescriptorBindingFlags bf[16]{};
         const uint32_t n = static_cast<uint32_t>(g_bound[p].size());
-        if (n > 16) return "too many bindings in one of its passes";
+        if (n > 16) {
+            for (VkShaderModule m : sm) {
+                if (m != VK_NULL_HANDLE) vkDestroyShaderModule(dev, m, nullptr);
+            }
+            return failed("too many bindings in one of its passes");
+        }
         for (uint32_t i = 0; i < n; ++i) {
             const Bound& u = g_bound[p][i];
             lb[i] = {u.binding, vk_type(u.kind), 1, VK_SHADER_STAGE_COMPUTE_BIT, u.kind == fsrfg::kSampler ? &g_sampler : nullptr};
@@ -189,7 +230,7 @@ const char* pipelines() {
             }
         }
     }
-    if (!ok) return "its passes could not be made for this GPU";
+    if (!ok) return failed("its passes could not be made for this GPU");
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(g_vk->physical_device(), &props);
     uint32_t nq = 0;
@@ -231,7 +272,8 @@ void release(Images& im) {
     im = {};
 }
 bool ensure_images(Images& im, const nfru::Net& net) {
-    if (im.weights.image != VK_NULL_HANDLE && im.nw == net.w && im.nh == net.h) return true;
+    if (im.weights.image != VK_NULL_HANDLE && im.nw == net.w && im.nh == net.h && im.gw == (net.out_w + 1) / 2 &&
+        im.gh == (net.out_h + 1) / 2) return true;
     static int64_t s_retry_ns = 0;  // present thread
     const int64_t now = mono_now_ns();
     if (now < s_retry_ns) return false;

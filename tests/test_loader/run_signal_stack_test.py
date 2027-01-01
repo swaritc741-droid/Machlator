@@ -17,6 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 # A handler of the game's own: it gets the stack the game asked for (darwin_signals.cpp hands the flag on).
 GAME_HANDLERS = {"runtime/darwin/darwin_signals.cpp"}
+# A part of the translator's standalone program: kept with its sources, in no build of ours (build_apk.py, build_aarchx).
+NOT_BUILT = {"runtime/third_party/aarchx/src/vm.c"}
 ASSIGN = re.compile(r"\bsa_flags\s*=(?!=)\s*([^;]*);")
 
 
@@ -27,7 +29,7 @@ def main() -> int:
             if p.suffix not in (".cpp", ".inl", ".hpp", ".c", ".h"):
                 continue
             rel = p.relative_to(ROOT).as_posix()
-            if rel in GAME_HANDLERS:
+            if rel in GAME_HANDLERS or rel in NOT_BUILT:
                 continue
             text = p.read_text(encoding="utf-8", errors="replace")
             for m in ASSIGN.finditer(text):

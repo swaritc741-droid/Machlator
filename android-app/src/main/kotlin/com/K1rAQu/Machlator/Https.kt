@@ -24,8 +24,21 @@ object Https {
         return URL(url).openConnection() as HttpURLConnection
     }
 
-    /** The default context works, or another has taken its place. Asked once per process. */
-    val ready: Boolean by lazy { check({ SSLContext.getDefault() }, ::ordinary, ::useByDefault) }
+    /**
+     * The default context works, or another has taken its place. Asked until it succeeds: a failure is not kept,
+     * because another thread may be changing the security providers right now (see [ordinary]), and a connection
+     * opened in that moment must not leave the whole process without HTTPS.
+     */
+    @Volatile private var readyDone = false
+    private val readyLock = Any()
+    val ready: Boolean
+        get() {
+            if (readyDone) return true
+            synchronized(readyLock) {
+                if (readyDone) return true
+                return check({ SSLContext.getDefault() }, ::ordinary, ::useByDefault).also { if (it) readyDone = true }
+            }
+        }
 
     /** What went wrong, down to its first cause. */
     fun reason(e: Throwable): String =
@@ -40,9 +53,16 @@ object Https {
             .isSuccess
     }
 
+    /**
+     * The system's certificates. On Android they are taken from AndroidCAStore, not through the default KeyStore
+     * type: it is BKS, supplied by the "BC" provider, which is taken out for a moment while JavaSteam's full
+     * Bouncy Castle is put in its place at the start (2026-12-29, Lenovo tablet: "BKS not found" right then left
+     * HTTPS broken for the whole process). On a PC there is no AndroidCAStore; the usual system store is used.
+     */
     internal fun ordinary(): SSLContext {
         val trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-        trust.init(null as KeyStore?)  // the system's certificates
+        val system = runCatching { KeyStore.getInstance("AndroidCAStore").apply { load(null, null) } }.getOrNull()
+        trust.init(system)
         return SSLContext.getInstance("TLS").apply { init(null, trust.trustManagers, null) }
     }
 

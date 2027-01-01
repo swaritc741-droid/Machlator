@@ -5,6 +5,7 @@
 #include "cpu_profiler.hpp"
 #include "engine_module.hpp"
 #include "game_profile.hpp"
+#include "packages_beside.hpp"
 #include "program_image.hpp"
 #include "swift_program.hpp"
 #include "runner_markers.hpp"
@@ -54,6 +55,7 @@
 
 #include "../audio/audio_shim.hpp"
 #include "../core/device_info.hpp"
+#include "../core/heap_census.hpp"
 #include "../core/heap_guard.hpp"
 #include "../core/logger.hpp"
 #include "../core/memory_fault_hook.hpp"
@@ -77,9 +79,11 @@
 #include "../frameworks/host_net.hpp"
 #include "../frameworks/steam_cloud.hpp"
 #include "../graphics/gl/gl_api.hpp"
+#include "../graphics/gl/gl_frame_shot.hpp"
 #include "../graphics/metal/metal_api.hpp"
 #include "../graphics/metal/metal_runtime_program.hpp"
 #include "../graphics/metal/metal_runtime_particles.hpp"
+#include "../graphics/metal/metal_runtime_compiler_crash.hpp"
 #include "../graphics/metal/metal_shaders.hpp"
 #include "../graphics/framegen/lsfg_host.hpp"
 #include "../graphics/mvk/mvk_direct.hpp"
@@ -92,6 +96,7 @@
 #include "../loader/macho_functions.hpp"
 #include "../loader/macho_unwind.hpp"
 #include "../loader/symbol_resolver.hpp"
+#include "../x86/guest.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "../vfs/net_vfs.hpp"
 
@@ -660,6 +665,32 @@ void write_fault_report(int sig, void* info_raw, void* uctx_raw, const char* fol
 #endif
     describe_addr(pc & g_va_mask, "PC: ");
     describe_addr(lr & g_va_mask, "LR: ");
+    if (uint64_t rip = 0, gpr[16]; uc && sig != SIGALRM && x86::program_state(uc, &rip, gpr)) {
+        // The Intel program's own registers and the functions it is in (rbp's chain).
+        static const char* const kNames[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                               "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+        for (int r = 0; r < 16; r += 4) {
+            char regs[160];
+            int n = 0;
+            for (int k = r; k < r + 4; ++k) {
+                n += std::snprintf(regs + n, sizeof(regs) - static_cast<size_t>(n), "  %s=0x%llx", kNames[k],
+                                   static_cast<unsigned long long>(gpr[k]));
+            }
+            std::snprintf(regs + n, sizeof(regs) - static_cast<size_t>(n), "\n");
+            emit_crash_line(regs);
+        }
+        describe_addr(static_cast<uintptr_t>(rip), "RIP: ");
+        uintptr_t at = static_cast<uintptr_t>(gpr[5]);
+        for (int depth = 0; depth < 24 && at != 0 && (at & 7) == 0; ++depth) {
+            uintptr_t frame[2];
+            if (!crash_probe_read16(at, frame) || frame[1] == 0) break;
+            char tag[24];
+            std::snprintf(tag, sizeof(tag), "program #%02d ", depth);
+            describe_addr(frame[1], tag);
+            if (frame[0] <= at) break;
+            at = frame[0];
+        }
+    }
     for (int depth = 0; depth < 24 && fp >= sp && fp < sp + 8ULL * 1024 * 1024 && (fp & 0x7) == 0; ++depth) {
         uintptr_t frame[2];
         if (!crash_probe_read16(fp, frame)) break;
@@ -750,6 +781,12 @@ void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
             errno = saved_errno;
             return;
         }
+        // Cold CPU-copy mirror chunk: write access again, and the instruction once more. Such pages can always be read,
+        // so a fault there is a write, also on a kernel that does not say which it was.
+        if (auto hook = core::g_mirror_fault_hook.load(std::memory_order_acquire); hook && hook(info->si_addr)) {
+            errno = saved_errno;
+            return;
+        }
         // Memory on its way to storage (cold_memory.hpp): the write waited.
         if (darwin::cold::on_fault(info->si_addr)) {
             errno = saved_errno;
@@ -762,6 +799,12 @@ void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
             errno = saved_errno;
             return;
         }
+    }
+    // An Intel program: something for its translator (code that was written over, a function of the program called by its
+    // address), or a fault its own handler takes.
+    if (x86::fault(sig, info, uctx_raw)) {
+        errno = saved_errno;
+        return;
     }
     auto* uc = static_cast<ucontext_t*>(uctx_raw);
 #if defined(__aarch64__)
@@ -1241,7 +1284,9 @@ void start_stall_sampler(bool short_pauses) {
     // arm64. Without the flag (up to 0.5.81) a sample could change two registers of the game: Zelda's sound thread got its
     // frame pointer as a sample count and crashed 13 ms later (2026-12-23).
     sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
-    sigemptyset(&sa.sa_mask);
+    // As in cpu_profiler.cpp: a thread is never stopped inside this handler.
+    sigfillset(&sa.sa_mask);
+    for (const int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT}) sigdelset(&sa.sa_mask, s);
     if (sigaction(sample_signal(), &sa, nullptr) != 0) {
         MLR_LOGW(kTag, "Frame-stall sampler disabled: sigaction(%d) failed (errno=%d)", sample_signal(), errno);
         return;
@@ -1580,6 +1625,7 @@ struct GameStart {
     loader::DyldRuntime* dyld;
     TrampolinePool* trampolines;
     int (*entry)(int, char**, char**, char**);
+    bool start_routine;  // an Intel program without LC_MAIN: `entry` is not main()
     int argc;
     char** argv;
     char** envp;
@@ -1702,6 +1748,15 @@ struct ExecState {
 ExecState g_exec;  // only the game's main thread touches it; others read tid
 constexpr int kMaxExecs = 8;  // a program that starts itself again and again ends as an error, not as a hang
 
+// What a process can start: arm64 programs, and Intel ones (runtime/x86).
+bool startable_program(ProgramKind kind) {
+    return kind == ProgramKind::kArm64 || kind == ProgramKind::kX86_64;
+}
+// What this one can still take in: a process is for programs of one kind.
+bool runs_here(ProgramKind kind) {
+    return kind == (x86::active() ? ProgramKind::kX86_64 : ProgramKind::kArm64);
+}
+
 int exec_prepare(const std::string& asked, std::vector<std::string> argv, std::vector<std::string> envp, bool has_env) {
     if (g_exec.tid != gettid()) {
         MLR_LOGW(kTag, "exec('%s') from thread %d, not from the game's main thread: refused (ENOTSUP)", asked.c_str(),
@@ -1712,12 +1767,14 @@ int exec_prepare(const std::string& asked, std::vector<std::string> argv, std::v
     const std::string path = normalize_program_path(asked, getcwd(cwd, sizeof(cwd)) ? cwd : "");
     vfs::ensure_file(path);  // a network game: the file may not be on the phone yet
     const ProgramKind kind = probe_program(path);
-    if (kind != ProgramKind::kArm64) {
+    if (!runs_here(kind)) {
         MLR_LOGW(kTag, "exec('%s'): %s, the calling program gets an error", path.c_str(), program_kind_text(kind));
         switch (kind) {
             case ProgramKind::kMissing: return darwin::kDarwinENOENT;
             case ProgramKind::kNotAFile: return darwin::kDarwinEACCES;
-            case ProgramKind::kOtherCpu: return darwin::kDarwinEBADARCH;
+            case ProgramKind::kOtherCpu:
+            case ProgramKind::kArm64:
+            case ProgramKind::kX86_64: return darwin::kDarwinEBADARCH;
             default: return darwin::kDarwinENOEXEC;
         }
     }
@@ -1731,6 +1788,14 @@ int exec_prepare(const std::string& asked, std::vector<std::string> argv, std::v
     g_exec.request.env = has_env ? std::move(envp) : std::vector<std::string>();
     g_exec.requested = true;
     return 0;
+}
+
+// What exec_prepare asks, without a word in the log.
+bool exec_possible(const std::string& asked) {
+    char cwd[4096];
+    const std::string path = normalize_program_path(asked, getcwd(cwd, sizeof(cwd)) ? cwd : "");
+    vfs::ensure_file(path);
+    return g_exec.tid == gettid() && g_exec.count < kMaxExecs && runs_here(probe_program(path));
 }
 
 void exec_commit() {
@@ -1810,12 +1875,12 @@ int spawn_prepare(const std::string& host, const std::vector<std::string>& argv)
     struct stat st {};
     if (::stat(target.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) target = bundle_main_program(target);
     if (target.empty() || bundle_of_executable(target).empty()) {
-        MLR_LOGW(kTag, "spawn: '%s' is not the program of an .app bundle: not started (ENOEXEC)", target.c_str());
+        MLR_LOGW(kTag, "spawn: '%s' is not the program of an .app bundle, the launcher cannot start it (ENOEXEC)", target.c_str());
         return darwin::kDarwinENOEXEC;
     }
     vfs::ensure_file(target);
     const ProgramKind kind = probe_program(target);
-    if (kind != ProgramKind::kArm64) {
+    if (!startable_program(kind)) {
         MLR_LOGW(kTag, "spawn('%s'): %s, not started", target.c_str(), program_kind_text(kind));
         return kind == ProgramKind::kMissing ? darwin::kDarwinENOENT
                : kind == ProgramKind::kOtherCpu ? darwin::kDarwinEBADARCH
@@ -1870,7 +1935,12 @@ void run_game_on_stack(void* p) {
     boot::phase(boot::Phase::kGameEntered);
     if (setjmp(g_exec.back) == 0) {
         g_exec.tid = gettid();
-        g->ret = g->entry(g->argc, g->argv, g->envp, g->apple);
+        g->ret = x86::active() ? x86::run_main(reinterpret_cast<uintptr_t>(g->entry), g->start_routine, g->argc, g->argv, g->envp,
+                                               g->apple)
+                               : g->entry(g->argc, g->argv, g->envp, g->apple);
+        darwin::start_waiting_program();  // comes back below when there is one
+    } else {
+        x86::left_by_jump();
     }
     g_exec.tid = 0;  // main() returned, or exec_commit came back here
 }
@@ -1983,6 +2053,19 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
         std::filesystem::create_directories(home_dir + dir, ec);
         if (ec) MLR_LOGW(kTag, "%s%s could not be made: %s", home_dir.c_str(), dir, ec.message().c_str());
     }
+    if (!paths.bundle_dir.empty()) {
+        // What the installer packages beside the game would have put on a Mac, as far as games look for it.
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(std::filesystem::path(paths.bundle_dir).parent_path(), ec), end;
+             !ec && it != end; it.increment(ec)) {
+            const std::string made = installed_by_package(it->path().filename().string());
+            if (made.empty()) continue;
+            std::error_code failed;
+            std::filesystem::create_directories(home_dir + made, failed);
+            MLR_LOGI(kTag, "%s lies beside the game: %s %s", it->path().filename().c_str(), made.c_str(),
+                     failed ? failed.message().c_str() : "is there for it, empty: its installer cannot run here");
+        }
+    }
     setenv("TMPDIR", tmp_dir.c_str(), 1);
     if (::chdir(cfg.game_root.c_str()) != 0) {
         MLR_LOGW(kTag, "chdir('%s') failed (errno=%d)", cfg.game_root.c_str(), errno);
@@ -2037,6 +2120,7 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
             MLR_LOGI(kTag, "The player's variable: %s=%s", k.c_str(), v.c_str());
         }
         if (const char* v = std::getenv("MACHLATOR_HEAP_GUARD"); v && std::strcmp(v, "1") == 0) start_heap_check();
+        if (cfg.perf_diagnostics && !core::heap_census::start()) MLR_LOGW(kTag, "Heap census: no memory for it, off");
         // The shader audit also names the static initializers the translator could not work out (air_decode.cpp).
         if (const char* v = std::getenv("MACHLATOR_SHADER_AUDIT"); v && *v && std::strcmp(v, "0") != 0) {
             setenv("MACHLATOR_AIR_STATIC_INIT_TRACE", "1", 0);
@@ -2268,9 +2352,10 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
 
     // SPIR-V modules and the VkPipelineCache share one versioned folder
     // (<data_dir>/shader_cache/v<kShaderCacheVersion>/); see metal_shaders.hpp.
-    const std::string cache_dir = gfx::metal::init_shader_disk_cache(
-        cfg.data_dir + "/shader_cache", cfg.vk_driver_lib.empty() ? std::string("system") : cfg.vk_driver_lib);
+    const std::string driver_name = cfg.vk_driver_lib.empty() ? std::string("system") : cfg.vk_driver_lib;
+    const std::string cache_dir = gfx::metal::init_shader_disk_cache(cfg.data_dir + "/shader_cache", driver_name);
     if (!cache_dir.empty()) {
+        gfx::metal::compiler_crash::open(cache_dir, driver_name);
         // IR3_SHADER_DEBUG changes the code ir3 generates, but nothing guarantees that it is part of Turnip's pipeline
         // cache key: a cache filled without it would hand back the old binaries and hide its effect.
         const std::string suffix = compiler_cache_tag(tu.ir3);
@@ -2560,7 +2645,7 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     // A game that draws with Vulkan through MoltenVK: its calls go straight to this device (mvk_direct.hpp), so it is made
     // with what the game expects. robustBufferAccess: such games ask for it, and Apple's GPUs never fault on a bad read.
     // Also for a run that only compiles: its pipelines are for this very device.
-    if (const std::string mvk = gfx::mvk::find_in_bundle(paths.exe_path, paths.bundle_dir); !mvk.empty()) {
+    if (const std::string mvk = gfx::mvk::find_in_bundle(paths.exe_path, paths.bundle_dir, g_library_path); !mvk.empty()) {
         if ((cfg.ab_flags & RunnerConfig::kExpGameMoltenVk) != 0) {
             MLR_LOGW(kTag, "Vulkan functions of the game's own found in %s; Debug switch: the game draws through them, that is "
                      "through Metal", mvk.c_str());
@@ -2716,7 +2801,7 @@ void log_unresolved_imports(loader::SymbolResolver& resolver, TrampolinePool& tr
                 const std::string name = sym.substr(is_cls ? 14 : 18);
                 objc::ObjcClass* cls = objc::lookup_class(name.c_str());
                 if (!cls) {
-                    cls = objc::register_class(strdup(name.c_str()), objc::lookup_class("NSObject"));
+                    cls = objc::register_placeholder_class(name.c_str());
                     MLR_LOGW(kTag, "UNRESOLVED ObjC class [%s] %s: placeholder NSObject subclass (methods log, answer nil)",
                              lib.c_str(), name.c_str());
                 }
@@ -2863,6 +2948,13 @@ void simulate_8gb_phone(gfx::vk::VkContext& vk_ctx) {
              static_cast<unsigned long long>(darwin_reported_memory_override() >> 20));
 }
 
+// Only a main program has a __PAGEZERO. An Intel one with a small one may have memory at low addresses.
+void allow_low_memory_of(const loader::LoadedImage& img) {
+    for (const auto& s : img.parsed.segments) {
+        if (s.segname == "__PAGEZERO") darwin::allow_low_memory(s.vmsize);
+    }
+}
+
 // Loads the game executable and applies everything that works on its image: the CPU compatibility patches, the
 // profile's verified patches, ObjC metadata, then the profile's config variables and state logs. Null when it cannot
 // be loaded.
@@ -2879,19 +2971,28 @@ loader::LoadedImage* load_game_image(const std::string& exe_path, loader::DyldRu
     }
     boot::phase(boot::Phase::kImagesLoaded);
     frameworks::report_discord_stub_unknown(dyld.resolver());
-    apply_cpu_compat_patches(main_img);
-    gfx::mvk::patch_image(*main_img);
-    run_image_hooks(*main_img, cfg);
+    // These read and change arm64 code. In an Intel program they take x86-64 bytes for such instructions, and they give the
+    // pages the right to run: a function of the program called straight from a library of ours then ran as arm64 code instead
+    // of faulting into the translator (Torchlight II, SIGILL in its std::streambuf, log of 2026-12-29).
+    const bool arm64 = !x86::active();
+    if (arm64) {
+        apply_cpu_compat_patches(main_img);
+        gfx::mvk::patch_image(*main_img);
+    }
+    run_image_hooks(*main_img, cfg);  // for an Intel program only the hooks that leave code alone
     profile_image(cfg, *main_img);
     start_re8_max_delta_fix(cfg, *main_img);
+    if (!arm64) allow_low_memory_of(*main_img);
     GameImage gi;
     gi.image = main_img;
     gi.cfg = &cfg;
     gi.markers = &m;
     gi.ray_tracing = vk_ctx.supports_ray_query();
-    if (profile) profile->patch_image(gi);
-    strengthen_acquire_loads(main_img);
-    guard_uncached_atomics(main_img);
+    if (arm64) {
+        if (profile) profile->patch_image(gi);
+        strengthen_acquire_loads(main_img);
+        guard_uncached_atomics(main_img);
+    }
     objc::register_macho_objc_metadata(*main_img);
     run_classes_hooks(*main_img);
     if (profile) profile->image_ready(gi);
@@ -2905,20 +3006,7 @@ loader::LoadedImage* load_game_image(const std::string& exe_path, loader::DyldRu
 // value argument; e.g. -meshQualityLevel=Console_XboxSeriesS (Config::MeshQualityLevel: Default / Console /
 // Console_XboxSeriesS), -texQualityLevel=..., -renderPreset=...
 // `exec`: the program was started by another one through exec, with those arguments; null for the launcher's start.
-bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, const MarkerSettings& m,
-                   const ExecRequest* exec, loader::DyldRuntime& dyld, TrampolinePool& trampolines, int& ret) {
-    auto* entry = reinterpret_cast<int (*)(int, char**, char**, char**)>(main_img->entry_point());
-    const size_t stack_sz = 64ULL * 1024 * 1024;
-    void* stack_mem = mmap(nullptr, stack_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (stack_mem == MAP_FAILED) {
-        MLR_LOGE(kTag, "Failed to mmap 64 MiB stack");
-        return false;
-    }
-    const size_t stack_pg = static_cast<size_t>(getpagesize());
-    mprotect(stack_mem, stack_pg, PROT_NONE);
-    const uintptr_t stack_top = (reinterpret_cast<uintptr_t>(stack_mem) + stack_sz) & ~0xFULL;
-
-    std::string exe_copy = exe_path;
+std::vector<std::string> collect_game_argv(const std::string& exe_path, const MarkerSettings& m, const ExecRequest* exec) {
     std::string argv0 = exe_path;
     std::vector<std::string> args = m.game_args;
     {
@@ -2968,9 +3056,35 @@ bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, c
         la.args = &args;
         run_launch_args_hooks(la);
     }
+    std::vector<std::string> out;
+    out.reserve(args.size() + 1);
+    out.push_back(std::move(argv0));
+    for (std::string& a : args) out.push_back(std::move(a));
+    return out;
+}
+
+bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, const MarkerSettings& m,
+                   const ExecRequest* exec, loader::DyldRuntime& dyld, TrampolinePool& trampolines, int& ret) {
+    auto* entry = reinterpret_cast<int (*)(int, char**, char**, char**)>(main_img->entry_point());
+    if (!entry) {
+        MLR_LOGE(kTag, "%s has no start address (LC_MAIN)", exe_path.c_str());
+        return false;
+    }
+    const size_t stack_sz = 64ULL * 1024 * 1024;
+    void* stack_mem = mmap(nullptr, stack_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stack_mem == MAP_FAILED) {
+        MLR_LOGE(kTag, "Failed to mmap 64 MiB stack");
+        return false;
+    }
+    const size_t stack_pg = static_cast<size_t>(getpagesize());
+    mprotect(stack_mem, stack_pg, PROT_NONE);
+    const uintptr_t stack_top = (reinterpret_cast<uintptr_t>(stack_mem) + stack_sz) & ~0xFULL;
+
+    std::string exe_copy = exe_path;
+    const std::vector<std::string> game_args = collect_game_argv(exe_path, m, exec);
     std::vector<char*> game_argv;
-    game_argv.push_back(argv0.data());
-    for (std::string& a : args) game_argv.push_back(a.data());
+    game_argv.reserve(game_args.size() + 1);
+    for (const std::string& a : game_args) game_argv.push_back(const_cast<char*>(a.c_str()));
     game_argv.push_back(nullptr);
     const int game_argc = static_cast<int>(game_argv.size()) - 1;
     // main()'s own list of the variables, as the kernel hands it over: a later setenv may move `environ`.
@@ -2980,7 +3094,7 @@ bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, c
     char* apple[] = {exe_copy.data(), nullptr};
 
     darwin_set_program_args(game_argc, game_argv.data());  // for _NSGetArgc / _NSGetArgv, read before main()
-    GameStart start{&dyld, &trampolines, entry, game_argc, game_argv.data(), envp.data(), apple, -1};
+    GameStart start{&dyld, &trampolines, entry, !main_img->parsed.has_main, game_argc, game_argv.data(), envp.data(), apple, -1};
     // The game asks for its stack's bounds (IL2CPP's Boehm GC scans the main thread from sp up to
     // pthread_get_stackaddr_np): they are this mapping's, not the thread's original stack.
     uint8_t* const stack_lo = static_cast<uint8_t*>(stack_mem) + stack_pg;
@@ -3016,6 +3130,7 @@ void enter_exec_program(const ExecRequest& request, const RunnerConfig& cfg, Gam
         MLR_LOGI(kTag, "Engine module: %s (%s)", own_engine->id(), own_engine->display_name());
         own_engine->register_host_symbols(resolver, dyld);
         frameworks::register_host_net_shims(resolver);  // last, as at the start
+        x86::register_intel_symbols(resolver);
         engine = own_engine;
     }
 }
@@ -3086,6 +3201,7 @@ int run_game(const RunnerConfig& cfg) {
     if (!vfs::mount_net_game(paths.bundle_dir)) return 1;
     if (profile) profile->prepare(cfg);
     const MarkerSettings markers = read_marker_settings(cfg.game_root, log_dir);
+    gfx::gl::watch_for_frame_shot(log_dir);
     apply_marker_switches(markers);
     // A game that bundles Microsoft's PlayFab Party (crossplay) is kept offline: its PartyInitialize crashed the runtime.
     darwin::install_offline_playfab_party();
@@ -3121,11 +3237,19 @@ int run_game(const RunnerConfig& cfg) {
     bool other_first = run_start_program_hooks(paths.exe_path, first);
     if (other_first) {
         vfs::ensure_file(first.path);
-        if (const ProgramKind kind = probe_program(first.path); kind != ProgramKind::kArm64) {
+        if (const ProgramKind kind = probe_program(first.path); !startable_program(kind)) {
             MLR_LOGE(kTag, "'%s' cannot be started in place of the app's main program: %s", first.path.c_str(),
                      program_kind_text(kind));
             other_first = false;
         }
+    }
+
+    // Known before the first symbol is registered and the first image is loaded: all of that is made for one kind.
+    const bool intel = probe_program(other_first ? first.path : paths.exe_path) == ProgramKind::kX86_64;
+    x86::set_store_dir(cfg.data_dir + "/translated_code");  // GameSetup.translatedCodeDir: the launcher deletes it
+    if (!x86::begin(intel ? x86::Guest::kIntel : x86::Guest::kArm64)) {
+        MLR_LOGE(kTag, "'%s' is an Intel program, and what translates those does not start here", paths.exe_path.c_str());
+        return 1;
     }
 
     // Before the first class of ObjC is made: Swift compares the addresses of classes, a tagged one would never be equal.
@@ -3160,6 +3284,7 @@ int run_game(const RunnerConfig& cfg) {
     g_dyld_for_crash = &dyld;
     dyld.set_library_path(g_library_path);
     if (!swift_dir.empty()) use_swift_libraries(dyld, swift_dir);
+    if (intel) x86::add_libraries(dyld);
     // When the world ends with this function, a late crash report must not read it.
     struct ClearDyld {
         const std::unique_ptr<GameWorld>& world;
@@ -3180,12 +3305,17 @@ int run_game(const RunnerConfig& cfg) {
     // is all in UnityPlayer.dylib, whose 87 TPIDRRO_EL0 reads stayed unpatched and the first one ended Disco Elysium
     // right after LC_MAIN, 0.1.87 log). Before the image's initializers, as for the executable.
     dyld.set_image_mapped_hook([cfg](loader::LoadedImage& img) {  // a copy: a library may load after run_game returned
-        apply_cpu_compat_patches(&img);
-        gfx::mvk::patch_image(img);
+        const bool arm64 = !x86::active();
+        if (arm64) {  // these read and change arm64 code
+            apply_cpu_compat_patches(&img);
+            gfx::mvk::patch_image(img);
+        }
         run_image_hooks(img, cfg);
         profile_image(cfg, img);
-        strengthen_acquire_loads(&img);
-        guard_uncached_atomics(&img);
+        if (arm64) {
+            strengthen_acquire_loads(&img);
+            guard_uncached_atomics(&img);
+        }
         objc::register_macho_objc_metadata(img);
         run_classes_hooks(img);
         MLR_LOGI(kTag, "ObjC metadata of %s registered", img.parsed.path.c_str());
@@ -3193,8 +3323,9 @@ int run_game(const RunnerConfig& cfg) {
     // The Mac's en0 address for a Mac App Store game's receipt check (game setting; empty = no en0 in IOKit).
     frameworks::set_mac_address(cfg.mac_address);
     // Steam DRM-free: the offline Steam API shim pretends init succeeded (game setting; before register_host_symbols).
-    frameworks::set_steam_drm_free(cfg.steam_drm_free);
+    frameworks::set_steam_drm_free(cfg.steam_drm_free, cfg.steam_offline_id, cfg.steam_offline_language);
     register_host_symbols(resolver, dyld, paths.exe_path, vk_ctx, cfg.discord_stub);
+    set_host_symbols(&resolver);
     // The engine module of this game, if its bundle is recognised: after the core's shims, it fills only the names
     // nobody else provides.
     EngineModule* engine = find_engine_for(paths.bundle_dir);
@@ -3215,6 +3346,7 @@ int run_game(const RunnerConfig& cfg) {
     // HTTP, certificate checks and the keychain on the host's network (frameworks_net.inl): last, so they replace the
     // offline fallbacks of the same names above.
     frameworks::register_host_net_shims(resolver);
+    x86::register_intel_symbols(resolver);
     if (warm_up_pso_library(cfg, engine ? engine->shader_libraries(paths.bundle_dir) : std::vector<std::string>{})) {
         // As after a game's main(): a thread may still be inside the driver's compiler with a kernel that takes it half a
         // minute, and the device must not go from under it (SIGABRT in Mali's driver, "mutex_lock called on a destroyed
@@ -3248,10 +3380,18 @@ int run_game(const RunnerConfig& cfg) {
     if (swift_dir.empty()) disable_heap_pointer_tags();
     install_crash_handlers(cfg.alarm_seconds);
     start_stall_sampler(cfg.perf_diagnostics);
-    // SIGRTMIN + 7: the stall sampler; + 9, + 10: darwin_libsystem_ext.cpp.
-    if (cfg.ab_flags & RunnerConfig::kExpCpuProfile) cpu_profiler::start(SIGRTMIN + 8, g_va_mask);
+    // SIGRTMIN + 7: the stall sampler; + 9, + 10: darwin_libsystem_ext.cpp; + 11: the translator of Intel programs (mlr_vm.c).
+    if (cfg.ab_flags & RunnerConfig::kExpCpuProfile) {
+        if (x86::active()) {
+            cpu_profiler::Translated t;
+            x86::translated_code(&t.lo, &t.hi);
+            t.place = &x86::program_place;
+            cpu_profiler::set_translated(t);
+        }
+        cpu_profiler::start(SIGRTMIN + 8, g_va_mask);
+    }
 
-    darwin::set_exec_handler(&exec_prepare, &exec_commit);
+    darwin::set_exec_handler(&exec_prepare, &exec_commit, &exec_possible);
     darwin::set_spawn_handler(&spawn_prepare);
     darwin::set_process_end_hook(&on_process_end);
     int ret = -1;
@@ -3304,6 +3444,7 @@ int run_game(const RunnerConfig& cfg) {
     (void)world.release();
     gfx::metal::shutdown_flush();  // pipeline cache + log
     gfx::vk::restore_gpu_power();
+    x86::save_translations();
     std::fflush(stdout);
     std::fflush(stderr);
     // A game whose main() returned (one that calls exit() comes by on_process_end): its changed saves go to Steam Cloud,

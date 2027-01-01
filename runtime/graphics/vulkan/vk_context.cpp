@@ -1563,6 +1563,21 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
                 dev_exts.push_back(e);
             }
         }
+        // The end of a frame as a file of the kernel's that this device's queue waits for (import_ready_fd).
+        if (avail_set.count(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) != 0) {
+            VkPhysicalDeviceExternalSemaphoreInfo asked{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO};
+            asked.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+            VkExternalSemaphoreProperties got{VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+            const auto ask = reinterpret_cast<PFN_vkGetPhysicalDeviceExternalSemaphoreProperties>(
+                vkGetInstanceProcAddr(instance_, "vkGetPhysicalDeviceExternalSemaphoreProperties"));
+            if (ask) ask(physical_device_, &asked, &got);
+            has_ready_fd_ = (got.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT) != 0;
+            if (has_ready_fd_ && std::none_of(dev_exts.begin(), dev_exts.end(), [](const char* x) {
+                    return std::strcmp(x, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) == 0;
+                })) {
+                dev_exts.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+            }
+        }
         MLR_LOGI(kTag, "OpenGL frames: %s", has_dmabuf_export_ ? "dma-buf images"
                                             : has_memory_fd_  ? "linear images, no dma-buf export on this driver"
                                                               : "linear images through the CPU, no memory export on this driver");
@@ -1674,7 +1689,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         has_img_compression_query_ = has_image_atomic64_ = has_ray_query_ = false;
         has_a8_format_ = has_barycentric_ = has_mesh_shaders_ = false;
         mesh_off_reason_ = "the graphics driver refused the device with its extensions";
-        has_dmabuf_export_ = has_memory_fd_ = has_cs_derivatives_ = has_android_buffers_ = false;
+        has_dmabuf_export_ = has_memory_fd_ = has_ready_fd_ = has_cs_derivatives_ = has_android_buffers_ = false;
         sparse_heaps_ = heap_ranges_ = placed_maps_ = unmap_reserve_ = ubo_cbuffers_ = ubo_cbuffers_exact_ = false;
         vrs_size_ = 0;
         texel_buffer_align_single_ = false;
@@ -4394,6 +4409,17 @@ bool VkContext::create_image(
     out_img.samples = static_cast<uint32_t>(ici.samples);
     out_img.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     return true;
+}
+
+bool VkContext::import_ready_fd(VkSemaphore semaphore, int fd) {
+    if (device_ == VK_NULL_HANDLE || !has_ready_fd_ || fd < 0) return false;
+    const auto import = reinterpret_cast<PFN_vkImportSemaphoreFdKHR>(vkGetDeviceProcAddr(device_, "vkImportSemaphoreFdKHR"));
+    VkImportSemaphoreFdInfoKHR info{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR};
+    info.semaphore = semaphore;
+    info.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+    info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    info.fd = fd;
+    return import && import(device_, &info) == VK_SUCCESS;
 }
 
 bool VkContext::create_dmabuf_image(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,

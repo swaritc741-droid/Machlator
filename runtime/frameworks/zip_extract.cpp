@@ -142,6 +142,23 @@ bool make_folders(const std::string& path) {
     return ::mkdir(path.c_str(), 0755) == 0 || errno == EEXIST;
 }
 
+// The first symbolic link in the part of `path` below `root`; the root itself may be one (an update may choose such a
+// folder), but a link inside it must not take the archive's files elsewhere.
+std::string symlink_below(const std::string& root, const std::string& path) {
+    size_t at = root.size();
+    while (at < path.size()) {
+        while (at < path.size() && path[at] == '/') ++at;
+        const size_t end = std::min(path.find('/', at), path.size());
+        if (end > at) {
+            const std::string piece = path.substr(0, end);
+            struct stat st{};
+            if (::lstat(piece.c_str(), &st) == 0 && S_ISLNK(st.st_mode)) return piece;
+        }
+        at = end + 1;
+    }
+    return {};
+}
+
 // The contents of an entry, handed on piece by piece; its size and CRC are checked.
 template <typename Sink>
 bool unpack(std::FILE* f, const Entry& e, std::string* error, const std::atomic<bool>* stop, Sink&& sink) {
@@ -279,10 +296,18 @@ Result extract(const std::string& archive, const std::string& dir, const std::fu
         if (name.compare(0, 9, "__MACOSX/") == 0 || name == "__MACOSX") continue;
         const std::string to = dir + "/" + name;
         if (e.is_dir()) {
+            if (const std::string link = symlink_below(dir, to); !link.empty()) {
+                return r.error = link + ": " + std::strerror(ENOTDIR), r;
+            }
             if (!make_folders(to)) return r.error = "cannot create " + to, r;
             continue;
         }
-        if (const size_t slash = to.rfind('/'); !make_folders(to.substr(0, slash))) return r.error = "cannot create the folder of " + to, r;
+        const size_t slash = to.rfind('/');
+        const std::string folder = to.substr(0, slash);
+        if (const std::string link = symlink_below(dir, folder); !link.empty()) {
+            return r.error = link + ": " + std::strerror(ENOTDIR), r;
+        }
+        if (!make_folders(folder)) return r.error = "cannot create the folder of " + to, r;
         std::string why;
         if (e.is_link()) {
             std::string target;
@@ -315,9 +340,15 @@ Result extract(const std::string& archive, const std::string& dir, const std::fu
         std::vector<std::pair<std::string, std::string>> later;
         for (const auto& [name, target] : links) {
             const std::string to = dir + "/" + name;
+            const size_t slash = name.rfind('/');
+            if (slash != std::string::npos) {
+                const std::string folder = dir + "/" + name.substr(0, slash);
+                if (const std::string link = symlink_below(dir, folder); !link.empty()) {
+                    return r.error = link + ": " + std::strerror(ENOTDIR), r;
+                }
+            }
             ::unlink(to.c_str());
             if (::symlink(target.c_str(), to.c_str()) == 0) continue;
-            const size_t slash = name.rfind('/');
             const std::string from = dir + "/" + (slash == std::string::npos ? std::string() : name.substr(0, slash + 1)) + target;
             if (!copy_tree(from, to)) later.emplace_back(name, target);
         }

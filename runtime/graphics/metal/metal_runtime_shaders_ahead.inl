@@ -34,7 +34,7 @@ bool compile_part_ahead(MlrMTLFunction* fn) {
                           : VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
     VkGraphicsPipelineCreateInfo g{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     g.pNext = &part;
-    g.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+    g.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | careful_flags(fn);
     g.stageCount = 1;
     g.pStages = &stage;
     g.pDynamicState = &fx.dyn;

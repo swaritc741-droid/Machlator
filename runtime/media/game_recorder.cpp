@@ -1,6 +1,7 @@
 #include "game_recorder.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 
 #if defined(__ANDROID__) && !defined(MLR_LINUX_HOST)
@@ -26,6 +27,7 @@
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "recorder_close.hpp"
 #include "recorder_picture.hpp"
 #include "recorder_time.hpp"
 
@@ -639,19 +641,15 @@ bool close(std::string* error) {
     close_mic(s);
     free_codecs(s);
     std::string why = s.failed;
-    bool ok = s.muxing && s.video_packets > 0;
     // A recording cut short by a failure is still a file as far as it goes.
-    if (s.muxing && AMediaMuxer_stop(s.muxer) != AMEDIA_OK) {
-        ok = false;
-        if (why.empty()) why = "the file could not be finished";
-    }
+    const bool muxer_stopped = !s.muxing || AMediaMuxer_stop(s.muxer) == AMEDIA_OK;
     AMediaMuxer_delete(s.muxer);
-    ::fsync(s.fd);
-    ::close(s.fd);
-    if (!ok) {
-        if (why.empty()) why = "the game showed no frame";
-        ::unlink(s.format.path.c_str());
-    }
+    const int fsync_errno = ::fsync(s.fd) == 0 ? 0 : errno;
+    const int close_errno = ::close(s.fd) == 0 ? 0 : errno;
+    const CloseDecision end = recorder_close_decision(s.muxing, s.video_packets, muxer_stopped, why, fsync_errno, close_errno);
+    if (end.remove_file) ::unlink(s.format.path.c_str());
+    why = end.error;
+    const bool ok = end.ok;
     uint32_t lost = 0, outputs_used = 0;
     if (Output* const outputs = g_outputs.load(std::memory_order_acquire)) {
         for (uint32_t i = 0; i < kOutputs; ++i) {

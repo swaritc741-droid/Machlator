@@ -292,6 +292,10 @@ extern "C" const char* darwin_strerror(int darwin_err);  // the text of a Darwin
 int* darwin_errno_ptr();
 void sync_darwin_errno_from_host();
 
+// The program's __PAGEZERO is smaller than 4 GiB (an Intel one, -pagezero_size): mmap gives it memory above that size, below
+// 4 GiB, where it asks for it and it is free (darwin_memory.cpp).
+void allow_low_memory(uint64_t page_zero);
+
 // Descriptors the game owns (darwin_errno_fs.cpp). Every shim that hands the game a new descriptor passes it through
 // guest_fd_adopt (returns fd; negative values pass through, errno untouched); the game's close() closes only adopted
 // descriptors and answers EBADF (logged) for any other number, so a double close or a stale handle never closes one

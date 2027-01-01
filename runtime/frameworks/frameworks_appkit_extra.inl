@@ -570,8 +570,8 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;
     };
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
 
     // --- NSAlert ---
     // A game's own error box (SDL_ShowMessageBox -> SDLMessageBoxPresenter, Civilization VI 1.4.6 right before its
@@ -591,6 +591,9 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
         return nullptr;  // the NSButton is not made; callers that set its key equivalent message nil
     });
     M(alert, "setShowsHelp:", +[](void*, SEL, bool) {});
+    M(alert, "setShowsSuppressionButton:", +[](void*, SEL, bool) {});  // "do not show this again": never ticked
+    M(alert, "showsSuppressionButton", +[](void*, SEL) -> bool { return false; });
+    M(alert, "suppressionButton", +[](void*, SEL) -> void* { return nullptr; });
     M(alert, "setIcon:", +[](void*, SEL, void*) {});
     M(alert, "setDelegate:", +[](void*, SEL, void*) {});  // asked only when the help button is pressed
     M(alert, "setAccessoryView:", +[](void* self, SEL, ObjcObject* view) {

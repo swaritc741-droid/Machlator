@@ -2,9 +2,7 @@ package com.K1rAQu.Machlator
 
 import android.content.Context
 import `in`.dragonbra.javasteam.steam.cdn.Server
-import org.bouncycastle.jce.provider.BouncyCastleProvider
 import java.io.File
-import java.security.Security
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 
@@ -70,17 +68,11 @@ object SteamStore {
     fun load(ctx: Context) {
         if (loaded) return
         loaded = true
-        // Android's own "BC" provider is a cut-down one; JavaSteam needs the full Bouncy Castle under that name.
-        runCatching {
-            if (Security.getProvider("BC")?.javaClass != BouncyCastleProvider::class.java) {
-                Security.removeProvider("BC")
-                Security.addProvider(BouncyCastleProvider())
-            }
-        }.onFailure { log("security provider: $it") }
         val p = prefs(ctx)
         account = p.getString("account", null)
         if (account != null && p.getString("token", null) != null) auth = Auth.SIGNED_IN
         readLibrary(ctx)
+        free = p.getStringSet("free_offered", null).orEmpty().mapNotNull { it.toIntOrNull() }.toSet()
         readArch(ctx)
         StoreJob.register("steam", preparer)
     }
@@ -163,7 +155,7 @@ object SteamStore {
         val name = p.getString("account", null)
         val token = p.getString("token", null)
         if (name == null || token == null) throw IllegalStateException(str(R.string.not_signed_in_to_steam_2))
-        val s = connect()
+        val s = connect(ctx)
         val r = s.logOn(name, token)
         if (r != "OK") {
             if (r == "InvalidPassword" || r == "AccessDenied" || r == "Expired" || r == "InvalidSignature") {
@@ -194,13 +186,23 @@ object SteamStore {
     /** Steam's own download regions with names; empty until read once after a logon. */
     fun namedRegions(ctx: Context): List<SteamRegions.Region> = SteamRegions.decode(settings(ctx).getString("cell_names", "") ?: "")
 
-    private fun connect(): SteamSession {
+    /** Through the server Steam names; through another when that one does not answer ([SteamCm]). */
+    private fun connect(ctx: Context): SteamSession {
         session?.close()
         sessionReady = false
-        val s = SteamSession(::log)
-        session = s
-        if (!s.connect()) throw IllegalStateException(str(R.string.no_connection_to_steam))
-        return s
+        var mine: SteamSession? = null
+        val givenUp = { mine != null && session !== mine }  // the sign-in was cancelled, or another took its place
+        val kept = SteamHost.serverFile(ctx)
+        val found = SteamCm.connect({ server -> SteamSession(server, ::log).also { mine = it; session = it }.begin() },
+            SteamCm.remembered(kept), listOf({ SteamCm.reachable() }, SteamCm::directory), ::log, givenUp)
+        if (found == null || givenUp()) {
+            found?.attempt?.close()
+            throw IllegalStateException(str(R.string.no_connection_to_steam))
+        }
+        session = found.attempt
+        if (found.server != null) log("steam: connected through ${found.server}")
+        runCatching { SteamCm.remember(kept, found.server) }.onFailure { log("steam: the server is not kept: $it") }
+        return found.attempt
     }
 
     private fun worker(name: String, work: () -> Unit) {
@@ -241,7 +243,7 @@ object SteamStore {
         changed()
         worker("signin") {
             try {
-                val s = connect()
+                val s = connect(app)
                 val signed = s.signInWithPassword(device(), name, password,
                     askCode = { mailedTo, wrong ->
                         if (gen != generation) null else {
@@ -274,7 +276,7 @@ object SteamStore {
         changed()
         worker("qr") {
             try {
-                val s = connect()
+                val s = connect(app)
                 val signed = s.signInWithQr(device()) { url ->
                     if (gen == generation) { qrUrl = url; auth = Auth.QR; changed() }
                 } ?: throw IllegalStateException(str(R.string.the_sign_in_was_not_confirmed))
@@ -319,7 +321,8 @@ object SteamStore {
         changed()
         worker("library") {
             try {
-                val everything = session(app).ownedApps()
+                val s = session(app)
+                val everything = s.ownedApps().let { it + freeGames(app, s, it) }
                 val all = everything.filter { it.isGame }
                 // Also those whose page says "Mac" and that have no Mac files: the long list says so.
                 val mac = all.filter { it.hasMac || it.saysMac }.sortedBy { it.name.lowercase() }
@@ -350,6 +353,47 @@ object SteamStore {
             // Which of the games run here is read from their files in the background (kept by file list); what an
             // earlier look could not settle is tried again: the player asked for the list anew.
             checkProcessors(app, again = true)
+        }
+    }
+
+    // ---------------------------------------------------------------- free games that belong to an owned one
+
+    /**
+     * Free games ([FolderGames]: tModLoader) the account does not have yet, though it has the game they belong to. Steam gives
+     * nobody the files of a game without a licence, not of a free one either: they are listed, and added to the account when
+     * the player installs them.
+     */
+    @Volatile private var free: Set<Int> = emptySet()
+
+    fun mustBeAdded(g: SteamSession.Game): Boolean = g.appId in free
+
+    private fun setFree(ctx: Context, ids: Set<Int>) {
+        free = ids
+        prefs(ctx).edit().putStringSet("free_offered", ids.mapTo(HashSet()) { it.toString() }).apply()
+    }
+
+    private fun freeGames(ctx: Context, s: SteamSession, owned: List<SteamSession.Game>): List<SteamSession.Game> {
+        val ids = owned.mapTo(HashSet()) { it.appId }
+        val missing = FolderGames.ALL.filter { it.baseSteamId in ids && it.steamId !in ids }.map { it.steamId }
+        // One added a moment ago may not be among the licences this session was told of.
+        val added = prefs(ctx).getStringSet("free_added", null).orEmpty()
+        setFree(ctx, missing.filterTo(HashSet()) { it.toString() !in added })
+        if (missing.isEmpty()) return emptyList()
+        return runCatching { s.describe(missing) }.onFailure { log("library: the free games $missing: $it") }.getOrDefault(emptyList())
+            .also { l -> log("library: free games of owned ones: ${l.joinToString { "${it.appId} ${it.name}" + if (mustBeAdded(it)) " (not on the account yet)" else "" }}") }
+    }
+
+    /** Adds [game] to the account; the player asked for it. [done] gets null, or why Steam did not, on a worker thread. */
+    fun addFree(ctx: Context, game: SteamSession.Game, done: (String?) -> Unit) {
+        val app = ctx.applicationContext
+        worker("free") {
+            val why = try { session(app).addFree(game.appId) } catch (e: Throwable) { log("free game ${game.appId}: $e"); e.message ?: e.toString() }
+            if (why == null) {
+                prefs(app).edit().putStringSet("free_added", prefs(app).getStringSet("free_added", null).orEmpty() + game.appId.toString()).apply()
+                setFree(app, free - game.appId)
+                changed()
+            }
+            done(why)
         }
     }
 
@@ -504,8 +548,9 @@ object SteamStore {
     /** How the game stands on this phone: what its files say, else what is known without them ([StoreListing.state]). */
     fun stateOf(g: SteamSession.Game): StoreListing.State {
         if (!g.hasMac) return StoreListing.State.NO_FILES
+        if (mustBeAdded(g)) return StoreListing.State.ARM  // its files cannot be read yet, but are known
         val c = checkedOf(g)
-        return StoreListing.state(c?.result, c?.wrapper.orEmpty(), c?.evidence.orEmpty(), declaredArm(g), failures.containsKey(g.appId))
+        return StoreListing.state(c?.result, c?.wrapper.orEmpty(), c?.evidence.orEmpty(), declaredArm(g), failures.containsKey(g.appId), MachO.intelRuns)
     }
 
     /** The online services the game carries libraries of ([StoreListing.notes]); "" when none or not looked at. */
@@ -545,7 +590,7 @@ object SteamStore {
      */
     fun checkProcessors(ctx: Context, again: Boolean = false) {
         val app = ctx.applicationContext
-        val todo = games.filter { g -> g.hasMac && checkedOf(g).let { StoreListing.toCheck(it?.result, it?.rule ?: 0, again) } }
+        val todo = games.filter { g -> g.hasMac && !mustBeAdded(g) && checkedOf(g).let { StoreListing.toCheck(it?.result, it?.rule ?: 0, again) } }
             .sortedBy { it.macProcessor == SteamSession.MAC_ARM }
         if (archRunning || todo.isEmpty() || auth != Auth.SIGNED_IN) return
         archRunning = true; archStop = false; archTotal = todo.size; archDone = 0
@@ -714,8 +759,28 @@ object SteamStore {
         file.delete()
         err.delete()
         val app = ctx.applicationContext
+        val t0 = System.currentTimeMillis()
+        // App's ufs rules change rarely: serve a copy kept for at most a day at once, without waiting for the
+        // launcher's Steam session to reconnect and run two PICS requests; refresh a day-old copy in the background.
+        val cache = File(File(app.filesDir, "steam_cloud_rules_cache"), "$appId.vdf")
+        if (cache.isFile && cache.length() > 0) {
+            val copied = runCatching {
+                val part = File(dataDir, "steam_cloud_rules.vdf.part")
+                cache.copyTo(part, overwrite = true)
+                if (!part.renameTo(file)) throw IllegalStateException("cannot write ${file.path}")
+            }
+            if (copied.isSuccess) {
+                log("cloud rules of $appId: from cache in ${System.currentTimeMillis() - t0} ms")
+                if (System.currentTimeMillis() - cache.lastModified() < 24L * 3600 * 1000) return
+                Thread({
+                    Thread.sleep(5_000)
+                    refreshCloudRulesCache(app, appId, cache)
+                }, "mlr-steam-cloud-rules-refresh").start()
+                return
+            }
+        }
         Thread({
-            val t0 = System.currentTimeMillis()
+            val start = System.currentTimeMillis()
             try {
                 val ufs = session(app).cloudRules(appId)
                 val text = StringBuilder()
@@ -723,12 +788,40 @@ object SteamStore {
                 val part = File(dataDir, "steam_cloud_rules.vdf.part")
                 part.writeText(text.toString())
                 if (!part.renameTo(file)) throw IllegalStateException("cannot write ${file.path}")
-                log("cloud rules of $appId: ${if (ufs == null) "none" else "${ufs.children.size} keys"} in ${System.currentTimeMillis() - t0} ms")
+                if (ufs != null) cacheCloudRules(cache, text.toString())
+                log("cloud rules of $appId: ${if (ufs == null) "none" else "${ufs.children.size} keys"} in ${System.currentTimeMillis() - start} ms")
             } catch (e: Throwable) {
                 log("cloud rules of $appId: $e")
                 runCatching { err.writeText(e.toString()) }
             }
         }, "mlr-steam-cloud-rules").start()
+    }
+
+    /** Writes the rules cache atomically: a half-written cache must never be served to the next start. */
+    private fun cacheCloudRules(cache: File, text: String) {
+        runCatching {
+            cache.parentFile?.mkdirs()
+            val tmp = File(cache.parentFile, cache.name + ".part")
+            tmp.writeText(text)
+            if (!tmp.renameTo(cache)) {
+                cache.delete()
+                if (!tmp.renameTo(cache)) tmp.delete()
+            }
+        }
+    }
+
+    /** Refreshes a stale cached rules copy for the next start; the running game keeps the copy it already got. */
+    private fun refreshCloudRulesCache(app: Context, appId: Int, cache: File) {
+        val start = System.currentTimeMillis()
+        try {
+            val ufs = session(app).cloudRules(appId) ?: return
+            val text = StringBuilder()
+            vdf(ufs, text, 0)
+            cacheCloudRules(cache, text.toString())
+            log("cloud rules of $appId: cache refreshed (${ufs.children.size} keys) in ${System.currentTimeMillis() - start} ms")
+        } catch (e: Throwable) {
+            log("cloud rules of $appId: cache refresh failed: $e")
+        }
     }
 
     /** Text KeyValues, quoted, with \\ \" \n \t escaped (what steam_cloud.cpp reads). */
@@ -793,7 +886,8 @@ object SteamStore {
             }
             prep?.stage(StorePrep.Stage.ROOM)
             val journal = down.readJournal(plan)
-            val p = Prepared(game, branch, steam, exe, wrapper, down.roomNeeded(plan, journal), DmgInstallUi.freeBytes(plan.dest), down.remaining(plan, journal))
+            val dotnet = if (FolderGames.ofSteam(game.appId) != null && !File(plan.dest, FolderGames.PROGRAM).isFile) FolderGames.DOTNET_ROOM else 0L
+            val p = Prepared(game, branch, steam, exe, wrapper, down.roomNeeded(plan, journal) + dotnet, DmgInstallUi.freeBytes(plan.dest), down.remaining(plan, journal))
             prep?.finish("${game.name} prepared")
             p
         }

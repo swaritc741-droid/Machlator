@@ -22,7 +22,7 @@ def main() -> int:
     flags = "-std=c++20 -O1 -fno-omit-frame-pointer -fno-optimize-sibling-calls -Wall -Wextra -rdynamic -pthread -g"
     script = f"set -e\nmkdir -p {OUT}\n"
     for name, extra in (("plain", ""), ("asan", "-fsanitize=address,undefined")):
-        script += f"echo '== {name}'\ng++ {flags} {extra} {src} -o {OUT}/{name} -ldl\n{OUT}/{name}\n"
+        script += f"echo '== {name}'\ng++ {flags} {extra} {src} -o {OUT}/{name} -ldl\n{OUT}/{name}\n{OUT}/{name} intel\n"
     return subprocess.run(["wsl", "-e", "bash", "-c", script]).returncode
 
 

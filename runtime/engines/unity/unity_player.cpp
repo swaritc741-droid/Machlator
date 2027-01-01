@@ -123,6 +123,9 @@ void add_player_log(game::LaunchArgs& la) {
     frameworks::add_frame_timer_selector("TimerTick");
     frameworks::add_frame_timer_selector("UpdatePlayer");
     frameworks::add_unkept_defaults_prefix("Screenmanager ");
+    //  - that its window for the resolution (Unity up to 2019.2, a game's own choice) is shown only while Alt is held: the
+    //    window comes out of a nib, which the frameworks do not load, and the player ended itself over it (TerraTech).
+    frameworks::set_run_default("Screenmanager Press alt to display", "YES");
     if (la.log_base.empty() || !exists(la.contents_dir + "/Frameworks/UnityPlayer.dylib")) return;
     for (const std::string& a : *la.args) {
         if (a == "-logFile" || a == "-logfile") return;

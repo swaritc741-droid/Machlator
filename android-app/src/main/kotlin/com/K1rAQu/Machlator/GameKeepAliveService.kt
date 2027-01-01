@@ -54,38 +54,32 @@ class GameKeepAliveService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    // The game this run is for: its name and its library entry.
+    private var name = ""
+    private var id = ""
+
+    /** The player swiped the app away in the recent apps: the game ends with it, and this service with the game. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        GameActivity.swipedAway(applicationContext) {
+            runCatching {
+                (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIFICATION_ID, notice(closing = true))
+            }.onFailure { Log.w(TAG, "closing notice: $it") }
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
             L10n.load(this)
             // The game this run is for: from the start intent, else the library's current game (same process).
-            val name = intent?.getStringExtra(EXTRA_NAME)?.takeIf { it.isNotBlank() } ?: GameLibrary.current?.name ?: ""
-            val id = intent?.getStringExtra(EXTRA_ID)?.takeIf { it.isNotBlank() } ?: GameLibrary.current?.id ?: ""
+            name = intent?.getStringExtra(EXTRA_NAME)?.takeIf { it.isNotBlank() } ?: GameLibrary.current?.name ?: ""
+            id = intent?.getStringExtra(EXTRA_ID)?.takeIf { it.isNotBlank() } ?: GameLibrary.current?.id ?: ""
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(
                 NotificationChannel(CHANNEL_ID, str(R.string.game_running), NotificationManager.IMPORTANCE_LOW).apply {
                     setShowBadge(false)
                 },
             )
-            val open = PendingIntent.getActivity(
-                this,
-                0,
-                Intent(this, GameActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            )
-            val builder = Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle(RunningGameNotice.title(name))
-                .setContentText(RunningGameNotice.text(name))
-                .setSmallIcon(android.R.drawable.ic_media_play)
-                .setOngoing(true)
-                .setContentIntent(open)
-            // The game's own icon (the library keeps it as a PNG), when there is one.
-            if (id.isNotEmpty()) {
-                runCatching {
-                    val f = GameLibrary.iconFile(this, id)
-                    if (f.isFile) BitmapFactory.decodeFile(f.absolutePath)?.let { builder.setLargeIcon(it) }
-                }.onFailure { Log.w(TAG, "game icon: $it") }
-            }
-            startForeground(NOTIFICATION_ID, builder.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            startForeground(NOTIFICATION_ID, notice(closing = false), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
         } catch (e: Exception) {
             // Not allowed on this device / Android version: the game keeps running without the service.
             Log.w(TAG, "startForeground refused: $e")
@@ -93,5 +87,28 @@ class GameKeepAliveService : Service() {
         }
         // Not restarted after the process was killed: there is no game to keep alive then.
         return START_NOT_STICKY
+    }
+
+    /** The notification: the running game, a tap goes back to it; or, [closing], that it is on its way out. */
+    private fun notice(closing: Boolean): Notification {
+        val builder = Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle(RunningGameNotice.title(name))
+            .setContentText(if (closing) str(R.string.notice_closing) else RunningGameNotice.text(name))
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setOngoing(true)
+        if (!closing) builder.setContentIntent(PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, GameActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        ))
+        // The game's own icon (the library keeps it as a PNG), when there is one.
+        if (id.isNotEmpty()) {
+            runCatching {
+                val f = GameLibrary.iconFile(this, id)
+                if (f.isFile) BitmapFactory.decodeFile(f.absolutePath)?.let { builder.setLargeIcon(it) }
+            }.onFailure { Log.w(TAG, "game icon: $it") }
+        }
+        return builder.build()
     }
 }

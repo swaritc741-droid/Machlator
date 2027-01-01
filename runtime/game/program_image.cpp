@@ -15,6 +15,7 @@ constexpr uint32_t kMagic64 = 0xFEEDFACF;      // thin, little-endian
 constexpr uint32_t kFatMagic = 0xCAFEBABE;     // universal, big-endian, 32-bit slice records
 constexpr uint32_t kFatMagic64 = 0xCAFEBABF;   // the same with 64-bit ones
 constexpr uint32_t kCpuArm64 = 0x0100000C;
+constexpr uint32_t kCpuX86_64 = 0x01000007;
 constexpr uint32_t kMhExecuteType = 2;
 constexpr uint32_t kLoadDylib = 0xC;                // LC_LOAD_DYLIB
 constexpr uint32_t kReexportDylib = 0x8000001F;     // LC_REEXPORT_DYLIB
@@ -31,7 +32,10 @@ uint32_t be32(const uint8_t* p) {
 // The kind of the thin Mach-O file whose header is `h` (16 bytes).
 ProgramKind thin_kind(const uint8_t* h) {
     if (le32(h) != kMagic64 || le32(h + 12) != kMhExecuteType) return ProgramKind::kUnknown;
-    return le32(h + 4) == kCpuArm64 ? ProgramKind::kArm64 : ProgramKind::kOtherCpu;
+    const uint32_t cpu = le32(h + 4);
+    if (cpu == kCpuArm64) return ProgramKind::kArm64;
+    if (cpu == kCpuX86_64) return ProgramKind::kX86_64;
+    return ProgramKind::kOtherCpu;
 }
 
 }  // namespace
@@ -89,7 +93,7 @@ ProgramKind probe_program(const std::string& path) {
         const bool wide = be32(head) == kFatMagic64;
         const uint32_t count = be32(head + 4);  // a Java class file has the same magic and a "count" of 45 and up
         const size_t record = wide ? 32 : 20;
-        bool other = false;
+        bool x86 = false, other = false;
         for (uint32_t i = 0; count <= 30 && i < count && 8 + (i + 1) * record <= n; ++i) {
             const uint8_t* r = head + 8 + i * record;
             const uint64_t offset = wide ? (static_cast<uint64_t>(be32(r + 8)) << 32 | be32(r + 12)) : be32(r + 8);
@@ -99,9 +103,14 @@ ProgramKind probe_program(const std::string& path) {
             }
             const ProgramKind k = thin_kind(h);
             if (k == ProgramKind::kArm64) kind = k;
+            x86 = x86 || k == ProgramKind::kX86_64;
             other = other || k == ProgramKind::kOtherCpu;
         }
-        if (kind != ProgramKind::kArm64 && other) kind = ProgramKind::kOtherCpu;
+        // arm64 runs natively; a universal binary with x86_64 and another CPU (but no arm64) is not a pure x86_64 one.
+        if (kind != ProgramKind::kArm64) {
+            if (x86 && !other) kind = ProgramKind::kX86_64;
+            else if (other) kind = ProgramKind::kOtherCpu;
+        }
     }
     std::fclose(f);
     return kind;
@@ -158,7 +167,8 @@ const char* program_kind_text(ProgramKind kind) {
         case ProgramKind::kMissing: return "no such file";
         case ProgramKind::kNotAFile: return "not a file";
         case ProgramKind::kArm64: return "an arm64 macOS program";
-        case ProgramKind::kOtherCpu: return "a macOS program without arm64 code";
+        case ProgramKind::kX86_64: return "an x86_64 macOS program";
+        case ProgramKind::kOtherCpu: return "a macOS program without arm64 or x86_64 code";
         case ProgramKind::kScript: return "a script (there is no shell here)";
         case ProgramKind::kUnknown: break;
     }

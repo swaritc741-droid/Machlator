@@ -9,13 +9,7 @@ inline constexpr uint32_t kMhMagic64 = 0xFEEDFACFu;
 inline constexpr uint32_t kFatMagic = 0xCAFEBABEu;
 inline constexpr uint32_t kFatCigam = 0xBEBAFECAu;
 inline constexpr uint32_t kCpuTypeArm64 = 0x0100000Cu;
-// What the loader runs: arm64 programs. The bench of tests/test_swift is built for the PC and loads the x86-64 half of
-// the same universal libraries instead; nothing else defines this macro.
-#if defined(MLR_TEST_GUEST_X86_64)
-inline constexpr uint32_t kCpuTypeGuest = 0x01000007u;
-#else
-inline constexpr uint32_t kCpuTypeGuest = kCpuTypeArm64;
-#endif
+inline constexpr uint32_t kCpuTypeX86_64 = 0x01000007u;
 
 inline constexpr uint32_t kMhExecute = 0x2u;
 inline constexpr uint32_t kMhDylib = 0x6u;
@@ -38,6 +32,7 @@ inline constexpr uint32_t kLcDyldInfoOnly = 0x22u | kLcReqDyld;
 inline constexpr uint32_t kLcLoadUpwardDylib = 0x23u | kLcReqDyld;
 inline constexpr uint32_t kLcFunctionStarts = 0x26u;
 inline constexpr uint32_t kLcMain = 0x28u | kLcReqDyld;
+inline constexpr uint32_t kLcUnixThread = 0x5u;  // the start of a program for macOS 10.7 and older
 inline constexpr uint32_t kLcBuildVersion = 0x32u;
 inline constexpr uint32_t kLcDyldExportsTrie = 0x33u | kLcReqDyld;
 inline constexpr uint32_t kLcDyldChainedFixups = 0x34u | kLcReqDyld;
@@ -212,6 +207,11 @@ struct DysymtabCommand {
     uint32_t nextrel;
     uint32_t locreloff;
     uint32_t nlocrel;
+};
+
+struct Relocation {  // relocation_info
+    int32_t address;
+    uint32_t bits;  // 24 of the symbol's number, pc-relative, 2 of the length, external, 4 of the type
 };
 
 struct DyldInfoCommand {

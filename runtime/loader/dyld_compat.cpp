@@ -120,6 +120,24 @@ std::string DyldRuntime::find_in_library_path(const std::string& path_or_name) c
         const std::filesystem::path file = std::filesystem::absolute(std::filesystem::path(dir) / base, ec);
         if (!ec && std::filesystem::is_regular_file(file, ec)) return file.lexically_normal().string();
     }
+    // A library has a second, plain name on a Mac, a link to the file with its version: libSDL2.dylib to
+    // libSDL2-2.0.0.dylib. The phone's shared storage keeps no links, so the file itself is looked for (tModLoader, whose
+    // start script makes that link).
+    if (base.starts_with("lib") && base.ends_with(".dylib")) {
+        const std::string stem = base.substr(0, base.size() - 6);
+        for (const std::string& dir : library_path_) {
+            std::error_code ec;
+            for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+                const std::string name = it->path().filename().string();
+                const size_t at = stem.size();
+                if (name.size() <= at + 7 || !name.starts_with(stem) || !name.ends_with(".dylib")) continue;
+                if ((name[at] != '-' && name[at] != '.') || name[at + 1] < '0' || name[at + 1] > '9') continue;
+                std::error_code ec2;
+                const auto file = std::filesystem::absolute(it->path(), ec2);
+                if (!ec2) return file.lexically_normal().string();
+            }
+        }
+    }
     // A launcher can leave the working directory outside the running .app (Tiny Glade).
     // Only fall back for a leaf name or ../Frameworks/leaf, after the explicit search path.
     if (base.ends_with(".dylib") && !executable_dir_.empty() &&
@@ -153,8 +171,14 @@ void DyldRuntime::set_system_library_dir(const std::string& prefix, const std::s
     system_library_dir_ = dir;
 }
 
+void DyldRuntime::add_system_library(const std::string& install_name, const std::string& file) {
+    std::lock_guard lock(mtx_);
+    system_libraries_[install_name] = file;
+}
+
 std::string DyldRuntime::system_library_file(const std::string& install_name) const {
     std::lock_guard lock(mtx_);
+    if (auto it = system_libraries_.find(install_name); it != system_libraries_.end()) return it->second;
     if (system_library_dir_.empty() || system_library_prefix_.empty()) return {};
     if (install_name.compare(0, system_library_prefix_.size(), system_library_prefix_) != 0) return {};
     const std::string rest = install_name.substr(system_library_prefix_.size());
@@ -438,6 +462,27 @@ void* DyldRuntime::lookup_symbol(LoadedImage* image, const std::string& name) co
         }
         if (image->parsed.find_export(name, vm_off, is_weak)) {
             return reinterpret_cast<void*>(image->base + vm_off);
+        }
+    }
+    return nullptr;
+}
+
+// ENDLESS Legend's plug-in freetype6.bundle has no FreeType of its own: it is linked with the freetype6.dylib beside it, and
+// Mono asks the bundle for FT_Init_FreeType (log of 2026-12-29: not found, the game's texts without their font).
+void* DyldRuntime::lookup_symbol_with_needed(LoadedImage* image, const std::string& name, LoadedImage** where) const {
+    std::lock_guard lock(mtx_);
+    std::vector<LoadedImage*> images;
+    if (image) images.push_back(image);
+    for (size_t i = 0; i < images.size(); ++i) {
+        if (void* const found = lookup_symbol(images[i], name)) {
+            if (where) *where = images[i];
+            return found;
+        }
+        for (const auto& dep : images[i]->parsed.dylibs) {
+            LoadedImage* const needed = known_locked(dep.name);
+            if (needed && needed != executable_ && std::find(images.begin(), images.end(), needed) == images.end()) {
+                images.push_back(needed);
+            }
         }
     }
     return nullptr;

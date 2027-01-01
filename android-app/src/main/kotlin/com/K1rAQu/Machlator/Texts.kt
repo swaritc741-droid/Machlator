@@ -34,6 +34,8 @@ fun listComma(): String = if (L10n.language == L10n.ZH_CN) "、" else ", "
  * Ukrainian; for the other languages (Chinese, Spanish, Brazilian Portuguese) the English templates are read back and
  * said with R.string problem_*.
  */
+private const val ENCRYPTED_PROGRAM = " is encrypted: this game's copy protection keeps its code closed, so it cannot be started here"
+
 fun localizedProblem(problem: String, ru: String = "", uk: String = ""): String {
     if (problem.isEmpty()) return problem
     if (L10n.russian && ru.isNotEmpty()) return ru
@@ -53,6 +55,7 @@ fun localizedProblem(problem: String, ru: String = "", uk: String = ""): String 
         }
         problem.startsWith("the executable Contents/MacOS/") && problem.endsWith(" is missing") ->
             str(R.string.problem_executable_missing, between("the executable ", " is missing"))
+        problem.endsWith(ENCRYPTED_PROGRAM) -> str(R.string.problem_encrypted, problem.removeSuffix(ENCRYPTED_PROGRAM))
         problem.endsWith(" is not a Mach-O executable") ->
             str(R.string.problem_not_mach_o, problem.removeSuffix(" is not a Mach-O executable"))
         problem.startsWith("the executable") && problem.endsWith(" only: an Apple Silicon (arm64) build is needed") -> {

@@ -19,7 +19,7 @@ fun GameEntry.driveAway(): Boolean = !isNet && StoragePaths.missingVolume(appDir
 /** Whether the game runs, in a word or two, and the colour that goes with it. */
 fun GameEntry.verdictText(): Pair<String, Int> = when (verdict()) {
     GameEntry.Verdict.SUPPORTED -> str(R.string.supported) to Ui.OK
-    GameEntry.Verdict.TRY -> str(R.string.experimental) to Ui.WARN
+    GameEntry.Verdict.TRY -> str(if (intelOnly) R.string.intel_verdict else R.string.experimental) to Ui.WARN
     GameEntry.Verdict.BROKEN -> str(R.string.will_not_run) to Ui.DANGER
     // A game on a USB drive or a memory card that is not plugged in is not lost: it is back with the drive.
     GameEntry.Verdict.MISSING -> if (driveAway()) str(R.string.drive_not_connected) to Ui.WARN else str(R.string.folder_not_found) to Ui.DANGER

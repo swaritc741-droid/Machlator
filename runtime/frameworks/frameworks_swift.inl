@@ -104,7 +104,7 @@ void register_swift_containers(loader::SymbolResolver& resolver) {
     M(g_cls_nsdata, "mutableCopyWithZone:", +[](CFDataObj* self, SEL, void*) -> void* { return fw_msg(self, "mutableCopy"); });
 
     // --- NSString ------------------------------------------------------------------------------------------------------
-    objc::register_method(nsobj, "isNSString__", reinterpret_cast<objc::IMP>(+[](void*, SEL) -> int8_t { return 0; }));
+    objc::register_method(nsobj, "isNSString__", ::machlator::x86::host_fn(+[](void*, SEL) -> int8_t { return 0; }));
     M(s, "isNSString__", +[](void*, SEL) -> int8_t { return 1; });
     // The text where it lies, if it is ASCII and stays there as long as the string does.
     M(s, "_fastCStringContents:", +[](void* self, SEL, int8_t) -> const char* {
@@ -129,13 +129,13 @@ void register_swift_containers(loader::SymbolResolver& resolver) {
     });
     // Asked of a class whether it can pack a short text into the pointer: none can here.
     objc::register_class_method(s, "newTaggedNSStringWithASCIIBytes_:length_:",
-                                reinterpret_cast<objc::IMP>(+[](ObjcClass*, SEL, const void*, uint64_t) -> void* { return nullptr; }));
+                                ::machlator::x86::host_fn(+[](ObjcClass*, SEL, const void*, uint64_t) -> void* { return nullptr; }));
     // The hash of Swift's strings, as they answer it to -hash: the number -[NSString hash] gives for the same text.
-    resolver.register_host_library_symbol("CoreFoundation", "_CFStringHashNSString", reinterpret_cast<void*>(+[](const void* text) -> uint64_t {
+    resolver.register_host_library_symbol("CoreFoundation", "_CFStringHashNSString", ::machlator::x86::host_fn(+[](const void* text) -> uint64_t {
         std::string made;
         return std::hash<std::string_view>{}(cf_string_view(text, made));
     }));
-    resolver.register_host_library_symbol("CoreFoundation", "_CFStringHashCString", reinterpret_cast<void*>(+[](const char* text, long n) -> uint64_t {
+    resolver.register_host_library_symbol("CoreFoundation", "_CFStringHashCString", ::machlator::x86::host_fn(+[](const char* text, long n) -> uint64_t {
         return std::hash<std::string_view>{}(std::string_view(text, n > 0 ? static_cast<size_t>(n) : 0));
     }));
 

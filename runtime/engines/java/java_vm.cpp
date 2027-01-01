@@ -9,6 +9,8 @@
 //    reserve 3G address space for Java heap". Where that address cannot be had, ZGC is turned off, and the VM takes
 //    the collector it chooses by itself (G1); another one the game or the player names stays.
 //  - The VM's crash report goes to its standard output, which the runtime's log keeps.
+//  - Up to Java 16 the window toolkit's native half stands on a framework of the system's, JavaNativeFoundation
+//    (java_native_foundation.cpp).
 //
 // The options travel in _JAVA_OPTIONS, which HotSpot reads after the command line, so they win over the game's. The
 // player's own (the launcher's "Java options") stand behind them and win over both.
@@ -26,6 +28,8 @@
 #include "../../game/engine_module.hpp"
 #include "../../game/game_runner.hpp"
 #include "../../loader/dyld_compat.hpp"
+#include "../../x86/guest.hpp"
+#include "java_native_foundation.hpp"
 
 namespace machlator::engines::java {
 namespace {
@@ -48,6 +52,12 @@ void on_vm_mapped(loader::LoadedImage& img, const game::RunnerConfig&) {
     const std::string& path = img.parsed.path;
     const size_t slash = path.rfind('/');
     if (path.compare(slash == std::string::npos ? 0 : slash + 1, std::string::npos, "libjvm.dylib") != 0) return;
+    if (loader::SymbolResolver* const resolver = game::host_symbols()) {
+        uint64_t off = 0;
+        bool weak = false;
+        const bool found = img.parsed.find_export("_JNI_GetCreatedJavaVMs", off, weak);
+        provide_native_foundation(*resolver, path, found ? reinterpret_cast<void*>(img.base + off) : nullptr);
+    }
     const char* strings = nullptr;
     size_t strings_size = 0;
     for (const loader::ParsedSegment& seg : img.parsed.segments) {
@@ -55,7 +65,7 @@ void on_vm_mapped(loader::LoadedImage& img, const game::RunnerConfig&) {
         for (const loader::ParsedSection& s : seg.sections) {
             const void* host = img.vm_to_host(s.addr);
             if (!host) continue;
-            if (s.sectname == "__text") {
+            if (s.sectname == "__text" && !x86::active()) {  // the faults of translated code reach it in any case
                 const auto start = reinterpret_cast<uintptr_t>(host);
                 darwin::add_guest_fault_range(start, start + s.size);
             } else if (s.sectname == "__cstring") {
@@ -82,7 +92,7 @@ void on_vm_mapped(loader::LoadedImage& img, const game::RunnerConfig&) {
              options.empty() ? "none" : options.c_str());
 }
 
-game::ImageHookRegistration g_registration(&on_vm_mapped);
+game::ImageHookRegistration g_registration(&on_vm_mapped, game::HookFor::kAnyProcessor);
 
 }  // namespace
 }  // namespace machlator::engines::java

@@ -22,6 +22,7 @@
 #include <cstring>
 #include <unordered_map>
 
+#include "../audio/hidden_sound.hpp"
 #include "../darwin/freed_memory.hpp"
 #include "../core/logger.hpp"
 #include "../media/game_recorder.hpp"
@@ -35,10 +36,13 @@ namespace {
 constexpr const char* kTag = "MLR_AV";
 constexpr size_t kMaxQueuedFrames = 6;
 
+// The clock of every movie. It stands while the game stands still behind another app (hidden_sound.hpp).
 int64_t now_us() {
-    timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<int64_t>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
+    return audio::g_movie_clock.read([] {
+        timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<int64_t>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
+    });
 }
 
 uint32_t fourcc_for_mime(const std::string& mime) {
@@ -1193,7 +1197,7 @@ void Playback::audio_thread() {
                 }
                 continue;
             }
-            running = clock_running_;
+            running = clock_running_ && !audio::g_movie_clock.held();
             if (!running || output_eos) {
                 if (stream && started && !running) {
                     AAudioStream_requestPause(stream);
@@ -1294,7 +1298,7 @@ void Playback::audio_thread() {
                     tap_start = false;
                 }
             }
-            const float gain = muted_.load(std::memory_order_relaxed) || !audible
+            const float gain = muted_.load(std::memory_order_relaxed) || !audible || audio::hidden_sound() != audio::HiddenSound::kHeard
                                    ? 0.0f
                                    : std::clamp(volume_.load(std::memory_order_relaxed), 0.0f, 1.0f) *
                                          std::clamp(mix_volume_.load(std::memory_order_relaxed), 0.0f, 1.0f);
@@ -1331,7 +1335,7 @@ void Playback::audio_thread() {
                                            static_cast<uint32_t>(out_ch), static_cast<uint32_t>(rate));
                 done += static_cast<size_t>(w);
                 std::lock_guard<std::mutex> lk(mu_);
-                if (seek_gen_ != gen || !clock_running_) break;
+                if (seek_gen_ != gen || !clock_running_ || audio::g_movie_clock.held()) break;
             }
         }
         AMediaCodec_releaseOutputBuffer(codec, static_cast<size_t>(oi), false);

@@ -91,6 +91,9 @@ enum HotStat : uint32_t {
     kHotSplitBarriers,         // barriers recorded between chunks
     kHotSplitKept,             // draws above the threshold left whole (primitive restart / patch list)
     kHotSplitInstanced,        // split draws with more than one instance (chunk-major order, see the draw)
+    kHotFetchDraws,            // draws that read their pass's colour attachments, with g_fetch_readers ("Own frame read")
+    kHotFetchWaitWrites,       // barriers in front of them
+    kHotFetchWaitReads,        // barriers in front of the draws that write after them
     kHotBarrier0,             // + BarrierSite ("Barriers")
     kHotTgDirect0 = kHotBarrier0 + kHotBarrierSites,  // + bucket: direct dispatches ("Compute threadgroups")
     kHotTgIndirect0 = kHotTgDirect0 + kHotTgBuckets,  // + bucket: indirect dispatches

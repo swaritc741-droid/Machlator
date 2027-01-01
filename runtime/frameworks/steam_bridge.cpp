@@ -19,6 +19,7 @@
 
 #include "../core/logger.hpp"
 #include "../darwin/darwin_abi.hpp"
+#include "../x86/guest.hpp"
 #include "steam_sem_compat.hpp"
 
 namespace machlator::frameworks {
@@ -668,6 +669,51 @@ bool dlc_installed(void* self, uint32_t app) {
     return owned;
 }
 
+// The same for whole games: which are on the phone and where, as the launcher installed them (MACHLATOR_STEAM_APPS: a line
+// "app id=folder" for the started game and the one it belongs to). tModLoader asks for Terraria's folder and has its own
+// answer only for "not known" (no text at all), not for a folder of Valve's client that is not there. Whether the account
+// has the game stays Steam's own word.
+std::vector<std::pair<uint32_t, std::string>> g_installed_apps;
+using AppsDirFn = uint32_t (*)(void* self, uint32_t app, char* folder, uint32_t size);
+AppsDirFn g_client_app_dir = nullptr;
+AppsBoolFn g_client_app_installed = nullptr;
+
+const std::string* installed_app(uint32_t app) {
+    for (const auto& a : g_installed_apps) {
+        if (a.first == app) return &a.second;
+    }
+    return nullptr;
+}
+
+uint32_t app_install_dir(void* self, uint32_t app, char* folder, uint32_t size) {
+    const std::string* at = installed_app(app);
+    uint32_t n = 0;
+    if (at && folder && size > at->size()) {
+        std::memcpy(folder, at->c_str(), at->size() + 1);
+        n = static_cast<uint32_t>(at->size() + 1);  // with the closing zero, as Steam counts
+    } else {
+        n = g_client_app_dir ? g_client_app_dir(self, app, folder, size) : 0;
+    }
+    static std::atomic<uint32_t> s_logged{0};
+    if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+        MLR_LOGI(kTag, "Steam: GetAppInstallDir(%u) -> %u bytes, %s", app, n,
+                 at ? "the folder the launcher installed it into" : "the client's own answer");
+    }
+    return n;
+}
+
+bool app_installed(void* self, uint32_t app) {
+    if (g_client_app_installed && g_client_app_installed(self, app)) return true;
+    if (!installed_app(app)) return false;
+    static std::once_flag s_once;
+    static AppsBoolFn s_subscribed = nullptr;
+    std::call_once(s_once, [] {
+        auto* img = g_dyld_rt ? g_dyld_rt->find_loaded("libsteam_api.dylib") : nullptr;
+        if (img) s_subscribed = reinterpret_cast<AppsBoolFn>(g_dyld_rt->lookup_symbol(img, "SteamAPI_ISteamApps_BIsSubscribedApp"));
+    });
+    return s_subscribed && s_subscribed(self, app);
+}
+
 // --- Lobby list: what the game asks Steam for and what comes back -------------------------------------------------
 // Saleblazers (0.3.63, log 163115) asked for the lobby list with one string filter, showed no server, and the log had
 // neither the filter nor the answer: the calls go from the game's libsteam_api.dylib straight into Valve's client.
@@ -778,6 +824,10 @@ void* steam_api_hook(const char* symbol, void* real) {
         if (g_installed_dlc.empty()) return real;
         return take(g_client_dlc_installed, &dlc_installed);
     }
+    if (!g_installed_apps.empty()) {
+        if (!std::strcmp(s, "ISteamApps_GetAppInstallDir")) return take(g_client_app_dir, &app_install_dir);
+        if (!std::strcmp(s, "ISteamApps_BIsAppInstalled")) return take(g_client_app_installed, &app_installed);
+    }
     if (!std::strcmp(s, "ISteamMatchmaking_AddRequestLobbyListStringFilter")) return take(g_lobby_str, &lobby_str_filter);
     if (!std::strcmp(s, "ISteamMatchmaking_AddRequestLobbyListNumericalFilter")) return take(g_lobby_num, &lobby_num_filter);
     if (!std::strcmp(s, "ISteamMatchmaking_AddRequestLobbyListNearValueFilter")) return take(g_lobby_near, &lobby_near_filter);
@@ -870,7 +920,7 @@ bool register_steam_bridge(loader::SymbolResolver& resolver, loader::DyldRuntime
              "(SteamAppId %s, Steam host at %s)", g_lib_dir.c_str(), app ? app : "<not set>",
              std::getenv("Steam3Master") ? std::getenv("Steam3Master") : "<not set>");
     auto reg = [&](const char* lib, const char* name, auto fn) {
-        resolver.register_host_library_symbol(lib, name, reinterpret_cast<void*>(fn));
+        resolver.register_host_library_symbol(lib, name, ::machlator::x86::host_fn(fn));
     };
     const char* sys = "libSystem.B.dylib";
     reg(sys, "_bootstrap_look_up", &bootstrap_look_up);
@@ -902,6 +952,18 @@ bool register_steam_bridge(loader::SymbolResolver& resolver, loader::DyldRuntime
             if (end == p) break;
             if (id > 0 && id <= UINT32_MAX) g_installed_dlc.push_back(static_cast<uint32_t>(id));
             p = *end == ',' ? end + 1 : end;
+        }
+    }
+    if (const char* apps = std::getenv("MACHLATOR_STEAM_APPS")) {
+        const std::string all = apps;
+        for (size_t at = 0; at < all.size();) {
+            const size_t end = std::min(all.find('\n', at), all.size());
+            const std::string line = all.substr(at, end - at);
+            at = end + 1;
+            const size_t eq = line.find('=');
+            if (eq == std::string::npos || eq + 1 >= line.size()) continue;
+            const unsigned long id = std::strtoul(line.c_str(), nullptr, 10);
+            if (id > 0 && id <= UINT32_MAX) g_installed_apps.emplace_back(static_cast<uint32_t>(id), line.substr(eq + 1));
         }
     }
     // Always in Steam mode: the lobby list functions are only passed through and written down (steam_api_hook).

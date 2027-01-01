@@ -26,8 +26,8 @@ import toolchain  # noqa: E402
 
 TC = toolchain.find()
 GTEST = TC.ndk / "sources" / "third_party" / "googletest"
-SOURCES = [TEST_DIR / "commoncrypto_test.cpp", TEST_DIR / "sha256_armv8_test.cpp",
-           ROOT / "runtime" / "darwin" / "darwin_commoncrypto.cpp"]
+SOURCES = [TEST_DIR / "commoncrypto_test.cpp", TEST_DIR / "sha256_armv8_test.cpp", TEST_DIR / "cryptor_test.cpp",
+           ROOT / "runtime" / "darwin" / "darwin_commoncrypto.cpp", ROOT / "runtime" / "darwin" / "darwin_cryptor.cpp"]
 MODEL = TEST_DIR / "sha256_model"  # an <arm_neon.h> for the PC
 
 

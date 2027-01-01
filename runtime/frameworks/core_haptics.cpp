@@ -425,8 +425,8 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;
     };
-#define M(c, sel, ...) objc::register_method(c, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(c, sel, ...) objc::register_class_method(c, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(c, sel, ...) objc::register_method(c, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(c, sel, ...) objc::register_class_method(c, sel, ::machlator::x86::host_fn(__VA_ARGS__))
     g_cls_engine = cls("CHHapticEngine", sizeof(EngineObj));
     g_cls_pattern = cls("CHHapticPattern", sizeof(PatternObj));
     ObjcClass* cls_event = cls("CHHapticEvent", sizeof(EventObj));

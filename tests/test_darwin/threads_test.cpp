@@ -113,9 +113,12 @@ int main() {
             usleep(50000); darwin_pthread_mutex_lock(&m); go = true; darwin_pthread_cond_signal(&c); darwin_pthread_mutex_unlock(&m); a.join();
             CHECK(r == 0 && calls <= 3 && now() - t < 5);
         }
-        darwin_pthread_mutex_lock(&m); DarwinTimespec old{-5, 0}, least{INT64_MIN, 0}, wrong{0, 1000000000};
+        darwin_pthread_mutex_lock(&m); DarwinTimespec old{-5, 0}, least{INT64_MIN, 0};
         CHECK(darwin_pthread_cond_timedwait(&c, &m, &old) == 60 && darwin_pthread_cond_timedwait(&c, &m, &least) == 60);
-        CHECK(darwin_pthread_cond_timedwait_relative_np(&c, &m, &least) == 60 && darwin_pthread_cond_timedwait(&c, &m, &wrong) == EINVAL);
+        CHECK(darwin_pthread_cond_timedwait_relative_np(&c, &m, &least) == 60);
+        timespec wall; clock_gettime(CLOCK_REALTIME, &wall);  // nanoseconds past a second, as a sum without the carry has them
+        DarwinTimespec uncarried{wall.tv_sec - 3, wall.tv_nsec + 3200000000ll}; const double from = now();
+        CHECK(darwin_pthread_cond_timedwait(&c, &m, &uncarried) == 60 && now() - from > 0.15 && now() - from < 5);
         darwin_pthread_mutex_unlock(&m); darwin_pthread_cond_destroy(&c); darwin_pthread_mutex_destroy(&m);
     }
     { // attributes

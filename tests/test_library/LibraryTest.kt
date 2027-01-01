@@ -3,7 +3,9 @@
 //
 // Arguments: <folder with generated plists> then one "<expectation name>=<path to the .app>" per game that exists.
 
+import com.K1rAQu.Machlator.FolderGames
 import com.K1rAQu.Machlator.Icns
+import com.K1rAQu.Machlator.LaunchScript
 import com.K1rAQu.Machlator.MacBundles
 import com.K1rAQu.Machlator.MachO
 import com.K1rAQu.Machlator.Plist
@@ -155,6 +157,12 @@ private fun testMachO() {
     check("universal has arm64", probe(fat).hasArm64)
     val fatX86 = be32(0xCAFEBABE.toInt()) + be32(1) + be32(MachO.CPU_X86_64) + be32(3) + be32(0x4000) + be32(100) + be32(14)
     check("universal with x86_64 only has no arm64", probe(fatX86).isMachO && !probe(fatX86).hasArm64)
+    // Games for Intel Macs: a switch, off by default (IntelGames.kt).
+    eq("what runs here", listOf(thinArm, thinX86, thin386, fat, fatX86).map { probe(it).runs }, listOf(MachO.CPU_ARM64, null, null, MachO.CPU_ARM64, null))
+    MachO.intelRuns = true
+    eq("what runs with Intel games on", listOf(thinArm, thinX86, thin386, fat, fatX86).map { probe(it).runs },
+        listOf(MachO.CPU_ARM64, MachO.CPU_X86_64, null, MachO.CPU_ARM64, MachO.CPU_X86_64))
+    MachO.intelRuns = false
     // A Java class file starts with the same magic; its "count" is the class file version.
     val javaClass = be32(0xCAFEBABE.toInt()) + be32(52) + ByteArray(64)
     check("a Java class file is not Mach-O", !probe(javaClass).isMachO)
@@ -188,8 +196,8 @@ private fun testGameGuide(tmp: File) {
     File(macos, "Civ6_Exe_Child").writeBytes(fat + ByteArray(0x1000 - fat.size) + thinArm64(MachO.MH_EXECUTE))
     File(macos, "libtbb.dylib").writeBytes(thinArm64(6))
     File(macos, "GameCore_XP2.dll").writeBytes(thinArm64(6))
-    eq("arm64 file type of a universal executable", MachO.arm64FileType(File(macos, "Civ6_Exe_Child")), MachO.MH_EXECUTE)
-    eq("arm64 file type of a dylib", MachO.arm64FileType(File(macos, "libtbb.dylib")), 6)
+    eq("arm64 file type of a universal executable", MachO.fileType(File(macos, "Civ6_Exe_Child")), MachO.MH_EXECUTE)
+    eq("arm64 file type of a dylib", MachO.fileType(File(macos, "libtbb.dylib")), 6)
     val b = MacBundles.inspect(app)
     eq("Game Guide: the game's executable", b?.executable?.name, "Civ6_Exe_Child")
     eq("Game Guide: problem", b?.problem, null)
@@ -254,6 +262,9 @@ private fun testStubLauncher(tmp: File) {
     launcher("%s/../Game/valheim.app/Contents/MacOS/Valheim", "_execl")
     game.writeBytes(byteArrayOf(0xCF.toByte(), 0xFA.toByte(), 0xED.toByte(), 0xFE.toByte(), 0x07, 0, 0, 1) + ByteArray(64))
     check("x86_64 only: the problem says so", MacBundles.inspect(app)?.problem?.contains("x86_64 only") == true)
+    MachO.intelRuns = true
+    eq("x86_64 only, Intel games on: no problem", MacBundles.inspect(app)?.problem, null)
+    MachO.intelRuns = false
     tmp.deleteRecursively()
 }
 
@@ -296,6 +307,76 @@ private fun testSwiftUiProgram(tmp: File) {
     check("a universal file", said(universal.copyOf(4096) + whole))
     File(macos, "dmhost").writeBytes(thinArm64(MachO.MH_EXECUTE))
     check("the game's program stands beside it", !said(whole))
+    tmp.deleteRecursively()
+}
+
+/** A program of [size] bytes of code, made of [fill]. */
+private fun programOf(f: java.io.File, size: Int, fill: (Int) -> Byte) {
+    val b = java.nio.ByteBuffer.allocate(4096 + size).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    b.putInt(0xFEEDFACF.toInt()).putInt(MachO.CPU_ARM64).putInt(0).putInt(2).putInt(2).putInt(152 + 24).putInt(0).putInt(0)
+    b.putInt(0x19).putInt(152).put("__TEXT".toByteArray().copyOf(16)).putLong(0x100000000L).putLong(4096L + size).putLong(0).putLong(4096L + size)
+    b.putInt(5).putInt(5).putInt(1).putInt(0)
+    b.put("__text".toByteArray().copyOf(16)).put("__TEXT".toByteArray().copyOf(16)).putLong(0x100001000L).putLong(size.toLong()).putInt(4096)
+    b.position(32 + 152)
+    b.putInt(0x80000028.toInt()).putInt(24).putLong(4096).putLong(0)
+    for (i in 0 until size) b.put(4096 + i, fill(i))
+    f.writeBytes(b.array())
+}
+
+private fun testEncryptedProgram(tmp: java.io.File) {
+    println("-- a program whose code is encrypted")
+    tmp.mkdirs()
+    val random = java.util.Random(7)
+    val f = java.io.File(tmp, "program")
+    programOf(f, 3 shl 20) { random.nextInt(256).toByte() }
+    check("a program of noise is encrypted", MachO.isEncrypted(f))
+    programOf(f, 3 shl 20) { (it % 97 + if (it % 5 == 0) random.nextInt(60) else 0).toByte() }
+    check("ordinary code is not", !MachO.isEncrypted(f))
+    programOf(f, 3 shl 20) { if (it < 70000) (it % 97).toByte() else random.nextInt(256).toByte() }
+    check("a program that begins with plain code opens the rest itself", !MachO.isEncrypted(f))
+}
+
+// A game that comes as a folder without an .app (tModLoader): .NET is put beside it and an .app that starts it.
+private fun testFolderGame(tmp: File) {
+    println("-- a game without an .app (synthetic folder)")
+    tmp.deleteRecursively()
+    val dir = File(tmp, "Games/tModLoader")
+    val g = FolderGames.ofSteam(1281930)!!
+    fun put(path: String, text: String) = File(dir, path).apply { parentFile.mkdirs() }.writeText(text)
+    val config = { v: String -> "{\n  \"runtimeOptions\": {\n    \"tfm\": \"net8.0\",\n    \"framework\": {\n      \"name\": \"Microsoft.NETCore.App\",\n      \"version\": \"$v\"\n    },\n    \"configProperties\": {}\n  }\n}\n" }
+    put("tModLoader.dll", "MZ")
+    check("not without its other files", FolderGames.inFolder(dir) == null)
+    put("tModLoader.runtimeconfig.json", config("8.0.0"))
+    put("LaunchUtils/ScriptCaller.sh", "#!/usr/bin/env bash\n")
+    check("told by its files", FolderGames.inFolder(dir) === g)
+    check("told by a store's list, in any case", FolderGames.among(listOf("a", "TMODLOADER.dll", "tmodloader.runtimeconfig.json", "LaunchUtils/scriptcaller.sh")) === g)
+    check("another game is not", FolderGames.among(listOf("Terraria.app/Contents/Info.plist")) == null)
+    eq("the version of .NET", FolderGames.dotnetVersion(config("8.0.11")), "8.0.11")
+    eq("a version that is a path is none", FolderGames.dotnetVersion(config("../8.0")), null)
+    var asked = ArrayList<String>()
+    fun prepare(names: (String) -> List<String>) = FolderGames.prepare(dir, g, { url -> asked += url; ByteArray(0).inputStream() },
+        { _, each -> for (n in names(asked.last().substringAfter("/Runtime/").substringBefore('/'))) each(n, thinArm64(MachO.MH_EXECUTE).inputStream()) }) {}
+    val whole = { v: String -> listOf("./dotnet", "./host/fxr/$v/libhostfxr.dylib", "./shared/Microsoft.NETCore.App/$v/libcoreclr.dylib") }
+    check("a name that leads out of the archive is refused", runCatching { prepare { listOf("../../evil") } }.isFailure && !File(tmp, "Games/evil").exists())
+    check("an archive without the runtime is refused", runCatching { prepare { listOf("./LICENSE.txt") } }.isFailure)
+    asked = ArrayList()
+    prepare(whole)
+    eq("asked of Microsoft", asked.toList(), listOf("https://builds.dotnet.microsoft.com/dotnet/Runtime/8.0.0/dotnet-runtime-8.0.0-osx-arm64.tar.gz"))
+    val b = MacBundles.scan(File(tmp, "Games")).singleOrNull()
+    eq("one game is found", b?.name, "tModLoader")
+    eq("by its own id", b?.bundleId, "net.tmodloader.tModLoader")
+    // Read as on the phone, where a path has no drive letter.
+    val script = LaunchScript.parse(File(b!!.appDir, "Contents/MacOS/launch.sh").readText(), "/sdcard/Games/tModLoader/tModLoader.app/Contents/MacOS/launch.sh")
+    eq("it starts .NET", script.executable, "/sdcard/Games/tModLoader/dotnet_arm64/dotnet")
+    eq("with the game", script.args, listOf("tModLoader.dll", "-steam"))
+    eq("in its folder", script.workDir, "/sdcard/Games/tModLoader")
+    eq("with its libraries", script.env, linkedMapOf("DYLD_LIBRARY_PATH" to "/sdcard/Games/tModLoader/Libraries/Native/OSX", "DOTNET_ROLL_FORWARD" to "Disable"))
+    eq("every word of the script is understood", script.notes, emptyList<String>())
+    prepare(whole)
+    eq("nothing is fetched twice", asked.size, 1)
+    put("tModLoader.runtimeconfig.json", config("8.0.22"))
+    prepare(whole)
+    check("another version takes its place", asked.size == 2 && FolderGames.hasDotnet(dir, "8.0.22") && !FolderGames.hasDotnet(dir, "8.0.0"))
     tmp.deleteRecursively()
 }
 
@@ -356,6 +437,8 @@ fun main(args: Array<String>) {
     testGameGuide(File(generated, "gameguide"))
     testStubLauncher(File(generated, "stub"))
     testSwiftUiProgram(File(generated, "swiftui"))
+    testFolderGame(File(generated, "folder_game"))
+    testEncryptedProgram(File(generated, "encrypted"))
     var games = 0
     for (arg in args.drop(1)) {
         val (key, path) = arg.split("=", limit = 2)

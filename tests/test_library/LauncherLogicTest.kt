@@ -23,8 +23,12 @@ import com.K1rAQu.Machlator.NpuFiles
 import com.K1rAQu.Machlator.NpuPacks
 import com.K1rAQu.Machlator.NxNativeFiles
 import com.K1rAQu.Machlator.PadGeometry
+import com.K1rAQu.Machlator.CpuFeatures
 import com.K1rAQu.Machlator.ProcessEnd
 import com.K1rAQu.Machlator.RunRecord
+import com.K1rAQu.Machlator.SteamCm
+import com.K1rAQu.Machlator.SteamHostIdle
+import com.K1rAQu.Machlator.SteamOffline
 import com.K1rAQu.Machlator.StoreInstalls
 import com.K1rAQu.Machlator.RunningGameNotice
 import com.K1rAQu.Machlator.RuntimeVars
@@ -41,6 +45,9 @@ private fun check(what: String, ok: Boolean, detail: String = "") {
 }
 
 private fun <T> eq(what: String, got: T, want: T) = check(what, got == want, "got <$got>, want <$want>")
+
+/** The launcher's own languages (L10n.LANGUAGES, but for "System"), which run_launcher_logic_test.py reads there. */
+private val L10N_TAGS = System.getProperty("launcher.languages").split(",").toTypedArray()
 
 private val APP = "/storage/emulated/0/Games/Demo/Demo.app"
 private val MACOS = "$APP/Contents/MacOS"
@@ -325,6 +332,19 @@ fun libraryIdsTests() {
     eq("two bundles at the top: every tile stays",
         LibraryIds.partsOf(tiles(Triple("a", "$dir/A.app", dir), Triple("b", "$dir/B.app", dir), Triple("c", "$dir/x/C.app", dir))),
         emptyMap<String, String>())
+    // 7 Days to Die from Steam: the game, its copy for Easy Anti-Cheat and a launcher side by side.
+    val sd = "/sdcard/Games/7 Days to Die"
+    fun of(app: String, native: Boolean = false, fits: Boolean = true, store: String = "steam:251570", folder: String = sd) =
+        LibraryIds.Tile(app, "$folder/$app.app", folder, store, native, fits)
+    eq("several programs of one download are one game", LibraryIds.partsOf(listOf(of("7dLauncher"), of("7DaysToDie_EAC"), of("7DaysToDie"))),
+        mapOf("7dLauncher" to "7DaysToDie", "7DaysToDie_EAC" to "7DaysToDie"))
+    eq("a launcher made for ARM is still no game", LibraryIds.partsOf(listOf(of("Launcher", native = true), of("Some Long Name"))), mapOf("Launcher" to "Some Long Name"))
+    eq("the program for ARM before the one for Intel", LibraryIds.partsOf(listOf(of("ArmA3"), of("ArmA3 AS Native", native = true))), mapOf("ArmA3" to "ArmA3 AS Native"))
+    eq("the one that can start", LibraryIds.partsOf(listOf(of("A", fits = false), of("Bigger"))), mapOf("A" to "Bigger"))
+    eq("with one below them", LibraryIds.partsOf(listOf(of("A"), of("A Editor"), of("x/C"))), mapOf("A Editor" to "A", "x/C" to "A"))
+    eq("a folder two downloads share: every tile stays", LibraryIds.partsOf(listOf(of("A"), of("B", store = "steam:7"))), emptyMap<String, String>())
+    eq("names of tools", listOf("7dLauncher", "7DaysToDie_EAC", "Dedicated Server", "Crash Reporter", "Oceanhorn", "Beacon", "7DaysToDie").map { LibraryIds.isHelper("/g/$it.app/") },
+        listOf(true, true, true, true, false, false, false))
     eq("games the player added (no installation folder) are never parts",
         LibraryIds.partsOf(tiles(Triple(tld, root, ""), Triple("$tld~episode5", ep5, ""))), emptyMap<String, String>())
     eq("one bundle in an installation: no parts", LibraryIds.partsOf(tiles(Triple(tld, root, dir))), emptyMap<String, String>())
@@ -636,6 +656,178 @@ private fun httpsTests() {
     check("https: neither can be made", !Https.check(::broken, ::broken) { error("not used") })
     check("https: a connection is opened", Https.ready && Https.open("https://localhost/").url.host == "localhost")
     Https.log = {}
+}
+
+/** An attempt to connect to a server that answers after [afterMs]; null = never, and [refuses] at once. */
+private class FakeAttempt(val server: String?, private val afterMs: Long?, private val refuses: Boolean = false) : SteamCm.Attempt {
+    private val from = System.nanoTime()
+    @Volatile var closed = false
+    override fun await(ms: Long): Boolean? {
+        val end = System.nanoTime() + ms * 1_000_000L
+        while (true) {
+            if (closed || refuses) return false
+            if (afterMs != null && System.nanoTime() - from >= afterMs * 1_000_000L) return true
+            if (System.nanoTime() >= end) return null
+            Thread.sleep(1)
+        }
+    }
+    override fun close() { closed = true }
+}
+
+private fun steamOfflineTests() {
+    val own = SteamOffline.OWN_ID
+    val a = 76561197960265729L + 1000
+    val b = a + 1
+    val support = "home/Library/Application Support"
+    val old = "$support/HelloGames/NMS/st_$own/save.hg"
+    val accountSave = "$support/HelloGames/NMS/st_$a/save.hg"
+    fun write(dir: java.io.File, files: List<String>) {
+        for (f in files) java.io.File(dir, f).let { if (f.endsWith("/")) it.mkdirs() else { it.parentFile.mkdirs(); it.writeText("x") } }
+    }
+    // One game with these files in its data folder: what it is told by the starts after one another.
+    fun starts(files: List<String>, vararg accounts: Long?): List<Long> {
+        val dir = java.nio.file.Files.createTempDirectory("steamoffline").toFile()
+        try {
+            write(dir, files)
+            return accounts.map { SteamOffline.steamId(dir, it) }
+        } finally { dir.deleteRecursively() }
+    }
+    // Account a was used and noted, then an import replaced the saves in home with these files.
+    fun imported(files: List<String>, vararg accounts: Long?): List<Long> {
+        val dir = java.nio.file.Files.createTempDirectory("steamoffline").toFile()
+        try {
+            write(dir, listOf(accountSave))
+            SteamOffline.steamId(dir, a)
+            java.io.File(dir, "home").deleteRecursively()
+            write(dir, files)
+            return accounts.map { SteamOffline.steamId(dir, it) }
+        } finally { dir.deleteRecursively() }
+    }
+    eq("steam offline: signed out", starts(emptyList(), null, null), listOf(own, own))
+    eq("steam offline: the account's", starts(emptyList(), a), listOf(a))
+    eq("steam offline: it stays after signing out", starts(emptyList(), a, null, a), listOf(a, a, a))
+    eq("steam offline: another account's", starts(emptyList(), a, b, null), listOf(a, b, b))
+    eq("steam offline: signed in later, nothing saved yet", starts(emptyList(), null, a, null), listOf(own, a, a))
+    eq("steam offline: the saves of before are found", starts(listOf(old), a, null, a), listOf(own, own, own))
+    eq("steam offline: also beside those of Steam mode", starts(listOf(old, "$support/HelloGames/NMS/st_$a/save.hg"), a), listOf(own))
+    eq("steam offline: Steam mode's alone", starts(listOf("$support/SlayTheSpire2/steam/$a/profile1/saves/progress.save"), a), listOf(a))
+    eq("steam offline: the account's number, or in hexadecimal",
+        listOf("userdata/39734273/slot0.sav", "0110000102 5E4C01.sl2".replace(" ", ""), "saves/1100001025e4c01_1").map { starts(listOf("$support/Game/$it"), a).single() }, List(3) { own })
+    eq("steam offline: what is no save", listOf("$support/Game/$own/", "$support/Game/shader_cache/$own/1.bin", "$support/Game/139734273.dat", "logs/$own.txt")
+        .map { starts(listOf(it), a).single() }, List(4) { a })
+    eq("steam offline: a damaged note", starts(listOf("steam_offline_id"), a, null), listOf(a, a))
+    eq("steam offline: an import, signed in", imported(listOf(old), a), listOf(own))
+    eq("steam offline: an import, signed out", imported(listOf(old), null), listOf(own))
+    eq("steam offline: an import, another account signed in", imported(listOf(old), b), listOf(own))
+    eq("steam offline: both save kinds with the account noted", imported(listOf(old, accountSave), a, null), listOf(a, a))
+
+    fun named(vararg tags: String) = tags.map { SteamOffline.language(java.util.Locale.forLanguageTag(it)) }
+    eq("steam offline: languages of the launcher", named(*L10N_TAGS), listOf("english", "schinese", "brazilian", "spanish", "ukrainian", "russian"))
+    eq("steam offline: languages of phones", named("de-DE", "es-ES", "es-MX", "pt-PT", "zh-Hans-CN", "zh-Hant-TW", "zh-HK", "ko-KR", "id-ID", "nb-NO", "en-GB", "ka-GE"),
+        listOf("german", "spanish", "latam", "portuguese", "schinese", "tchinese", "tchinese", "koreana", "indonesian", "norwegian", "english", "english"))
+}
+
+private fun steamCmTests() {
+    val made = ArrayList<FakeAttempt>()
+    var listsAsked = 0
+    fun run(known: String? = null, near: List<String> = emptyList(), far: List<String> = emptyList(), totalMs: Long = 600,
+            givenUp: () -> Boolean = { false }, how: (String?) -> FakeAttempt): String? {
+        made.clear(); listsAsked = 0
+        val found = SteamCm.connect({ s -> how(s).also { made += it } }, known, listOf({ listsAsked++; near }, { listsAsked++; far }), {},
+            givenUp, totalMs, usualMs = 60, otherMs = 40)
+        // Only the one that is used stays open.
+        check("steam servers: the others are closed", made.all { it.closed == (it !== found?.attempt) })
+        return found?.let { it.server ?: "usual" }
+    }
+    eq("steam servers: the usual one answers: no other is asked", run { FakeAttempt(it, 5) }, "usual")
+    eq("steam servers: nor looked for", listsAsked to made.size, 0 to 1)
+    eq("steam servers: the usual one is silent", run(near = listOf("a:443", "b:443")) { FakeAttempt(it, if (it == "b:443") 5 else null) }, "b:443")
+    eq("steam servers: the usual one refuses", run(near = listOf("a:443")) { FakeAttempt(it, 5, refuses = it == null) }, "a:443")
+    eq("steam servers: only the directory's list helps", run(far = listOf("far:443")) { FakeAttempt(it, if (it == "far:443") 5 else null) }, "far:443")
+    eq("steam servers: a slow network has the whole time for the usual one", run(near = listOf("a:443", "b:443"), far = listOf("a:443", "c:443")) {
+        FakeAttempt(it, if (it == null) 300 else null) }, "usual")
+    eq("steam servers: none is tried twice", made.map { it.server }, made.map { it.server }.distinct())
+    eq("steam servers: nothing answers", run(near = listOf("a:443"), totalMs = 200) { FakeAttempt(it, null) }, null)
+    eq("steam servers: the one that is known comes first", run(known = "k:443") { FakeAttempt(it, 5) }, "k:443")
+    eq("steam servers: and alone", made.size, 1)
+    eq("steam servers: a known one that is silent now", run(known = "k:443", near = listOf("k:443")) { FakeAttempt(it, if (it == null) 5 else null) }, "usual")
+    val from = System.nanoTime()
+    eq("steam servers: a cancelled sign-in looks for no other", run(near = listOf("a:443"), totalMs = 20_000,
+        givenUp = { System.nanoTime() - from > 20_000_000L }) { FakeAttempt(it, null) }, null)
+    eq("steam servers: and is over at once", made.size to (System.nanoTime() - from < 5_000_000_000L), 1 to true)
+
+    eq("steam servers: a server", SteamCm.hostPort("cmp1-hkg1.steamserver.net:443"), "cmp1-hkg1.steamserver.net" to 443)
+    eq("steam servers: of the older kind", SteamCm.hostPort("${SteamCm.PLAIN}[2001:db8::1]:27017"), "2001:db8::1" to 27017)
+    eq("steam servers: no server", listOf("host", ":443", "host:0", "host:x", "host:70000").map { SteamCm.hostPort(it) }, List(5) { null })
+    check("steam servers: every one of ours is one", SteamCm.NEARBY.all { SteamCm.hostPort(it) != null })
+    eq("steam servers: the directory's answer", SteamCm.parse("""{"response":{"serverlist":[
+        {"endpoint":"a:27019","legacy_endpoint":"a:27019","type":"websockets","realm":"steamglobal"},
+        {"endpoint":"1.2.3.4:27017","type":"netfilter","realm":"steamglobal"}, {"endpoint":"cn:443","type":"websockets","realm":"steamchina"},
+        {"endpoint":"b:443","type":"websockets","realm":"steamglobal"}, {"endpoint":"b:443","type":"websockets"}, {"endpoint":"broken"}],"success":true}}"""),
+        listOf("b:443", "a:27019", "${SteamCm.PLAIN}1.2.3.4:27017"))
+    eq("steam servers: a page of something else", SteamCm.parse("<html>{}</html>"), emptyList<String>())
+    eq("steam servers: those that answer, the quickest first, plain ones last",
+        SteamCm.reachable(listOf("slow:443", "${SteamCm.PLAIN}old:27017", "dead:443", "quick:443", "never:443", "other:27019"), maxWaitMs = 700) { s, _ ->
+            if (s == "never:443") try { Thread.sleep(5_000) } catch (_: InterruptedException) { return@reachable false }
+            if (s == "slow:443") Thread.sleep(200)
+            s != "dead:443"
+        }, listOf("quick:443", "slow:443", "other:27019", "${SteamCm.PLAIN}old:27017"))
+
+    val dir = java.nio.file.Files.createTempDirectory("steamcm").toFile()
+    try {
+        val f = java.io.File(dir, "steam/cm_server")
+        val day = 24L * 3600 * 1000
+        eq("steam servers: nothing kept", SteamCm.remembered(f, 0), null)
+        SteamCm.remember(f, "a:443", now = day)
+        eq("steam servers: kept", SteamCm.remembered(f, 2 * day), "a:443")
+        SteamCm.remember(f, "a:443", now = 5 * day)
+        eq("steam servers: for a week from the first time", listOf(7, 8, 9).map { SteamCm.remembered(f, it * day) }, listOf("a:443", null, null))
+        eq("steam servers: not with a clock set back", SteamCm.remembered(f, 0), null)
+        SteamCm.remember(f, "b:443", now = 9 * day)
+        eq("steam servers: another takes its place", SteamCm.remembered(f, 9 * day), "b:443")
+        SteamCm.remember(f, null)
+        check("steam servers: forgotten", !f.exists() && dir.walk().none { it.name.endsWith(".tmp") })
+        f.writeText("rubbish")
+        eq("steam servers: a damaged file", SteamCm.remembered(f), null)
+
+        val config = java.io.File(dir, "Steam/config/steamconsole.cfg")
+        SteamCm.forceForClient(dir, "a:443")
+        eq("steam servers: Valve's client is told", config.readText(), "cm_force_change a:443\n")
+        SteamCm.forceForClient(dir, "${SteamCm.PLAIN}a:27017")
+        check("steam servers: only of a web socket", !config.exists())
+        SteamCm.forceForClient(dir, "a:443")
+        SteamCm.forceForClient(dir, null)
+        check("steam servers: and chooses by itself again", !config.exists())
+        config.writeText("log_something 1\n")
+        SteamCm.forceForClient(dir, "a:443")
+        SteamCm.forceForClient(dir, null)
+        eq("steam servers: a file with other commands stays", config.readText(), "log_something 1\n")
+    } finally { dir.deleteRecursively() }
+
+    val r = listOf("a:443", "b:443", "${SteamCm.PLAIN}c:27017")
+    val f1 = SteamCm.nextAfterFailure(r, null, emptyList())
+    eq("steam servers: after Valve's choice fails, the quickest web socket", f1.first, "a:443")
+    val f2 = SteamCm.nextAfterFailure(r, f1.first, f1.second)
+    eq("steam servers: after a forced server fails, back to Valve's own choice", f2.first, null)
+    val f3 = SteamCm.nextAfterFailure(r, f2.first, f2.second)
+    eq("steam servers: if Valve's choice fails too, a different forced one (not the one that just failed)", f3.first, "b:443")
+    eq("steam servers: no web socket answers, nothing forced", SteamCm.nextAfterFailure(emptyList(), null, emptyList()).first, null)
+}
+
+/** When the Steam host goes by itself (SteamHostIdle.kt). */
+private fun steamHostIdleTests() {
+    val i = SteamHostIdle(600)
+    check("steam host: the launcher on screen holds it", !i.over(0, false, true) && !i.over(5000, false, true))
+    check("steam host: a game holds it", !i.over(9000, true, false))
+    check("steam host: neither, its time runs from there", !i.over(9100, false, false) && !i.over(9699, false, false) && i.over(9700, false, false))
+    check("steam host: back in time, it begins anew", !i.over(9800, false, true) && !i.over(9900, false, false) && !i.over(10400, false, false) && i.over(10500, false, false))
+    val s = SteamHostIdle(600)
+    s.swipedAway()
+    check("steam host: swiped away, the game that closes is waited for", !s.over(0, true, false) && s.leaving)
+    check("steam host: ... then it goes at once", s.over(3, false, false))
+    val b = SteamHostIdle(600)
+    b.swipedAway()
+    check("steam host: swiped away and opened again: it stays", !b.over(0, false, true) && !b.leaving && !b.over(3, false, false) && b.over(603, false, false))
 }
 
 private fun npuPacksTests() {
@@ -970,16 +1162,32 @@ private fun textTableTests(folder: java.io.File) {
     eq("text table: names", small.names, setOf("a", "b#one", "b#other"))
 }
 
+/** A processor without ARMv8.1's atomic commands cannot run the library (CpuFeatures.kt). */
+private fun oldProcessorTests() {
+    fun info(vararg features: String) = features.withIndex().joinToString("") { (i, f) -> "processor\t: $i\nBogoMIPS\t: 38.40\nFeatures\t: $f\n\n" }
+    val v80 = "fp asimd evtstrm aes pmull sha1 sha2 crc32 cpuid"
+    val v82 = "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp"
+    check("ARMv8.0 is too old", CpuFeatures.tooOld(info(v80, v80)))
+    check("ARMv8.2 is not", !CpuFeatures.tooOld(info(v82, v82)))
+    check("a word that only begins like it is not it", CpuFeatures.tooOld(info("$v80 atomics128")))
+    check("one core without them", CpuFeatures.tooOld(info(v82, v80)))
+    check("no list is no answer", !CpuFeatures.tooOld("") && !CpuFeatures.tooOld("processor\t: 0\nFeatures\t: \n"))
+}
+
 fun main(args: Array<String>) {
     textTableTests(java.io.File(args[0]))
     nxNativeTests()
     processEndTests()
+    oldProcessorTests()
     runRecordTests()
     gameOptionsTests()
     driverCachesTests()
     npuFilesTests()
     nfruFileTests()
     httpsTests()
+    steamCmTests()
+    steamHostIdleTests()
+    steamOfflineTests()
     npuPacksTests()
     launchOptionsTests()
     runtimeVarsTests()

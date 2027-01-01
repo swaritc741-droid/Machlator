@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""A Mac program's locales (runtime/darwin/guest_locale.cpp) and its blank blocks (freed_memory.cpp), built and run in WSL:
+"""A Mac program's locales (runtime/darwin/guest_locale.cpp), its blank blocks (freed_memory.cpp), its code sets and its XML
+(charset.cpp, xml_reader.cpp), built and run in WSL:
 with glibc, and with Android's C library (a static x86_64 program) when an NDK for Linux is there. The two differ in what these
 files work around, so one of them does not stand for the other.
 
@@ -15,7 +16,8 @@ import sys
 from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parents[2]
-TESTS = (("guest_locale_test", "guest_locale"), ("freed_memory_test", "freed_memory"))
+TESTS = (("guest_locale_test", ("guest_locale",)), ("freed_memory_test", ("freed_memory",)),
+         ("charset_and_xml_test", ("charset", "xml_reader")))
 
 
 def shell_path(p: Path) -> str:
@@ -32,8 +34,8 @@ def main() -> int:
              # A German locale for the one test that wants a decimal comma, where the system has the sources of it.
              "mkdir $d/locales && (localedef -i de_DE -f UTF-8 $d/locales/de_DE.UTF-8 2>/dev/null || true)",
              "ndk=$(ls -d $HOME/android-ndk-*/toolchains/llvm/prebuilt/linux-x86_64/bin 2>/dev/null | tail -1)"]
-    for test, source in TESTS:
-        files = f"{root}/tests/test_darwin/{test}.cpp {root}/runtime/darwin/{source}.cpp"
+    for test, sources in TESTS:
+        files = " ".join([f"{root}/tests/test_darwin/{test}.cpp"] + [f"{root}/runtime/darwin/{s}.cpp" for s in sources])
         lines += [f"g++ {flags} {files} -o $d/{test} -pthread", f"echo '== {test}, glibc'",
                   f"$d/{test}",
                   f"if [ {test} = guest_locale_test -a -d $d/locales/de_DE.UTF-8 ]; then LOCPATH=$d/locales $d/{test}; fi",

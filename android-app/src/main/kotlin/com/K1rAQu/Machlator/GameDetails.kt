@@ -13,7 +13,7 @@ class GameDetails(private val activity: Activity) {
     private fun verdictLong(e: GameEntry): String = when (e.verdict()) {
         GameEntry.Verdict.SUPPORTED -> str(R.string.supported_the_game_was_checked_and) +
             (if (GameLibrary.isNativeGpu(e)) str(R.string.cpu_gpu_native_its_vulkan_goes) else "")
-        GameEntry.Verdict.TRY -> str(R.string.experimental_the_game_is_not_checked)
+        GameEntry.Verdict.TRY -> str(R.string.experimental_the_game_is_not_checked) + if (e.intelOnly) ". " + str(R.string.intel_note) else ""
         GameEntry.Verdict.BROKEN -> str(R.string.will_not_run)
         GameEntry.Verdict.MISSING -> if (e.driveAway()) str(R.string.the_drive_with_this_game_is)
             else str(R.string.the_game_s_folder_is_not)
@@ -27,6 +27,7 @@ class GameDetails(private val activity: Activity) {
         val partNames = games.filter { it.id in partIds }
             .map { GameLibrary.bundleLabel(it.appDir, it.installDir).ifEmpty { it.name } }.sorted()
         val partsShown = GameLibrary.showsParts(activity, e.id)
+        val chosenAtStart = GameLibrary.programsBeside(activity, e, games).isNotEmpty()
         fun text(cache: String): String = listOf(
             str(R.string.status) to (verdictLong(e) + if (e.problem.isNotEmpty()) "\n${e.shownProblem()}" else ""),
             str(R.string.profile) to e.profileId.ifEmpty { str(R.string.none) },
@@ -44,7 +45,7 @@ class GameDetails(private val activity: Activity) {
             .plus(if (partNames.isEmpty()) emptyList() else listOf(
                 str(R.string.other_programs_of_this_game) to
                     (partNames.joinToString(listComma()) + "\n" + if (partsShown) str(R.string.each_has_a_tile_of_its)
-                    else str(R.string.the_game_starts_them_from_its))))
+                    else if (chosenAtStart) str(R.string.chosen_in_what_to_start) else str(R.string.the_game_starts_them_from_its))))
             .plus(str(R.string.machlator_s_data_for_this_game) to cache)
             .joinToString("\n\n") { (k, v) -> "$k\n$v" }
 

@@ -95,6 +95,7 @@ VkPipeline build_compute(VkShaderModule mod, const VkSpecializationInfo& spec, c
     ci.stage.pName = "main";
     ci.stage.pSpecializationInfo = &spec;
     ci.layout = g_shared_pipeline_layout;
+    ci.flags = careful_flags(fn);
     InflightPipeline* inflight = inflight_begin();
     if (inflight) {
         std::snprintf(inflight->desc, sizeof(inflight->desc), "%s", what.c_str());

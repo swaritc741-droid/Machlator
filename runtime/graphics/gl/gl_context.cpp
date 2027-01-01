@@ -8,16 +8,20 @@
 // or an opaque fd where the driver has no dma-bufs) or reads the frame back into it (gl_frames.hpp), and the acquire and
 // present give the frame the window's pacing, overlay and statistics.
 
+#include <fcntl.h>
 #include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -25,12 +29,16 @@
 #include <vector>
 
 #include "../../core/logger.hpp"
+#include "../../darwin/darwin_sync.hpp"
 #include "../../objc/objc_runtime.hpp"
 #include "../metal/metal_api.hpp"
+#include "../metal/metal_runtime_program.hpp"
 #include "gl_api.hpp"
+#include "gl_frame_shot.hpp"
 #include "gl_frames.hpp"
 #include "gl_host.hpp"
 #include "gl_selftest.hpp"
+#include "gl_surface_texture.hpp"
 
 namespace machlator::gfx::gl {
 namespace {
@@ -116,6 +124,11 @@ struct Presenter {
     EGLImage images[3] = {};
     GLuint textures[3] = {};
     GLuint framebuffers[3] = {};
+    EGLContext made_in = nullptr;  // the context the framebuffers belong to
+    VkSemaphore drawn[3] = {};     // by image: OpenGL is done with it (frame_drawn)
+    bool waits_here = false;       // the driver cannot say so to the queue: this thread waits for the frame
+    int last_fd = -1;              // the last frame's end, for the GPU time
+    int64_t last_began_ns = 0, last_done_ns = 0;
     bool failed = false;  // logged once, not tried again until the drawable changes
 };
 
@@ -123,8 +136,13 @@ struct Context {
     std::atomic<int32_t> refs{1};
     PixelFormat* pf = nullptr;  // retained
     EGLConfig config = nullptr;
-    EGLContext egl_context = nullptr;
+    EGLContext egl_context = nullptr;  // changes hands in take_over
+    std::shared_ptr<char> group;       // one for all contexts that share objects (current_share_group)
     std::recursive_mutex game_lock;  // CGLLockContext: the game's own lock, nothing of the runtime takes it
+    std::atomic<pthread_t> lock_owner{};  // the thread that has it; 0: none
+    uint32_t lock_depth = 0;              // that thread's
+    std::atomic<int32_t> helpers{0};  // threads that have it current through a helper (make_current)
+    std::atomic<bool> shown{false};   // a frame was given to be shown
     std::mutex mtx;                  // the fields below
     void* view = nullptr;            // NSView (AppKit keeps no reference)
     EGLSurface pbuffer = nullptr;
@@ -135,6 +153,10 @@ struct Context {
     bool errors_reported = false;  // report_gl_errors was called
     pthread_t bound_thread{};
     EGLSurface bound_surface = nullptr;  // what is current with it on bound_thread
+    std::condition_variable left;        // bound_thread has left it, or waits for the game's lock with it
+    bool left_after_lock = false;        // the threads leave it after CGLUnlockContext (wait_until_left)
+    bool kept_after_lock = false;        // one did not
+    bool holder_waits = false;           // bound_thread is in CGLLockContext
     int32_t swap_interval = 1;
     int32_t opacity = 1;
     void* ns = nullptr;  // its NSOpenGLContext, if any (not retained: the object owns the context)
@@ -142,6 +164,14 @@ struct Context {
 };
 
 thread_local Context* t_current = nullptr;
+// What this thread really has for t_current: its egl_context, or a helper while that one is another thread's (make_current).
+struct Mine {
+    EGLContext context = nullptr;
+    EGLSurface surface = nullptr;  // a helper's own framebuffer 0, of this size; nullptr: it has none
+    uint32_t width = 0, height = 0;
+};
+thread_local Mine t_mine;
+thread_local const Context* t_unlocked = nullptr;  // the context this thread has left the game's lock of last (put_down)
 pthread_key_t g_thread_key;
 
 std::mutex g_tables_mtx;
@@ -258,15 +288,17 @@ void report_gl_errors(const Egl* e) {
     e->Enable(GL_DEBUG_OUTPUT);
 }
 
-Context* new_context(PixelFormat* pf, Context* share, CGLError& err) {
-    const Egl* e = egl();
-    if (!e) return err = kCGLBadAlloc, nullptr;
-    EGLConfig cfg = choose_config(e, pf->alpha > 0, pf->depth, pf->stencil, pf->samples);
-    if (!cfg) {
-        MLR_LOGE(kTag, "No EGL config for the pixel format (depth %d stencil %d samples %d)", pf->depth, pf->stencil,
-                 pf->samples);
-        return err = kCGLBadPixelFormat, nullptr;
-    }
+// Mesa puts a context's commands into a queue that a thread of its own works off (glthread; Zink has it on). On a Mac
+// two threads with one context see each other's work at once; two contexts with a queue each do not: the shader one
+// thread compiles is not compiled yet when the other asks (Divinity: Original Sin took it for a faulty one and threw it
+// away). Done at once from here on; it stays so for this context.
+void no_queue(const Egl* e) { e->Enable(GL_DEBUG_OUTPUT_SYNCHRONOUS); }
+
+// The queue of the context that is current here has been worked off when this returns: a call with an answer waits for it.
+void work_off(const Egl* e) { e->GetString(0x1F02 /* GL_VERSION */); }
+
+// The EGL context for a pixel format; nullptr when EGL refuses.
+EGLContext new_egl_context(const Egl* e, const PixelFormat* pf, EGLConfig cfg, EGLContext share) {
     std::vector<EGLint> attrs;
     if (pf->core()) {
         // What a Mac gives for any core profile: 4.1 core, forward compatible. Asked for with the flag of
@@ -280,7 +312,25 @@ Context* new_context(PixelFormat* pf, Context* share, CGLError& err) {
     }
     attrs.push_back(EGL_NONE);
     e->BindAPI(EGL_OPENGL_API);  // per thread
-    EGLContext ctx = e->CreateContext(e->dpy, cfg, share ? share->egl_context : nullptr, attrs.data());
+    return e->CreateContext(e->dpy, cfg, share, attrs.data());
+}
+
+Context* new_context(PixelFormat* pf, Context* share, CGLError& err) {
+    const Egl* e = egl();
+    if (!e) return err = kCGLBadAlloc, nullptr;
+    EGLConfig cfg = choose_config(e, pf->alpha > 0, pf->depth, pf->stencil, pf->samples);
+    if (!cfg) {
+        MLR_LOGE(kTag, "No EGL config for the pixel format (depth %d stencil %d samples %d)", pf->depth, pf->stencil,
+                 pf->samples);
+        return err = kCGLBadPixelFormat, nullptr;
+    }
+    EGLContext ctx = nullptr;
+    if (share) {
+        std::lock_guard lock(share->mtx);
+        ctx = new_egl_context(e, pf, cfg, share->egl_context);
+    } else {
+        ctx = new_egl_context(e, pf, cfg, nullptr);
+    }
     if (!ctx) {
         MLR_LOGE(kTag, "eglCreateContext (%s) failed: EGL error 0x%x", pf->core() ? "4.1 core" : "compatibility",
                  e->GetError());
@@ -291,6 +341,7 @@ Context* new_context(PixelFormat* pf, Context* share, CGLError& err) {
     pf->refs.fetch_add(1, std::memory_order_relaxed);
     c->config = cfg;
     c->egl_context = ctx;
+    c->group = share ? share->group : std::make_shared<char>();
     EGLint bits[7] = {};
     constexpr EGLint kSizes[7] = {EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE, EGL_ALPHA_SIZE, EGL_DEPTH_SIZE, EGL_STENCIL_SIZE,
                                   EGL_SAMPLES};
@@ -309,6 +360,7 @@ Context* cgl_retain_context(Context* c);
 void release_context(Context* c) {
     if (!c || c->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     const Egl* e = egl();
+    if (c->group.use_count() == 1) forget_surface_textures(c->group.get());
     destroy_presenter(c);
     if (c->pbuffer) e->DestroySurface(e->dpy, c->pbuffer);
     e->DestroyContext(e->dpy, c->egl_context);
@@ -327,6 +379,19 @@ void view_size(void* view, uint32_t& w, uint32_t& h) {
     h = static_cast<uint32_t>(std::max(1.0, r.h * (scale > 0.0 ? scale : 1.0)));
 }
 
+// A framebuffer 0. A Mac's is sRGB-capable: GL_FRAMEBUFFER_SRGB encodes into it (LOVE's gamma-correct mode).
+EGLSurface new_pbuffer(const Egl* e, const Context* c, uint32_t w, uint32_t h, bool& srgb) {
+    auto create = [&](bool encodes) {
+        std::vector<EGLint> attrs = {EGL_WIDTH, static_cast<EGLint>(w), EGL_HEIGHT, static_cast<EGLint>(h)};
+        if (encodes) attrs.insert(attrs.end(), {EGL_GL_COLORSPACE, EGL_GL_COLORSPACE_SRGB});
+        attrs.push_back(EGL_NONE);
+        return e->CreatePbufferSurface(e->dpy, c->config, attrs.data());
+    };
+    EGLSurface s = e->colorspace ? create(true) : nullptr;
+    srgb = s != nullptr;
+    return s ? s : create(false);
+}
+
 // Framebuffer 0 for the view's size: a new pbuffer. Caller holds c->mtx.
 bool make_drawable_locked(Context* c) {
     const Egl* e = egl();
@@ -337,16 +402,8 @@ bool make_drawable_locked(Context* c) {
         h == (c->pbuffer ? c->height : c->failed_h)) {
         return c->pbuffer != nullptr;
     }
-    auto create = [&](bool srgb) {
-        std::vector<EGLint> attrs = {EGL_WIDTH, static_cast<EGLint>(w), EGL_HEIGHT, static_cast<EGLint>(h)};
-        if (srgb) attrs.insert(attrs.end(), {EGL_GL_COLORSPACE, EGL_GL_COLORSPACE_SRGB});
-        attrs.push_back(EGL_NONE);
-        return e->CreatePbufferSurface(e->dpy, c->config, attrs.data());
-    };
-    // A Mac's framebuffer 0 is sRGB-capable: GL_FRAMEBUFFER_SRGB encodes into it (LOVE's gamma-correct mode).
-    EGLSurface s = e->colorspace ? create(true) : nullptr;
-    const bool srgb = s != nullptr;
-    if (!s) s = create(false);
+    bool srgb = false;
+    EGLSurface s = new_pbuffer(e, c, w, h, srgb);
     if (!s) {
         MLR_LOGE(kTag, "Context %p: no %ux%u pbuffer (EGL error 0x%x)", static_cast<void*>(c), w, h, e->GetError());
         c->failed_w = w;
@@ -365,46 +422,134 @@ bool make_drawable_locked(Context* c) {
     return true;
 }
 
-// Makes `c` (or none) current on this thread. A context current on another thread stays there: macOS lets two threads
-// have one context current (CGLLockContext keeps them apart), EGL does not.
+bool has_helper(Context* c) {
+    std::lock_guard lock(c->mtx);
+    return t_mine.context != c->egl_context;
+}
+
+// The context is another thread's, and this one has the game's lock on it. Threads that take turns with one context do
+// CGLLockContext, CGLSetCurrentContext, their work, CGLUnlockContext and only then CGLSetCurrentContext(NULL) (the games of
+// Feral Interactive): the next thread is here before the one before is out, which EGL makes slow, since it ends with a flush.
+// With a helper instead it had none of the state the program believes in: no buffer was bound where Sleeping Dogs mapped one,
+// it wrote to address zero; Deus Ex drew without its vertex array. So the thread before is waited for. Not where threads keep
+// the context after the lock: the first one that does costs this short wait once.
+void wait_until_left(Context* c, std::unique_lock<std::mutex>& lock) {
+    if (c->kept_after_lock || !pthread_equal(c->lock_owner.load(std::memory_order_relaxed), pthread_self())) return;
+    darwin::WaitNote note(darwin::WaitFor::kPicture);
+    const auto most = std::chrono::milliseconds(c->left_after_lock ? 5000 : 250);
+    if (c->left.wait_for(lock, most, [c] { return !c->bound || c->holder_waits; }) && !c->bound) return;
+    c->kept_after_lock = true;
+    MLR_LOGI(kTag, "Context %p: the thread before keeps it after CGLUnlockContext: each works with a state of its own",
+             static_cast<void*>(c));
+}
+
+// What this thread had for `c` is not current any more.
+void put_down(const Egl* e, Context* c, const Mine& had) {
+    {
+        std::lock_guard lock(c->mtx);
+        if (had.context == c->egl_context) {
+            c->bound = false;
+            c->bound_surface = nullptr;
+            if (t_unlocked == c) {
+                c->left_after_lock = true;
+                c->kept_after_lock = false;
+            }
+            c->left.notify_all();
+            return;
+        }
+    }
+    e->DestroyContext(e->dpy, had.context);
+    if (had.surface) e->DestroySurface(e->dpy, had.surface);
+    c->helpers.fetch_sub(1, std::memory_order_relaxed);
+}
+
+// Makes `c` (or none) current on this thread. macOS lets two threads have one context current (they take turns under
+// CGLLockContext or a lock of their own), EGL does not: the second thread gets a helper, a context of its own that shares
+// the objects. So a game's loader threads compile shaders and fill textures and buffers through it (Divinity: Original
+// Sin); the state, vertex arrays and framebuffer objects stay the first thread's. A thread that may come to draw has a
+// framebuffer 0 of its own in it, and the first frame it shows makes its helper the context itself (take_over): Unity
+// leaves the context current on the main thread and draws on another (ENDLESS Legend). Once the first thread has left
+// `c`, the next makeCurrent here takes the real one. Threads that take turns by CGLLockContext and leave the context after it
+// get the context itself, each in its turn (wait_until_left).
 CGLError make_current(Context* c) {
-    Context* old = t_current;
+    Context* const old = t_current;
     if (!c && !old) return kCGLNoError;  // without making EGL's display: a Metal game may clear the current context
     const Egl* e = egl();
-    EGLSurface surface = nullptr;
-    if (c) {
-        std::lock_guard lock(c->mtx);
-        if (c->bound && !pthread_equal(c->bound_thread, pthread_self())) {
-            static std::atomic<uint32_t> s_logged{0};
-            if (s_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-                MLR_LOGE(kTag, "Context %p made current on a second thread while current on another: refused",
-                         static_cast<void*>(c));
+    const Mine had = t_mine;
+    Mine now;
+    for (;;) {
+        bool helper = false;
+        if (c) {
+            std::unique_lock lock(c->mtx);
+            const auto others = [c] { return c->bound && !pthread_equal(c->bound_thread, pthread_self()); };
+            if (old != c && others()) wait_until_left(c, lock);
+            helper = others();
+            if (old == c && (had.context != c->egl_context ? helper : c->bound_surface == c->pbuffer)) return kCGLNoError;
+            if (!helper) {
+                now = {c->egl_context, nullptr, 0, 0};
+                c->bound = true;  // taken before EGL is asked: no other thread tries
+                c->bound_thread = pthread_self();
+                c->bound_surface = c->pbuffer;
+            } else {
+                now = {new_egl_context(e, c->pf, c->config, c->egl_context), nullptr, 0, 0};
+                bool srgb = false;
+                if (now.context && c->pbuffer && !darwin::on_dispatch_worker()) {
+                    now.surface = new_pbuffer(e, c, c->width, c->height, srgb);
+                    now.width = c->width, now.height = c->height;
+                }
             }
-            return kCGLBadContext;
         }
-        surface = c->pbuffer;
-        if (old == c && c->bound_surface == surface) return kCGLNoError;
-    }
-    if (!e->MakeCurrent(e->dpy, surface, surface, c ? c->egl_context : nullptr)) {
-        MLR_LOGE(kTag, "eglMakeCurrent(%p) failed: EGL error 0x%x", static_cast<void*>(c), e->GetError());
+        if (helper) {
+            static std::atomic<uint32_t> s_logged{0};
+            if (!now.context || s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                MLR_LOGI(kTag, "Context %p is current on another thread too: this one works through a helper that shares its "
+                         "objects%s", static_cast<void*>(c),
+                         !now.context ? " -- which EGL refuses" : now.surface ? ", with a framebuffer 0 of its own" : "");
+            }
+            if (!now.context) return kCGLBadContext;
+        }
+        EGLSurface surface = helper ? now.surface : nullptr;
+        if (c && !helper) {
+            std::lock_guard lock(c->mtx);
+            surface = c->bound_surface;
+        }
+        if (e->MakeCurrent(e->dpy, surface, surface, now.context)) {
+            if (had.context && had.context != now.context) put_down(e, old, had);
+            if (helper) {
+                c->helpers.fetch_add(1, std::memory_order_relaxed);
+                report_gl_errors(e);
+                // The thread that draws keeps the queue: it saves it a good part of its time.
+                if (!surface || c->shown.load(std::memory_order_relaxed)) no_queue(e);
+                if (surface) name_only_buffer(e);
+            } else if (c) {
+                std::unique_lock lock(c->mtx);
+                const bool first = !std::exchange(c->errors_reported, true);
+                lock.unlock();
+                if (first) report_gl_errors(e);
+                if (surface) {
+                    name_only_buffer(e);
+                } else if (darwin::on_dispatch_worker()) {
+                    no_queue(e);  // a loader too, only the first one to have this context: it works like a helper
+                }
+            }
+            break;
+        }
+        const EGLint error = e->GetError();
+        if (helper) {
+            e->DestroyContext(e->dpy, now.context);
+            if (now.surface) e->DestroySurface(e->dpy, now.surface);
+        } else if (c) {
+            std::lock_guard lock(c->mtx);
+            if (now.context == c->egl_context) {
+                c->bound = old == c && had.context == c->egl_context;
+                c->bound_surface = nullptr;
+            }
+        }
+        MLR_LOGE(kTag, "eglMakeCurrent(%p%s) failed: EGL error 0x%x", static_cast<void*>(c), helper ? ", helper" : "", error);
         return kCGLBadContext;
     }
-    if (old && old != c) {
-        std::lock_guard lock(old->mtx);
-        old->bound = false;
-        old->bound_surface = nullptr;
-    }
-    if (c) {
-        std::lock_guard lock(c->mtx);
-        c->bound = true;
-        c->bound_thread = pthread_self();
-        c->bound_surface = surface;
-        if (!std::exchange(c->errors_reported, true)) report_gl_errors(e);
-        if (surface) name_only_buffer(e);
-        pthread_setspecific(g_thread_key, c);
-    } else {
-        pthread_setspecific(g_thread_key, nullptr);
-    }
+    t_mine = now;
+    pthread_setspecific(g_thread_key, c);
     t_current = c;
     // The thread holds a reference to its current context, as on macOS.
     if (c != old) {
@@ -414,19 +559,43 @@ CGLError make_current(Context* c) {
     return kCGLNoError;
 }
 
+// This thread shows a frame of `c` it drew through its helper: the helper is the context from now on. What was the context
+// is the helper of the thread that has it, or goes if no thread does.
+void take_over(const Egl* e, Context* c) {
+    std::lock_guard lock(c->mtx);
+    if (t_mine.context == c->egl_context) return;
+    const EGLContext before = std::exchange(c->egl_context, t_mine.context);
+    if (c->pbuffer) e->DestroySurface(e->dpy, c->pbuffer);  // alive while the other thread has it current
+    c->pbuffer = c->bound_surface = std::exchange(t_mine.surface, nullptr);
+    c->width = t_mine.width;
+    c->height = t_mine.height;
+    c->failed_w = c->failed_h = 0;
+    ++c->drawable_serial;
+    if (!c->bound) {
+        e->DestroyContext(e->dpy, before);
+        c->helpers.fetch_sub(1, std::memory_order_relaxed);
+    }
+    c->bound = true;
+    c->bound_thread = pthread_self();
+    static std::atomic<uint32_t> s_logged{0};
+    if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+        char name[16] = {};
+        pthread_getname_np(pthread_self(), name, sizeof(name));
+        MLR_LOGI(kTag, "Context %p: the thread '%s' shows its frames: what it works through is the context from now on",
+                 static_cast<void*>(c), name);
+    }
+}
+
 // A thread ends with a context current: it is released, as macOS does.
 void thread_exit(void* p) {
     auto* c = static_cast<Context*>(p);
     t_current = nullptr;  // nothing is current from here: the last release must not delete GL objects
+    const Mine had = std::exchange(t_mine, Mine{});
     const Egl* e = egl();
     if (!c || !e) return;
     e->MakeCurrent(e->dpy, nullptr, nullptr, nullptr);
+    put_down(e, c, had);
     e->ReleaseThread();
-    {
-        std::lock_guard lock(c->mtx);
-        c->bound = false;
-        c->bound_surface = nullptr;
-    }
     release_context(c);  // the thread's reference
 }
 
@@ -449,6 +618,12 @@ void set_view(Context* c, void* view) {
 
 // --- present ----------------------------------------------------------------------------------------------------------
 
+int64_t mono_ns() {
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return int64_t{t.tv_sec} * 1'000'000'000 + t.tv_nsec;
+}
+
 template <typename F>
 F vkd(const char* name) {
     return reinterpret_cast<F>(metal::vk_direct_function(name));
@@ -460,7 +635,7 @@ void destroy_imports(Context* c) {
     const Egl* e = egl();
     for (uint32_t i = 0; e && i < p.count; ++i) {
         if (t_current == c) {
-            if (p.framebuffers[i]) e->DeleteFramebuffers(1, &p.framebuffers[i]);
+            if (p.framebuffers[i] && p.made_in == t_mine.context) e->DeleteFramebuffers(1, &p.framebuffers[i]);
             if (p.textures[i]) e->DeleteTextures(1, &p.textures[i]);
         }
         if (p.images[i]) e->DestroyImage(e->dpy, p.images[i]);
@@ -477,9 +652,58 @@ void destroy_swapchain(Context* c) {
     p.count = 0;
 }
 
+// A semaphore that is signaled when the GPU has done the frame just drawn into the image `idx`. VK_NULL_HANDLE: the caller
+// waits for it itself.
+VkSemaphore frame_drawn(Presenter& p, uint32_t idx) {
+    if (p.waits_here) return VK_NULL_HANDLE;
+    const int64_t now = mono_ns();
+    const int fd = gpu_done_fence(egl());
+    if (fd < 0) return VK_NULL_HANDLE;
+    if (!p.drawn[idx]) {
+        VkSemaphoreCreateInfo ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        if (vkCreateSemaphore(g_vk->device(), &ci, nullptr, &p.drawn[idx]) != VK_SUCCESS) p.drawn[idx] = VK_NULL_HANDLE;
+    }
+    const int watched = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    // The image's last present is done (the fence of its acquire), and with it the wait for this semaphore.
+    if (!p.drawn[idx] || !g_vk->import_ready_fd(p.drawn[idx], fd)) {
+        ::close(fd);
+        if (watched >= 0) ::close(watched);
+        p.waits_here = true;
+        MLR_LOGW(kTag, "The driver takes no fence of OpenGL's: each frame is waited for");
+        return VK_NULL_HANDLE;
+    }
+    if (p.last_fd >= 0) ::close(p.last_fd);
+    p.last_fd = watched;
+    p.last_began_ns = now;
+    return p.drawn[idx];
+}
+
+// The GPU time of the frame before, which is done by now.
+void count_last_frame(Presenter& p) {
+    if (p.last_fd < 0) return;
+    const int64_t done = ready_since_ns(p.last_fd);
+    ::close(std::exchange(p.last_fd, -1));
+    const int64_t busy = done - std::max(p.last_began_ns, p.last_done_ns);
+    if (done > 0) p.last_done_ns = done;
+    if (done > 0 && busy > 0) metal::note_opengl_gpu_time(static_cast<uint64_t>(busy), /*waited_for=*/true);
+}
+
 void destroy_presenter(Context* c) {
-    destroy_swapchain(c);
     Presenter& p = c->present;
+    if (p.drawn[0] || p.drawn[1] || p.drawn[2]) {  // the last waits for them may still be on the queue
+        VkResult r;
+        {
+            std::lock_guard qlock(g_vk->queue_mutex());
+            r = vkQueueSubmit(g_vk->graphics_queue(), 0, nullptr, p.fence);
+        }
+        if (r == VK_SUCCESS) r = vkWaitForFences(g_vk->device(), 1, &p.fence, VK_TRUE, 2'000'000'000);
+        for (VkSemaphore& s : p.drawn) {
+            if (s && r != VK_TIMEOUT) vkDestroySemaphore(g_vk->device(), s, nullptr);
+            s = VK_NULL_HANDLE;
+        }
+    }
+    if (p.last_fd >= 0) ::close(p.last_fd);
+    destroy_swapchain(c);
     if (p.surface) vkd<PFN_vkDestroySurfaceKHR>("vkDestroySurfaceKHR")(g_vk->instance(), p.surface, nullptr);
     if (p.fence) vkDestroyFence(g_vk->device(), p.fence, nullptr);
     p = Presenter{};
@@ -536,19 +760,12 @@ bool import_image(Context* c, uint32_t i, uint32_t w, uint32_t h) {
     }
     vk::VkContext::SharedImage buf;
     if (!metal::vk_direct_shared_image(p.swapchain, i, buf)) return false;
-    const intptr_t attrs[] = {EGL_WIDTH, static_cast<intptr_t>(w), EGL_HEIGHT, static_cast<intptr_t>(h),
-                              EGL_LINUX_DRM_FOURCC_EXT, kDrmFormatAbgr8888, EGL_DMA_BUF_PLANE0_FD_EXT, buf.fd,
-                              EGL_DMA_BUF_PLANE0_OFFSET_EXT, static_cast<intptr_t>(buf.offset),
-                              EGL_DMA_BUF_PLANE0_PITCH_EXT, static_cast<intptr_t>(buf.pitch),
-                              EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, 0, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0,
-                              EGL_NONE};
-    p.images[i] = e->CreateImage(e->dpy, nullptr, EGL_LINUX_DMA_BUF_EXT, nullptr, attrs);
+    p.images[i] = import_dma_buf(e, buf.fd, buf.offset, buf.pitch, w, h);
     if (!p.images[i]) {
         MLR_LOGE(kTag, "eglCreateImage of a %ux%u dma-buf (pitch %llu) failed: EGL error 0x%x", w, h,
                  static_cast<unsigned long long>(buf.pitch), e->GetError());
         return false;
     }
-    e->EGLImageTargetTexture2DOES(GL_TEXTURE_2D, p.images[i]);
     return true;
 }
 
@@ -556,6 +773,7 @@ bool import_image(Context* c, uint32_t i, uint32_t w, uint32_t h) {
 bool import_images(Context* c, uint32_t w, uint32_t h) {
     Presenter& p = c->present;
     const Egl* e = egl();
+    p.made_in = t_mine.context;
     GLint old_tex = 0, old_unit = 0, old_draw = 0;
     e->GetIntegerv(GL_ACTIVE_TEXTURE, &old_unit);
     e->ActiveTexture(GL_TEXTURE0);
@@ -625,6 +843,8 @@ bool make_presenter(Context* c, void* view, uint32_t w, uint32_t h, uint32_t ser
         return fail("no surface on the view's layer");
     }
     p.serial = serial;
+    const char* const wait = std::getenv("MACHLATOR_GL_WAIT");  // Debug, Runtime switches
+    p.waits_here = !e->CreateSync || (wait && std::strcmp(wait, "1") == 0);
     bool ready = false;
     if (g_vk->dma_buf_export() && e->dma_buf) {
         p.way = FrameWay::kDmaBuf;
@@ -662,21 +882,25 @@ bool make_presenter(Context* c, void* view, uint32_t w, uint32_t h, uint32_t ser
         }
         MLR_LOGI(kTag, "OpenGL self-test %s: %s", t.ok ? "passed" : "FAILED", t.text.c_str());
     }
-    MLR_LOGI(kTag, "Context %p: frames go to a %u-image swapchain %ux%u on the layer %p of view %p, %s",
+    MLR_LOGI(kTag, "Context %p: frames go to a %u-image swapchain %ux%u on the layer %p of view %p, %s; %s",
              static_cast<void*>(c), p.count, w, h, layer, view,
              p.way == FrameWay::kDmaBuf     ? "through dma-bufs"
              : p.way == FrameWay::kMemoryFd ? "through shared memory (the driver has no dma-bufs)"
-                                            : "read back by the CPU (slower: the driver shares no memory with OpenGL)");
+                                            : "read back by the CPU (slower: the driver shares no memory with OpenGL)",
+             p.waits_here || p.way == FrameWay::kReadBack ? "each is waited for" : "the GPU says when each is done");
     return true;
+}
+
+std::atomic<bool> g_frame_seen{false};
+bool frame_look_due(uint32_t n) {
+    return !g_frame_seen.load(std::memory_order_relaxed) && (n == 30 || n == 150 || n == 600 || (n != 0 && n % 1800 == 0));
 }
 
 // What the game drew and what the shown image holds, at a few frames: a black screen whose frames come regularly is
 // either the game's drawing or the way to the screen, and nothing else in the log tells which (The Witcher, log
 // 2026-12-19 172656). Over once a picture was seen. Framebuffer 0 is bound for reading; the frame is finished.
 void log_frame_look(const Egl* e, Context* c, uint32_t n, const LinearImage& shown, uint32_t w, uint32_t h) {
-    static std::atomic<bool> s_seen{false};
-    if (s_seen.load(std::memory_order_relaxed) || !can_read_back(e)) return;
-    if (n != 30 && n != 150 && n != 600 && (n == 0 || n % 1800 != 0)) return;
+    if (!frame_look_due(n) || !can_read_back(e)) return;
     std::vector<uint8_t> frame(size_t{w} * h * 4);
     LinearImage copy;
     copy.pixels = frame.data();
@@ -694,7 +918,7 @@ void log_frame_look(const Egl* e, Context* c, uint32_t n, const LinearImage& sho
     MLR_LOGI(kTag, "Context %p: frame %u as the game drew it: %u.%u %% lit, mean color %u %u %u %u | in the image that is "
              "shown: %s%s", static_cast<void*>(c), n, drawn.lit / 10, drawn.lit % 10, drawn.mean[0], drawn.mean[1],
              drawn.mean[2], drawn.mean[3], arrived, dark ? " -- LOST on the way" : "");
-    if (drawn.lit > 0 && !dark) s_seen.store(true, std::memory_order_relaxed);
+    if (drawn.lit > 0 && !dark) g_frame_seen.store(true, std::memory_order_relaxed);
 }
 
 // Framebuffer 0 into the next swapchain image, then the present. On the thread that has `c` current.
@@ -714,6 +938,7 @@ void present(Context* c) {
         serial = c->drawable_serial;
     }
     if (c->bound_surface != pbuffer) make_current(c);
+    frame_shot_boundary(width, height);
     Presenter& p = c->present;
     if (p.serial != serial) destroy_presenter(c);
     if (!make_presenter(c, view, width, height, serial)) {
@@ -731,8 +956,14 @@ void present(Context* c) {
         return;
     }
     // The image is free once the copy of the frame it held before is done.
-    vkWaitForFences(dev, 1, &p.fence, VK_TRUE, UINT64_MAX);
+    if (vkWaitForFences(dev, 1, &p.fence, VK_TRUE, 5'000'000'000) == VK_TIMEOUT) {
+        MLR_LOGW(kTag, "Context %p: the frame before is not done after 5 s%s", static_cast<void*>(c),
+                 p.waits_here ? "" : "; from here on each frame is waited for");
+        p.waits_here = true;
+        vkWaitForFences(dev, 1, &p.fence, VK_TRUE, UINT64_MAX);
+    }
     vkResetFences(dev, 1, &p.fence);
+    count_last_frame(p);
 
     // The blit sees only the pixel ownership and scissor tests and sRGB encoding (and rasterizer discard): the game's
     // state of those, its framebuffer bindings and framebuffer 0's read buffer are put back after it.
@@ -760,10 +991,21 @@ void present(Context* c) {
         if (scissor) e->Enable(GL_SCISSOR_TEST);
         e->BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(draw_fb));
     }
-    // The image is complete before the present reads it.
-    if (p.way != FrameWay::kReadBack) e->Finish();
     static std::atomic<uint32_t> s_frames{0};
     const uint32_t n = s_frames.fetch_add(1, std::memory_order_relaxed);
+    // The image is complete before the present reads it. The GPU waits for that, not this thread: the game goes on with its
+    // next frame while this one is drawn. (Waiting here, the two worked in turns: 7 - 18 ms of each frame of the first
+    // Intel games on a phone.) At most one frame is on its way: the acquire's fence above comes after it.
+    VkSemaphore drawn = VK_NULL_HANDLE;
+    if (p.way != FrameWay::kReadBack) {
+        if (!frame_look_due(n)) drawn = frame_drawn(p, idx);
+        if (!drawn) {
+            const int64_t from = mono_ns();
+            e->Finish();
+            p.last_done_ns = mono_ns();
+            metal::note_opengl_gpu_time(static_cast<uint64_t>(p.last_done_ns - from), /*waited_for=*/false);
+        }
+    }
     log_frame_look(e, c, n, p.linear[idx], width, height);
     e->ReadBuffer(static_cast<GLenum>(read_buffer));
     e->BindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(read_fb));
@@ -772,6 +1014,8 @@ void present(Context* c) {
     pi.swapchainCount = 1;
     pi.pSwapchains = &p.swapchain;
     pi.pImageIndices = &idx;
+    pi.waitSemaphoreCount = drawn ? 1 : 0;
+    pi.pWaitSemaphores = &drawn;
     const VkResult pr = vkd<PFN_vkQueuePresentKHR>("vkQueuePresentKHR")(g_vk->graphics_queue(), &pi);
     if (n < 3 || pr < 0) {
         MLR_LOGI(kTag, "Context %p: frame %u presented (image %u, VkResult %d)", static_cast<void*>(c), n, idx,
@@ -781,21 +1025,71 @@ void present(Context* c) {
 
 void flush(Context* c) {
     if (!c) return;
-    if (t_current == c) {
-        present(c);
+    darwin::WaitNote note(darwin::WaitFor::kPicture);
+    const Egl* e = egl();
+    if (t_current == c && !c->view && !c->shown.load(std::memory_order_relaxed)) {
+        e->Flush();     // a loader's: from here on the other contexts have what it made
+        work_off(e);
         return;
     }
+    if (t_current == c && has_helper(c)) {
+        if (!t_mine.surface) make_current(c);  // the real one, if the other thread has left it
+        if (has_helper(c)) {
+            if (!t_mine.surface && c->view) {  // a thread that did not look like one that draws: this frame is lost
+                std::unique_lock lock(c->mtx);
+                bool srgb = false;
+                if (c->pbuffer) t_mine.surface = new_pbuffer(e, c, c->width, c->height, srgb);
+                t_mine.width = c->width, t_mine.height = c->height;
+                lock.unlock();
+                if (t_mine.surface && !e->MakeCurrent(e->dpy, t_mine.surface, t_mine.surface, t_mine.context)) {
+                    e->DestroySurface(e->dpy, std::exchange(t_mine.surface, nullptr));
+                }
+            }
+            if (!t_mine.surface) return e->Flush();
+            take_over(e, c);
+        }
+    }
+    c->shown.store(true, std::memory_order_relaxed);
+    if (t_current == c) return present(c);
     // Not current here: current for the flush if no thread has it, as macOS allows.
     // The thread's reference to `old` is dropped while `c` is current: hold one so it can be made current again.
+    {
+        std::lock_guard lock(c->mtx);
+        if (c->bound) {  // its frame is that thread's to show
+            static std::atomic<bool> s_told{false};
+            if (!s_told.exchange(true)) {
+                MLR_LOGW(kTag, "Context %p: a thread shows a frame of a context that only another thread has current: not "
+                         "possible here, the frame is lost", static_cast<void*>(c));
+            }
+            return;
+        }
+    }
     Context* old = cgl_retain_context(t_current);
     if (make_current(c) == kCGLNoError) {
-        present(c);
+        if (!has_helper(c)) present(c);
         make_current(old);
     }
     release_context(old);
 }
 
 // --- CGL --------------------------------------------------------------------------------------------------------------
+
+// The texture bound to `target` in `c` shows a plane of an IOSurface from now on (gl_surface_texture.hpp).
+CGLError cgl_tex_image_io_surface(Context* c, uint32_t target, uint32_t internal_format, int32_t width, int32_t height,
+                                  uint32_t format, uint32_t type, void* surface, uint32_t plane) {
+    if (!c) return kCGLBadContext;
+    Context* const old = cgl_retain_context(t_current);
+    CGLError err = old == c ? kCGLNoError : make_current(c);
+    if (err == kCGLNoError) {
+        const Egl* const e = egl();
+        const bool dma_buf = g_vk && g_vk->dma_buf_export() && e->dma_buf;
+        const SurfaceImage image{target, internal_format, width, height, format, type, surface, plane};
+        if (!show_surface(image, dma_buf)) err = kCGLBadValue;
+        if (old != c) make_current(old);
+    }
+    release_context(old);
+    return err;
+}
 
 CGLError cgl_choose_pixel_format(const int32_t* attrs, PixelFormat** pix, int32_t* npix) {
     if (!pix) return kCGLBadAttribute;
@@ -851,11 +1145,35 @@ CGLError cgl_flush_drawable(Context* c) {
 }
 CGLError cgl_lock_context(Context* c) {
     if (!c) return kCGLBadContext;
-    c->game_lock.lock();
+    if (!c->game_lock.try_lock()) {
+        // With the context current here the thread that has the lock would wait for this one, and this one for it.
+        const bool mine = t_current == c && !has_helper(c);
+        if (mine) {
+            std::lock_guard lock(c->mtx);
+            c->holder_waits = true;
+            c->left.notify_all();
+        }
+        c->game_lock.lock();
+        if (mine) {
+            std::lock_guard lock(c->mtx);
+            c->holder_waits = false;
+        }
+    }
+    if (c->lock_depth++ == 0) c->lock_owner.store(pthread_self(), std::memory_order_relaxed);
     return kCGLNoError;
 }
 CGLError cgl_unlock_context(Context* c) {
     if (!c) return kCGLBadContext;
+    // One context on a Mac: the next thread that takes the lock sees what this one did.
+    if (t_current == c && c->helpers.load(std::memory_order_relaxed) > 0) {
+        egl()->Flush();
+        work_off(egl());
+    }
+    if (!pthread_equal(c->lock_owner.load(std::memory_order_relaxed), pthread_self())) return kCGLNoError;  // not this thread's
+    if (--c->lock_depth == 0) {
+        c->lock_owner.store(pthread_t{}, std::memory_order_relaxed);
+        t_unlocked = c;
+    }
     c->game_lock.unlock();
     return kCGLNoError;
 }
@@ -1028,83 +1346,83 @@ void register_classes() {
     using objc::SEL;
     objc::ObjcClass* nsobject = objc::lookup_class("NSObject");
     objc::ObjcClass* fmt = objc::register_class("NSOpenGLPixelFormat", nsobject);
-    objc::register_method(fmt, "initWithAttributes:", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, const int32_t* a) {
+    objc::register_method(fmt, "initWithAttributes:", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, const int32_t* a) {
         return ns_format_init(self, new_pixel_format(a));
     }));
-    objc::register_method(fmt, "initWithCGLPixelFormatObj:", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, PixelFormat* pf) {
+    objc::register_method(fmt, "initWithCGLPixelFormatObj:", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, PixelFormat* pf) {
         return ns_format_init(self, cgl_retain_pixel_format(pf));
     }));
-    objc::register_method(fmt, "CGLPixelFormatObj", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) -> void* {
+    objc::register_method(fmt, "CGLPixelFormatObj", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) -> void* {
         return ns_format(self);
     }));
-    objc::register_method(fmt, "numberOfVirtualScreens", reinterpret_cast<objc::IMP>(+[](ObjcObject*, SEL) -> int32_t {
+    objc::register_method(fmt, "numberOfVirtualScreens", ::machlator::x86::host_fn(+[](ObjcObject*, SEL) -> int32_t {
         return 1;
     }));
     objc::register_method(fmt, "getValues:forAttribute:forVirtualScreen:",
-                          reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, int32_t* v, uint32_t attr, int32_t) {
+                          ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, int32_t* v, uint32_t attr, int32_t) {
                               const PixelFormat* pf = ns_format(self);
                               if (v) *v = pf ? describe(pf, static_cast<int32_t>(attr)) : 0;
                           }));
 
     objc::ObjcClass* ctx = objc::register_class("NSOpenGLContext", nsobject);
     objc::register_method(ctx, "initWithFormat:shareContext:",
-                          reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, void* format, void* share) -> void* {
+                          ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, void* format, void* share) -> void* {
                               PixelFormat* pf = ns_format(format);
                               CGLError err = kCGLBadPixelFormat;
                               Context* c = pf ? new_context(pf, ns_context(share), err) : nullptr;
                               return ns_context_init(self, c);
                           }));
-    objc::register_method(ctx, "initWithCGLContextObj:", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, Context* c) {
+    objc::register_method(ctx, "initWithCGLContextObj:", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, Context* c) {
         return ns_context_init(self, cgl_retain_context(c));
     }));
-    objc::register_method(ctx, "CGLContextObj", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) -> void* {
+    objc::register_method(ctx, "CGLContextObj", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) -> void* {
         return ns_context(self);
     }));
-    objc::register_method(ctx, "pixelFormat", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) -> void* {
+    objc::register_method(ctx, "pixelFormat", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) -> void* {
         Context* c = ns_context(self);
         if (!c) return nullptr;
         void* f = msg(objc::lookup_class("NSOpenGLPixelFormat"), "alloc");
         f = msg(f, "initWithCGLPixelFormatObj:", static_cast<void*>(c->pf));
         return f ? objc::autorelease_object(static_cast<ObjcObject*>(f)) : nullptr;
     }));
-    objc::register_method(ctx, "makeCurrentContext", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) {
+    objc::register_method(ctx, "makeCurrentContext", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) {
         make_current(ns_context(self));
     }));
-    objc::register_class_method(ctx, "currentContext", reinterpret_cast<objc::IMP>(+[](ObjcObject*, SEL) -> void* {
+    objc::register_class_method(ctx, "currentContext", ::machlator::x86::host_fn(+[](ObjcObject*, SEL) -> void* {
         return t_current ? t_current->ns : nullptr;
     }));
-    objc::register_class_method(ctx, "clearCurrentContext", reinterpret_cast<objc::IMP>(+[](ObjcObject*, SEL) {
+    objc::register_class_method(ctx, "clearCurrentContext", ::machlator::x86::host_fn(+[](ObjcObject*, SEL) {
         make_current(nullptr);
     }));
-    objc::register_method(ctx, "flushBuffer", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) {
+    objc::register_method(ctx, "flushBuffer", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) {
         flush(ns_context(self));
     }));
-    objc::register_method(ctx, "setView:", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, void* view) {
+    objc::register_method(ctx, "setView:", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, void* view) {
         if (Context* c = ns_context(self)) set_view(c, view);
     }));
-    objc::register_method(ctx, "view", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) -> void* {
+    objc::register_method(ctx, "view", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) -> void* {
         Context* c = ns_context(self);
         if (!c) return nullptr;
         std::lock_guard lock(c->mtx);
         return c->view;
     }));
-    objc::register_method(ctx, "clearDrawable", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) {
+    objc::register_method(ctx, "clearDrawable", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) {
         if (Context* c = ns_context(self)) set_view(c, nullptr);
     }));
     // The view's size is followed at each flush.
-    objc::register_method(ctx, "update", reinterpret_cast<objc::IMP>(+[](ObjcObject*, SEL) {}));
+    objc::register_method(ctx, "update", ::machlator::x86::host_fn(+[](ObjcObject*, SEL) {}));
     objc::register_method(ctx, "setValues:forParameter:",
-                          reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, const int32_t* v, int64_t param) {
+                          ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, const int32_t* v, int64_t param) {
                               cgl_set_parameter(ns_context(self), static_cast<int32_t>(param), v);
                           }));
     objc::register_method(ctx, "getValues:forParameter:",
-                          reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, int32_t* v, int64_t param) {
+                          ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, int32_t* v, int64_t param) {
                               cgl_get_parameter(ns_context(self), static_cast<int32_t>(param), v);
                           }));
-    objc::register_method(ctx, "currentVirtualScreen", reinterpret_cast<objc::IMP>(+[](ObjcObject*, SEL) -> int32_t {
+    objc::register_method(ctx, "currentVirtualScreen", ::machlator::x86::host_fn(+[](ObjcObject*, SEL) -> int32_t {
         return 0;
     }));
-    objc::register_method(ctx, "setCurrentVirtualScreen:", reinterpret_cast<objc::IMP>(+[](ObjcObject*, SEL, int32_t) {}));
+    objc::register_method(ctx, "setCurrentVirtualScreen:", ::machlator::x86::host_fn(+[](ObjcObject*, SEL, int32_t) {}));
 
     // NSOpenGLView: an NSView with a pixel format and a context of its own, made at the first -openGLContext. A game's
     // GL view class names it as its superclass (Godot's content view) and gets the rest of NSView from it.
@@ -1152,24 +1470,24 @@ void register_classes() {
         }
         if (old) objc::release_object(static_cast<ObjcObject*>(old));
     };
-    objc::register_class_method(view, "defaultPixelFormat", reinterpret_cast<objc::IMP>(+[](ObjcObject*, SEL) -> void* {
+    objc::register_class_method(view, "defaultPixelFormat", ::machlator::x86::host_fn(+[](ObjcObject*, SEL) -> void* {
         static const int32_t kNone[] = {0};
         void* f = msg(msg(objc::lookup_class("NSOpenGLPixelFormat"), "alloc"), "initWithAttributes:", kNone);
         return f ? objc::autorelease_object(static_cast<ObjcObject*>(f)) : nullptr;
     }));
     objc::register_method(view, "initWithFrame:pixelFormat:",
-                          reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, NSRect frame, void* format) -> void* {
+                          ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, NSRect frame, void* format) -> void* {
                               self = static_cast<ObjcObject*>(msg_super(nsview, self, "initWithFrame:", frame));
                               if (self) set(self, &GlView::format, format);
                               return self;
                           }));
-    objc::register_method(view, "pixelFormat", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) -> void* {
+    objc::register_method(view, "pixelFormat", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) -> void* {
         return get(self, &GlView::format);
     }));
-    objc::register_method(view, "setPixelFormat:", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, void* format) {
+    objc::register_method(view, "setPixelFormat:", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, void* format) {
         set(self, &GlView::format, format);
     }));
-    objc::register_method(view, "openGLContext", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) -> void* {
+    objc::register_method(view, "openGLContext", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) -> void* {
         if (void* c = get(self, &GlView::context)) return c;
         void* format = get(self, &GlView::format);
         if (!format) format = msg(const_cast<objc::ObjcClass*>(objc::object_class(self)), "defaultPixelFormat");
@@ -1183,27 +1501,27 @@ void register_classes() {
         msg<void>(self, "prepareOpenGL");
         return c;
     }));
-    objc::register_method(view, "setOpenGLContext:", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, void* c) {
+    objc::register_method(view, "setOpenGLContext:", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, void* c) {
         void* old = get(self, &GlView::context);
         if (old == c) return;
         if (old) msg<void>(old, "clearDrawable");
         if (c) msg<void>(c, "setView:", static_cast<void*>(self));
         set(self, &GlView::context, c);
     }));
-    objc::register_method(view, "clearGLContext", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) {
+    objc::register_method(view, "clearGLContext", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) {
         if (void* c = get(self, &GlView::context)) msg<void>(c, "clearDrawable");
         set(self, &GlView::context, nullptr);
     }));
-    for (const char* s : {"prepareOpenGL", "reshape"}) objc::register_method(view, s, reinterpret_cast<objc::IMP>(+[](ObjcObject*, SEL) {}));
-    objc::register_method(view, "update", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) {
+    for (const char* s : {"prepareOpenGL", "reshape"}) objc::register_method(view, s, ::machlator::x86::host_fn(+[](ObjcObject*, SEL) {}));
+    objc::register_method(view, "update", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) {
         if (void* c = get(self, &GlView::context)) msg<void>(c, "update");
     }));
-    objc::register_method(view, "wantsBestResolutionOpenGLSurface", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) -> bool {
+    objc::register_method(view, "wantsBestResolutionOpenGLSurface", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) -> bool {
         std::lock_guard lock(g_tables_mtx);
         const auto it = g_gl_views.find(self);
         return it != g_gl_views.end() && it->second.best_resolution;
     }));
-    objc::register_method(view, "setWantsBestResolutionOpenGLSurface:", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, bool on) {
+    objc::register_method(view, "setWantsBestResolutionOpenGLSurface:", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, bool on) {
         std::lock_guard lock(g_tables_mtx);
         state_locked(self).best_resolution = on;
     }));
@@ -1216,11 +1534,29 @@ CurrentProfile current_profile() {
     return t_current->pf->core() ? CurrentProfile::kCore : CurrentProfile::kLegacy;
 }
 
+void settle() noexcept {
+    const Context* const c = t_current;
+    if (c && t_mine.context && !c->shown.load(std::memory_order_relaxed)) work_off(egl());
+}
+
+void* current_context() noexcept { return t_current; }
+const void* current_share_group() noexcept { return t_current ? t_current->group.get() : nullptr; }
+uint32_t new_texture_name() { return t_current ? new_name(t_current, egl()->GenTextures) : 0; }
+bool make_context_current(void* context) { return make_current(static_cast<Context*>(context)) == kCGLNoError; }
+
+void before_sleep() noexcept {
+    const Context* const c = t_current;
+    if (c && t_mine.context && (c->helpers.load(std::memory_order_relaxed) > 0 || !c->shown.load(std::memory_order_relaxed))) {
+        work_off(egl());
+    }
+}
+
 void register_opengl_framework(loader::SymbolResolver& resolver, vk::VkContext* vk_ctx) {
+    darwin::set_before_sleep(&before_sleep);
     g_vk = vk_ctx;
     pthread_key_create(&g_thread_key, thread_exit);
     auto reg = [&](const char* name, auto fn) {
-        resolver.register_host_library_symbol("OpenGL", name, reinterpret_cast<void*>(fn));
+        resolver.register_host_library_symbol("OpenGL", name, ::machlator::x86::host_fn(fn));
     };
     reg("_CGLChoosePixelFormat", &cgl_choose_pixel_format);
     reg("_CGLDestroyPixelFormat", &cgl_destroy_pixel_format);
@@ -1249,6 +1585,15 @@ void register_opengl_framework(loader::SymbolResolver& resolver, vk::VkContext* 
     reg("_CGLSetVirtualScreen", &cgl_set_virtual_screen);
     reg("_CGLGetVirtualScreen", &cgl_get_virtual_screen);
     reg("_CGLGetVersion", &cgl_get_version);
+    // up to 10.6: a drawable without a window, the size of the screen, which is what a view made here says it is
+    static void (*const s_full_screen)(void*) = +[](void* context) {
+        static void* const s_view = msg(msg(objc::lookup_class("NSView"), "alloc"), "init");
+        auto* const c = static_cast<Context*>(context);
+        if (c && !c->view) set_view(c, s_view);
+    };
+    reg("_CGLSetFullScreen", +[](void* c) -> int32_t { return s_full_screen(c), 0; });
+    reg("_CGLSetFullScreenOnDisplay", +[](void* c, uint32_t) -> int32_t { return s_full_screen(c), 0; });
+    reg("_CGLTexImageIOSurface2D", &cgl_tex_image_io_surface);
     reg("_CGLErrorString", &cgl_error_string);
     reg("_CGLGetShareGroup", &cgl_get_share_group);
     reg("_CGLSetOption", &cgl_set_option);

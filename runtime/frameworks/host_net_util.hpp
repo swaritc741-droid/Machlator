@@ -44,6 +44,17 @@ bool certificate_names(const uint8_t* der, size_t n, NameAttrs& issuer, NameAttr
 std::string canonical_header_name(std::string_view name);
 bool header_name_equal(std::string_view a, std::string_view b);  // case-insensitive
 
+// What SecTrustSetAnchorCertificates was given: NULL (the system's roots again), an empty array, or anchors.
+enum class SecTrustAnchorSet : uint8_t { kNull, kEmpty, kNonEmpty };
+inline SecTrustAnchorSet sec_trust_anchor_set(const void* anchors, size_t count) {
+    if (!anchors) return SecTrustAnchorSet::kNull;
+    return count ? SecTrustAnchorSet::kNonEmpty : SecTrustAnchorSet::kEmpty;
+}
+// Whether that call makes only its anchors count: any anchor array does, even an empty one; NULL does not.
+inline bool sec_trust_anchors_only_after_set(SecTrustAnchorSet set) {
+    return set != SecTrustAnchorSet::kNull;
+}
+
 // scheme://host[:port]/path of a URL, without user info, query and fragment (those may carry tokens): what the log
 // shows of a request.
 std::string url_for_log(std::string_view url);

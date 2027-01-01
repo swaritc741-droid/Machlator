@@ -68,7 +68,7 @@ TEST(ProgramPath, Inside) {
 
 TEST(Program, Kinds) {
     EXPECT_EQ(kind_of(thin(kArm64, 2)), ProgramKind::kArm64);
-    EXPECT_EQ(kind_of(thin(kX86, 2)), ProgramKind::kOtherCpu);
+    EXPECT_EQ(kind_of(thin(kX86, 2)), ProgramKind::kX86_64);
     EXPECT_EQ(kind_of(thin(kArm64, 6)), ProgramKind::kUnknown);  // a library
     EXPECT_EQ(kind_of("#!/bin/sh\necho\n"), ProgramKind::kScript);
     EXPECT_EQ(kind_of("plain text, long enough"), ProgramKind::kUnknown);
@@ -94,7 +94,7 @@ TEST(Program, Kinds) {
     };
     EXPECT_EQ(kind_of(fat(false, kArm64)), ProgramKind::kArm64);
     EXPECT_EQ(kind_of(fat(true, kArm64)), ProgramKind::kArm64);
-    EXPECT_EQ(kind_of(fat(false, kX86)), ProgramKind::kOtherCpu);
+    EXPECT_EQ(kind_of(fat(false, kX86)), ProgramKind::kX86_64);
     EXPECT_EQ(kind_of(be32(0xCAFEBABE) + be32(52) + std::string(64, '\0')), ProgramKind::kUnknown);  // a Java class
 }
 

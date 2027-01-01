@@ -44,4 +44,23 @@ void hmac(uint32_t algorithm, const void* key, size_t key_length, const void* da
 int32_t pbkdf2(uint32_t algorithm, const char* password, size_t password_length, const uint8_t* salt, size_t salt_length,
                uint32_t prf, uint32_t rounds, uint8_t* key, size_t key_length);
 
+// The ciphers (darwin_cryptor.cpp): CCCrypt, CCCryptorCreate and the rest, by CommonCryptor.h.
+int32_t cryptor_create(uint32_t operation, uint32_t algorithm, uint32_t options, const void* key, size_t key_length, const void* iv,
+                       void** cryptor);
+int32_t cryptor_create_with_mode(uint32_t operation, uint32_t mode, uint32_t algorithm, uint32_t padding, const void* iv,
+                                 const void* key, size_t key_length, const void* tweak, size_t tweak_length, int32_t rounds,
+                                 uint32_t options, void** cryptor);
+// The same as an arm64 program calls it: the arguments past the eighth lie on the stack packed by their size, so that the
+// rounds and the options share eight bytes there.
+int32_t cryptor_create_with_mode_arm64(uint32_t operation, uint32_t mode, uint32_t algorithm, uint32_t padding, const void* iv,
+                                       const void* key, size_t key_length, const void* tweak, size_t tweak_length,
+                                       uint64_t rounds_and_options, void** cryptor);
+int32_t cryptor_update(void* cryptor, const void* in, size_t n, void* out, size_t room, size_t* moved);
+int32_t cryptor_final(void* cryptor, void* out, size_t room, size_t* moved);
+int32_t cryptor_reset(void* cryptor, const void* iv);
+int32_t cryptor_release(void* cryptor);
+size_t cryptor_output_length(void* cryptor, size_t n, bool with_final);
+int32_t crypt(uint32_t operation, uint32_t algorithm, uint32_t options, const void* key, size_t key_length, const void* iv,
+              const void* in, size_t n, void* out, size_t room, size_t* moved);
+
 }  // namespace machlator::darwin::cc

@@ -439,19 +439,19 @@ struct Adapters {  // for a foreign receiver of a method that reads, that change
 // F: a function object without state that answers the method's function, so that the reader in front can call it directly.
 template <typename F, typename Fn>
 struct MethodOf {  // a function with a variable number of arguments: as it is
-    static objc::IMP own() { return reinterpret_cast<objc::IMP>(F{}()); }
+    static objc::IMP own() { return ::machlator::x86::host_fn(F{}()); }
     static Adapters adapters() { return {}; }
 };
 template <typename F, typename R, typename S, typename... A>
 struct MethodOf<F, R (*)(S, objc::SEL, A...)> {
     static R reading(S self, objc::SEL op, A... args) { return F{}()(self, op, readable<A>(args)...); }
     static objc::IMP own() {
-        if constexpr ((kIsContainer<A> || ...)) return reinterpret_cast<objc::IMP>(&reading);
-        else return reinterpret_cast<objc::IMP>(F{}());
+        if constexpr ((kIsContainer<A> || ...)) return ::machlator::x86::host_fn(&reading);
+        else return ::machlator::x86::host_fn(F{}());
     }
     static Adapters adapters() {
-        return {reinterpret_cast<objc::IMP>(&foreign_call<false, R, S, A...>), reinterpret_cast<objc::IMP>(&foreign_call<true, R, S, A...>),
-                reinterpret_cast<objc::IMP>(&foreign_edit<R, S, A...>)};
+        return {::machlator::x86::host_fn(&foreign_call<false, R, S, A...>), ::machlator::x86::host_fn(&foreign_call<true, R, S, A...>),
+                ::machlator::x86::host_fn(&foreign_edit<R, S, A...>)};
     }
 };
 // The method as registered, and its adapter for the classes whose methods read a structure.
@@ -470,9 +470,9 @@ void put_container_method(objc::ObjcClass* cls, const char* sel, objc::IMP own, 
     if (changes && std::find(std::begin(kEditing), std::end(kEditing), name) != std::end(kEditing)) {
         adapter = by.primitive;
     } else if (copies) {
-        adapter = reinterpret_cast<objc::IMP>(&foreign_copy);
+        adapter = ::machlator::x86::host_fn(&foreign_copy);
     } else if (name == "countByEnumeratingWithState:objects:count:") {
-        adapter = reinterpret_cast<objc::IMP>(&foreign_walk);
+        adapter = ::machlator::x86::host_fn(&foreign_walk);
     }
     objc::set_foreign_method(cls, sel, own, adapter);
 }

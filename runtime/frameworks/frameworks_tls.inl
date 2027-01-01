@@ -221,7 +221,7 @@ int32_t ssl_set_trusted_roots(void* ctx, const void* roots, uint8_t replace) {
 void register_secure_transport(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) {
     g_cls_sec_ssl = objc::register_class("MlrSecSSLContext", nsobj);
     auto reg = [&](const char* name, auto fn) {
-        resolver.register_host_library_symbol("Security", name, reinterpret_cast<void*>(fn));
+        resolver.register_host_library_symbol("Security", name, ::machlator::x86::host_fn(fn));
     };
     reg("_SSLCreateContext", &ssl_create);
     reg("_SSLNewContext", &ssl_new);

@@ -63,6 +63,8 @@ RES_DIR = APP_DIR / "src" / "main" / "res"
 LICENSE_FILES = [
     (ROOT / "LICENSE", "LICENSE.txt"),
     (ROOT / "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"),
+    (ROOT / "runtime" / "third_party" / "aarchx" / "LICENSE", "AArchX-LGPL-2.1.txt"),
+    (ROOT / "runtime" / "x86" / "gnu_cxx" / "COPYING.RUNTIME", "GCC-RUNTIME-EXCEPTION-3.1.txt"),
     (ROOT / "runtime" / "third_party" / "lsfg" / "LICENSE", "GPL-3.0.txt"),
     (ROOT / "runtime" / "third_party" / "dxbc" / "LICENSE.md", "DXVK-zlib.txt"),
     (ROOT / "runtime" / "third_party" / "fsr3" / "LICENSE.txt", "AMD-FidelityFX-MIT.txt"),
@@ -258,6 +260,35 @@ def link_and_strip(objs: list[Path], link_flags: list[str], name: str, version_n
     run([CLANGXX, TARGET, "-shared", *[str(o) for o in objs], *link_flags, "-o", unstripped])
     run([LLVM_STRIP, "--strip-unneeded", "-o", out, unstripped])
     print(f">> {name}: {out.stat().st_size} bytes in the APK, symbols in {unstripped}")
+
+
+def build_aarchx(out: Path, version_name: str) -> None:
+    """Compiles and links libocerz.so, the x86_64 guest translator (AArchX core, Android port).
+
+    The sources are in runtime/third_party/aarchx/ (vendored, LGPL-2.1): the modules that translate and run
+    x86_64 code, and mlr_{vm,mem,host}.c, which make them a part of this process (include/ocerz/mlr.h). What the
+    standalone program needs besides is kept with them and left out here. The two .s files are Mach-O assembler
+    syntax and are converted to ELF by the vendored tools/macho2elf.py.
+    """
+    folder = ROOT / "runtime" / "third_party" / "aarchx"
+    base = [*ARCH_FLAGS, "-fPIC", "-w", "-DNDEBUG", "-gline-tables-only", "-fno-omit-frame-pointer",
+            "-fno-emulated-tls", f"-I{folder / 'include'}"]
+    standalone = {"vm", "mem", "loader", "stack", "blocks", "android_bridge", "android_dylib", "android_imports",
+                  "android_objc", "android_run", "android_syscall"}
+    sources = [p for p in sorted((folder / "src").glob("*.c")) if p.stem not in standalone]
+    # CLANGXX is clang++: -x c is what makes it compile the C files as C
+    objs = compile_units(sources, ["-x", "c", "-std=gnu11", "-O2", *base], {}, "aarchx")
+    for name in ("leaf", "abicall"):
+        elf = WORK / f"aarchx_{name}.s"
+        run([sys.executable, str(folder / "tools" / "macho2elf.py"),
+             str(folder / "src" / f"{name}.s"), str(elf)])
+        obj = OBJ_CACHE / "aarchx" / f"{name}.o"
+        obj.parent.mkdir(parents=True, exist_ok=True)
+        run([str(CLANGXX), TARGET, *base, "-Wno-unused-command-line-argument", "-c", str(elf), "-o", str(obj)])
+        objs.append(obj)
+    # The build id: translated code kept on the phone (src/tcache.c) is only used by the build that made it
+    link_and_strip(objs, ["-nostdlib++", "-ldl", "-llog", "-lm", "-Wl,--no-undefined", "-Wl,-z,max-page-size=16384",
+                          "-Wl,--build-id=sha1"], "libocerz.so", version_name, out)
 
 
 def build_lsfg(out: Path, version_name: str) -> None:
@@ -616,6 +647,10 @@ def main() -> int:
     # Lossless.dll, so a build problem or a missing file here can never keep the game from starting.
     build_lsfg(WORK / "lib" / "arm64-v8a" / "libmlr_lsfg.so", version_name)
 
+    # 1e. libocerz.so: the translator of x86_64 code (AArchX). A library of its own, opened with dlopen for an Intel
+    # program only (runtime/x86/guest.cpp): it is LGPL, and nothing of it is in a process with an arm64 game.
+    build_aarchx(WORK / "lib" / "arm64-v8a" / "libocerz.so", version_name)
+
     # 1d. libmlr_steamhost.so: the Steam host of the ":steam" process (android-app/src/main/cpp/steam_host/). It loads
     # Valve's libsteamclient.so, which the player downloads in the launcher; nothing of Valve's is in the APK.
     steam_objs = compile_units(cmake_sources("mlr_steamhost"), common_flags + ["-fvisibility=hidden"], {}, "mlr_steamhost")
@@ -731,8 +766,11 @@ def main() -> int:
     for so in steam_libs.native_for_apk(download=not args.no_download):
         shutil.copy2(so, WORK / "lib" / "arm64-v8a" / so.name)
     native_libs = sorted((WORK / "lib" / "arm64-v8a").glob("*.so"))
-    keystore = ROOT / "work" / "debug.keystore"
+    # MACHLATOR_KEYSTORE: a second checkout signs with the key of the first one, so its APK installs over the other's.
+    keystore = Path(os.environ.get("MACHLATOR_KEYSTORE") or ROOT / "work" / "debug.keystore")
     if not keystore.exists():
+        if os.environ.get("MACHLATOR_KEYSTORE"):
+            sys.exit(f"MACHLATOR_KEYSTORE: {keystore} is missing")
         run([
             KEYTOOL,
             "-genkeypair",

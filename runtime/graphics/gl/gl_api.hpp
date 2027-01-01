@@ -22,6 +22,22 @@ void probe_opengl();
 // context: a game that never draws with OpenGL pays at most for loading libEGL.
 void register_opengl_framework(loader::SymbolResolver& resolver, vk::VkContext* vk_ctx);
 
+// The calling thread's context as the game sees it (a CGLContextObj), and CGLSetCurrentContext without its error code.
+void* current_context() noexcept;
+// Which contexts share their textures with it: the same address for all of them, null without a current one. And a name for a
+// texture of the runtime's own in it, one the game will not use.
+const void* current_share_group() noexcept;
+uint32_t new_texture_name();
+bool make_context_current(void* context);
+
+// For darwin::set_before_sleep: a thread about to sleep hands over what it asked of an OpenGL context that other threads
+// use or may be about to use.
+void before_sleep() noexcept;
+
+// After a shader was compiled or a program linked: in a context that has shown no frame yet the driver has done it when this
+// returns. Another thread may ask for the result through a context of its own next, as games that load on several do.
+void settle() noexcept;
+
 // A gl* function a game imports from OpenGL.framework (or its libGL.dylib) or looks up with dlsym (`lib_base` empty):
 // its host entry point, or a thunk where the Apple and Linux calling conventions differ. nullptr for a name macOS does
 // not export, one the host GL does not implement, or another library (SymbolResolver::set_lazy_provider).

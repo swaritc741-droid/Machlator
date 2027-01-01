@@ -1,6 +1,7 @@
 #include "av_objects.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -11,6 +12,7 @@
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../graphics/gl/gl_video_texture.hpp"
 #include "frameworks_core.hpp"
 
 extern "C" uint8_t darwin_dispatch_main_q[256];
@@ -32,7 +34,7 @@ R msg(const void* obj, const char* sel, A... args) {
 }
 template <typename F>
 void method(ObjcClass* c, const char* sel, F f) {
-    objc::register_method(c, sel, reinterpret_cast<objc::IMP>(f));
+    objc::register_method(c, sel, ::machlator::x86::host_fn(f));
 }
 
 ObjcClass* g_loader_cls = nullptr;
@@ -42,6 +44,8 @@ ObjcClass* g_data_cls = nullptr;
 ObjcClass* g_tap_cls = nullptr;
 ObjcClass* g_tex_cache_cls = nullptr;
 ObjcClass* g_tex_cls = nullptr;
+ObjcClass* g_gl_cache_cls = nullptr;
+ObjcClass* g_gl_tex_cls = nullptr;
 
 // --- AVAssetResourceLoader -------------------------------------------------------------------------------------------
 
@@ -398,7 +402,7 @@ struct TapObj : ObjcObject {
     int64_t time_us = 0, duration_us = 0;
     uint32_t flags = 0;
     ~TapObj() {
-        if (cb.finalize) cb.finalize(this);
+        if (cb.finalize) x86::callable(cb.finalize)(this);
     }
 };
 TapObj* as_tap(void* tap) {
@@ -421,11 +425,11 @@ public:
         d.bits = 32;
         MLR_LOGI(kTag, "movie: sound goes through the game's processing tap (%.0f Hz, %d channel(s))", rate, channels);
         const objc::AutoreleasePoolScope pool;
-        if (t_->cb.prepare) t_->cb.prepare(t_, max_frames, &d);
+        if (t_->cb.prepare) x86::callable(t_->cb.prepare)(t_, max_frames, &d);
     }
     void unprepare() override {
         const objc::AutoreleasePoolScope pool;
-        if (t_->cb.unprepare) t_->cb.unprepare(t_);
+        if (t_->cb.unprepare) x86::callable(t_->cb.unprepare)(t_);
     }
     void process(float* samples, int frames, int channels, int64_t time_us, int64_t duration_us, bool start) override {
         if (!t_->cb.process || frames <= 0 || channels <= 0) return;
@@ -449,7 +453,7 @@ public:
         uint32_t flags_out = 0;
         {
             const objc::AutoreleasePoolScope pool;
-            t_->cb.process(t_, frames, t_->flags, list, &got, &flags_out);
+            x86::callable(t_->cb.process)(t_, frames, t_->flags, list, &got, &flags_out);
         }
         t_->frames = 0;
         // What the tap left in the buffers is played; a buffer it emptied (or frames it did not give) is silence.
@@ -505,6 +509,38 @@ struct CvTextureObj : ObjcObject {
     }
 };
 
+// CVOpenGLTextureCache: the same, with textures of an OpenGL context.
+struct GlTexturePool {
+    struct Entry {
+        uint32_t name;
+        int width, height;
+    };
+    void* context = nullptr;
+    std::mutex m;
+    std::vector<Entry> idle;
+    ~GlTexturePool() {
+        for (const Entry& e : idle) gfx::gl::drop_video_texture(context, e.name);
+    }
+};
+struct GlTextureCacheObj : ObjcObject {
+    std::shared_ptr<GlTexturePool> pool = std::make_shared<GlTexturePool>();
+};
+struct GlCvTextureObj : ObjcObject {
+    GlTexturePool::Entry e{};
+    std::shared_ptr<GlTexturePool> pool;
+    ~GlCvTextureObj() {
+        if (!e.name) return;
+        {
+            std::lock_guard<std::mutex> lk(pool->m);
+            if (pool->idle.size() < 4) {
+                pool->idle.push_back(e);
+                return;
+            }
+        }
+        gfx::gl::drop_video_texture(pool->context, e.name);
+    }
+};
+
 }  // namespace
 
 void register_av_object_classes(ObjcClass* nsobject_class) {
@@ -512,6 +548,8 @@ void register_av_object_classes(ObjcClass* nsobject_class) {
     g_tap_cls = objc::register_class("__MTAudioProcessingTap", nsobject_class, sizeof(TapObj));
     g_tex_cache_cls = objc::register_class("__CVMetalTextureCache", nsobject_class, sizeof(TextureCacheObj));
     g_tex_cls = objc::register_class("__CVMetalTexture", nsobject_class, sizeof(CvTextureObj));
+    g_gl_cache_cls = objc::register_class("__CVOpenGLTextureCache", nsobject_class, sizeof(GlTextureCacheObj));
+    g_gl_tex_cls = objc::register_class("__CVOpenGLTexture", nsobject_class, sizeof(GlCvTextureObj));
 }
 
 ObjcObject* make_resource_loader(ObjcObject* url) {
@@ -531,7 +569,7 @@ int32_t audio_tap_create(void*, const void* callbacks, uint32_t flags, void** ou
     if (!callbacks || !g_tap_cls) return -50;
     auto* t = objc::make_object<TapObj>(g_tap_cls);
     std::memcpy(&t->cb, callbacks, sizeof(TapCallbacks));
-    if (t->cb.init) t->cb.init(t, t->cb.client_info, &t->storage);
+    if (t->cb.init) x86::callable(t->cb.init)(t, t->cb.client_info, &t->storage);
     MLR_LOGI(kTag, "MTAudioProcessingTapCreate: tap %p (%s)", static_cast<void*>(t), (flags & 1) ? "before the mix" : "after the mix");
     *out = t;
     return 0;
@@ -651,5 +689,77 @@ void* metal_texture_of(void* cv_texture) {
 
 // CoreVideo drops what nobody uses here. The few idle textures are the next pictures' (games flush before each one).
 void metal_texture_cache_flush(void*, uint64_t) {}
+
+int32_t gl_texture_cache_create(void*, void*, void* context, void*, void*, void** out) {
+    if (!out) return -6661;  // kCVReturnInvalidArgument
+    *out = nullptr;
+    if (!context || !g_gl_cache_cls) return -6661;
+    auto* c = objc::make_object<GlTextureCacheObj>(g_gl_cache_cls);
+    c->pool->context = context;
+    MLR_LOGI(kTag, "CVOpenGLTextureCacheCreate: cache %p for the context %p", static_cast<void*>(c), context);
+    *out = c;
+    return 0;
+}
+
+int32_t gl_texture_from_image(void*, void* cache, void* image, void*, void** out) {
+    if (!out) return -6661;
+    *out = nullptr;
+    auto* c = static_cast<GlTextureCacheObj*>(cache);
+    PixelBufferView v;
+    pixel_buffer_ready(image);
+    if (!c || c->isa != g_gl_cache_cls || !pixel_buffer_view(image, &v)) return -6661;
+    static std::atomic<int> s_logged{0};
+    if (v.planes != 0) {
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGE(kTag, "CVOpenGLTextureCacheCreateTextureFromImage: a '%c%c%c%c' picture is not one OpenGL takes", char(v.format >> 24),
+                     char(v.format >> 16), char(v.format >> 8), char(v.format));
+        }
+        return -6683;  // kCVReturnPixelBufferNotOpenGLCompatible
+    }
+    GlTexturePool::Entry e{0, v.width, v.height};
+    {
+        std::lock_guard<std::mutex> lk(c->pool->m);
+        auto& idle = c->pool->idle;
+        for (auto it = idle.begin(); it != idle.end(); ++it) {
+            if (it->width != v.width || it->height != v.height) continue;
+            e = *it;
+            idle.erase(it);
+            break;
+        }
+    }
+    const uint32_t had = e.name;
+    e.name = gfx::gl::put_video_picture(c->pool->context, had, e.width, e.height, v.width, v.height, v.base[0], v.stride[0]);
+    if (!e.name) {
+        gfx::gl::drop_video_texture(c->pool->context, had);
+        return -6662;  // kCVReturnAllocationFailed
+    }
+    if (!had && s_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+        MLR_LOGI(kTag, "CVOpenGLTexture %u: %dx%d, BGRA, a rectangle texture", e.name, v.width, v.height);
+    }
+    auto* t = objc::make_object<GlCvTextureObj>(g_gl_tex_cls);
+    t->e = e;
+    t->pool = c->pool;
+    *out = t;
+    return 0;
+}
+
+uint32_t gl_texture_name(void* cv_texture) {
+    auto* t = static_cast<GlCvTextureObj*>(cv_texture);
+    return t && t->isa == g_gl_tex_cls ? t->e.name : 0;
+}
+
+// In pixels, as a rectangle texture is addressed; the picture's first row is row 0.
+void gl_texture_corners(void* cv_texture, float* lower_left, float* lower_right, float* upper_right, float* upper_left) {
+    auto* t = static_cast<GlCvTextureObj*>(cv_texture);
+    const bool ours = t && t->isa == g_gl_tex_cls;
+    const float w = ours ? static_cast<float>(t->e.width) : 0.0f, h = ours ? static_cast<float>(t->e.height) : 0.0f;
+    const auto put = [](float* at, float x, float y) {
+        if (at) at[0] = x, at[1] = y;
+    };
+    put(lower_left, 0, h);
+    put(lower_right, w, h);
+    put(upper_right, w, 0);
+    put(upper_left, 0, 0);
+}
 
 }  // namespace machlator::frameworks::av

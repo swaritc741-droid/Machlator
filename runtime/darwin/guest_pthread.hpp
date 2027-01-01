@@ -7,6 +7,7 @@
 #include <pthread.h>
 
 #include <cstdint>
+#include <vector>
 
 namespace machlator::darwin {
 
@@ -20,6 +21,8 @@ pthread_t guest_of_host(pthread_t host);
 // or the thread has ended.
 uint32_t guest_port(pthread_t t);
 void guest_set_port(pthread_t t, uint32_t port);
+// The kernel's numbers of the program's running threads: those it made, and others that run its code (pthread_self).
+std::vector<uint32_t> program_threads();
 
 }  // namespace machlator::darwin
 

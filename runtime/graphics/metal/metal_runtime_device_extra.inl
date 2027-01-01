@@ -32,9 +32,9 @@ void run_handler(void* raw) {
         objc::AutoreleasePoolScope pool;
         void* fn = static_cast<Block*>(h->block)->invoke;
         if (h->reflection) {
-            reinterpret_cast<void (*)(void*, void*, void*, void*)>(fn)(h->block, h->object, nullptr, h->error);
+            ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*, void*, void*)>(fn))(h->block, h->object, nullptr, h->error);
         } else {
-            reinterpret_cast<void (*)(void*, void*, void*)>(fn)(h->block, h->object, h->error);
+            ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*, void*)>(fn))(h->block, h->object, h->error);
         }
     }
     darwin_Block_release(h->block);
@@ -62,31 +62,31 @@ void register_completion_handlers() {
     using objc::IMP;
     using objc::SEL;
     objc::register_method(g_cls_device, "newLibraryWithSource:options:completionHandler:",
-        reinterpret_cast<IMP>(+[](void* dev, SEL, void* src, void* opts, void* block) {
+        ::machlator::x86::host_fn(+[](void* dev, SEL, void* src, void* opts, void* block) {
             void* err = nullptr;
             void* lib = send(dev, "newLibraryWithSource:options:error:", src, opts, &err);
             call_handler(block, lib, err, false, "newLibraryWithSource");
         }));
     objc::register_method(g_cls_device, "newRenderPipelineStateWithDescriptor:completionHandler:",
-        reinterpret_cast<IMP>(+[](void* dev, SEL, void* desc, void* block) {
+        ::machlator::x86::host_fn(+[](void* dev, SEL, void* desc, void* block) {
             void* err = nullptr;
             void* pso = send(dev, "newRenderPipelineStateWithDescriptor:error:", desc, &err);
             call_handler(block, pso, err, false, "newRenderPipelineState");
         }));
     objc::register_method(g_cls_device, "newRenderPipelineStateWithDescriptor:options:completionHandler:",
-        reinterpret_cast<IMP>(+[](void* dev, SEL, void* desc, uint64_t, void* block) {
+        ::machlator::x86::host_fn(+[](void* dev, SEL, void* desc, uint64_t, void* block) {
             void* err = nullptr;
             void* pso = send(dev, "newRenderPipelineStateWithDescriptor:error:", desc, &err);
             call_handler(block, pso, err, true, "newRenderPipelineState");
         }));
     objc::register_method(g_cls_device, "newComputePipelineStateWithFunction:completionHandler:",
-        reinterpret_cast<IMP>(+[](void* dev, SEL, void* fn, void* block) {
+        ::machlator::x86::host_fn(+[](void* dev, SEL, void* fn, void* block) {
             void* err = nullptr;
             void* pso = send(dev, "newComputePipelineStateWithFunction:error:", fn, &err);
             call_handler(block, pso, err, false, "newComputePipelineState");
         }));
     objc::register_method(g_cls_device, "newComputePipelineStateWithDescriptor:options:completionHandler:",
-        reinterpret_cast<IMP>(+[](void* dev, SEL, void* desc, uint64_t opts, void* block) {
+        ::machlator::x86::host_fn(+[](void* dev, SEL, void* desc, uint64_t opts, void* block) {
             void* err = nullptr;
             void* pso = send(dev, "newComputePipelineStateWithDescriptor:options:reflection:error:", desc, opts,
                              static_cast<void**>(nullptr), &err);
@@ -94,7 +94,7 @@ void register_completion_handlers() {
         }));
     // Over the one of rt::register_classes, which runs the handler inside the call (see above).
     objc::register_method(g_cls_library, "newFunctionWithName:constantValues:completionHandler:",
-        reinterpret_cast<IMP>(+[](void* lib, SEL, void* name, void* values, void* block) {
+        ::machlator::x86::host_fn(+[](void* lib, SEL, void* name, void* values, void* block) {
             void* err = nullptr;
             void* fn = send(lib, "newFunctionWithName:constantValues:error:", name, values, &err);
             call_handler(block, fn, err, false, "newFunctionWithName");
@@ -183,8 +183,8 @@ struct Prop;
 template <typename T, typename V, V T::*Field>
 struct Prop<Field> {
     static void add(objc::ObjcClass* c, const char* getter, const char* setter) {
-        objc::register_method(c, getter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL) -> V { return d ? d->*Field : V{}; }));
-        objc::register_method(c, setter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL, V v) { if (d) d->*Field = v; }));
+        objc::register_method(c, getter, ::machlator::x86::host_fn(+[](T* d, objc::SEL) -> V { return d ? d->*Field : V{}; }));
+        objc::register_method(c, setter, ::machlator::x86::host_fn(+[](T* d, objc::SEL, V v) { if (d) d->*Field = v; }));
     }
 };
 
@@ -202,7 +202,7 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
 
     objc::ObjcClass* arg = new_class("MTLArgumentDescriptor", sizeof(ArgumentDesc));
     objc::register_method(arg, "init", default_init_imp<ArgumentDesc>());
-    objc::register_class_method(arg, "argumentDescriptor", reinterpret_cast<IMP>(+[](objc::ObjcClass* c, SEL) -> void* {
+    objc::register_class_method(arg, "argumentDescriptor", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, SEL) -> void* {
         return objc::autorelease_object(alloc_with_defaults<ArgumentDesc>(c));
     }));
     Prop<&ArgumentDesc::data_type>::add(arg, "dataType", "setDataType:");
@@ -211,7 +211,7 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
     Prop<&ArgumentDesc::access>::add(arg, "access", "setAccess:");
     Prop<&ArgumentDesc::texture_type>::add(arg, "textureType", "setTextureType:");
     Prop<&ArgumentDesc::constant_block_alignment>::add(arg, "constantBlockAlignment", "setConstantBlockAlignment:");
-    objc::register_method(g_cls_device, "newArgumentEncoderWithArguments:", reinterpret_cast<IMP>(&new_encoder_with_arguments));
+    objc::register_method(g_cls_device, "newArgumentEncoderWithArguments:", ::machlator::x86::host_fn(&new_encoder_with_arguments));
 
     // Counter samples: no counter set (-counterSets nil, -supportsCounterSampling: NO), so nothing to sample. The classes
     // exist for a game that names them; a sample buffer is refused with an error.
@@ -219,10 +219,10 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
     Prop<&CounterBufferDesc::counter_set>::add(csb, "counterSet", "setCounterSet:");
     Prop<&CounterBufferDesc::storage_mode>::add(csb, "storageMode", "setStorageMode:");
     Prop<&CounterBufferDesc::sample_count>::add(csb, "sampleCount", "setSampleCount:");
-    objc::register_method(csb, "setLabel:", reinterpret_cast<IMP>(&objc::unkept_arg_method));
-    objc::register_method(g_cls_device, "counterSets", reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return nullptr; }));
+    objc::register_method(csb, "setLabel:", ::machlator::x86::host_fn(&objc::unkept_arg_method));
+    objc::register_method(g_cls_device, "counterSets", ::machlator::x86::host_fn(+[](void*, SEL) -> void* { return nullptr; }));
     objc::register_method(g_cls_device, "newCounterSampleBufferWithDescriptor:error:",
-        reinterpret_cast<IMP>(+[](void*, SEL, void*, void** err) -> void* {
+        ::machlator::x86::host_fn(+[](void*, SEL, void*, void** err) -> void* {
             MLR_LOGW(kTag, "newCounterSampleBufferWithDescriptor: no GPU counters here (nil and an error)");
             if (err) *err = make_ns_error("MTLCounterErrorDomain", 2, "GPU counters are not available");
             return nullptr;
@@ -237,13 +237,13 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
         return make_ns_error("MTLLibraryErrorDomain", 3 /* MTLLibraryErrorCompileFailure */, "tile functions are not supported");
     };
     objc::register_method(g_cls_device, "newRenderPipelineStateWithTileDescriptor:options:reflection:error:",
-        reinterpret_cast<IMP>(+[](void*, SEL, void*, uint64_t, void**, void** err) -> void* {
+        ::machlator::x86::host_fn(+[](void*, SEL, void*, uint64_t, void**, void** err) -> void* {
             void* e = s_no_tiles();
             if (err) *err = e;
             return nullptr;
         }));
     objc::register_method(g_cls_device, "newRenderPipelineStateWithTileDescriptor:options:completionHandler:",
-        reinterpret_cast<IMP>(+[](void*, SEL, void*, uint64_t, void* block) { call_handler(block, nullptr, s_no_tiles(), true, "Tile pipeline"); }));
+        ::machlator::x86::host_fn(+[](void*, SEL, void*, uint64_t, void* block) { call_handler(block, nullptr, s_no_tiles(), true, "Tile pipeline"); }));
     // The names a game compares a counter set's with, in Apple's texts: weak imports, read without asking for null.
     static const std::pair<const char*, const char*> kCounterNames[] = {
         {"_MTLCommonCounterSetTimestamp", "timestamp"}, {"_MTLCommonCounterSetStageUtilization", "stageutilization"},
@@ -269,7 +269,7 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
     }
     // -[MTLDevice getDefaultSamplePositions:count:]: the standard places, the same as Vulkan's.
     objc::register_method(g_cls_device, "getDefaultSamplePositions:count:",
-        reinterpret_cast<IMP>(+[](void*, SEL, float (*out)[2], uint64_t count) {
+        ::machlator::x86::host_fn(+[](void*, SEL, float (*out)[2], uint64_t count) {
             static const uint8_t k1[][2] = {{8, 8}}, k2[][2] = {{12, 12}, {4, 4}}, k4[][2] = {{6, 2}, {14, 6}, {2, 10}, {10, 14}},
                 k8[][2] = {{9, 5}, {7, 11}, {13, 9}, {5, 3}, {3, 13}, {1, 7}, {11, 15}, {15, 1}};
             const auto* const at = count == 1 ? k1 : count == 2 ? k2 : count == 4 ? k4 : count == 8 ? k8 : nullptr;
@@ -280,7 +280,7 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
         }));
     // Both clocks of the pair are the one the runtime gives everywhere (mach_absolute_time, GPUStartTime).
     objc::register_method(g_cls_device, "sampleTimestamps:gpuTimestamp:",
-        reinterpret_cast<IMP>(+[](void*, SEL, uint64_t* cpu, uint64_t* gpu) {
+        ::machlator::x86::host_fn(+[](void*, SEL, uint64_t* cpu, uint64_t* gpu) {
             timespec ts{};
             clock_gettime(CLOCK_MONOTONIC, &ts);
             const uint64_t ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
@@ -290,10 +290,10 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
 
     // A blit pass descriptor carries counter sample attachments only.
     objc::ObjcClass* bpd = new_class("MTLBlitPassDescriptor", sizeof(objc::ObjcObject));
-    objc::register_class_method(bpd, "blitPassDescriptor", reinterpret_cast<IMP>(+[](objc::ObjcClass* c, SEL) -> void* {
+    objc::register_class_method(bpd, "blitPassDescriptor", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, SEL) -> void* {
         return objc::autorelease_object(objc::alloc_object(c, sizeof(objc::ObjcObject)));
     }));
-    objc::register_method(bpd, "sampleBufferAttachments", reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return nullptr; }));
+    objc::register_method(bpd, "sampleBufferAttachments", ::machlator::x86::host_fn(+[](void*, SEL) -> void* { return nullptr; }));
 
     // Read by -[MTLCaptureManager startCaptureWithDescriptor:error:], which answers NO.
     objc::ObjcClass* cap = new_class("MTLCaptureDescriptor", sizeof(CaptureDesc));
@@ -305,72 +305,112 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
     // Residency sets: every resource is resident for its whole life here (useResource: / useHeap: have nothing to do
     // either), so there is no set to make. The error is written: a caller may read it without having cleared it.
     objc::register_method(g_cls_device, "newResidencySetWithDescriptor:error:",
-        reinterpret_cast<IMP>(+[](void*, SEL, void*, void** err) -> void* {
+        ::machlator::x86::host_fn(+[](void*, SEL, void*, void** err) -> void* {
             if (err) *err = nullptr;
             MLR_LOGI(kTag, "newResidencySetWithDescriptor: nil (every resource is always resident here)");
             return nullptr;
         }));
     for (const char* s : {"addResidencySet:", "removeResidencySet:"}) {
-        objc::register_method(objc::lookup_class("MlrMTLCommandQueue"), s, reinterpret_cast<IMP>(+[](void*, SEL, void*) {}));
+        objc::register_method(objc::lookup_class("MlrMTLCommandQueue"), s, ::machlator::x86::host_fn(+[](void*, SEL, void*) {}));
     }
-    objc::register_method(g_cls_cmd_buf, "useResidencySet:", reinterpret_cast<IMP>(+[](void*, SEL, void*) {}));
+    objc::register_method(g_cls_cmd_buf, "useResidencySet:", ::machlator::x86::host_fn(+[](void*, SEL, void*) {}));
     objc::register_method(g_cls_render_enc, "useHeap:stages:", MLR_ENC_IMP(+[](void*, SEL, void*, uint64_t) {}));
 
     // Where the GPU sits among several: one, built in.
     for (const char* s : {"peerGroupID", "location", "locationNumber", "maxTransferRate"}) {
-        objc::register_method(g_cls_device, s, reinterpret_cast<IMP>(+[](void*, SEL) -> uint64_t { return 0; }));
+        objc::register_method(g_cls_device, s, ::machlator::x86::host_fn(+[](void*, SEL) -> uint64_t { return 0; }));
     }
     for (const char* s : {"peerIndex", "peerCount"}) {
-        objc::register_method(g_cls_device, s, reinterpret_cast<IMP>(+[](void*, SEL) -> uint32_t { return 0; }));
+        objc::register_method(g_cls_device, s, ::machlator::x86::host_fn(+[](void*, SEL) -> uint32_t { return 0; }));
     }
-    objc::register_method(g_cls_device, "supportsFunctionPointersFromRender", reinterpret_cast<IMP>(&dev_ret_false));
+    objc::register_method(g_cls_device, "supportsFunctionPointersFromRender", ::machlator::x86::host_fn(&dev_ret_false));
 
     // Textures: where a view starts in its parent (parentTexture, itself perhaps a view: not where it starts in the image),
     // where a buffer's texture starts in the buffer.
-    objc::register_method(g_cls_texture, "parentRelativeLevel", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->parent_level : 0; }));
-    objc::register_method(g_cls_texture, "parentRelativeSlice", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->parent_slice : 0; }));
-    objc::register_method(g_cls_texture, "bufferOffset", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->buf_off : 0; }));
-    objc::register_method(g_cls_texture, "bufferBytesPerRow", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->buf_bpr : 0; }));
-    for (const char* s : {"iosurface", "remoteStorageTexture"}) {
-        objc::register_method(g_cls_texture, s, reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return nullptr; }));
-    }
-    objc::register_method(g_cls_texture, "iosurfacePlane", reinterpret_cast<IMP>(+[](void*, SEL) -> uint64_t { return 0; }));
+    objc::register_method(g_cls_texture, "parentRelativeLevel", ::machlator::x86::host_fn(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->parent_level : 0; }));
+    objc::register_method(g_cls_texture, "parentRelativeSlice", ::machlator::x86::host_fn(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->parent_slice : 0; }));
+    objc::register_method(g_cls_texture, "bufferOffset", ::machlator::x86::host_fn(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->buf_off : 0; }));
+    objc::register_method(g_cls_texture, "bufferBytesPerRow", ::machlator::x86::host_fn(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->buf_bpr : 0; }));
+    objc::register_method(g_cls_texture, "remoteStorageTexture", ::machlator::x86::host_fn(+[](void*, SEL) -> void* { return nullptr; }));
+    static const auto of_surface = [](const MlrMTLTexture* t) {
+        while (t && !t->iosurface) t = t->parent;
+        return t;
+    };
+    objc::register_method(g_cls_texture, "iosurface", ::machlator::x86::host_fn(+[](MlrMTLTexture* t, SEL) -> void* {
+        const MlrMTLTexture* const s = of_surface(t);
+        return s ? s->iosurface : nullptr;
+    }));
+    objc::register_method(g_cls_texture, "iosurfacePlane", ::machlator::x86::host_fn(+[](MlrMTLTexture* t, SEL) -> uint64_t {
+        const MlrMTLTexture* const s = of_surface(t);
+        return s ? s->iosurface_plane : 0;
+    }));
+    // A texture over a plane of an IOSurface: one image for each plane, kept by the surface, so all textures made over it show
+    // the same picture, as they do on a Mac. The surface's memory for the CPU is not that picture. Deus Ex: Mankind Divided
+    // draws into such textures and puts them on the screen itself; it never looks at the memory.
+    objc::register_method(g_cls_device, "newTextureWithDescriptor:iosurface:plane:",
+        ::machlator::x86::host_fn(+[](MlrMTLDevice* dev, SEL, MlrMTLTextureDescriptor* desc, objc::ObjcObject* surface, uint64_t plane) -> void* {
+            objc::ObjcObject** const place = desc ? frameworks::io_surface_texture(surface, plane) : nullptr;
+            if (!place) {
+                MLR_LOGW(kTag, "newTextureWithDescriptor:iosurface:plane: %llu: nil (no such surface or plane)", static_cast<unsigned long long>(plane));
+                return nullptr;
+            }
+            static std::mutex s_mtx;
+            std::lock_guard lock(s_mtx);
+            auto* image = static_cast<MlrMTLTexture*>(*place);
+            if (image && (image->width != desc->width || image->height != desc->height || image->texture_type != desc->texture_type)) {
+                objc::release_object(std::exchange(image, nullptr));  // the bytes in another shape: not kept here
+            }
+            if (!image) image = static_cast<MlrMTLTexture*>(dev_new_texture(dev, nullptr, desc));
+            *place = image;
+            if (!image) return nullptr;
+            static std::atomic<uint32_t> s_logs{0};
+            if (s_logs.fetch_add(1, std::memory_order_relaxed) < 4) {
+                MLR_LOGI(kTag, "Texture %llux%llu %s over an IOSurface: an image of its own, the surface's bytes for the CPU are not it (first 4 logged)",
+                         static_cast<unsigned long long>(desc->width), static_cast<unsigned long long>(desc->height),
+                         mtl_pixel_format_name(desc->pixel_format));
+            }
+            MlrMTLTexture* const t = heap_twin_of(image, desc);
+            objc::retain_object(surface);
+            t->iosurface = surface;
+            t->iosurface_plane = plane;
+            return t;
+        }));
 
     // Compile options newer than fast math: like it, they do not change what the MSL compiler makes. What Relaxed and Safe
     // promise about not-a-number and the infinities is a mode of the whole run (kTranslatorAbHonestNan).
     if (objc::ObjcClass* co = objc::lookup_class("MTLCompileOptions")) {
-        objc::register_method(co, "setPreserveInvariance:", reinterpret_cast<IMP>(+[](void*, SEL, bool) {}));
-        objc::register_method(co, "setMathMode:", reinterpret_cast<IMP>(+[](void*, SEL, int64_t) {}));
-        objc::register_method(co, "setMathFloatingPointFunctions:", reinterpret_cast<IMP>(+[](void*, SEL, int64_t) {}));
+        objc::register_method(co, "setPreserveInvariance:", ::machlator::x86::host_fn(+[](void*, SEL, bool) {}));
+        objc::register_method(co, "setMathMode:", ::machlator::x86::host_fn(+[](void*, SEL, int64_t) {}));
+        objc::register_method(co, "setMathFloatingPointFunctions:", ::machlator::x86::host_fn(+[](void*, SEL, int64_t) {}));
     }
 
     // CALayer: geometry (the layer covers the screen, in points), its delegate (the view it belongs to; not kept alive)
     // and the colour space it was given.
     struct Rect { double x, y, w, h; };
     for (const char* s : {"bounds", "frame"}) {
-        objc::register_method(g_cls_layer, s, reinterpret_cast<IMP>(+[](void*, SEL) -> Rect {
+        objc::register_method(g_cls_layer, s, ::machlator::x86::host_fn(+[](void*, SEL) -> Rect {
             const auto dc = frameworks::get_display_config();
             return Rect{0.0, 0.0, static_cast<double>(dc.width), static_cast<double>(dc.height)};
         }));
     }
-    objc::register_method(g_cls_layer, "delegate", reinterpret_cast<IMP>(+[](MlrCAMetalLayer* l, SEL) -> void* {
+    objc::register_method(g_cls_layer, "delegate", ::machlator::x86::host_fn(+[](MlrCAMetalLayer* l, SEL) -> void* {
         void* d = l && l->delegate ? objc::weak_load_retained(l->delegate) : nullptr;
         return d ? objc::autorelease_object(static_cast<objc::ObjcObject*>(d)) : nullptr;
     }));
-    objc::register_method(g_cls_layer, "setDelegate:", reinterpret_cast<IMP>(+[](MlrCAMetalLayer* l, SEL, void* d) {
+    objc::register_method(g_cls_layer, "setDelegate:", ::machlator::x86::host_fn(+[](MlrCAMetalLayer* l, SEL, void* d) {
         if (!l) return;
         if (!l->delegate) l->delegate = new void*(nullptr);
         objc::weak_store(l->delegate, d);
     }));
     // Layer tree: every layer covers the Android surface, so a sublayer needs no parent to be seen. ANGLE's Metal
     // back end (Astro Duel 2, SDL 3 on ANGLE) puts a CAMetalLayer of its own into the view's backing layer.
-    objc::register_method(g_cls_layer, "addSublayer:", reinterpret_cast<IMP>(&objc::unkept_arg_method));
-    objc::register_method(g_cls_layer, "removeFromSuperlayer", reinterpret_cast<IMP>(+[](void*, SEL) {}));
-    objc::register_method(g_cls_layer, "superlayer", reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return nullptr; }));
-    objc::register_method(g_cls_layer, "setNeedsDisplayOnBoundsChange:", reinterpret_cast<IMP>(+[](void*, SEL, bool) {}));
-    objc::register_method(g_cls_layer, "name", reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return nullptr; }));
-    objc::register_method(g_cls_layer, "setName:", reinterpret_cast<IMP>(&objc::unkept_arg_method));
-    objc::register_method(g_cls_layer, "colorspace", reinterpret_cast<IMP>(+[](MlrCAMetalLayer* l, SEL) -> void* { return l ? l->colorspace : nullptr; }));
+    objc::register_method(g_cls_layer, "addSublayer:", ::machlator::x86::host_fn(&objc::unkept_arg_method));
+    objc::register_method(g_cls_layer, "removeFromSuperlayer", ::machlator::x86::host_fn(+[](void*, SEL) {}));
+    objc::register_method(g_cls_layer, "superlayer", ::machlator::x86::host_fn(+[](void*, SEL) -> void* { return nullptr; }));
+    objc::register_method(g_cls_layer, "setNeedsDisplayOnBoundsChange:", ::machlator::x86::host_fn(+[](void*, SEL, bool) {}));
+    objc::register_method(g_cls_layer, "name", ::machlator::x86::host_fn(+[](void*, SEL) -> void* { return nullptr; }));
+    objc::register_method(g_cls_layer, "setName:", ::machlator::x86::host_fn(&objc::unkept_arg_method));
+    objc::register_method(g_cls_layer, "colorspace", ::machlator::x86::host_fn(+[](MlrCAMetalLayer* l, SEL) -> void* { return l ? l->colorspace : nullptr; }));
 }
 
 }  // namespace devextra

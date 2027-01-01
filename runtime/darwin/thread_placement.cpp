@@ -81,11 +81,13 @@ std::atomic<bool> g_compile_rest{false};  // written by mlr-place: the phone is 
 
 // Written by mlr-place, read by everyone.
 std::atomic<int> g_frame_tids[kMaxFrameThreads];
+std::atomic<int> g_lead_tid{0};  // the thread that has the fastest core for itself; while a game loads it is no frame thread
 std::atomic<bool> g_boosting{false};
 std::atomic<int> g_boost_level{0};
 std::atomic<bool> g_clamp_ok{false};  // sched_setattr may be called in this process (probe_clock_floor)
 std::atomic<int64_t> g_target_ns{0};
 std::vector<int> g_app_tids;  // sorted; written once in start()
+std::string g_start_name;     // of the thread the game is started on: what a thread it never names is called
 std::atomic<bool> g_app_tids_ready{false};
 
 std::mutex g_mtx;
@@ -155,6 +157,22 @@ int probe_clock_floor() {
         if (errno != EINTR) return errno;
     }
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+// What the system lets each class of cores run at now: lower than the cores can do while it cools or spares the phone.
+std::vector<uint64_t> allowed_clocks() {
+    std::vector<uint64_t> out;
+    for (const CoreClass& c : core_classes()) {
+        uint64_t khz = 0;
+        char path[80], b[24] = {};
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", __builtin_ctzll(c.cores));
+        if (const int fd = open(path, O_RDONLY | O_CLOEXEC); fd >= 0) {
+            if (read(fd, b, sizeof(b) - 1) > 0) khz = std::strtoull(b, nullptr, 10);
+            close(fd);
+        }
+        out.push_back(khz);
+    }
+    return out;
 }
 
 int64_t thread_cpu_ns(int tid) {
@@ -262,18 +280,33 @@ private:
                 boost_.pause();
                 apply_floor();
                 g_compile_rest.store(false, std::memory_order_relaxed);
+            }
+            const bool solo = solo_.solo;
+            const bool changed = judge_solo(now) != solo;
+            if (changed || was || (solo_.solo && ++since_scan_ >= kScanEveryTicks)) {
+                since_scan_ = 0;
                 scan(now);
             }
             last_ns_ = now;
             rebase_frame_clocks();
             return;
         }
-        if (judge_compilers(now, was) || !was || ++since_scan_ >= kScanEveryTicks) {
+        if (!was) solo_ = {};
+        if (judge_compilers(now, was) || !was || std::exchange(rescan_, false) || ++since_scan_ >= kScanEveryTicks) {
             since_scan_ = 0;
             scan(now);
         }
         judge(drawn, now);
         last_ns_ = now;
+    }
+
+    // Whether a loading game waits for its main thread alone (SoloJudge).
+    bool judge_solo(int64_t now) {
+        const int tid = g_main_tid.load(std::memory_order_relaxed);
+        const int64_t cpu = tid ? thread_cpu_ns(tid) : -1;
+        const int64_t before = std::exchange(solo_cpu_, cpu), since = std::exchange(solo_ns_, now);
+        if (cpu < 0 || before < 0 || since == 0 || now <= since) return solo_.solo;
+        return solo_.tick(static_cast<double>(cpu - before) / static_cast<double>(now - since));
     }
 
     // Which threads of the game do nothing but compile, and whether that has to spare the phone. True = it changed.
@@ -335,6 +368,7 @@ private:
             t.app = is_app_thread(tid);
             t.before = s.role;
             t.compiles = is_compile_thread(tid);
+            t.unnamed = s.name == g_start_name;
             t.frame_name = s.name.rfind("GameThread", 0) == 0;
             for (const std::string& p : prefixes) t.frame_name |= s.name.rfind(p, 0) == 0;
             for (const auto& c : g_commit_tids) t.commits |= c.load(std::memory_order_relaxed) == tid;
@@ -370,6 +404,10 @@ private:
         const CoreMask allowed = get_cores(0);
         const Masks masks = playing_ ? pick_masks(core_classes(), allowed, busy_frame) : Masks{masks_.frame & allowed};
         remember(masks);
+        busy_frame_ = busy_frame;
+        choose_lead(allowed);
+        const CoreMask free = free_cores(allowed, lead_);
+        if (free != allowed && !ours(free)) masks_seen_.push_back(free);
         const CoreMask compile = playing_ ? game_compile_cores(core_classes(), allowed, masks.frame, heat_.sparing) : 0;
         // New frame threads are named to the others before they are bound: what they create from now on resets itself.
         int n = 0;
@@ -385,11 +423,11 @@ private:
             const ThreadInfo& t = threads[i];
             Seen& s = seen_[t.tid];
             const Role role = roles[i];
-            CoreMask want = role == Role::kFrame        ? masks.frame
+            CoreMask want = role == Role::kFrame        ? frame_cores(t.tid)
                             : role == Role::kHelper     ? masks.helper
                             : role == Role::kBackground ? (t.compiles ? compile : masks.background)
-                                                        : 0;
-            if (want == 0) want = allowed;
+                                                        : free;
+            if (want == 0) want = t.tid == lead_tid_ ? lead_ : free;
             const CoreMask cur = get_cores(t.tid);
             // A mask that is neither the process's nor one of ours is a choice of someone else (the shader compile
             // threads): left alone. A free thread with one of ours inherited it.
@@ -402,7 +440,7 @@ private:
                 }
             }
             s.compile = role == Role::kBackground && t.compiles ? want : 0;
-            if (role != Role::kFrame && (s.floor != 0 || (s.role == Role::kFree && cur != allowed && ours(cur)))) {
+            if (role != Role::kFrame && (s.floor != 0 || (s.role == Role::kFree && cur != allowed && cur != want && ours(cur)))) {
                 if (clamp_ == 0) set_clock_floor(t.tid, 0);
                 s.floor = 0;
             }
@@ -446,7 +484,7 @@ private:
                   int err) {
         // Once when the frame threads, the cores or the state change; the counts alone are no news.
         std::string key = std::to_string(playing_) + cores_text(masks.frame) + cores_text(masks.background) +
-                          cores_text(masks.helper) + cores_text(allowed);
+                          cores_text(masks.helper) + cores_text(allowed) + cores_text(lead_);
         for (size_t i = 0; i < threads.size(); ++i) {
             if (roles[i] == Role::kFrame) key += "," + std::to_string(threads[i].tid);
         }
@@ -467,8 +505,10 @@ private:
             return s.empty() ? std::string("none") : s;
         };
         if (!playing_) {
-            MLR_LOGI(kTag, "Thread placement: no frames (loading): background work on cores %s again, %d threads moved",
-                     cores_text(allowed).c_str(), moved);
+            MLR_LOGI(kTag, "Thread placement: no frames (loading): background work on cores %s again, %d threads moved%s%s",
+                     cores_text(free_cores(allowed, lead_)).c_str(), moved,
+                     lead_ ? "; the main thread is all it waits for and has for itself core " : "",
+                     lead_ ? cores_text(lead_).c_str() : "");
             return;
         }
         MLR_LOGI(kTag, "Thread placement: frame threads on cores %s: %s | app threads on %s: %s | background work on %s: "
@@ -476,8 +516,75 @@ private:
                  masks.frame ? cores_text(masks.frame).c_str() : "any", frame.empty() ? "none found" : frame.c_str(),
                  masks.helper ? cores_text(masks.helper).c_str() : "any", names(groups[2]).c_str(),
                  masks.background ? cores_text(masks.background).c_str() : "any", names(groups[3]).c_str(),
-                 cores_text(allowed).c_str(), moved, threads.size(), refused ? ", REFUSED for some: " : "",
+                 cores_text(free_cores(allowed, lead_)).c_str(), moved, threads.size(), refused ? ", REFUSED for some: " : "",
                  refused ? std::strerror(err) : "", logs_);
+    }
+
+    // ---- The busiest frame thread, alone on the fastest cores while the clock is raised (lead_cores) ----
+    CoreMask frame_cores(int tid) const {
+        if (!lead_) return masks_.frame;
+        return tid == lead_tid_ ? lead_ : masks_.frame & ~lead_;
+    }
+
+    // Decides, binds nothing. True = it changed. Given once, it stays until the clock is lowered again: the limit of the
+    // other cores comes and goes every few seconds.
+    bool choose_lead(CoreMask allowed) {
+        CoreMask cores = 0;
+        int tid = 0;
+        if (!playing_ && solo_.solo) {
+            tid = g_main_tid.load(std::memory_order_relaxed);
+            clocks_ = allowed_clocks();
+            cores = tid == lead_tid_ && lead_ ? lead_ & allowed : lead_cores(core_classes(), clocks_, allowed, 1);
+        }
+        if (playing_ && boost_.active() && masks_.frame) {
+            tid = lead_tid_ && thread_cpu_ns(lead_tid_) >= 0 ? lead_tid_ : busiest_;
+            const bool frame = std::any_of(std::begin(g_frame_tids), std::end(g_frame_tids),
+                                           [&](const auto& s) { return s.load(std::memory_order_relaxed) == tid; });
+            if (!tid || !frame) {
+                tid = 0;
+            } else if (lead_ && (lead_ & masks_.frame) == lead_ && (masks_.frame & ~lead_)) {
+                cores = lead_;
+            } else {
+                clocks_ = allowed_clocks();
+                cores = lead_cores(core_classes(), clocks_, masks_.frame, busy_frame_);
+            }
+        }
+        if (!cores) tid = 0;
+        if (tid == lead_tid_ && cores == lead_) return false;
+        lead_tid_ = tid;
+        lead_ = cores;
+        g_lead_tid.store(tid, std::memory_order_release);  // before it is bound, as the frame threads are named
+        for (CoreMask m : {lead_, masks_.frame & ~lead_}) {
+            if (m && !ours(m)) masks_seen_.push_back(m);
+        }
+        return true;
+    }
+
+    // After the clock went up or down, between two scans.
+    void apply_lead() {
+        if (!choose_lead(get_cores(0))) return;
+        rescan_ = true;  // the threads left to the system have to make room, or may come back
+        for (auto& slot : g_frame_tids) {
+            const int tid = slot.load(std::memory_order_relaxed);
+            const CoreMask want = tid ? frame_cores(tid) : 0;
+            const CoreMask cur = want ? get_cores(tid) : 0;
+            if (cur && cur != want && ours(cur)) set_cores(tid, want);
+        }
+        if (++lead_logs_ > 40) return;
+        if (!lead_) {
+            MLR_LOGI(kTag, "Frame threads: together on cores %s again", cores_text(masks_.frame).c_str());
+            return;
+        }
+        std::string held;
+        for (size_t i = 0; i < clocks_.size(); ++i) {
+            char b[64];
+            std::snprintf(b, sizeof(b), "%s%s %.2f of %.2f GHz", i ? ", " : "", cores_text(core_classes()[i].cores).c_str(),
+                          static_cast<double>(clocks_[i]) * 1e-6, static_cast<double>(core_classes()[i].speed) * 1e-6);
+            held += b;
+        }
+        MLR_LOGI(kTag, "Frame threads: the busiest one, %s(%d), alone on cores %s, the others on %s; the phone allows now: %s",
+                 thread_name(lead_tid_).c_str(), lead_tid_, cores_text(lead_).c_str(),
+                 cores_text(masks_.frame & ~lead_).c_str(), held.c_str());
     }
 
     bool ours(CoreMask m) const { return std::find(masks_seen_.begin(), masks_seen_.end(), m) != masks_seen_.end(); }
@@ -500,14 +607,21 @@ private:
         const uint64_t starved_total = g_starved_ns.load(std::memory_order_relaxed);
         const uint64_t starved = starved_total - judged_starved_ns_;
         judged_starved_ns_ = starved_total;
+        timespec all{};
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &all);
+        const int64_t all_total = static_cast<int64_t>(all.tv_sec) * 1'000'000'000 + all.tv_nsec;
+        const int64_t all_cpu = all_total - judged_all_ns_;
+        judged_all_ns_ = all_total;
         double cpu = 0.0;
-        std::string busiest;
         for (auto& slot : g_frame_tids) {
             const int tid = slot.load(std::memory_order_relaxed);
             if (!tid) continue;
             const int64_t v = thread_cpu_ns(tid);
             auto& last = frame_cpu_[tid];
-            if (v >= 0 && last > 0 && v >= last) cpu = std::max(cpu, static_cast<double>(v - last));
+            if (v >= 0 && last > 0 && v >= last && static_cast<double>(v - last) > cpu) {
+                cpu = static_cast<double>(v - last);
+                busiest_ = tid;
+            }
             last = std::max<int64_t>(v, 0);
         }
         if (first || drawn == 0 || span <= 0) return;
@@ -519,6 +633,7 @@ private:
         in.target_ms = static_cast<double>(target) / 1e6;
         in.gpu_ms = static_cast<double>(gpu) / n;
         in.cpu_ms = cpu / n;
+        in.all_cpu_ms = static_cast<double>(all_cpu) / n;
         const auto headroom = g_headroom.load(std::memory_order_relaxed);
         const float heat = headroom ? headroom() : NAN;
         if (starved_on()) in.starved_ms = static_cast<double>(starved) / n;
@@ -529,6 +644,7 @@ private:
         const BoostController::Event e = boost_.tick(in);
         g_target_ns.store(target, std::memory_order_relaxed);
         apply_floor();
+        apply_lead();
         log_boost(e, in, heat);
         (void)now;
     }
@@ -552,10 +668,10 @@ private:
                           boost_.after_ms());
         }
         MLR_LOGI(kTag, "Frame clock: %s%s | level %d of %d%s | this second: a frame every %.1f ms, target %.1f ms, GPU "
-                 "%.1f ms (%.1f ms idle for want of work), busiest frame thread %.1f ms of CPU, thermal headroom %.2f "
+                 "%.1f ms (%.1f ms idle for want of work), busiest frame thread %.1f ms of CPU, all threads %.1f, thermal headroom %.2f "
                  "(line #%u)", what, more,
                  boost_.level(), BoostController::kFull, clamp_ == 0 ? "" : ", through ADPF only", in.period_ms,
-                 in.target_ms, in.gpu_ms, in.starved_ms, in.cpu_ms, static_cast<double>(heat), boost_logs_);
+                 in.target_ms, in.gpu_ms, in.starved_ms, in.cpu_ms, in.all_cpu_ms, static_cast<double>(heat), boost_logs_);
     }
 
     // The controller's level on the frame threads that do not have it yet.
@@ -586,6 +702,15 @@ private:
     }
 
     int clamp_;  // probe_clock_floor: 0 = the clock floor works
+    int busiest_ = 0;      // the frame thread with the most CPU time in the last second
+    int busy_frame_ = 0;   // how many of them the last scan found busy
+    int lead_tid_ = 0;     // the one that has cores of its own now
+    CoreMask lead_ = 0;    // those cores
+    std::vector<uint64_t> clocks_;  // what the system allowed when they were given
+    uint32_t lead_logs_ = 0;
+    bool rescan_ = false;
+    SoloJudge solo_;
+    int64_t solo_cpu_ = -1, solo_ns_ = 0;  // the main thread's time at the last look of a loading game
     bool playing_ = false;
     int steady_ = 0, since_scan_ = 0;
     uint64_t last_frames_ = 0;
@@ -605,6 +730,7 @@ private:
     int64_t judged_present_ns_ = 0;
     uint64_t judged_gpu_ns_ = 0;
     uint64_t judged_starved_ns_ = 0;
+    int64_t judged_all_ns_ = 0;
 };
 
 }  // namespace
@@ -623,6 +749,7 @@ void start() {
     }
     const int self = gettid();
     g_main_tid.store(self, std::memory_order_relaxed);
+    g_start_name = thread_name(self);
     for (int tid : list_threads()) {
         if (tid != self && thread_name(tid).rfind("mlr-", 0) != 0) g_app_tids.push_back(tid);
     }
@@ -718,7 +845,7 @@ bool is_frame_thread(int tid) noexcept {
     for (const auto& slot : g_frame_tids) {
         if (slot.load(std::memory_order_acquire) == tid) return true;
     }
-    return false;
+    return tid != 0 && g_lead_tid.load(std::memory_order_acquire) == tid;
 }
 
 void reset_new_thread() noexcept {

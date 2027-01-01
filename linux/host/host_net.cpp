@@ -460,7 +460,7 @@ bool linux_host_trust(const HostTrustQuery& q, std::string& why) {
         cleanup();
         return false;
     }
-    if (!q.anchors_only || parsed_anchors.empty()) {
+    if (!q.anchors_only) {
         if (k.store_set_default_paths(store) != 1) {
             for (const char* ca : {"/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs/ca-bundle.crt",
                                    "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"}) {

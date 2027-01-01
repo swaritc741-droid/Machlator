@@ -441,7 +441,7 @@ void* cb_compute(CommandBuffer* c, SEL) {
 }
 void register_command_buffer(objc::ObjcClass* nsobj) {
     g_cls_cb = objc::register_class("MlrMTL4CommandBuffer", nsobj, sizeof(CommandBuffer));
-    const auto on = [](const char* sel, auto fn) { objc::register_method(g_cls_cb, sel, reinterpret_cast<IMP>(fn)); };
+    const auto on = [](const char* sel, auto fn) { objc::register_method(g_cls_cb, sel, ::machlator::x86::host_fn(fn)); };
     on("beginCommandBufferWithAllocator:", &cb_begin);
     on("beginCommandBufferWithAllocator:options:", +[](CommandBuffer* c, SEL s, void* a, void*) { cb_begin(c, s, a); });
     on("endCommandBuffer", +[](CommandBuffer*, SEL) {});
@@ -491,7 +491,7 @@ void run_feedback(void* raw) {
                 int32_t flags, reserved;
                 void* invoke;
             };
-            reinterpret_cast<void (*)(void*, void*)>(static_cast<Literal*>(b)->invoke)(b, f->feedback);
+            ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*)>(static_cast<Literal*>(b)->invoke))(b, f->feedback);
             darwin_Block_release(b);
         }
         release(f->feedback);
@@ -625,7 +625,7 @@ void register_queue(objc::ObjcClass* nsobj) {
     g_signal = imp("encodeSignalEvent:value:");
     g_wait = imp("encodeWaitForEvent:value:");
     g_cls_queue4 = objc::register_class("MlrMTL4CommandQueue", nsobj, sizeof(Queue));
-    const auto on = [](const char* sel, auto fn) { objc::register_method(g_cls_queue4, sel, reinterpret_cast<IMP>(fn)); };
+    const auto on = [](const char* sel, auto fn) { objc::register_method(g_cls_queue4, sel, ::machlator::x86::host_fn(fn)); };
     on("commit:count:", +[](Queue* q, SEL s, CommandBuffer* const* l, uint64_t n) { queue_commit(q, s, l, n, nullptr); });
     on("commit:count:options:", &queue_commit);
     on("signalEvent:value:", &queue_signal);
@@ -642,9 +642,9 @@ void register_queue(objc::ObjcClass* nsobj) {
     on("label", +[](void*, SEL) -> void* { return nullptr; });
 
     g_cls_feedback = objc::register_class("MlrMTL4CommitFeedback", nsobj, sizeof(Feedback));
-    objc::register_method(g_cls_feedback, "GPUStartTime", reinterpret_cast<IMP>(+[](Feedback* f, SEL) -> double { return f ? f->start : 0; }));
-    objc::register_method(g_cls_feedback, "GPUEndTime", reinterpret_cast<IMP>(+[](Feedback* f, SEL) -> double { return f ? f->end : 0; }));
-    objc::register_method(g_cls_feedback, "error", reinterpret_cast<IMP>(+[](Feedback* f, SEL) -> void* { return f ? f->error : nullptr; }));
+    objc::register_method(g_cls_feedback, "GPUStartTime", ::machlator::x86::host_fn(+[](Feedback* f, SEL) -> double { return f ? f->start : 0; }));
+    objc::register_method(g_cls_feedback, "GPUEndTime", ::machlator::x86::host_fn(+[](Feedback* f, SEL) -> double { return f ? f->end : 0; }));
+    objc::register_method(g_cls_feedback, "error", ::machlator::x86::host_fn(+[](Feedback* f, SEL) -> void* { return f ? f->error : nullptr; }));
 }
 
 // --- MTLResidencySet ---------------------------------------------------------------------------------------------------
@@ -684,7 +684,7 @@ struct ResidencySet : objc::ObjcObject {
 };
 void register_residency_set(objc::ObjcClass* nsobj) {
     g_cls_set = objc::register_class("MlrMTLResidencySet", nsobj, sizeof(ResidencySet));
-    const auto on = [](const char* sel, auto fn) { objc::register_method(g_cls_set, sel, reinterpret_cast<IMP>(fn)); };
+    const auto on = [](const char* sel, auto fn) { objc::register_method(g_cls_set, sel, ::machlator::x86::host_fn(fn)); };
     on("addAllocation:", +[](ResidencySet* r, SEL, objc::ObjcObject* o) { if (r) r->add(o); });
     on("removeAllocation:", +[](ResidencySet* r, SEL, objc::ObjcObject* o) { if (r) r->remove(o); });
     on("addAllocations:count:", +[](ResidencySet* r, SEL, objc::ObjcObject* const* l, uint64_t n) {
@@ -767,8 +767,8 @@ void* compute_desc_init(ComputeDesc* d, SEL) {
 }
 template <int I, bool Copy>
 void function_desc_property(objc::ObjcClass* c, const char* getter, const char* setter) {
-    objc::register_method(c, getter, reinterpret_cast<IMP>(+[](FunctionDesc* d, SEL) -> void* { return d ? d->held[I] : nullptr; }));
-    objc::register_method(c, setter, reinterpret_cast<IMP>(+[](FunctionDesc* d, SEL, void* v) {
+    objc::register_method(c, getter, ::machlator::x86::host_fn(+[](FunctionDesc* d, SEL) -> void* { return d ? d->held[I] : nullptr; }));
+    objc::register_method(c, setter, ::machlator::x86::host_fn(+[](FunctionDesc* d, SEL, void* v) {
         if (!d || d->held[I] == v) return;
         if (v && Copy) {
             v = send(v, "copy");
@@ -825,8 +825,8 @@ void* mesh_desc_copy(MeshPipelineDesc* s, SEL sel, void*) {
 }
 template <int I>
 void mesh_desc_part(objc::ObjcClass* c, const char* getter, const char* setter) {
-    objc::register_method(c, getter, reinterpret_cast<IMP>(+[](MeshPipelineDesc* d, SEL) -> void* { return d ? d->part[I] : nullptr; }));
-    objc::register_method(c, setter, reinterpret_cast<IMP>(+[](MeshPipelineDesc* d, SEL, void* v) {
+    objc::register_method(c, getter, ::machlator::x86::host_fn(+[](MeshPipelineDesc* d, SEL) -> void* { return d ? d->part[I] : nullptr; }));
+    objc::register_method(c, setter, ::machlator::x86::host_fn(+[](MeshPipelineDesc* d, SEL, void* v) {
         if (!d || d->part[I] == v) return;
         release(std::exchange(d->part[I], v ? send(v, "copy") : nullptr));
     }));
@@ -834,8 +834,8 @@ void mesh_desc_part(objc::ObjcClass* c, const char* getter, const char* setter) 
 template <auto Field>
 void mesh_desc_value(objc::ObjcClass* c, const char* getter, const char* setter) {
     using V = std::remove_reference_t<decltype(std::declval<MeshPipelineValues&>().*Field)>;
-    objc::register_method(c, getter, reinterpret_cast<IMP>(+[](MeshPipelineDesc* d, SEL) -> V { return d ? d->v.*Field : V{}; }));
-    objc::register_method(c, setter, reinterpret_cast<IMP>(+[](MeshPipelineDesc* d, SEL, V v) { if (d) d->v.*Field = v; }));
+    objc::register_method(c, getter, ::machlator::x86::host_fn(+[](MeshPipelineDesc* d, SEL) -> V { return d ? d->v.*Field : V{}; }));
+    objc::register_method(c, setter, ::machlator::x86::host_fn(+[](MeshPipelineDesc* d, SEL, V v) { if (d) d->v.*Field = v; }));
 }
 
 void register_descriptors(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) {
@@ -846,8 +846,8 @@ void register_descriptors(loader::SymbolResolver& resolver, objc::ObjcClass* nso
         return c;
     };
     const auto labelled = [](objc::ObjcClass* c) {
-        objc::register_method(c, "setLabel:", reinterpret_cast<IMP>(&objc::unkept_arg_method));
-        objc::register_method(c, "label", reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return nullptr; }));
+        objc::register_method(c, "setLabel:", ::machlator::x86::host_fn(&objc::unkept_arg_method));
+        objc::register_method(c, "label", ::machlator::x86::host_fn(+[](void*, SEL) -> void* { return nullptr; }));
     };
     using devextra::Prop;
     objc::ObjcClass* q = reg("MTL4CommandQueueDescriptor", nsobj, sizeof(QueueDesc));
@@ -870,7 +870,7 @@ void register_descriptors(loader::SymbolResolver& resolver, objc::ObjcClass* nso
     Prop<&SetDesc::capacity>::add(s, "initialCapacity", "setInitialCapacity:");
 
     objc::ObjcClass* o = reg("MTL4CommitOptions", nsobj, sizeof(CommitOptions));
-    objc::register_method(o, "addFeedbackHandler:", reinterpret_cast<IMP>(+[](CommitOptions* c, SEL, void* block) {
+    objc::register_method(o, "addFeedbackHandler:", ::machlator::x86::host_fn(+[](CommitOptions* c, SEL, void* block) {
         if (!c || !block) return;
         if (!c->blocks) {
             c->blocks = new std::vector<void*>;
@@ -880,8 +880,8 @@ void register_descriptors(loader::SymbolResolver& resolver, objc::ObjcClass* nso
     }));
 
     objc::ObjcClass* f = reg("MTL4FunctionDescriptor", nsobj, sizeof(FunctionDesc));
-    objc::register_method(f, "init", reinterpret_cast<IMP>(&function_desc_init));
-    objc::register_method(f, "copyWithZone:", reinterpret_cast<IMP>(+[](FunctionDesc* d, SEL, void*) -> void* {
+    objc::register_method(f, "init", ::machlator::x86::host_fn(&function_desc_init));
+    objc::register_method(f, "copyWithZone:", ::machlator::x86::host_fn(+[](FunctionDesc* d, SEL, void*) -> void* {
         auto* c = static_cast<FunctionDesc*>(objc::alloc_object(d->isa, sizeof(FunctionDesc)));
         function_desc_init(c, nullptr);
         for (int i = 0; i < 3; ++i) {
@@ -901,8 +901,8 @@ void register_descriptors(loader::SymbolResolver& resolver, objc::ObjcClass* nso
     // that forgot its function was the same for every kernel.
     objc::ObjcClass* cp = reg("MTL4ComputePipelineDescriptor", nsobj, sizeof(ComputeDesc));
     labelled(cp);
-    objc::register_method(cp, "init", reinterpret_cast<IMP>(&compute_desc_init));
-    objc::register_method(cp, "copyWithZone:", reinterpret_cast<IMP>(+[](ComputeDesc* d, SEL, void*) -> void* {
+    objc::register_method(cp, "init", ::machlator::x86::host_fn(&compute_desc_init));
+    objc::register_method(cp, "copyWithZone:", ::machlator::x86::host_fn(+[](ComputeDesc* d, SEL, void*) -> void* {
         auto* c = static_cast<ComputeDesc*>(objc::alloc_object(d->isa, sizeof(ComputeDesc)));
         compute_desc_init(c, nullptr);
         c->function = d->function ? send(d->function, "copy") : nullptr;
@@ -910,8 +910,8 @@ void register_descriptors(loader::SymbolResolver& resolver, objc::ObjcClass* nso
         c->multiple = d->multiple;
         return c;
     }));
-    objc::register_method(cp, "computeFunctionDescriptor", reinterpret_cast<IMP>(+[](ComputeDesc* d, SEL) -> void* { return d ? d->function : nullptr; }));
-    objc::register_method(cp, "setComputeFunctionDescriptor:", reinterpret_cast<IMP>(+[](ComputeDesc* d, SEL, void* f) {
+    objc::register_method(cp, "computeFunctionDescriptor", ::machlator::x86::host_fn(+[](ComputeDesc* d, SEL) -> void* { return d ? d->function : nullptr; }));
+    objc::register_method(cp, "setComputeFunctionDescriptor:", ::machlator::x86::host_fn(+[](ComputeDesc* d, SEL, void* f) {
         if (!d || d->function == f) return;
         void* const old = std::exchange(d->function, f ? send(f, "copy") : nullptr);
         release(old);
@@ -921,14 +921,14 @@ void register_descriptors(loader::SymbolResolver& resolver, objc::ObjcClass* nso
 
     // A mesh pipeline for a compiler of Metal 4: kept and read back, as the compute one.
     objc::ObjcClass* mp = reg("MTL4MeshRenderPipelineDescriptor", g_cls_pso_desc, sizeof(MeshPipelineDesc));
-    objc::register_method(mp, "init", reinterpret_cast<IMP>(&mesh_desc_init));
-    objc::register_method(mp, "reset", reinterpret_cast<IMP>(+[](MeshPipelineDesc* d, SEL s) {
+    objc::register_method(mp, "init", ::machlator::x86::host_fn(&mesh_desc_init));
+    objc::register_method(mp, "reset", ::machlator::x86::host_fn(+[](MeshPipelineDesc* d, SEL s) {
         if (!d) return;
         mesh_desc_drop(d);
         psodesc_reset(d, s);
         d->v = {};
     }));
-    objc::register_method(mp, "copyWithZone:", reinterpret_cast<IMP>(&mesh_desc_copy));
+    objc::register_method(mp, "copyWithZone:", ::machlator::x86::host_fn(&mesh_desc_copy));
     mesh_desc_part<0>(mp, "objectFunctionDescriptor", "setObjectFunctionDescriptor:");
     mesh_desc_part<1>(mp, "meshFunctionDescriptor", "setMeshFunctionDescriptor:");
     mesh_desc_part<2>(mp, "fragmentFunctionDescriptor", "setFragmentFunctionDescriptor:");
@@ -953,15 +953,15 @@ void register_descriptors(loader::SymbolResolver& resolver, objc::ObjcClass* nso
 
     // The attachments, sizes and the visibility buffer are the Metal 3 descriptor's.
     objc::ObjcClass* rp = reg("MTL4RenderPassDescriptor", g_cls_rp_desc, sizeof(MlrMTLRenderPassDescriptor));
-    objc::register_method(rp, "setSupportColorAttachmentMapping:", reinterpret_cast<IMP>(+[](void*, SEL, bool) {}));
-    objc::register_method(rp, "supportColorAttachmentMapping", reinterpret_cast<IMP>(+[](void*, SEL) -> bool { return false; }));
-    objc::register_method(rp, "setVisibilityResultType:", reinterpret_cast<IMP>(+[](void*, SEL, int64_t) {}));
-    objc::register_method(rp, "setSamplePositions:count:", reinterpret_cast<IMP>(+[](void*, SEL, const void*, uint64_t) {}));
+    objc::register_method(rp, "setSupportColorAttachmentMapping:", ::machlator::x86::host_fn(+[](void*, SEL, bool) {}));
+    objc::register_method(rp, "supportColorAttachmentMapping", ::machlator::x86::host_fn(+[](void*, SEL) -> bool { return false; }));
+    objc::register_method(rp, "setVisibilityResultType:", ::machlator::x86::host_fn(+[](void*, SEL, int64_t) {}));
+    objc::register_method(rp, "setSamplePositions:count:", ::machlator::x86::host_fn(+[](void*, SEL, const void*, uint64_t) {}));
 }
 
 // --- MTLDevice ---------------------------------------------------------------------------------------------------------
 void register_device() {
-    const auto on = [](const char* sel, auto fn) { objc::register_method(g_cls_device, sel, reinterpret_cast<IMP>(fn)); };
+    const auto on = [](const char* sel, auto fn) { objc::register_method(g_cls_device, sel, ::machlator::x86::host_fn(fn)); };
     on("newMTL4CommandQueue", +[](void*, SEL) -> void* { return objc::make_object<Queue>(g_cls_queue4); });
     on("newMTL4CommandQueueWithDescriptor:error:", +[](void*, SEL, QueueDesc* d, void** err) -> void* {
         if (err) *err = nullptr;
@@ -1006,13 +1006,13 @@ void register_device() {
 
 void register_small(objc::ObjcClass* nsobj) {
     g_cls_alloc = objc::register_class("MlrMTL4CommandAllocator", nsobj, sizeof(objc::ObjcObject));
-    objc::register_method(g_cls_alloc, "reset", reinterpret_cast<IMP>(+[](void*, SEL) {}));
-    objc::register_method(g_cls_alloc, "allocatedSize", reinterpret_cast<IMP>(+[](void*, SEL) -> uint64_t { return 0; }));
-    objc::register_method(g_cls_alloc, "label", reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return nullptr; }));
-    objc::register_method(g_cls_alloc, "device", reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return g_default_device; }));
+    objc::register_method(g_cls_alloc, "reset", ::machlator::x86::host_fn(+[](void*, SEL) {}));
+    objc::register_method(g_cls_alloc, "allocatedSize", ::machlator::x86::host_fn(+[](void*, SEL) -> uint64_t { return 0; }));
+    objc::register_method(g_cls_alloc, "label", ::machlator::x86::host_fn(+[](void*, SEL) -> void* { return nullptr; }));
+    objc::register_method(g_cls_alloc, "device", ::machlator::x86::host_fn(+[](void*, SEL) -> void* { return g_default_device; }));
 
     g_cls_table = objc::register_class("MlrMTL4ArgumentTable", nsobj, sizeof(ArgumentTable));
-    const auto on = [](const char* sel, auto fn) { objc::register_method(g_cls_table, sel, reinterpret_cast<IMP>(fn)); };
+    const auto on = [](const char* sel, auto fn) { objc::register_method(g_cls_table, sel, ::machlator::x86::host_fn(fn)); };
     on("setAddress:atIndex:", +[](ArgumentTable* t, SEL, uint64_t a, uint64_t i) { if (t) t->st.set_address(a, i); });
     on("setAddress:attributeStride:atIndex:", +[](ArgumentTable* t, SEL, uint64_t a, uint64_t s, uint64_t i) {
         if (t) t->st.set_address_stride(a, s, i);
@@ -1024,12 +1024,12 @@ void register_small(objc::ObjcClass* nsobj) {
     on("label", +[](void*, SEL) -> void* { return nullptr; });
 
     g_cls_heap = objc::register_class("MlrMTL4CounterHeap", nsobj, sizeof(CounterHeap));
-    objc::register_method(g_cls_heap, "count", reinterpret_cast<IMP>(+[](CounterHeap* h, SEL) -> uint64_t { return h ? h->count : 0; }));
-    objc::register_method(g_cls_heap, "type", reinterpret_cast<IMP>(+[](void*, SEL) -> int64_t { return 1; }));  // Timestamp
-    objc::register_method(g_cls_heap, "setLabel:", reinterpret_cast<IMP>(&objc::unkept_arg_method));
-    objc::register_method(g_cls_heap, "invalidateCounterRange:", reinterpret_cast<IMP>(+[](void*, SEL, NSRange) {}));
+    objc::register_method(g_cls_heap, "count", ::machlator::x86::host_fn(+[](CounterHeap* h, SEL) -> uint64_t { return h ? h->count : 0; }));
+    objc::register_method(g_cls_heap, "type", ::machlator::x86::host_fn(+[](void*, SEL) -> int64_t { return 1; }));  // Timestamp
+    objc::register_method(g_cls_heap, "setLabel:", ::machlator::x86::host_fn(&objc::unkept_arg_method));
+    objc::register_method(g_cls_heap, "invalidateCounterRange:", ::machlator::x86::host_fn(+[](void*, SEL, NSRange) {}));
     // Zeros: "not written yet", for which the program has the times of its commits.
-    objc::register_method(g_cls_heap, "resolveCounterRange:", reinterpret_cast<IMP>(+[](CounterHeap* h, SEL, NSRange r) -> void* {
+    objc::register_method(g_cls_heap, "resolveCounterRange:", ::machlator::x86::host_fn(+[](CounterHeap* h, SEL, NSRange r) -> void* {
         if (!h || r.length == 0 || r.location + r.length > h->count) return nullptr;
         const std::vector<uint64_t> zeros(r.length, 0);
         return send(objc::lookup_class("NSData"), "dataWithBytes:length:", static_cast<const void*>(zeros.data()),
@@ -1049,18 +1049,18 @@ void turn_on(loader::SymbolResolver& resolver) {
     register_small(nsobj);
     register_descriptors(resolver, nsobj);
     register_device();
-    objc::register_method(g_cls_layer, "residencySet", reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return nullptr; }));
+    objc::register_method(g_cls_layer, "residencySet", ::machlator::x86::host_fn(+[](void*, SEL) -> void* { return nullptr; }));
     // Told by the program for what is not there (vertex amplification, placed sparse textures); the values it sets are 1 and 0.
     for (const auto& [cls, sel] : {std::pair{"MTLRenderPipelineDescriptor", "setMaxVertexAmplificationCount:"},
                                    std::pair{"MTLTextureDescriptor", "setPlacementSparsePageSize:"},
                                    std::pair{"MTLHeapDescriptor", "setMaxCompatiblePlacementSparsePageSize:"}}) {
-        if (objc::ObjcClass* c = objc::lookup_class(cls)) objc::register_method(c, sel, reinterpret_cast<IMP>(+[](void*, SEL, uint64_t) {}));
+        if (objc::ObjcClass* c = objc::lookup_class(cls)) objc::register_method(c, sel, ::machlator::x86::host_fn(+[](void*, SEL, uint64_t) {}));
     }
     // No texture and no buffer is made sparse here (asked for every texture of every draw).
-    objc::register_method(g_cls_texture, "isSparse", reinterpret_cast<IMP>(+[](void*, SEL) -> bool { return false; }));
+    objc::register_method(g_cls_texture, "isSparse", ::machlator::x86::host_fn(+[](void*, SEL) -> bool { return false; }));
     for (const auto& [cls, sel] : {std::pair{g_cls_texture, "firstMipmapInTail"}, std::pair{g_cls_texture, "tailSizeInBytes"},
                                    std::pair{g_cls_texture, "sparseTextureTier"}, std::pair{g_cls_buffer, "sparseBufferTier"}}) {
-        objc::register_method(cls, sel, reinterpret_cast<IMP>(+[](void*, SEL) -> uint64_t { return 0; }));
+        objc::register_method(cls, sel, ::machlator::x86::host_fn(+[](void*, SEL) -> uint64_t { return 0; }));
     }
     objc::set_pool_managed_by_prefix({"MlrMTL", "MTL"});
     g_metal4_family.store(true, std::memory_order_release);
@@ -1068,7 +1068,7 @@ void turn_on(loader::SymbolResolver& resolver) {
     // runtime asks for the test alone, by whether the device answers this; Apple's devices do not.
     g_depth_bounds = g_dyn_ds.ok && g_vk && g_vk->depth_bounds_enabled();
     if (g_depth_bounds) {
-        objc::register_method(g_cls_device, "machlatorDepthBoundsTest", reinterpret_cast<IMP>(+[](void*, SEL) -> bool { return true; }));
+        objc::register_method(g_cls_device, "machlatorDepthBoundsTest", ::machlator::x86::host_fn(+[](void*, SEL) -> bool { return true; }));
     }
     g_on.store(true, std::memory_order_release);
     MLR_LOGI(kTag, "Metal 4: on for this program (the part it draws with, metal_runtime_mtl4.inl)");
@@ -1079,10 +1079,10 @@ void turn_on(loader::SymbolResolver& resolver) {
 void register_scaler_compiler() {
     static objc::ObjcClass* const s_compiler =
         objc::register_class("MlrMTL4ScalerCompiler", objc::lookup_class("NSObject"), sizeof(objc::ObjcObject));
-    objc::register_method(s_compiler, "device", reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return g_default_device; }));
-    objc::register_method(s_compiler, "label", reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return nullptr; }));
+    objc::register_method(s_compiler, "device", ::machlator::x86::host_fn(+[](void*, SEL) -> void* { return g_default_device; }));
+    objc::register_method(s_compiler, "label", ::machlator::x86::host_fn(+[](void*, SEL) -> void* { return nullptr; }));
     objc::register_method(g_cls_device, "newCompilerWithDescriptor:error:",
-                          reinterpret_cast<IMP>(+[](void*, SEL, void*, void** err) -> void* {
+                          ::machlator::x86::host_fn(+[](void*, SEL, void*, void** err) -> void* {
                               if (err) *err = nullptr;
                               return objc::alloc_object(s_compiler, sizeof(objc::ObjcObject));
                           }));
@@ -1091,7 +1091,7 @@ void register_scaler_compiler() {
 // The classic command buffer behind a Metal 4 one is what the scaler records into; a classic one is taken as before.
 void register_scaler_encode(objc::ObjcClass* scaler) {
     objc::register_method(scaler, "encodeToCommandBuffer:",
-                          reinterpret_cast<IMP>(+[](MlrMTLFXScaler* s, SEL, objc::ObjcObject* to) {
+                          ::machlator::x86::host_fn(+[](MlrMTLFXScaler* s, SEL, objc::ObjcObject* to) {
                               if (!s || !to) return;
                               auto* cb = to->isa == g_cls_cb ? static_cast<CommandBuffer*>(to)->cb
                                                              : static_cast<MlrMTLCommandBuffer*>(to);
@@ -1121,7 +1121,7 @@ void turn_on_temporal_scaler() {
     if (!g_on.load(std::memory_order_acquire) || g_fx_metal4_temporal.load(std::memory_order_relaxed)) return;
     register_scaler_encode(g_cls_fx_temporal);
     objc::register_class_method(g_cls_fx_temporal_desc, "supportedInputContentMinScaleForDevice:",
-                                reinterpret_cast<IMP>(+[](objc::ObjcClass*, SEL, void*) -> float {
+                                ::machlator::x86::host_fn(+[](objc::ObjcClass*, SEL, void*) -> float {
                                     static std::once_flag s_once;
                                     std::call_once(s_once, [] {
                                         register_scaler_compiler();

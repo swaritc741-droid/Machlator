@@ -404,7 +404,7 @@ void register_video_toolbox(loader::SymbolResolver& resolver) {
     }
     if (auto** p = static_cast<void**>(resolver.resolve("CoreFoundation", "_kCFAllocatorNull", true))) g_null_allocator = *p;
     auto reg = [&](const char* lib, const char* name, auto fn) {
-        resolver.register_host_library_symbol(lib, name, reinterpret_cast<void*>(fn));
+        resolver.register_host_library_symbol(lib, name, ::machlator::x86::host_fn(fn));
     };
     const char* vt = "VideoToolbox";
     reg(vt, "_VTIsHardwareDecodeSupported", +[](uint32_t codec) -> uint8_t { return codec == kFourccAvc1; });

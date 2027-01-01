@@ -280,7 +280,15 @@ object SaveArchive {
                     continue
                 }
                 val rel = safeRelative(e.name) ?: throw BadArchive("unsafe name ${e.name}")
-                if (isExcluded(rel)) continue  // not ours to write (a cache or a credential file)
+                if (isExcluded(rel)) {  // not ours to write (a cache or a credential file), but its bytes still count
+                    while (true) {
+                        val r = zip.read(buf)
+                        if (r < 0) break
+                        total += r
+                        if (total > MAX_TOTAL) throw BadArchive("archive too large")
+                    }
+                    continue
+                }
                 val dst = File(root, rel)
                 if (!dst.canonicalPath.startsWith(root.path + File.separator)) throw BadArchive("unsafe name ${e.name}")
                 dst.parentFile?.mkdirs()

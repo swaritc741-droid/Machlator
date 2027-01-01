@@ -346,6 +346,14 @@ class GameSetup(private val ctx: Context, val game: GameEntry) {
     /** Runtime shader cache: v<N>/ (SPIR-V + VkPipelineCache), pso_library/, hot_pipelines.txt. */
     fun shaderCacheDir(): File = File(dataDir(), "shader_cache")
 
+    /** What the runtime translated of an Intel game's code (runtime/third_party/aarchx/src/mlr_store.c); goes with the game's data. */
+    fun translatedCodeDir(): File = File(dataDir(), "translated_code")
+    /** What it takes on the storage. Its index is a file with holes: far smaller than its length says. */
+    val translatedCodeBytes: Long get() = once("x86code") {
+        translatedCodeDir().walkTopDown().filter { it.isFile }
+            .sumOf { f -> runCatching { android.system.Os.lstat(f.path).st_blocks * 512 }.getOrDefault(f.length()) }
+    }
+
     /** A config the builds up to 0.1.x left behind; it is still applied at every start. */
     fun oldUserIni(): File = File(dataDir(), "config_overrides/user.ini")
     val hasOldUserIni: Boolean get() = once("ini") { oldUserIni().exists() }

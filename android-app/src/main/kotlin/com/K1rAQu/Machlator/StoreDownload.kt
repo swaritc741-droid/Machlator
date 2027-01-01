@@ -379,13 +379,18 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
      */
     fun look(plan: Plan): Look {
         val main = mainExecutable(plan)
+        // A folder without an .app that the launcher knows how to start: with .NET for Apple silicon.
+        if (main == null) FolderGames.among(plan.files.map { it.path })?.let {
+            return Look(StoreListing.ARM64, "", Executable(FolderGames.PROGRAM, MachO.Info(listOf(MachO.CPU_ARM64), false)), null, plan.notes)
+        }
         val exe = main?.first
         val result = when {
             exe == null || !exe.info.isMachO -> StoreListing.NOTHING
             exe.info.hasArm64 -> StoreListing.ARM64
             else -> StoreListing.INTEL_ONLY
         }
-        val why = if (result != StoreListing.NOTHING) emptyList() else listOf(when {
+        val why = if (result == StoreListing.INTEL_ONLY && exe?.info?.hasX86_64 == false) listOf(StoreListing.REASON_32_BIT)
+        else if (result != StoreListing.NOTHING) emptyList() else listOf(when {
             exe != null -> "${exe.path} is not a program for the Mac"
             StoreListing.bundles(plan.files.map { it.path }, emptyList()).isEmpty() -> StoreListing.REASON_NO_APP
             else -> "no executable found in the .app"
@@ -410,18 +415,18 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         var bestRank = 0
         for (app in apps.take(MAX_BUNDLES)) {
             // An arm64 program is there already: only another one the store starts may be better than it.
-            if (bestRank >= 3 && app.lowercase() !in started) continue
+            if (bestRank >= 4 && app.lowercase() !in started) continue
             val e = executableOf(plan, app, byPath) ?: continue
             val wrapper = plan.wrapperOf(app)
             val rank = when {
                 !e.info.isMachO -> 1
-                !e.info.hasArm64 -> 2
-                wrapper == null -> 5
-                wrapper.translatesForArm -> 4
-                else -> 3
+                !e.info.hasArm64 -> if (e.info.hasX86_64) 3 else 2
+                wrapper == null -> 6
+                wrapper.translatesForArm -> 5
+                else -> 4
             }
             if (rank > bestRank) { best = e to wrapper; bestRank = rank }
-            if (rank == 5) break
+            if (rank == 6) break
         }
         return best
     }
@@ -701,8 +706,11 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             }
             log("download: ${v.bad} files did not match; their bad chunks are downloaded again")
         }
-        val unmade = BundleLinks.materialize(plan.dest, plan.links)
-        if (unmade.isNotEmpty()) throw IllegalStateException("links that could not be made as copies: ${unmade.take(5)}")
+        val why = HashMap<String, String>()
+        val unmade = BundleLinks.materialize(plan.dest, plan.links, why)
+        if (unmade.isNotEmpty()) {
+            throw IllegalStateException("links that could not be made as copies: ${unmade.take(5).map { p -> why[p]?.let { "$p ($it)" } ?: p }}")
+        }
         java.io.FileOutputStream(jf, true).use { it.write("done\n".toByteArray()); it.fd.sync() }
         return Outcome.DONE
     }

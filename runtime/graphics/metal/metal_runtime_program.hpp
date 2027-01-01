@@ -31,6 +31,10 @@ void offer_metal4_temporal_scaler();
 // FSR 3.1's upscaler reads the frame at nine places per output pixel, as AMD's does, instead of five (the default: about a fifth
 // less work in its heaviest pass; with nine still details flicker less). The player's setting beside set_fsr3_options, any time.
 void set_fsr3_nine_samples(bool on);
+// GPU time of work that never was a command buffer of this runtime: the frames OpenGL draws (graphics/gl), through a device of
+// their own. For the GPU load and what is decided by it. `waited_for`: the copy that shows the frame waited for it on the
+// GPU, so the span of that command buffer has it in already.
+void note_opengl_gpu_time(uint64_t ns, bool waited_for);
 // Launcher Debug, Runtime switches (off by default): supportsFamily: answers yes for Apple8 (1008), not Apple9, on a GPU
 // with 64-bit atomics in buffers and images. Before the game starts.
 void set_apple8_family(bool on);

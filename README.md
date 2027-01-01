@@ -5,7 +5,7 @@
 <h1 align="center">Machlator Mali</h1>
 
 <p align="center">
-  Run <b>macOS games built for Apple silicon</b> (tested with <b>Resident Evil Village</b>) on Android phones with <b>Mali GPUs</b>,<br>
+  Run <b>macOS games built for Apple silicon</b> (tested with <b>Resident Evil Village</b>, <b>Sniper Elite 4</b> and an early <b>Cyberpunk 2077</b>) on Android phones with <b>Mali GPUs</b>,<br>
   directly on the phone: no emulator, no Wine, no virtual machine.
 </p>
 
@@ -27,32 +27,61 @@ of Vulkan**, with its own AIR to SPIR-V shader translator and a persistent pipel
 
 Only games with an arm64 or universal Mac build can run. It is not a macOS emulator.
 
+## Game status
+
+Tested on one phone, a Google Pixel 9a (Mali-G715, Tensor G4, 8 GB). Everything else in this README is an estimate.
+
+| Game | System driver | Custom driver ([PanVK](https://gitlab.freedesktop.org/mesa/mesa), tested: faux123 PanVK universal v2.1.0-beta-18) |
+|---|---|---|
+| Resident Evil Village | Playable, about 20-30 fps in low settings | Playable |
+| Sniper Elite 4 | Crashes at start | **Playable** (one 38 minute session without a crash) |
+| Cyberpunk 2077 | Early stage: the GPU is lost after 1-3 minutes | Early stage: runs from a few minutes up to 16 minutes before the GPU is lost |
+
+**Cyberpunk 2077 is an early, experimental port.** It is only really playable with a custom driver, and it still crashes.
+It uses two experimental runtime switches (Debug > Runtime switches): `MACHLATOR_SG_EMU` and `MACHLATOR_ADDR_FLOOR`.
+Both are off by default and can make a scene render wrongly. Not every crash is understood yet.
+
+The custom driver is a file you add yourself; it is not included. Without one, the phone's own Vulkan driver is used.
+
 ## What this fork changes
 
-- Workarounds found on a Pixel 9a (Mali-G715) while making the game playable: crash skips for two indirect mesh draws
-  that hang Mali, game-specific fixes, a thermal and frame-pacing hint (ADPF) that also reports the GPU's time, and a
-  touch layout.
-- Everything else is upstream Machlator 0.6.51, including its BC texture handling for Mali (BC to ASTC) and Mali
-  shader fixes.
+- Workarounds found on a Pixel 9a (Mali-G715): crash skips for two indirect mesh draws that hang Mali, game-specific
+  fixes, a thermal and frame-pacing hint (ADPF) that also reports the GPU's time, and a touch layout.
+- **Custom driver loading on Android 17** (pointer authentication made the loader fail).
+- **Cyberpunk 2077 work:** a fuller GPU fault report (faulting address, the pass and shaders the GPU stopped in, their
+  dumps), a memory guard tail, `MACHLATOR_KEEP_BLOCKS`, `MACHLATOR_SG_EMU` (32-lane SIMD-group shuffles and reductions
+  through shared memory on 16-lane Mali waves) and `MACHLATOR_ADDR_FLOOR` (pointers below `0x4000000000` and
+  out-of-range texture-table indices are read as zero instead of crashing the GPU).
+- Everything else is upstream Machlator 0.6.72 (this fork follows upstream releases).
 
 ## Supported GPUs
 
-Only one phone has been tested by this fork's author. Everything else is an expectation, not a promise.
+**This is my assessment, not a test result.** Only the Mali-G715 in a Pixel 9a has been tried. "With driver" means a custom
+PanVK driver (Mali) or Turnip (Adreno); "without" means the phone's own Vulkan driver. Frame rates are rough guesses for
+Resident Evil Village at low settings; the other games are heavier.
 
-| GPU | Status |
-|---|---|
-| Mali-G715 (Google Pixel 9a, Tensor G4; also Tensor G3) | **Tested**, playable at roughly 20-30 fps in low settings, crashes still possible |
-| Mali-G720 / G725 / G925 and Immortalis of the same generation (for example Dimensity 9300, 9400) | Expected to work, untested |
-| Adreno 7xx / 8xx (Snapdragon 8 Gen 1 and newer) | The upstream project targets these; Resident Evil Village on them is untested here |
-| Mali older than G610, PowerVR (for example Pixel 10), other GPUs | **Not supported**: the game may crash or not start |
+| Phone chip (GPU) | Without custom driver | With custom driver |
+|---|---|---|
+| Unisoc T606 / T612 / T616 / T7xx (Mali-G57 MC1-2, PowerVR) | Not playable, too slow | Not playable, too slow |
+| MediaTek Helio G85 / G88 / G96 (Mali-G52 / G57) | Not playable | Not playable |
+| MediaTek Helio G99 (Mali-G57 MC2) | Not playable: far too slow, and 6-8 GB of RAM is not enough | Not playable |
+| MediaTek Dimensity 700 / 810 / 920 (Mali-G57 / G68) | Runs at best as a slideshow (under 10 fps) | Under 10 fps, may start |
+| MediaTek Dimensity 1080 / 7200 / 8020 (Mali-G610 / G77 MC9) | About 10-15 fps at the lowest settings; may crash | About 10-20 fps, more stable |
+| MediaTek Dimensity 8200 / 8300 / 8400 (Mali-G610 / G615 MC6 / G720) | About 15-25 fps at low settings | Playable, 20-30 fps |
+| Tensor G3 / G4 (Mali-G715 / G715 MC7) | **Tested on G4:** RE8 20-30 fps; Sniper Elite 4 and Cyberpunk crash | **Tested on G4:** RE8, Sniper Elite 4 playable; Cyberpunk early |
+| Dimensity 9000 / 9200 / 9300 / 9400 (Mali-G710 / G715 / G720 / G925) | Expected 25-40 fps | Expected 30-45 fps |
+| Snapdragon 8 Gen 1 / 2 / 3 / 8 Elite (Adreno 730 / 740 / 750 / 830) | Supported by upstream, untested here | Turnip driver, upstream's main target |
+| Snapdragon 6xx / 7xx below Gen 1 (Adreno 6xx) | Not recommended | Not recommended |
+| Google Tensor G5 / Pixel 10, other PowerVR | **Not supported** | **Not supported** |
 
-Also needed: Android 12 or newer with Vulkan 1.1, a 64-bit arm phone, and **8 GB of RAM or more** (12 GB is better). The
-game uses most of it.
+All of them need Android 12 or newer with Vulkan 1.1, a 64-bit arm phone and **8 GB of RAM or more** (12 GB is better).
+If your chip is not listed, a log from a run helps: open an issue with your phone model and the latest file from
+`Mac os/logs`.
 
 ## Using it
 
 1. Install the APK from the [Releases](../../releases) page.
-2. Open the app, add your own Mac game files (for Resident Evil Village, the `.app` folder) from the library screen.
+2. Open the app, add your own Mac game files (the game's `.app` folder) from the library screen. For Sniper Elite 4 and Cyberpunk 2077 add a custom driver first.
 3. Start the game. The first start compiles shaders and takes a while.
 
 Logs are written to `Mac os/logs` on the phone's storage. If it crashes, send the latest log with your phone model.

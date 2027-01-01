@@ -111,6 +111,11 @@ std::atomic<uint32_t> g_vis_pools_created{0};
 // reserves (and resets) queries only if the pass with the same attachments (att_hash) did last time: this many.
 // A pass that begins queries without a reservation writes its slots "visible" once and reserves from then on.
 std::unordered_map<uint64_t, uint32_t> g_vis_pass_need;  // guarded by g_vis_mtx
+// Do passes with these attachments ask for visibility results?
+bool pass_join::expected_to_ask(uint64_t att_hash) {
+    std::lock_guard lock(g_vis_mtx);
+    return g_vis_pass_need.find(att_hash) != g_vis_pass_need.end();
+}
 // The encoder whose pool and slots the queries of `enc` use.
 MlrMTLRenderCommandEncoder* vis_owner(MlrMTLRenderCommandEncoder* enc) {
     return enc->parallel_child && enc->parallel_root ? enc->parallel_root : enc;
@@ -936,7 +941,7 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
     MlrMTLRenderCommandEncoder* const enc = new_render_encoder(cb);
     enc->rec = cb;
     enc->raster = EncoderRasterState{};
-    enc->active_sig = RtSignature{};
+    enc->active_sig = enc->plain_sig = RtSignature{};
     enc->vs_args_dirty = true;
     enc->fs_args_dirty = true;
     note_other_work(cb);
@@ -1332,6 +1337,12 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
         }
     }
 
+    for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
+        if (!catts[i] || !catts[i]->texture) continue;
+        surface_pictures::note(cb, catts[i]->texture);
+        if (catts[i]->resolve_texture) surface_pictures::note(cb, catts[i]->resolve_texture);
+    }
+
     // Recording mode (RecGuard: shared g_vk_cmd_mtx + this command buffer) since 2026-11-28
     // (docs/optimization-audit-7.md, 3.1): before, every render pass took the lock exclusively and stopped all other
     // recording threads (~130 times per frame). What other threads share is guarded on its own: the render pass /
@@ -1409,7 +1420,7 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
         shadowed[i] = true;
         enc->shadow3d[enc->shadow3d_n++] = s;
     }
-    shadow3d::load(cb->cmd, loads, loads_n);
+    if (loads_n != 0) shadow3d::load(cb->cmd, loads, loads_n);  // taking the handle ends a pass left open (CmdHandle)
 
     // Fixed capacity (R10, 2026-11-30: these were four heap allocations per pass begin): n_color colours + depth/stencil.
     PassAttList<VkAttachmentDescription> ads;
@@ -1573,7 +1584,7 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
     VkSubpassDependency deps[6]{};  // one of them only for an overlapping pass (render_pass_for)
     uint32_t n_deps = 2;
     if (g_split_wait) deps[n_deps++] = kSplitSelfDep;  // barriers between indexed draw chunks
-    if (sig.fetch) deps[n_deps++] = kFetchSelfDep;     // by-region barriers between fetch draws
+    if (sig.fetch) deps[n_deps++] = fetch_self_dep();  // by-region barriers between fetch draws
     if (g_metal4_family.load(std::memory_order_relaxed)) deps[n_deps++] = order_self_dep();
     deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
     deps[0].dstSubpass = 0;
@@ -1749,7 +1760,9 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
     enc->active_fb = framebuffer_for(rp, ext, fb_layers, views.data(), views.size());
     if (enc->active_fb == VK_NULL_HANDLE) return enc;
     enc->active_render_pass = rp;
-    enc->active_sig = sig;
+    enc->active_sig = enc->plain_sig = sig;
+    if (g_fetch_readers) enc->plain_sig.fetch = false;
+    cb->fetch_order.begin_pass();
     enc->join_layers = fb_layers;
     enc->vrs_rate = vrs_rate_for_pass(sig, enc->is_swapchain_pass, ext.width, ext.height);
     enc->fetch_set = VK_NULL_HANDLE;
@@ -2576,6 +2589,7 @@ void bind_graphics_push_and_desc_locked(MlrMTLCommandBuffer* cb, const PushConst
     // binding set kFetchSet leaves them in place). Rebound per draw: a later bind with the shared layout may disturb
     // it. Without rasterization order access, a by-region barrier orders the earlier draws' colour writes before
     // this draw's input attachment reads (the pass's self-dependency allows it).
+    if (g_fetch_readers && enc && enc->active_sig.fetch && enc->active_pso) fetch_order_locked(cb, enc->active_pso);
     if (enc && enc->active_pso && enc->active_pso->fetch && enc->fetch_set != VK_NULL_HANDLE) {
         vkCmdBindDescriptorSets(cb->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fetch_pipeline_layout, kFetchSet, 1,
                                 &enc->fetch_set, 0, nullptr);

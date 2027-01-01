@@ -145,6 +145,12 @@ object L10n {
 
     fun text(id: Int, args: Array<out Any?>): String = texts().let { String.format(it.locale, it.text(id), *args) }
 
+    /** The player's language for a game: the one chosen in the launcher, or with "System" the phone's, which may be one the launcher has no texts in. */
+    fun playerLocale(): Locale {
+        texts()  // reads the choice when nothing has yet
+        return if (selection == AUTO) Locale.getDefault() else Locale.forLanguageTag(selection)
+    }
+
     fun counted(id: Int, n: Int, args: Array<out Any?>): String = texts().let { String.format(it.locale, it.counted(id, n), *args) }
 }
 

@@ -552,7 +552,8 @@ VkPipeline gpl_lib(const std::string& key, VkGraphicsPipelineLibraryFlagsEXT par
     li.flags = part;
     VkGraphicsPipelineCreateInfo g{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     g.pNext = &li;
-    g.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+    const VkPipelineCreateFlags lib_flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | careful_flags(fn);
+    g.flags = lib_flags;
     std::vector<VkShaderModule> temp;
     VkPipeline lib = VK_NULL_HANDLE;
     const bool frag_part = (part & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) != 0;
@@ -578,7 +579,7 @@ VkPipeline gpl_lib(const std::string& key, VkGraphicsPipelineLibraryFlagsEXT par
         (r == VK_SUCCESS ? g_stat_fn_id_hits : g_stat_fn_id_misses).fetch_add(1, std::memory_order_relaxed);
         if (r != VK_SUCCESS) {
             lib = VK_NULL_HANDLE;
-            g.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+            g.flags = lib_flags;
             filled = fill(g, temp, false);
         } else {
             filled = 0;  // made

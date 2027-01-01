@@ -136,12 +136,12 @@ void on_classes(const loader::LoadedImage& /*img*/) {
     objc::ObjcClass* cls = objc::lookup_class(kHandlerClass);
     if (!cls || !cls->from_game) return;
     done.store(true, std::memory_order_release);
-    objc::register_method(cls, "GetEntitlementsWithCompletionHandler:", reinterpret_cast<objc::IMP>(&get_entitlements));
+    objc::register_method(cls, "GetEntitlementsWithCompletionHandler:", ::machlator::x86::host_fn(&get_entitlements));
     objc::register_method(cls, "CheckOwnershipForProductWithProductId:completionHandler:",
-                          reinterpret_cast<objc::IMP>(&check_ownership));
+                          ::machlator::x86::host_fn(&check_ownership));
     objc::register_method(cls, "GetFullProductPurchaseInfoWithFirstTry:completionHandler:",
-                          reinterpret_cast<objc::IMP>(&get_full_product_purchase_info));
-    objc::register_method(cls, "FetchReceipt", reinterpret_cast<objc::IMP>(&fetch_receipt));
+                          ::machlator::x86::host_fn(&get_full_product_purchase_info));
+    objc::register_method(cls, "FetchReceipt", ::machlator::x86::host_fn(&fetch_receipt));
     MLR_LOGI(kTag, "onlinecoreclient StoreKitHandler (Swift, StoreKit 2) found: its 4 store methods answered by the "
              "runtime (no add-ons, no purchase record, no receipt)");
     // The Anvil engine's compute shaders write indirect draws of 0 indices x 4294967295 instances (log 20261219_024851:

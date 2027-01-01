@@ -791,10 +791,11 @@ void keep_source_text(MlrMTLLibrary* lib, const std::string& source, const msl::
     g_msl_text_kept.fetch_add(lib->source_text->kept_bytes(), std::memory_order_relaxed);
 }
 
-// A library made from MSL source: its entry points are compiled once here (an error gives nil and an NSError, as
-// Metal does; check_source), and the library keeps the source once (keep_source_text). A function is compiled to
-// SPIR-V by newFunctionWithName: through the shader disk cache. A source an earlier run compiled is not compiled here again
-// (g_known_sources), and what the compile gave serves the function when it is made soon (msl::keep_checked_function).
+// A library made from MSL source: its entry points are compiled once here (check_source), and the library keeps the source
+// once (keep_source_text). A source that does not compile gives a library of stubs (metal_runtime_msl_rescue.hpp); one
+// without any function gives nil and an NSError, as Metal does. A function is compiled to SPIR-V by newFunctionWithName:
+// through the shader disk cache. A source an earlier run compiled is not compiled here again (g_known_sources), and what the
+// compile gave serves the function when it is made soon (msl::keep_checked_function).
 MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** error) {
     const std::string source(src);
     msl::MslOptions opts;
@@ -856,6 +857,24 @@ MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** er
                      "source: %s", static_cast<unsigned long long>(n), source.size(), opts.defines.size(),
                      failed_entry.empty() ? "" : ", entry ", failed_entry.c_str(), err.c_str(),
                      msl_error_line(source, err, 600).c_str(), msl_source_head(src, 6, 400).c_str());
+        }
+        // The entry points are known when only the compile of one failed.
+        const std::vector<msl::MslEntryPoint> named = entries.empty() ? msl::declared_entries(source, opts.defines) : entries;
+        if (!named.empty()) {
+            auto* lib = alloc_mtl_library();
+            for (const msl::MslEntryPoint& e : named) {
+                MetallibFunction fn;
+                msl::make_msl_function(source, opts, e, fn);
+                lib->parsed.functions.push_back(std::move(fn));
+            }
+            keep_source_text(lib, source, opts);
+            note_source_entries(lib);
+            g_msl_functions.fetch_add(lib->parsed.functions.size(), std::memory_order_relaxed);
+            MLR_LOGW(kTag, "newLibraryWithSource: MSL compile error kept as a stub library of %zu function(s) (first '%s'): %s",
+                     lib->parsed.functions.size(), lib->parsed.functions[0].name.c_str(), err.c_str());
+            if (error) *error = nullptr;
+            log_msl_stats();
+            return lib;
         }
         if (error) *error = make_msl_compile_error("Compilation failed: " + err);
         log_msl_stats();
@@ -1035,9 +1054,9 @@ MTLSizeAndAlign heap_tex_texel_size_and_align(const MlrMTLTextureDescriptor* d) 
 void* dev_new_opaque_obj(MlrMTLDevice*, objc::SEL) {
     static objc::ObjcClass* const s_cls = [] {
         objc::ObjcClass* c = objc::register_class("MLRMTLFence", objc::lookup_class("NSObject"), sizeof(objc::ObjcObject));
-        objc::register_method(c, "setLabel:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
-        objc::register_method(c, "label", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> void* { return nullptr; }));
-        objc::register_method(c, "device", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> void* { return g_default_device; }));
+        objc::register_method(c, "setLabel:", ::machlator::x86::host_fn(&objc::unkept_arg_method));
+        objc::register_method(c, "label", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> void* { return nullptr; }));
+        objc::register_method(c, "device", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> void* { return g_default_device; }));
         return c;
     }();
     return objc::alloc_object(s_cls, sizeof(objc::ObjcObject));

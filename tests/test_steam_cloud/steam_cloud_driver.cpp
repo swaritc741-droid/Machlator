@@ -4,10 +4,14 @@
 // The choice: 0 the cloud's copies, 1 the phone's, -1 none (as without a screen to ask on).
 // Environment of its own: STOP_AT=<n>: the player does not wait once file n of the upload after the game begins;
 // SECOND_CALLER=1: the upload after the game is asked for by two threads at once; HOST_LOST=1: the Steam host does not
-// come back when it is started anew.
+// come back when it is started anew; PHONE_HTTP: the phone has an HTTP stack of its own, which answers ("ok", after
+// PHONE_SLOW milliseconds), fails ("fail") or never answers, and the player stops waiting for it ("hang").
 #include <dlfcn.h>
 #include <signal.h>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +19,7 @@
 #include <thread>
 
 #include "core/logger.hpp"
+#include "frameworks/host_net.hpp"
 #include "frameworks/steam_bridge.hpp"
 #include "frameworks/steam_cloud.hpp"
 
@@ -52,7 +57,37 @@ bool steam_bridge_client(SteamClientCalls& c) {
 namespace {
 int g_choice = -1;
 int g_stop_at = 0;
+std::atomic<int> g_requests{0}, g_most{0};  // the phone's own requests under way, and the most there were
 }  // namespace
+
+namespace machlator::frameworks {
+bool host_http_available() { return std::getenv("PHONE_HTTP") != nullptr; }
+void host_http_request(const HostHttpRequest& req, HostHttpResponse& resp) {
+    const std::string how = std::getenv("PHONE_HTTP");
+    const int now = ++g_requests;
+    for (int most = g_most; now > most && !g_most.compare_exchange_weak(most, now);) {}
+    const char* slow = std::getenv("PHONE_SLOW");
+    std::this_thread::sleep_for(std::chrono::milliseconds(slow ? std::atoi(slow) : 0));
+    if (how == "hang") {
+        steam_cloud_stop_upload();
+        std::this_thread::sleep_for(std::chrono::seconds(60));
+    }
+    using Request = bool (*)(int, const char*, const char*, size_t, int*, std::string*);
+    static const auto request = reinterpret_cast<Request>(dlsym(dlopen(std::getenv("FAKE_STEAMCLIENT"), RTLD_NOW), "FakeRequest"));
+    std::string answer;
+    if (how == "fail") {
+        resp.error = -1001;
+        resp.message = "timed out";
+    } else if (request(req.method == "PUT" ? 4 : req.method == "GET" ? 1 : 3, req.url.c_str(),
+                       reinterpret_cast<const char*>(req.body.data()), req.body.size(), &resp.status, &answer)) {
+        resp.body.assign(answer.begin(), answer.end());
+    } else {
+        resp.error = -1005;
+        resp.message = "connection lost";
+    }
+    --g_requests;
+}
+}  // namespace machlator::frameworks
 
 int main(int argc, char** argv) {
     using namespace machlator::frameworks;
@@ -90,5 +125,6 @@ int main(int argc, char** argv) {
         steam_cloud_after_game();
     }
     std::printf("END %d\n", steam_cloud_uploading_after_game() ? 1 : 0);
+    std::printf("PHONE'S REQUESTS AT ONCE %d\n", g_most.load());
     return 0;
 }

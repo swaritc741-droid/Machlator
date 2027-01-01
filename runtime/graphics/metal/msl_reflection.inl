@@ -11,14 +11,14 @@ std::vector<AirParamMeta::StructMember> Compiler::reflected_members(int st) {
     const std::vector<StructInfo::Member> members = structs_[static_cast<size_t>(ty(st).sid)].members;
     const uint32_t sa = air_t(st);
     for (size_t i = 0; i < members.size(); ++i) {
-        const bool arr = ty(members[i].type).k == MType::Array && !is_mat(members[i].type) && !is_packed(members[i].type);
-        const int et = arr ? ty(members[i].type).elem : members[i].type;
+        if (members[i].gap()) continue;
+        const auto [et, count] = array_items(members[i].type);
         const MType e = ty(et);
         AirParamMeta::StructMember sm;
         sm.name = members[i].name;
         sm.offset = static_cast<uint32_t>(air_struct_field_offset(m_, sa, static_cast<uint32_t>(i)));
         sm.size = static_cast<uint32_t>(air_type_byte_size(m_, air_t(et)));
-        sm.count = arr ? ty(members[i].type).n : 0;
+        sm.count = count;
         sm.type = e.k == MType::Texture ? reflected_texture(members[i].decl->type) : type_str(et);
         for (const Attr& a : members[i].decl->attrs) {  // a member of an argument buffer
             if (a.name != "id" || a.args.size() != 1) continue;
@@ -51,7 +51,7 @@ void Compiler::reflect(const FunctionDecl& f, std::vector<AirParamMeta>& out) {
             if (a.name == "function_constant") present = function_constant_present(a, "a parameter");
         }
         if (!slot || !present) continue;
-        const int t = resolve_type(p.type);
+        const int t = param_type(p);
         const MType mt = ty(t);
         AirParamMeta meta;
         meta.arg_idx = static_cast<uint32_t>(&p - f.params.data());

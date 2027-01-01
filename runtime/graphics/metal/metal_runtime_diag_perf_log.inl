@@ -397,6 +397,45 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
     MLR_LOGI(kTag, "CPU threads %.1fs: process %.2f cores over %zu threads | busiest (%% of one core):%s", secs,
              static_cast<double>(total) * tick_pct / 100.0, cur.size(), line.c_str());
 
+    // Where the rest of those threads' time goes. "elsewhere": waits in the graphics driver, for a mutex, a file or a core.
+    static const bool s_counts = (darwin::set_count_waits(true), true);
+    (void)s_counts;
+    std::unordered_map<int, darwin::ThreadWaits> waits;
+    for (const darwin::ThreadWaits& t : darwin::take_thread_waits()) waits.emplace(t.tid, t);
+    const double per_frame = static_cast<double>(std::max<uint64_t>(1, frames));
+    const auto name_of = [&](int tid) {
+        for (const auto& [id, t] : cur) {
+            if (id == tid) return t.name + "(" + std::to_string(tid) + ")";
+        }
+        return "(" + std::to_string(tid) + ")";
+    };
+    for (size_t i = 0, shown = 0; i < cur.size() && shown < 5 && cur[i].second.ticks; ++i) {
+        const auto it = waits.find(cur[i].first);
+        if (it == waits.end()) continue;
+        ++shown;
+        darwin::ThreadWaits& t = it->second;
+        const double works = static_cast<double>(cur[i].second.ticks) * 1000.0 / static_cast<double>(hz) / per_frame;
+        double rest = secs * 1000.0 / per_frame - works;
+        std::string what;
+        static constexpr const char* kKind[darwin::kWaitKinds] = {"semaphores", "condition variables", "sleeps by the clock", "run loop",
+                                                                  "showing the picture"};
+        for (size_t k = 0; k < darwin::kWaitKinds; ++k) {
+            if (!t.count[k]) continue;
+            const double ms = static_cast<double>(t.ns[k]) * 1e-6 / per_frame;
+            rest -= ms;
+            std::snprintf(buf, sizeof(buf), " | %s %.2f in %.1f", kKind[k], ms, static_cast<double>(t.count[k]) / per_frame);
+            what += buf;
+        }
+        std::sort(std::begin(t.by), std::end(t.by), [](const auto& a, const auto& b) { return a.ns > b.ns; });
+        std::string by;
+        for (size_t k = 0; k < 3 && t.by[k].tid; ++k) {
+            std::snprintf(buf, sizeof(buf), " %s %.2f", name_of(t.by[k].tid).c_str(), static_cast<double>(t.by[k].ns) * 1e-6 / per_frame);
+            by += buf;
+        }
+        MLR_LOGI(kTag, "Thread waits %.1fs, ms per frame of %.1f: %s works %.2f%s | elsewhere %.2f%s%s", secs, secs * 1000.0 / per_frame,
+                 name_of(cur[i].first).c_str(), works, what.c_str(), std::max(0.0, rest), by.empty() ? "" : " | ended by", by.c_str());
+    }
+
     // g_vk_cmd_mtx: exclusive mode -- share of wall time held (1.00 = a single-threaded bottleneck) and waits; shared
     // (recording) mode -- acquisitions, recording time summed over threads, and waits (behind an exclusive holder).
     // Counters per thread slot (ThreadStatSlot), summed here; slot kThreadStatSlots is the shared overflow slot.
@@ -663,6 +702,19 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
         }
         s_ps = ps;
         s_pk = pk;
+    }
+    // Draws that read the colours of their own pass, and what stands between them and the others (fetch_order_locked).
+    {
+        static uint64_t s_fd = 0, s_fw = 0, s_fr = 0;
+        const uint64_t fd = hot_sum(kHotFetchDraws), fw = hot_sum(kHotFetchWaitWrites), fr = hot_sum(kHotFetchWaitReads);
+        if (fd != s_fd) {
+            MLR_LOGI(kTag, "Own frame read %.1fs per frame: %.1f draws read the colours of their pass, %.1f barriers before them, "
+                     "%.1f before draws that write after them", secs, static_cast<double>(fd - s_fd) / f,
+                     static_cast<double>(fw - s_fw) / f, static_cast<double>(fr - s_fr) / f);
+        }
+        s_fd = fd;
+        s_fw = fw;
+        s_fr = fr;
     }
     s_skip = skip;
     // "image layout" by source, and how many uploads continued on the image of the previous upload of their command

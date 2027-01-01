@@ -56,12 +56,29 @@ std::atomic<uint64_t> g_head{0};
 std::atomic<uint64_t> g_lost{0};
 uintptr_t g_mask = ~uintptr_t{0};
 std::atomic<bool> g_manual{false};
+Translated g_translated;  // written before start()
+
+bool is_translated(uintptr_t a) { return a >= g_translated.lo && a < g_translated.hi; }
 
 // Reads this process's memory at `at` without a crash when it is not mapped. Safe in a signal handler.
 bool read_two(uintptr_t at, uintptr_t out[2]) {
     iovec to{out, 2 * sizeof(uintptr_t)};
     iovec from{reinterpret_cast<void*>(at), 2 * sizeof(uintptr_t)};
     return syscall(SYS_process_vm_readv, getpid(), &to, 1, &from, 1, 0) == static_cast<long>(2 * sizeof(uintptr_t));
+}
+
+// The return addresses of a chain of frame records from frame[n] on, at most up to frame[room]; the new n.
+int walk(uintptr_t fp, uintptr_t sp, uintptr_t* frame, int n, int room, bool host) {
+    while (n < room && fp >= sp && fp < sp + 16ULL * 1024 * 1024 && (fp & 7) == 0) {
+        uintptr_t rec[2];
+        if (!read_two(fp, rec)) break;
+        const uintptr_t ret = rec[1] & g_mask;
+        if (ret == 0 || (host && is_translated(ret))) break;
+        frame[n++] = ret;
+        if (rec[0] <= fp) break;
+        fp = rec[0];
+    }
+    return n;
 }
 
 void on_sample(int, siginfo_t* info, void* context) {
@@ -85,14 +102,24 @@ void on_sample(int, siginfo_t* info, void* context) {
     uintptr_t fp = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RBP]);
     const uintptr_t sp = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RSP]);
 #endif
-    while (n < kMaxFrames && fp >= sp && fp < sp + 16ULL * 1024 * 1024 && (fp & 7) == 0) {
-        uintptr_t rec[2];
-        if (!read_two(fp, rec)) break;
-        const uintptr_t ret = rec[1] & g_mask;
-        if (ret == 0) break;
-        s.frame[n++] = ret;
-        if (rec[0] <= fp) break;
-        fp = rec[0];
+    uint64_t rip = 0, gpr[16];
+    const int place = g_translated.place ? g_translated.place(context, &rip, gpr) : 0;
+    if (place == 0) {
+        n = walk(fp, sp, s.frame, n, kMaxFrames, true);
+    } else {
+        // Our functions up to the translated code that called them, then the program's.
+        if (place == 1) {
+            s.frame[0] = rip;
+            s.frame[1] = 0;
+        } else {
+            if (is_translated(s.frame[0]) || is_translated(s.frame[1])) {
+                s.frame[1] = 0;
+            } else {
+                n = walk(fp, sp, s.frame, n, kMaxFrames / 2, true);
+            }
+            s.frame[n++] = rip;
+        }
+        n = walk(gpr[5], gpr[4], s.frame, n, kMaxFrames, false);
     }
     s.n = n;
     s.seq.store(i + 1, std::memory_order_release);
@@ -147,12 +174,16 @@ int add_module(dl_phdr_info* info, size_t, void*) {
 
 // What a sampled address belongs to: the start of its function, or of its module when the function is not known.
 struct Place {
-    uintptr_t start = 0;  // 0: code made at run time
+    uintptr_t start = 0;  // 0: code made at run time; g_translated.lo: the translator's own steps between two pieces
     const Image* image = nullptr;
     int module = -1;
 };
 
 bool find_place(uintptr_t a, Place& out) {
+    if (is_translated(a)) {
+        out = {g_translated.lo, nullptr, -1};
+        return true;
+    }
     for (const auto& img : g_images) {
         if (a < img->base || a - img->base >= img->span) continue;
         const auto off = static_cast<uint32_t>(a - img->base);
@@ -221,6 +252,7 @@ std::string pretty(const char* symbol, bool macho) {
 
 std::string name_of(uintptr_t start) {
     if (start == 0) return "code made at run time";
+    if (is_translated(start)) return "calls and jumps of the translator";
     char off[32];
     const Place p = place_of(start);
     if (p.image) {
@@ -248,6 +280,7 @@ std::string name_of(uintptr_t start) {
 struct Account {
     uint64_t own = 0, with_callees = 0;
     std::unordered_map<uintptr_t, uint32_t> callers;  // of the samples with time of its own
+    std::unordered_map<uintptr_t, uint32_t> askers;   // of a system library's function: the game's code further up
 };
 struct ThreadAccount {
     uint64_t total = 0;
@@ -265,11 +298,11 @@ void account(const Sample& s) {
         uintptr_t a = s.frame[i];
         if (a == 0) continue;
         // A return address may be the first one of the next function (a call that never returns): look at the call.
-        const uintptr_t f = place_of(i == 0 ? a : a - 4).start;
+        const uintptr_t f = place_of(i == 0 ? a : a - 1).start;
         if (i == 1 && s.n > 2) {
             // The link register: the caller of a function that has not saved it. In any other it is the address after
             // that function's last call (its own function), or the same as the first saved one.
-            if (f == fns[0] || place_of(s.frame[2] - 4).start == f) continue;
+            if (f == fns[0] || place_of(s.frame[2] - 1).start == f) continue;
         }
         fns[n++] = f;
     }
@@ -277,6 +310,14 @@ void account(const Sample& s) {
     Account& leaf = t.fn[fns[0]];
     leaf.own += s.weight;
     if (n > 1) leaf.callers[fns[1]] += s.weight;
+    if (fns[0] && place_of(fns[0]).module >= 0) {
+        // "[vdso] (from libc.so clock_gettime)" does not say who reads the clock so often.
+        for (int i = 1; i < n; ++i) {
+            if (is_translated(fns[i]) || (fns[i] && !place_of(fns[i]).image)) continue;
+            if (i > 1) leaf.askers[fns[i]] += s.weight;
+            break;
+        }
+    }
     for (int i = 0; i < n; ++i) {
         if (std::find(fns, fns + i, fns[i]) != fns + i) continue;  // recursion counts once
         t.fn[fns[i]].with_callees += s.weight;
@@ -428,6 +469,8 @@ void add_image(Image img) {
     g_places.clear();
 }
 
+void set_translated(const Translated& t) { g_translated = t; }
+
 void set_manual_reports(bool on) { g_manual.store(on, std::memory_order_relaxed); }
 
 std::vector<std::string> report(double seconds) {
@@ -473,13 +516,17 @@ std::vector<std::string> report(double seconds) {
                 std::snprintf(b, sizeof(b), "%s%.1f%% ", i ? "; " : "", pct);
                 s += b + name_of(v[i].second);
                 if (!with_caller) continue;
-                const auto& callers = t.fn.at(v[i].second).callers;
-                uint32_t best = 0;
-                uintptr_t who = 0;
-                for (const auto& [c, n] : callers) {
-                    if (n > best) best = n, who = c;
+                const Account& a = t.fn.at(v[i].second);
+                auto most = [](const std::unordered_map<uintptr_t, uint32_t>& of) {
+                    std::pair<uint32_t, uintptr_t> best{0, 0};
+                    for (const auto& [c, n] : of) best = std::max(best, {n, c});
+                    return best;
+                };
+                if (const auto [best, who] = most(a.callers); best * 2 > v[i].first) s += " (from " + name_of(who) + ")";
+                if (const auto [best, who] = most(a.askers); best * 4 > v[i].first) {
+                    std::snprintf(b, sizeof(b), " [%.0f%% of it for ", 100.0 * best / static_cast<double>(v[i].first));
+                    s += b + name_of(who) + "]";
                 }
-                if (best * 2 > v[i].first) s += " (from " + name_of(who) + ")";
             }
             return s;
         };
@@ -502,7 +549,11 @@ bool start(int signal, uintptr_t va_mask) {
     struct sigaction sa{};
     sa.sa_sigaction = &on_sample;
     sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
-    sigemptyset(&sa.sa_mask);
+    // No other signal while a sample is taken. thread_suspend's (darwin_libsystem_ext.cpp) takes the thread's registers
+    // from the place it interrupted: inside this handler it gave a garbage collector the handler's, and what the program
+    // held in a register only was freed (test calls.c, "the newest registers of a thread stopped").
+    sigfillset(&sa.sa_mask);
+    for (const int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT}) sigdelset(&sa.sa_mask, s);
     if (sigaction(signal, &sa, nullptr) != 0) {
         MLR_LOGW(kTag, "CPU profiler off: sigaction(%d) failed (errno %d)", signal, errno);
         return false;

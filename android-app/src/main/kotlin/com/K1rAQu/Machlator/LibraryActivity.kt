@@ -121,6 +121,7 @@ class LibraryActivity : Activity(), TurnedScreen {
         super.onCreate(savedInstanceState)
         StoreLog.init(this)
         L10n.load(this)
+        if (OldProcessorActivity.instead(this)) return
         // Steam signs in with the app (unless switched off in the Steam settings): only on a fresh start of the screen.
         if (savedInstanceState == null) SteamHost.startWithApp(this)
         ui = UiKit(this, oncePerPress = true)
@@ -639,6 +640,11 @@ class LibraryActivity : Activity(), TurnedScreen {
         }
         // Off the UI thread: the first start after an update carries the single-game installation over, and every
         // return looks at the games' folders again (a changed bundle is read again, which scans its executable).
+        rereadLibrary()
+    }
+
+    /** Looks at the games' folders again, off the UI thread, and shows what is there. */
+    private fun rereadLibrary() {
         val gen = ++refreshGen
         Thread {
             GameLibrary.migrateLegacy(applicationContext)
@@ -1205,6 +1211,7 @@ class LibraryActivity : Activity(), TurnedScreen {
         val look = AppearancePage(this, ui) { recreate() }
         val hud = HudPage(this, ui) { settings.refresh() }
         val controller = PadPage(this, ui) { settings.refresh() }
+        val intel = IntelPage(this, ui) { rereadLibrary(); settings.refreshSummaries() }
         val steam = SteamPage(this, ui) { selectTab(TAB_STORE); storeTab.signInToSteam() }
         updates = UpdatePage(this, ui, updatesHost)
         return listOf(
@@ -1218,6 +1225,7 @@ class LibraryActivity : Activity(), TurnedScreen {
             LauncherSettings.Section(SECTION_COMPONENTS, Icon.CHIP, str(R.string.drivers_and_components),
                 { str(R.string.drivers_installed_n, drivers()) }, ::fillComponents,
                 str(R.string.vulkan_drivers), str(R.string.frame_generation), str(R.string.npu_for_fsr_4_lite)),
+            LauncherSettings.Section("intel", Icon.CHIP, str(R.string.intel_games), intel::summary, intel::fill, str(R.string.intel_switch), str(R.string.intel_speed)),
             LauncherSettings.Section(SECTION_INSTALLING, Icon.FOLDER, str(R.string.installing_and_downloads),
                 { str(R.string.free) + sizeText(DmgInstallUi.freeBytes(DmgInstallUi.defaultInstallDir(this))) }, ::fillInstalling,
                 str(R.string.folder_for_installed_games), str(R.string.download_over_mobile_data), str(R.string.install_even_if_files_differ_from),

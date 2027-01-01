@@ -1,4 +1,6 @@
 #include "heap_guard.hpp"
+#include "call_stacks.hpp"
+#include "heap_census.hpp"
 #include "mac_blocks.hpp"
 
 #include <pthread.h>
@@ -41,7 +43,6 @@ constexpr size_t kArena = size_t{1} << 30;
 constexpr size_t kChunk = 64 * 1024;
 constexpr size_t kChunks = kArena / kChunk;
 constexpr size_t kKeepPerClass = 6u << 20;  // freed blocks of one class kept aside, in bytes of the arena
-constexpr int kDepth = 12;
 
 constexpr size_t room_of(int cls) { return (static_cast<size_t>(cls) + 1) * kUnit; }
 constexpr size_t slot_bytes(int cls) { return sizeof(Slot) + 2 * room_of(cls) + kTail; }
@@ -53,14 +54,6 @@ struct Class {
     uintptr_t carve = 0, carve_end = 0;
     uint64_t live = 0;
 };
-
-struct Stack {
-    std::atomic<uint64_t> hash{0};
-    std::atomic<uint32_t> ready{0};
-    uint32_t n = 0;
-    uintptr_t pc[kDepth] = {};
-};
-constexpr size_t kStacks = size_t{1} << 16;
 
 enum class What : uint8_t { kAfterFree, kPastEnd, kBeforeStart, kDoubleFree, kHeader };
 struct Report {
@@ -81,7 +74,7 @@ std::atomic<bool> g_on{false};
 std::atomic<size_t> g_next_chunk{0};
 std::atomic<uint8_t> g_chunk_class[kChunks];  // class + 1, 0 = not handed out
 Class g_class[kClasses];
-Stack* g_stacks = nullptr;
+CallStacks g_stacks;
 Report g_reports[kReports];
 std::atomic<uint64_t> g_found{0};
 size_t g_written = 0;  // g_reports written to the log (g_write_mtx)
@@ -91,11 +84,9 @@ std::atomic<uint64_t> g_full{0};
 LineFn g_line = nullptr;
 AddrFn g_addr = nullptr;
 
-// What each thread keeps: whether it is in this module's own work (its allocations go to the system's malloc then) and
-// the bounds of its stack. NOT thread_local: the emulated ones of the NDK's default (this library's too until 0.5.82) take
-// their memory from malloc, which is this module again: 0.4.99 ran out of stack that way in the first thread made after
-// the start. The values lie in the keys themselves, nothing is allocated for them. Made by start(), used only after it.
-pthread_key_t g_key_inside, g_key_lo, g_key_hi;
+// Whether a thread is in this module's own work (its allocations go to the system's malloc then). NOT thread_local:
+// call_stacks.hpp says why. Made by start(), used only after it.
+pthread_key_t g_key_inside;
 bool inside() { return pthread_getspecific(g_key_inside) != nullptr; }
 void set_inside(bool on) { pthread_setspecific(g_key_inside, on ? &g_key_inside : nullptr); }
 
@@ -117,66 +108,6 @@ int class_of_addr(uintptr_t a) {
     return static_cast<int>(g_chunk_class[c].load(std::memory_order_acquire)) - 1;
 }
 uint64_t front_of(const Slot* s) { return kFront ^ reinterpret_cast<uintptr_t>(s); }
-
-// The call stack above `frame`, kept once per distinct stack. Follows the frame pointers as long as they stay on this
-// thread's stack (a game's own fibre stacks give one address).
-uint32_t stack_id(const void* frame) {
-    if (!frame || !g_stacks) return 0;
-    uintptr_t stack_lo = reinterpret_cast<uintptr_t>(pthread_getspecific(g_key_lo));
-    uintptr_t stack_hi = reinterpret_cast<uintptr_t>(pthread_getspecific(g_key_hi));
-    if (stack_hi == 0) {
-        stack_hi = 1;
-        pthread_attr_t at;
-        if (pthread_getattr_np(pthread_self(), &at) == 0) {
-            void* lo = nullptr;
-            size_t n = 0;
-            if (pthread_attr_getstack(&at, &lo, &n) == 0 && lo && n) {
-                stack_lo = reinterpret_cast<uintptr_t>(lo);
-                stack_hi = stack_lo + n;
-            }
-            pthread_attr_destroy(&at);
-        }
-        pthread_setspecific(g_key_lo, reinterpret_cast<void*>(stack_lo));
-        pthread_setspecific(g_key_hi, reinterpret_cast<void*>(stack_hi));
-    }
-    uintptr_t pc[kDepth];
-    uint32_t n = 0;
-    uintptr_t fp = reinterpret_cast<uintptr_t>(frame);
-    uint64_t h = 0xcbf29ce484222325ULL;
-#if defined(__aarch64__)
-    // A signed return address (libc++'s operator new, the system's libraries) differs with the stack pointer: without
-    // its signature the same stack is the same entry.
-    const uintptr_t code_mask = (fp < (uintptr_t{1} << 39) ? uintptr_t{1} << 39 : uintptr_t{1} << 48) - 1;
-#else
-    const uintptr_t code_mask = ~uintptr_t{0};
-#endif
-    while (n < kDepth && (fp & 7) == 0) {
-        const bool on_stack = fp >= stack_lo && fp + 16 <= stack_hi;
-        if (!on_stack && n > 0) break;
-        const auto* rec = reinterpret_cast<const uintptr_t*>(fp);  // the first one is the caller's own live frame
-        if (rec[1] == 0) break;
-        pc[n] = rec[1] & code_mask;
-        h = (h ^ pc[n++]) * 0x100000001b3ULL;
-        if (!on_stack || rec[0] <= fp) break;
-        fp = rec[0];
-    }
-    if (n == 0) return 0;
-    h ^= h >> 29;
-    if (h == 0) h = 1;
-    for (size_t probe = 0; probe < 24; ++probe) {
-        const size_t i = (h + probe) & (kStacks - 1);
-        Stack& s = g_stacks[i];
-        uint64_t have = s.hash.load(std::memory_order_acquire);
-        if (have == 0 && s.hash.compare_exchange_strong(have, h, std::memory_order_acq_rel)) {
-            s.n = n;
-            std::memcpy(s.pc, pc, n * sizeof(pc[0]));
-            s.ready.store(1, std::memory_order_release);
-            return static_cast<uint32_t>(i) + 1;
-        }
-        if (have == h) return static_cast<uint32_t>(i) + 1;
-    }
-    return 0;
-}
 
 // The block before this one in its chunk: the usual writer of a damaged front.
 Slot* slot_before(const Slot* s, int cls) {
@@ -281,11 +212,10 @@ void check_all(bool wait) {
 }
 
 void write_stack(uint32_t id, const char* title) {
-    if (id == 0 || id > kStacks || !g_line || !g_addr) return;
-    const Stack& s = g_stacks[id - 1];
-    if (!s.ready.load(std::memory_order_acquire)) return;
+    const CallStacks::Stack* const s = g_stacks.find(id);
+    if (!s || !g_line || !g_addr) return;
     g_line(title);
-    for (uint32_t i = 0; i < s.n && i < kDepth; ++i) g_addr(s.pc[i], "    ");
+    for (uint32_t i = 0; i < s->n && i < CallStacks::kDepth; ++i) g_addr(s->pc[i], "    ");
 }
 
 void hex(char* out, size_t cap, const uint8_t* b, uint32_t n) {
@@ -376,19 +306,11 @@ bool owns(const void* p) {
 
 bool start(LineFn line, AddrFn addr, bool thread) {
     if (on()) return true;
-    static const bool s_keys = pthread_key_create(&g_key_inside, nullptr) == 0 &&
-                               pthread_key_create(&g_key_lo, nullptr) == 0 && pthread_key_create(&g_key_hi, nullptr) == 0;
-    if (!s_keys) return false;
+    static const bool s_key = pthread_key_create(&g_key_inside, nullptr) == 0;
+    if (!s_key || !g_stacks.start()) return false;
     Inside in;
-    void* st = mmap(nullptr, kStacks * sizeof(Stack), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
-                    -1, 0);
     void* m = mmap(nullptr, kArena, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (st == MAP_FAILED || m == MAP_FAILED) {
-        if (st != MAP_FAILED) munmap(st, kStacks * sizeof(Stack));
-        if (m != MAP_FAILED) munmap(m, kArena);
-        return false;
-    }
-    g_stacks = static_cast<Stack*>(st);  // all zero: Stack's initial state
+    if (m == MAP_FAILED) return false;
     g_line = line;
     g_addr = addr;
     g_last_check_ns.store(now_ns(), std::memory_order_relaxed);
@@ -406,7 +328,7 @@ void* alloc(size_t size, const void* frame) {
     Inside in;
     const int cls = size == 0 ? 0 : static_cast<int>((size - 1) / kUnit);
     const size_t bytes = slot_bytes(cls);
-    const uint32_t stack = stack_id(frame);
+    const uint32_t stack = g_stacks.id(frame);
     Class& k = g_class[cls];
     pthread_mutex_lock(&k.mtx);
     Slot* s = nullptr;
@@ -459,7 +381,7 @@ void free(void* p, const void* frame) {
     const int cls = class_of_addr(a);
     if (cls < 0) return;
     Slot* s = static_cast<Slot*>(p) - 1;
-    const uint32_t stack = stack_id(frame);
+    const uint32_t stack = g_stacks.id(frame);
     Class& k = g_class[cls];
     const int saved_errno = errno;
     pthread_mutex_lock(&k.mtx);
@@ -537,6 +459,7 @@ void report_from_crash(const uintptr_t* values, int count) {
 }  // namespace machlator::core::heap_guard
 
 // --- The runtime's calls of the system's malloc (the linker's --wrap: tools/build_apk.py, android-app/CMakeLists.txt) ----
+// Then the heap census (heap_census.cpp, with the performance diagnostics), which only counts what they give and take back.
 // Also what the game gets as malloc, free and the rest: its symbol table takes these functions' addresses. A block of the
 // arena never reaches the system's allocator: getline is the one call that would reallocate the caller's block itself.
 #if defined(__ANDROID__) || defined(MLR_HEAP_GUARD_WRAP)
@@ -565,25 +488,32 @@ struct System {
 };
 }  // namespace
 namespace mac = machlator::core::mac_blocks;
+namespace hc = machlator::core::heap_census;
+#define MLR_COUNTED(p, n) (hc::on() ? hc::made(p, n, __builtin_frame_address(0)) : void())
 
 MLR_WRAP void* __wrap_malloc(size_t n) {
     if (hg::on()) {
         if (void* p = hg::alloc(n, __builtin_frame_address(0))) return p;
     }
-    return mac::make<System>(n);
+    void* const p = mac::make<System>(n);
+    MLR_COUNTED(p, n);
+    return p;
 }
 MLR_WRAP void* __wrap_calloc(size_t a, size_t b) {
     size_t n = 0;
     if (hg::on() && !__builtin_mul_overflow(a, b, &n)) {
         if (void* p = hg::alloc(n, __builtin_frame_address(0))) return std::memset(p, 0, n);
     }
-    return mac::make_zeroed<System>(a, b);
+    void* const p = mac::make_zeroed<System>(a, b);
+    MLR_COUNTED(p, a * b);
+    return p;
 }
 MLR_WRAP void __wrap_free(void* p) {
     if (p && hg::owns(p)) {
         hg::free(p, __builtin_frame_address(0));
         return;
     }
+    if (hc::on()) hc::gone(p);
     __real_free(p);
 }
 MLR_WRAP void* __wrap_realloc(void* p, size_t n) {
@@ -591,15 +521,25 @@ MLR_WRAP void* __wrap_realloc(void* p, size_t n) {
         if (hg::on()) {
             if (void* q = hg::alloc(n, __builtin_frame_address(0))) return q;
         }
-        return mac::make<System>(n);
+        void* const q = mac::make<System>(n);
+        MLR_COUNTED(q, n);
+        return q;
     }
-    if (!hg::owns(p)) return mac::resize<System>(p, n);
+    if (!hg::owns(p)) {
+        if (hc::on()) hc::gone(p);  // before: another thread may have its address at once
+        void* const q = mac::resize<System>(p, n);
+        MLR_COUNTED(q, n);
+        return q;
+    }
     if (n == 0) {
         hg::free(p, __builtin_frame_address(0));
         return nullptr;
     }
     void* q = hg::alloc(n, __builtin_frame_address(0));
-    if (!q) q = mac::make<System>(n);
+    if (!q) {
+        q = mac::make<System>(n);
+        MLR_COUNTED(q, n);
+    }
     if (!q) return nullptr;
     std::memcpy(q, p, std::min(n, hg::size_of(p)));
     hg::free(p, __builtin_frame_address(0));
@@ -612,7 +552,9 @@ MLR_WRAP int __wrap_posix_memalign(void** out, size_t align, size_t n) {
             return 0;
         }
     }
-    return __real_posix_memalign(out, align == sizeof(void*) ? 16 : align, n);
+    const int bad = __real_posix_memalign(out, align == sizeof(void*) ? 16 : align, n);
+    if (bad == 0) MLR_COUNTED(*out, n);
+    return bad;
 }
 MLR_WRAP size_t __wrap_malloc_usable_size(const void* p) {
     return p && hg::owns(p) ? hg::size_of(p) : __real_malloc_usable_size(p);

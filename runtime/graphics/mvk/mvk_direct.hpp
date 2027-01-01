@@ -26,7 +26,8 @@ namespace machlator::gfx::mvk {
 
 // The file of the game that brings Vulkan functions of its own (the executable, another program of the bundle, a
 // library in Contents/Frameworks or next to the executable); "" when there is none. Only reads headers and symbol tables.
-std::string find_in_bundle(const std::string& exe_path, const std::string& bundle_dir);
+// `more`: folders beside the bundle where the game's libraries are (its launch script's DYLD_LIBRARY_PATH).
+std::string find_in_bundle(const std::string& exe_path, const std::string& bundle_dir, const std::vector<std::string>& more = {});
 
 // From here on patch_image leads such images to `ctx`'s device, which was created with set_game_vulkan(true).
 // `goes_on_without_pipelines`: what the game's profile knows (GameProfile::goes_on_without_pipelines).

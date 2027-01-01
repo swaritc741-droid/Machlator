@@ -1,8 +1,13 @@
 // A game's large buffer as ordinary memory (metal_runtime_buffer_mirror.hpp), on a PC. Built and run by
 // run_metal_logic_test.py.
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -15,6 +20,7 @@
 #include "../../runtime/graphics/metal/metal_runtime_buffer_mirror.hpp"
 
 using machlator::gfx::metal::BufferMirror;
+using machlator::gfx::metal::MirrorWatch;
 using machlator::gfx::metal::PartTeam;
 
 static int g_bad = 0;
@@ -203,6 +209,244 @@ static void busy_writer() {
     CHECK(memcmp(gpu.data(), m->cpu(), kBytes) == 0);
 }
 
+// ---- chunks that sleep read-only while nobody writes to them ----
+#ifndef __SANITIZE_ADDRESS__  // it has its own idea of a refused write
+
+static MirrorWatch g_watch;
+static std::atomic<uint64_t> g_faults{0};
+static void on_segv(int, siginfo_t* info, void*) {
+    const int saved = errno;
+    if (g_watch.on_fault(info->si_addr)) {
+        g_faults.fetch_add(1, std::memory_order_relaxed);
+        errno = saved;
+        return;
+    }
+    signal(SIGSEGV, SIG_DFL);  // a real crash: the write comes again
+}
+static void catch_faults() {
+    struct sigaction sa {};
+    sa.sa_sigaction = &on_segv;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, nullptr);
+}
+static void spin(uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) __asm__ volatile("" ::: "memory");
+}
+// One commit: each chunk that is awake is looked at.
+static uint64_t commit(BufferMirror& m, bool allow_cool = true) {
+    uint64_t pages = 0;
+    for (size_t c = 0; c < m.num_chunks(); ++c) {
+        if (m.is_chunk_cold(c)) continue;
+        const size_t last = std::min(m.pages(), (c + 1) * BufferMirror::kChunkPages);
+        pages += m.hand_over_chunk(c, c * BufferMirror::kChunkPages, last, allow_cool).pages;
+    }
+    return pages;
+}
+static bool sleeps(BufferMirror& m) {
+    for (size_t c = 0; c < m.num_chunks(); ++c) {
+        if (!m.is_chunk_cold(c)) return false;
+    }
+    return true;
+}
+static int commits_to_sleep(BufferMirror& m) {
+    for (int i = 1; i <= 1000; ++i) {
+        commit(m);
+        if (sleeps(m)) return i;
+    }
+    return -1;
+}
+
+static void sleeping() {
+    constexpr size_t kBytes = (2 << 20) + 300000;
+    std::vector<uint8_t> gpu(kBytes, 0);
+    const auto m = BufferMirror::make(gpu.data(), kBytes);
+    CHECK(m && m->num_chunks() == 3);
+    if (!m) return;
+    const uint32_t slot = g_watch.add(m.get());
+    CHECK(slot < MirrorWatch::kMost);
+    put(m->cpu() + 100, 1);
+    CHECK(commit(*m) == 1);
+    const int first = commits_to_sleep(*m);
+    CHECK(first == 8);
+    // A write wakes one chunk, with one fault, and goes to the GPU with the next commit.
+    const uint64_t faults = g_faults.load();
+    put(m->cpu() + (1 << 20) + 40, 7);
+    put(m->cpu() + (1 << 20) + 9000, 8);
+    CHECK(g_faults.load() == faults + 1);
+    CHECK(m->is_chunk_cold(0) && !m->is_chunk_cold(1) && m->is_chunk_cold(2));
+    CHECK(commit(*m) == 2);
+    CHECK(memcmp(gpu.data(), m->cpu(), kBytes) == 0);
+    // It sleeps again, only later than the first time.
+    const int second = commits_to_sleep(*m);
+    CHECK(second == 16);
+    // What the GPU wrote comes into a sleeping chunk.
+    put(gpu.data() + 5000, 99);
+    m->take_back(5000, 4);
+    CHECK(get(m->cpu() + 5000) == 99);
+    commits_to_sleep(*m);
+    // The end of the buffer, in the last page.
+    m->cpu()[kBytes - 1] = 3;
+    CHECK(commit(*m) == 1 && gpu[kBytes - 1] == 3);
+    commits_to_sleep(*m);
+    CHECK(sleeps(*m));
+    // A system call: refused where nobody announced it, in order where somebody did.
+    const int zero = open("/dev/zero", O_RDONLY | O_CLOEXEC);
+    CHECK(read(zero, m->cpu(), 4096) == -1 && errno == EFAULT);
+    g_watch.kernel_write(m->cpu() + 4000, 1 << 20, true);
+    CHECK(!m->is_chunk_cold(0) && !m->is_chunk_cold(1) && m->is_chunk_cold(2));
+    for (int i = 0; i < 300; ++i) commit(*m);  // none of it goes to sleep while the call lasts
+    CHECK(!m->is_chunk_cold(0) && !m->is_chunk_cold(1));
+    CHECK(read(zero, m->cpu() + 4000, 1 << 20) == 1 << 20);
+    g_watch.kernel_write(m->cpu() + 4000, 1 << 20, false);
+    commit(*m);
+    CHECK(memcmp(gpu.data(), m->cpu(), kBytes) == 0);
+    CHECK(get(m->cpu() + 5000) == 0 && get(m->cpu() + (1 << 20) + 40) == 0);
+    // Memory beside the mirror is nobody's.
+    uint32_t other = 0;
+    CHECK(!g_watch.on_fault(&other));
+    CHECK(!g_watch.on_fault(m->cpu() + m->room()));
+    // Let go: writable again without anybody who would wake it.
+    commits_to_sleep(*m);
+    g_watch.remove(slot, m.get());
+    CHECK(!g_watch.on_fault(m->cpu()));
+    const uint64_t before = g_faults.load();
+    for (size_t at = 0; at < kBytes; at += kPage) m->cpu()[at] = 1;
+    CHECK(g_faults.load() == before);
+    commit(*m, false);
+    CHECK(memcmp(gpu.data(), m->cpu(), kBytes) == 0);
+    close(zero);
+}
+
+// Two threads of a game write now and then, another one's file reads go there, buffers come and go beside them, and commits
+// put to sleep whatever rests. Nothing stands still, no read is refused, and in the end the GPU has everything.
+static void sleep_and_writes(double seconds) {
+    constexpr size_t kBytes = 1 << 16, kHalf = kBytes / 2;
+    const auto from = std::chrono::steady_clock::now();
+    const auto gone = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count(); };
+    const int zero = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    uint64_t mirrors = 0, refused = 0, wrong = 0, asleep = 0;
+    std::mt19937 rnd(17);
+    while (gone() < seconds) {
+        std::vector<uint8_t> gpu(kBytes, 0);
+        const auto m = BufferMirror::make(gpu.data(), kBytes);
+        if (!m) return;
+        const uint32_t slot = g_watch.add(m.get());
+        std::atomic<bool> stop{false};
+        std::atomic<uint64_t> bad{0};
+        const auto writer = [&](uint32_t seed) {
+            std::mt19937 r(seed);
+            while (!stop.load(std::memory_order_relaxed)) {
+                auto* const w = reinterpret_cast<uint32_t*>(m->cpu()) + r() % (kHalf / 4);
+                __atomic_fetch_add(w, 1u, __ATOMIC_RELAXED);
+                spin(r() % 600000);
+            }
+        };
+        std::thread a(writer, rnd()), b(writer, rnd());
+        std::thread reads([&, seed = rnd()] {
+            std::mt19937 r(seed);
+            while (!stop.load(std::memory_order_relaxed)) {
+                const size_t n = 1 + r() % 20000, at = kHalf + r() % (kHalf - n);
+                g_watch.kernel_write(m->cpu() + at, n, true);
+                if (read(zero, m->cpu() + at, n) != static_cast<ssize_t>(n)) bad.fetch_add(1);
+                g_watch.kernel_write(m->cpu() + at, n, false);
+                spin(r() % 600000);
+            }
+        });
+        for (int i = 0; i < 200; ++i) {
+            commit(*m);
+            asleep += m->is_chunk_cold(0);
+        }
+        stop.store(true);
+        a.join();
+        b.join();
+        reads.join();
+        commit(*m);
+        if (memcmp(gpu.data(), m->cpu(), kBytes) != 0) ++wrong;
+        refused += bad.load();
+        g_watch.remove(slot, m.get());
+        ++mirrors;
+    }
+    CHECK(refused == 0);
+    CHECK(wrong == 0);
+    CHECK(asleep > mirrors);  // they did sleep
+    printf("sleeping chunks: %llu buffers, %llu faults, %llu reads refused, %llu buffers wrong\n",
+           static_cast<unsigned long long>(mirrors), static_cast<unsigned long long>(g_faults.load()),
+           static_cast<unsigned long long>(refused), static_cast<unsigned long long>(wrong));
+    close(zero);
+}
+
+// A chunk is put to sleep in the very moment in which one thread writes and the signal handler of another, late, wakes it:
+// around the eighth clean commit, over and over with new buffers. A handler that believes the mark ("awake already") left
+// such a write standing still for ever.
+static void asleep_under_the_pen(double seconds) {
+    constexpr size_t kBytes = 1 << 16;
+    static std::vector<uint8_t> gpu;
+    gpu.assign(kBytes, 0);
+    const auto from = std::chrono::steady_clock::now();
+    std::atomic<BufferMirror*> now{nullptr};
+    std::atomic<uint32_t> round{0}, done{0};
+    std::atomic<bool> stop{false};
+    const auto pen = [&](size_t at, uint32_t bit) {
+        for (uint32_t seen = 0; !stop.load();) {
+            const uint32_t r = round.load();
+            if (r == seen) continue;
+            seen = r;
+            BufferMirror* const m = now.load();
+            spin((r * 7919u + bit) % 100000);
+            __atomic_store_n(reinterpret_cast<uint32_t*>(m->cpu() + at), r, __ATOMIC_RELAXED);
+            done.fetch_or(bit);
+        }
+    };
+    const auto late = [&] {
+        for (uint32_t seen = 0; !stop.load();) {
+            const uint32_t r = round.load();
+            if (r == seen) continue;
+            seen = r;
+            BufferMirror* const m = now.load();
+            for (int i = 0; i < 40; ++i) {
+                spin(r * 31u % 500);
+                m->wake_chunk(0);
+            }
+            done.fetch_or(4);
+        }
+    };
+    std::thread a(pen, 64, 1), b(pen, 8 * kPage, 2), c(late);
+    uint64_t rounds = 0, lost = 0;
+    bool stuck = false;
+    while (!stuck && std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count() < seconds) {
+        std::fill(gpu.begin(), gpu.end(), uint8_t{0});
+        const auto m = BufferMirror::make(gpu.data(), kBytes);
+        const uint32_t slot = g_watch.add(m.get());
+        for (int i = 0; i < 7; ++i) commit(*m);
+        done.store(0);
+        now.store(m.get());
+        const uint32_t r = round.fetch_add(1) + 1;
+        for (int i = 0; i < 12; ++i) commit(*m);
+        const auto waits = std::chrono::steady_clock::now();
+        while (done.load() != 7) {
+            if (std::chrono::steady_clock::now() - waits > std::chrono::seconds(5)) {
+                stuck = true;
+                printf("FAILED: a write into a chunk that went to sleep stands still\n");
+                fflush(stdout);
+                _exit(1);
+            }
+        }
+        commit(*m);
+        if (get(gpu.data() + 64) != r || get(gpu.data() + 8 * kPage) != r) ++lost;
+        g_watch.remove(slot, m.get());
+        ++rounds;
+    }
+    stop.store(true);
+    a.join();
+    b.join();
+    c.join();
+    CHECK(lost == 0);
+    printf("put to sleep under a write: %llu times, %llu writes lost\n", static_cast<unsigned long long>(rounds),
+           static_cast<unsigned long long>(lost));
+}
+
+#endif
+
 static void how_long() {
     constexpr size_t kBytes = 64 << 20, kPart = 256;
     std::vector<uint8_t> gpu(kBytes, 0);
@@ -235,6 +479,12 @@ int main() {
     team();
 #ifndef __SANITIZE_THREAD__
     busy_writer();
+#ifndef __SANITIZE_ADDRESS__
+    catch_faults();
+    sleeping();
+    sleep_and_writes(2.0);
+    asleep_under_the_pen(3.0);
+#endif
     how_long();
 #endif
     if (g_bad == 0) printf("buffer mirror: all passed\n");

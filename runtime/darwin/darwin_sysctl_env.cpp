@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -34,6 +35,7 @@
 #include "../core/controller_use.hpp"
 #include "../core/device_info.hpp"
 #include "../core/logger.hpp"
+#include "../x86/guest.hpp"
 #include "../loader/dyld_compat.hpp"
 
 namespace machlator::darwin {
@@ -343,6 +345,31 @@ extern "C" int darwin_sysctlbyname(
     if (k == "hw.l2cachesize") {
         return write_sysctl_val<int64_t>(oldp, oldlenp, 4 * 1024 * 1024);
     }
+    if (x86::active()) {
+        // An Intel Mac, as Rosetta shows one: the processor the translator is (third_party/aarchx, cpuid).
+        if (k == "hw.machine") return write_sysctl_str(oldp, oldlenp, "x86_64");
+        if (k == "hw.model") return write_sysctl_str(oldp, oldlenp, "MacBookPro18,3");
+        if (k == "hw.cputype") return write_sysctl_val<int32_t>(oldp, oldlenp, 7);
+        if (k == "hw.cpusubtype") return write_sysctl_val<int32_t>(oldp, oldlenp, 4);
+        if (k == "hw.cpufamily") return write_sysctl_val<int32_t>(oldp, oldlenp, 0x573b5eec);
+        if (k == "sysctl.proc_translated") return write_sysctl_val<int32_t>(oldp, oldlenp, 1);
+        if (k == "hw.cpu64bit_capable" || k == "hw.optional.x86_64") return write_sysctl_val<int32_t>(oldp, oldlenp, 1);
+        if (k == "hw.cpufrequency" || k == "hw.cpufrequency_max" || k == "hw.cpufrequency_min") {
+            return write_sysctl_val<uint64_t>(oldp, oldlenp, 2400000000ull);
+        }
+        if (k == "machdep.tsc.frequency") return write_sysctl_val<uint64_t>(oldp, oldlenp, 1000000000ull);  // rdtsc: nanoseconds
+        if (k == "machdep.cpu.vendor") return write_sysctl_str(oldp, oldlenp, "GenuineIntel");
+        if (k == "kern.version") {
+            return write_sysctl_str(oldp, oldlenp, "Darwin Kernel Version 24.5.0: Thu Apr 17 11:00:00 PDT 2025; "
+                                    "root:xnu-11417.121.6~2/RELEASE_X86_64");
+        }
+        const bool arm_only = k == "sysctl.proc_native" || k == "hw.optional.arm64" || k == "hw.optional.neon" ||
+                              k == "hw.optional.AdvSIMD" || k.rfind("hw.optional.arm.", 0) == 0;
+        if (arm_only) {
+            *darwin_errno_ptr() = 2;  // ENOENT
+            return -1;
+        }
+    }
     if (k == "hw.machine") {
         return write_sysctl_str(oldp, oldlenp, "arm64");
     }
@@ -546,14 +573,21 @@ extern "C" int darwin_sysctl(
         if (oldlenp) *oldlenp = 0;
         return 0;
     } else if (name[0] == kCtlHw) {
-        if (name[1] == kHwMachine) return write_sysctl_str(oldp, oldlenp, "arm64");
+        if (name[1] == kHwMachine) return write_sysctl_str(oldp, oldlenp, x86::active() ? "x86_64" : "arm64");
         if (name[1] == kHwModel) return write_sysctl_str(oldp, oldlenp, "Mac14,2");
         if (name[1] == kHwNcpu) return write_sysctl_val<int32_t>(oldp, oldlenp, cpu_count_answer("sysctl HW_NCPU"));
         if (name[1] == kHwAvailcpu) {
             return write_sysctl_val<int32_t>(oldp, oldlenp, cpu_count_answer("sysctl HW_AVAILCPU"));
         }
         if (name[1] == kHwPagesize) return write_sysctl_val<int32_t>(oldp, oldlenp, getpagesize());
+        if (name[1] == 15) return darwin_sysctlbyname("hw.cpufrequency", oldp, oldlenp, nullptr, 0);  // HW_CPU_FREQ, Intel only
         if (name[1] == kHwMemsize) return write_sysctl_val<uint64_t>(oldp, oldlenp, get_safe_memsize_bytes());
+        // HW_PHYSMEM (5), HW_USERMEM (6): the memory as programs of 32 bits asked for it, 2 GiB at most, in 4 or 8 bytes.
+        if (name[1] == 5 || name[1] == 6) {
+            const uint64_t bytes = std::min<uint64_t>(get_safe_memsize_bytes(), 0x80000000ull) - (name[1] == 6 ? 0x10000000ull : 0);
+            if (oldlenp && *oldlenp >= 8) return write_sysctl_val<uint64_t>(oldp, oldlenp, bytes);
+            return write_sysctl_val<uint32_t>(oldp, oldlenp, static_cast<uint32_t>(bytes));
+        }
         // HW_CACHELINE (16), HW_L1ICACHESIZE (17), HW_L1DCACHESIZE (18), HW_L2CACHESIZE (20): the same figures as the
         // names hw.cachelinesize / hw.l1?cachesize / hw.l2cachesize. Assassin's Creed Shadows asks HW_L1DCACHESIZE at its
         // start (2026-12-18).
@@ -956,6 +990,30 @@ extern "C" char** darwin_backtrace_symbols(void* const* addrs, int n) {
     return out;
 }
 
+namespace {
+// Libraries the runtime stands in for, each with a handle of its own: what is asked of such a handle is looked up in that
+// library first. A program may have a function of the same name itself: Sleeping Dogs' own SteamAPI_Init asks libsteam_api
+// for "SteamAPI_Init" and calls what it gets, and with one handle for everything it got itself, without end.
+std::mutex g_stand_in_mtx;
+std::deque<std::string> g_stand_ins;  // base names; a handle is the address of one
+void* stand_in_handle(const char* path) {
+    const char* const slash = std::strrchr(path, '/');
+    const std::string base = slash ? slash + 1 : path;
+    std::lock_guard lock(g_stand_in_mtx);
+    for (std::string& s : g_stand_ins) {
+        if (s == base) return &s;
+    }
+    return &g_stand_ins.emplace_back(base);
+}
+std::string stand_in_of(const void* handle) {  // "" = not such a handle
+    std::lock_guard lock(g_stand_in_mtx);
+    for (const std::string& s : g_stand_ins) {
+        if (&s == handle) return s;
+    }
+    return {};
+}
+}  // namespace
+
 extern "C" void* darwin_dlopen(const char* path, int /*mode*/) {
     t_dl_error.clear();
     if (!g_dyld) {
@@ -976,7 +1034,7 @@ extern "C" void* darwin_dlopen(const char* path, int /*mode*/) {
     if (g_dyld->is_host_provided_dylib(path)) {
         // Its exports are host shims (e.g. the offline Steam API): dlsym on the pseudo handle searches them.
         MLR_LOGI(kTag, "dlopen(%s) -> host-provided library (runtime shim)", path);
-        return reinterpret_cast<void*>(1);
+        return stand_in_handle(path);
     }
     if (is_system_libc_dylib(path)) {
         // macOS's C library under one of its names (part of libSystem): its functions are the runtime's libSystem
@@ -1173,7 +1231,12 @@ extern "C" void* darwin_dlsym(void* handle, const char* symbol) {
         if (!res) t_dl_error = std::string("dlsym(") + symbol + "): symbol not found";
         return eos_login::wrap(symbol, res);
     }
-    if (handle == reinterpret_cast<void*>(1) || handle == reinterpret_cast<void*>(-2) /* RTLD_DEFAULT */) {
+    if (const std::string library = stand_in_of(handle); !library.empty()) {
+        res = g_dyld->resolver().find(library, std::string("_") + symbol);
+        handle = reinterpret_cast<void*>(1);  // not in it: everything the runtime has, as before
+    }
+    if (res) {
+    } else if (handle == reinterpret_cast<void*>(1) || handle == reinterpret_cast<void*>(-2) /* RTLD_DEFAULT */) {
         for (uint32_t i = 0; i < g_dyld->image_count(); ++i) {
             if (auto* img = g_dyld->find_loaded(g_dyld->image_name(i))) {
                 if (void* sym = g_dyld->lookup_symbol(img, symbol)) {
@@ -1214,7 +1277,7 @@ extern "C" void* darwin_dlsym(void* handle, const char* symbol) {
                 return res;
             }
         }
-        res = g_dyld->lookup_symbol(img, symbol);
+        res = g_dyld->lookup_symbol_with_needed(img, symbol, &img);
         if (img && !g_dlsym_hooks.empty()) {
             const std::string& p = img->parsed.path;
             const size_t slash = p.rfind('/');

@@ -28,12 +28,14 @@ void set_cloud_host_refresh_sink(CloudHostRefreshSink) {}
 #include <cctype>
 #include <cstdio>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -44,6 +46,7 @@ void set_cloud_host_refresh_sink(CloudHostRefreshSink) {}
 
 #include "../core/logger.hpp"
 #include "frameworks_core.hpp"
+#include "host_net.hpp"
 #include "steam_bridge.hpp"
 
 namespace machlator::frameworks {
@@ -54,6 +57,8 @@ namespace fs = std::filesystem;
 constexpr const char* kTag = "MLR_CLOUD";
 constexpr uint64_t kMaxFile = 1ull << 30;
 constexpr int kStallSeconds = 60;  // a transfer with no byte moving for this long fails (Steam's HTTP client)
+constexpr int kHostConnectSeconds = 15;  // a cloud endpoint that does not answer its connection is given up on sooner
+constexpr uint64_t kLarge = 32ull << 20;  // larger files go one at a time, through Steam's HTTP client
 constexpr uint32_t kAllPlatforms = 0xffffffffu, kMacOS = 2;
 
 using Clock = std::chrono::steady_clock;
@@ -653,6 +658,20 @@ public:
     uint32_t account() const { return static_cast<uint32_t>(steam_id_); }
     uint64_t steam_id() const { return steam_id_; }
 
+    // ISteamRemoteStorage as the game has it: 0 FileWrite, 13 FileExists, 18 GetFileCount.
+    bool storage_put(const std::string& name, const std::string& body) {
+        std::lock_guard<std::mutex> lock(pipe_mu_);
+        return fn<bool, const char*, const void*, int32_t>(rs_, 0)(rs_, name.c_str(), body.data(), static_cast<int32_t>(body.size()));
+    }
+    bool storage_has(const std::string& name) {
+        std::lock_guard<std::mutex> lock(pipe_mu_);
+        return fn<bool, const char*>(rs_, 13)(rs_, name.c_str());
+    }
+    int32_t storage_count() {
+        std::lock_guard<std::mutex> lock(pipe_mu_);
+        return fn<int32_t>(rs_, 18)(rs_);
+    }
+
     // What the game's cloud has free; false when unknown.
     bool available(uint64_t& free) {
         uint64_t total = 0;
@@ -662,27 +681,106 @@ public:
     // A Cloud service method: its EResult (1: OK, the answer in `out`; 0: no answer in time, or before the player's
     // stop unless `past_stop`).
     int call(const char* method, const std::string& body, Fields& out, Clock::time_point until, bool past_stop = false) {
-        const uint64_t h = fn<uint64_t, const char*, const void*, uint32_t, uint64_t>(um_, 0)(
-            um_, method, body.data(), static_cast<uint32_t>(body.size()), ++context_);
-        if (!h) return 0;
-        uint32_t size = 0;
-        int32_t result = 0;
-        while (!fn<bool, uint64_t, uint32_t*, int32_t*>(um_, 1)(um_, h, &size, &result)) {
-            if (!wait(until, past_stop)) {
-                fn<bool, uint64_t>(um_, 3)(um_, h);
-                return 0;
-            }
+        uint64_t h = 0;
+        {
+            std::lock_guard<std::mutex> lock(pipe_mu_);
+            h = fn<uint64_t, const char*, const void*, uint32_t, uint64_t>(um_, 0)(
+                um_, method, body.data(), static_cast<uint32_t>(body.size()), ++context_);
         }
-        std::string data(size, '\0');
-        fn<bool, uint64_t, void*, uint32_t, bool>(um_, 2)(um_, h, data.data(), size, true);
+        if (!h) return 0;
+        int32_t result = 0;
+        std::string data;
+        const auto answered = [&] {
+            std::lock_guard<std::mutex> lock(pipe_mu_);
+            uint32_t size = 0;
+            if (!fn<bool, uint64_t, uint32_t*, int32_t*>(um_, 1)(um_, h, &size, &result)) return false;
+            data.assign(size, '\0');
+            fn<bool, uint64_t, void*, uint32_t, bool>(um_, 2)(um_, h, data.data(), size, true);
+            return true;
+        };
+        while (!answered()) {
+            if (wait(until, past_stop)) continue;
+            std::lock_guard<std::mutex> lock(pipe_mu_);
+            fn<bool, uint64_t>(um_, 3)(um_, h);
+            return 0;
+        }
         if (result == 1 && !pb_decode(data, out)) return 0;
         return result;
     }
 
-    // A request through Steam's HTTP client: true with the status and body once answered in time and before the
-    // player's stop. It fails by itself after kStallSeconds without a byte moving.
+    // A request: true with the status and body once answered in time and before the player's stop. Up to kLarge
+    // (`bytes`: what a download is expected to bring) it goes through Android's HTTP stack when there is one: no
+    // detour through the host process, the phone's own name resolution and TLS, and several at once. What fails there
+    // gets its turn with Steam's HTTP client, which gives up by itself after kStallSeconds without a byte moving.
     bool http(int method, const std::string& url, const Headers& headers, const std::string* body, int& status,
-              std::string& out, Clock::time_point until) {
+              std::string& out, Clock::time_point until, uint64_t bytes = 0) {
+        if (url.rfind("https://", 0) == 0 && (body ? body->size() : bytes) <= kLarge && host_http_available()) {
+            std::string why;
+            if (host_http(method, url, headers, body, status, out, until, why)) return true;
+            if (g_stop.load() || Clock::now() >= until) return false;
+            MLR_LOGW(kTag, "Steam Cloud: a request through Android's HTTP stack failed (%s): trying Steam's HTTP client",
+                     why.c_str());
+        }
+        return steam_http(method, url, headers, body, status, out, until);
+    }
+
+private:
+    // Android's stack has no way to end a request, and none of its limits holds while a body is sent: the request has a
+    // thread of its own, left behind when the player stops the upload or its time is up.
+    static bool host_http(int method, const std::string& url, const Headers& headers, const std::string* body, int& status,
+                          std::string& out, Clock::time_point until, std::string& why) {
+        struct Exchange {
+            HostHttpRequest req;
+            HostHttpResponse resp;
+            std::mutex mu;
+            std::condition_variable cv;
+            bool done = false;
+        };
+        const auto x = std::make_shared<Exchange>();
+        const auto now = Clock::now();
+        if (body) {
+            until = std::min(until, now + std::chrono::seconds(kHostConnectSeconds + kStallSeconds +
+                                                               static_cast<int64_t>(body->size() >> 13)));
+        }
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - now).count();
+        x->req.method = method == kPut ? "PUT" : method == kGet ? "GET" : "POST";
+        x->req.url = url;
+        x->req.headers = headers;
+        if (body) {
+            if (std::none_of(headers.begin(), headers.end(), [](const auto& h) { return same(h.first, "Content-Type"); })) {
+                x->req.headers.emplace_back("Content-Type", "application/octet-stream");
+            }
+            x->req.body.assign(body->begin(), body->end());
+        }
+        x->req.timeout_ms = static_cast<int>(std::clamp<long long>(left, 1000, kStallSeconds * 1000LL));
+        x->req.connect_timeout_ms = std::min(x->req.timeout_ms, kHostConnectSeconds * 1000);
+        x->req.follow_redirects = method == kGet;
+        std::thread([x] {
+            host_http_request(x->req, x->resp);
+            std::lock_guard<std::mutex> lock(x->mu);
+            x->done = true;
+            x->cv.notify_all();
+        }).detach();
+        std::unique_lock<std::mutex> lock(x->mu);
+        while (!x->done) {
+            if (g_stop.load() || Clock::now() >= until) {
+                why = "no answer in time";
+                return false;
+            }
+            x->cv.wait_for(lock, std::chrono::milliseconds(50));
+        }
+        if (x->resp.error) {
+            why = x->resp.message;
+            return false;
+        }
+        status = x->resp.status;
+        out.assign(x->resp.body.begin(), x->resp.body.end());
+        return true;
+    }
+
+    bool steam_http(int method, const std::string& url, const Headers& headers, const std::string* body, int& status,
+                    std::string& out, Clock::time_point until) {
+        std::unique_lock<std::mutex> lock(pipe_mu_);
         const uint32_t h = fn<uint32_t, int, const char*>(http_, 0)(http_, method, url.c_str());
         if (!h) return false;
         fn<bool, uint32_t, uint32_t>(http_, 2)(http_, h, kStallSeconds);
@@ -702,7 +800,9 @@ public:
         uint8_t done[24] = {};
         bool failed = false;
         while (answered && !c_.get_call_result(pipe_, call, done, sizeof(done), 2101, &failed)) {
+            lock.unlock();
             answered = wait(until, false);
+            lock.lock();
         }
         if (answered && !failed && done[12]) {
             std::memcpy(&status, done + 16, 4);
@@ -717,7 +817,6 @@ public:
         return answered;
     }
 
-private:
     template <typename R, typename... A>
     static R (*fn(void* obj, int slot))(void*, A...) {
         return reinterpret_cast<R (*)(void*, A...)>((*static_cast<void***>(obj))[slot]);
@@ -728,8 +827,11 @@ private:
     // This pipe's callbacks taken (none is for this code), then a short sleep; false once `until` passed, or at the
     // player's stop unless `past_stop`.
     bool wait(Clock::time_point until, bool past_stop) {
-        alignas(8) uint8_t msg[32];  // CallbackMsg_t
-        while (c_.get_callback(pipe_, msg)) c_.free_last_callback(pipe_);
+        {
+            std::lock_guard<std::mutex> lock(pipe_mu_);
+            alignas(8) uint8_t msg[32];  // CallbackMsg_t
+            while (c_.get_callback(pipe_, msg)) c_.free_last_callback(pipe_);
+        }
         if (Clock::now() >= until || (!past_stop && g_stop.load())) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         return true;
@@ -739,6 +841,7 @@ private:
     void *rs_ = nullptr, *um_ = nullptr, *http_ = nullptr;
     int32_t pipe_ = 0, user_ = 0;
     uint64_t steam_id_ = 0, context_ = 0;
+    std::mutex pipe_mu_;  // the pipe serves one call at a time; not held while an answer is awaited
     bool off_ = false;
 };
 
@@ -837,14 +940,20 @@ std::string fold(std::string s) {
     return s;
 }
 
-fs::path state_file(const std::string& data_dir, bool ufs = false) {
-    return fs::path(data_dir) / (ufs ? "steam_cloud_remote.state" : "steam_cloud.state");
+// Where the synced files are: by the game's rules in the home, Remote Storage's in a folder of the home, Remote Storage's in
+// the Steam client's own folder. Each has a state of its own: what one place had says nothing of another.
+enum class Place { kRules, kHome, kClient };
+
+fs::path state_file(const std::string& data_dir, Place place) {
+    return fs::path(data_dir) / (place == Place::kRules  ? "steam_cloud.state"
+                                 : place == Place::kHome ? "steam_cloud_remote.state"
+                                                         : "steam_cloud_client.state");
 }
 
-State load_state(const std::string& data_dir, uint64_t owner, bool ufs = false) {
+State load_state(const std::string& data_dir, uint64_t owner, Place place) {
     State st;
     st.owner = owner;
-    std::ifstream f(state_file(data_dir, ufs));
+    std::ifstream f(state_file(data_dir, place));
     std::string line;
     if (!std::getline(f, line) || line != "machlator-cloud 1" || !std::getline(f, line) ||
         line != "owner " + std::to_string(owner)) {
@@ -862,11 +971,11 @@ State load_state(const std::string& data_dir, uint64_t owner, bool ufs = false) 
     return st;
 }
 
-void save_state(const std::string& data_dir, const State& st, bool ufs = false) {
+void save_state(const std::string& data_dir, const State& st, Place place) {
     std::string s = "machlator-cloud 1\nowner " + std::to_string(st.owner) + "\n";
     for (const auto& [name, sha] : st.base) s += sha + " " + name + "\n";
     for (const auto& [name, up] : st.sent) s += "up " + up.sha + " " + std::to_string(up.time) + " " + name + "\n";
-    const fs::path file = state_file(data_dir, ufs), part = file.string() + ".part";
+    const fs::path file = state_file(data_dir, place), part = file.string() + ".part";
     std::error_code ec;
     if (write_whole(part, s)) fs::rename(part, file, ec);
     else ec = std::make_error_code(std::errc::io_error);
@@ -944,7 +1053,9 @@ struct Session {
     bool ufs = false;  // the game has no Auto-Cloud rules and keeps its saves in Remote Storage
     std::set<std::string> cloud_names;  // ufs: what the cloud had when it was last listed, folded
     fs::path mirror;                    // ufs: Valve's copy of those files in the Steam client's home; empty without one
-    bool mirror_changed = false;        // this start wrote files into `mirror`
+    bool mirror_changed = false;        // this start wrote files into the Steam client's home
+    bool direct = false;  // ufs: no folder of the home has those files, `home` is the Steam client's own folder of them
+    Place place() const { return direct ? Place::kClient : ufs ? Place::kHome : Place::kRules; }
 };
 // Neither is ever destroyed: the game may end on any thread, while the process already ends.
 Session& session() {
@@ -971,6 +1082,8 @@ void mirror_put(Session& s, const std::string& tail, const std::string& body, ui
         return;
     }
     s.mirror_changed = true;
+    MLR_LOGI(kTag, "Steam Cloud: %s in Valve's Remote Storage copy differs from the game and the cloud: updated it there",
+             tail.c_str());
 }
 
 // The game's files in its Steam Cloud. `files`: those the Mac rules place in the home; `others`: the names of the rest
@@ -1075,8 +1188,8 @@ bool list_cloud(Client& steam, uint32_t appid, const std::vector<Mapping>& maps,
 bool fetch(Client& steam, const Remote& c, std::string& body) {
     int status = 0;
     body.clear();
-    if (c.size > 0 && (!steam.http(kGet, c.url, {}, nullptr, status, body, in(120 + static_cast<int64_t>(c.size >> 13))) ||
-                       status != 200)) {
+    if (c.size > 0 && (!steam.http(kGet, c.url, {}, nullptr, status, body, in(120 + static_cast<int64_t>(c.size >> 13)),
+                                   c.size) || status != 200)) {
         MLR_LOGW(kTag, "Steam Cloud: %s could not be downloaded (HTTP %d)", c.name.c_str(), status);
         return false;
     }
@@ -1090,6 +1203,30 @@ bool fetch(Client& steam, const Remote& c, std::string& body) {
 
 fs::path place(const Session& s, const Remote& c) {
     return resolve(s.home, (c.map->mac.empty() ? "" : c.map->mac + "/") + c.tail);
+}
+
+// A file of the game's Remote Storage goes to the Steam client by the call the game itself would make: the client lists it for
+// the game at once. What is put in the client's folder without it, it sees only after a start of its own.
+bool give_client(Session& s, Client& steam, const Remote& c, bool here, const std::string& body) {
+    if (!here && steam.storage_has(c.name)) {
+        s.upload = false;
+        MLR_LOGW(kTag, "Steam Cloud: the Steam client has a %s that is not in ~/%s: left as it is, nothing is uploaded", c.name.c_str(),
+                 s.home.c_str());
+        return false;
+    }
+    if (steam.storage_put(c.name, body)) {
+        std::error_code ec;
+        if (!fs::is_regular_file(place(s, c), ec)) {
+            s.upload = false;
+            MLR_LOGW(kTag, "Steam Cloud: the Steam client took %s, but does not keep it in %s: nothing is uploaded", c.name.c_str(),
+                     s.home.c_str());
+        }
+        return true;
+    }
+    MLR_LOGW(kTag, "Steam Cloud: the Steam client did not take %s: put in its folder instead", c.name.c_str());
+    if (!put_file(place(s, c), body, c.time)) return false;
+    s.mirror_changed = true;
+    return true;
 }
 
 // The start's first half: the cloud's changes come down. `kept`: files whose copy in the cloud was put aside for good
@@ -1227,7 +1364,7 @@ void download(Session& s, Client& steam, const Listing& cloud, State& state, std
             }
             ++backed_up;
         }
-        if (!put_file(p.to, body, c.time)) {
+        if (s.direct ? !give_client(s, steam, c, p.here, body) : !put_file(p.to, body, c.time)) {
             ++failed;
             MLR_LOGW(kTag, "Steam Cloud: %s could not be written", p.to.c_str());
             continue;
@@ -1261,7 +1398,8 @@ struct Local {
 // change among them, in ns.
 //
 // A game with Remote Storage says itself which files are its cloud's: those the cloud has, and those Valve's copy has (a save
-// made in this session). What else lies in the same folder - logs, screenshots, caches - stays here: `not_own` of them.
+// made in this session). What else lies in the same folder - logs, screenshots, caches - stays here: `not_own` of them. In the
+// Steam client's own folder there is nothing else.
 std::vector<Local> list_local(const Session& s, const Listing* cloud, int64_t& newest, size_t* not_own = nullptr) {
     std::vector<Local> out;
     std::set<std::string> own;
@@ -1290,7 +1428,7 @@ std::vector<Local> list_local(const Session& s, const Listing* cloud, int64_t& n
             const std::string rel = it->path().lexically_relative(dir).generic_string();
             if (!safe_rel(rel) || !plain(rel) || !matches(m, rel) || fs::path(rel).extension() == kPart) continue;
             const std::string name = m.prefix + rel, key = fold(name);
-            if (s.ufs && (junk_ufs(rel) || !own.count(key))) {
+            if (s.ufs && (junk_ufs(rel) || (!s.direct && !own.count(key)))) {
                 if (not_own) ++*not_own;
                 continue;
             }
@@ -1377,7 +1515,8 @@ std::string raw_sha(const std::string& hex) {
     return out;
 }
 
-enum class Put { kDone, kFailed, kNoAnswer };  // kNoAnswer: the network is gone, or the player stopped it
+// kNoAnswer: the network is gone, or the player stopped it. kNotSent: not begun, because of that.
+enum class Put { kDone, kFailed, kNoAnswer, kNotSent };
 
 // One file in an open batch.
 Put put_in_batch(Client& steam, const Session& s, uint64_t batch, const Local& l, const std::string& name,
@@ -1445,6 +1584,32 @@ Put put_in_batch(Client& steam, const Session& s, uint64_t batch, const Local& l
     if (sent && r == 1 && c.num(1)) return Put::kDone;
     if (sent) MLR_LOGW(kTag, "Steam Cloud upload: %s was not taken by Steam (EResult %d)", name.c_str(), r);
     return !answered || r == 0 ? Put::kNoAnswer : Put::kFailed;
+}
+
+// Transfers under way at once, when the largest has `biggest` bytes: what they wait for is mostly the servers' answers.
+size_t at_once(uint64_t biggest) {
+#ifdef MLR_STEAM_CLOUD_TEST
+    if (const char* n = std::getenv("CLOUD_AT_ONCE")) return std::strtoul(n, nullptr, 10);
+#endif
+    return biggest > kLarge ? 1 : 4;
+}
+
+// job(0) ... job(count - 1), up to `workers` at once, begun in that order. None is begun after one returned false, or
+// after the player's stop.
+template <typename F>
+void side_by_side(size_t count, size_t workers, const F& job) {
+    std::atomic<size_t> next{0};
+    const auto work = [&] {
+        while (!g_stop.load()) {
+            const size_t i = next.fetch_add(1);
+            if (i >= count) return;
+            if (!job(i)) next = count;
+        }
+    };
+    std::vector<std::thread> more;
+    for (size_t n = std::min(count, workers); n > 1; --n) more.emplace_back(work);
+    work();
+    for (std::thread& t : more) t.join();
 }
 
 void upload(const Session& s, Client& steam, const Listing& cloud, State& state, const std::set<std::string>& kept,
@@ -1526,18 +1691,34 @@ void upload(const Session& s, Client& steam, const Listing& cloud, State& state,
 
     // 2. The cloud's copies that will be replaced, onto the phone. One that cannot be had: nothing goes up this time.
     const fs::path backup = backup_root(s.data_dir) / "cloud" / stamp();
-    size_t backed_up = 0;
+    struct Copy {
+        const Remote* c;
+        fs::path to;
+    };
+    std::vector<Copy> copies;
+    uint64_t biggest = 0;
     for (const auto& [name, ups] : groups) {
         for (const Up& u : ups) {
             if (!u.c || kept.count(u.l->key)) continue;
-            std::string body;
-            if (!fetch(steam, *u.c, body) || !put_file(backup / u.l->path.lexically_relative(s.home), body, u.c->time)) {
-                MLR_LOGW(kTag, "Steam Cloud upload: the cloud's %s could not be kept here first: nothing uploaded%s",
-                         u.c->name.c_str(), g_stop.load() ? " (stopped by the player)" : "");
-                return;
-            }
-            ++backed_up;
+            copies.push_back({u.c, backup / u.l->path.lexically_relative(s.home)});
+            biggest = std::max(biggest, u.c->size);
         }
+    }
+    std::atomic<size_t> backed_up{0};
+    side_by_side(copies.size(), at_once(biggest), [&](size_t i) {
+        const Copy& it = copies[i];
+        std::string body;
+        if (!fetch(steam, *it.c, body) || !put_file(it.to, body, it.c->time)) {
+            MLR_LOGW(kTag, "Steam Cloud upload: the cloud's %s could not be kept here first", it.c->name.c_str());
+            return false;
+        }
+        ++backed_up;
+        return true;
+    });
+    if (backed_up < copies.size()) {
+        MLR_LOGW(kTag, "Steam Cloud upload: %zu of the cloud's %zu replaced copies kept here first: nothing uploaded%s",
+                 backed_up.load(), copies.size(), g_stop.load() ? " (stopped by the player)" : "");
+        return;
     }
     if (backed_up) drop_old_cloud_backups(s.data_dir);
 
@@ -1579,18 +1760,27 @@ void upload(const Session& s, Client& steam, const Listing& cloud, State& state,
             complete_batch(steam, s, batch, false);
             break;
         }
-        bool all = true, answered = true;
-        for (const Up& u : ups) {
-            if (g_stop.load() || !answered) {
-                all = false;
-                break;
+        // Several files of the batch at once; what became of them is recorded in the batch's order.
+        std::vector<Put> results(ups.size(), Put::kNotSent);
+        uint64_t largest = 0;
+        for (const Up& u : ups) largest = std::max(largest, u.l->size);
+        std::mutex telling;
+        side_by_side(ups.size(), at_once(largest), [&](size_t i) {
+            {
+                std::lock_guard<std::mutex> lock(telling);
+                tell_upload(at_end, static_cast<int>(++done), files);
             }
-            tell_upload(at_end, static_cast<int>(++done), files);
-            const Put r = put_in_batch(steam, s, batch, *u.l, name(u), u.c ? u.c->platforms : u.l->map->platforms);
-            if (r != Put::kDone) {
+            const Up& u = ups[i];
+            results[i] = put_in_batch(steam, s, batch, *u.l, name(u), u.c ? u.c->platforms : u.l->map->platforms);
+            return results[i] != Put::kNoAnswer;
+        });
+        bool all = true, answered = true;
+        for (size_t i = 0; i < ups.size(); ++i) {
+            const Up& u = ups[i];
+            if (results[i] != Put::kDone) {
                 all = false;
-                answered = r != Put::kNoAnswer;
-                ++failed;
+                if (results[i] == Put::kNoAnswer) answered = false;
+                if (results[i] != Put::kNotSent) ++failed;
                 continue;
             }
             ++up;
@@ -1601,7 +1791,7 @@ void upload(const Session& s, Client& steam, const Listing& cloud, State& state,
                      static_cast<unsigned long long>(u.l->size), u.c ? ", the cloud's older copy backed up" : "");
         }
         const int r = complete_batch(steam, s, batch, all);
-        save_state(s.data_dir, state, s.ufs);
+        save_state(s.data_dir, state, s.place());
         if (r != 1 && r != 9) {  // its record is kept: no other batch is begun over it
             MLR_LOGW(kTag, "Steam Cloud upload: the upload of %s could not be closed (EResult %d)", group.c_str(), r);
             break;
@@ -1693,12 +1883,24 @@ Prepared prepare_listing(Session& s, Client& steam, const Kv& ufs, Listing& clou
         s.maps.clear();
         return Prepared::kNoAnswer;
     }
+    const std::string account = "Steam/userdata/" + std::to_string(steam.account());
+    const char* steam_home = std::getenv("MACHLATOR_STEAM_HOME");
     std::string root;
     if (!find_name_root(s.home, cloud.files, s.owner, root)) {
-        s.maps.clear();
-        MLR_LOGI(kTag, "Steam Cloud: the game has no save rules, and no folder of the home is known for its %zu cloud file(s) yet: "
-                 "saves not synced", cloud.files.size());
-        return Prepared::kNoPlace;
+        // The names are the game's own, not paths of its saves (Divinity: Original Sin: _SAVE_<profile>/Savegames_patch/...),
+        // or it has not run here yet. It reads those files through ISteamRemoteStorage: the client has to have them.
+        if (!steam_home || !*steam_home || !exists_folded(steam_home, account)) {
+            s.maps.clear();
+            MLR_LOGI(kTag, "Steam Cloud: the game has no save rules, and no folder is known for its %zu cloud file(s): saves not "
+                     "synced", cloud.files.size());
+            return Prepared::kNoPlace;
+        }
+        s.home = resolve(steam_home, account + "/" + std::to_string(s.appid) + "/remote");
+        s.ufs = s.direct = true;
+        MLR_LOGI(kTag, "Steam Cloud: the game has no save rules, and no folder of the home has its %zu cloud file(s): synced with the "
+                 "Steam client's own Remote Storage, where the game reads them (%d there now)", cloud.files.size(),
+                 steam.storage_count());
+        return Prepared::kReady;
     }
     s.maps[0].mac = root;
     s.ufs = true;
@@ -1709,8 +1911,7 @@ Prepared prepare_listing(Session& s, Client& steam, const Kv& ufs, Listing& clou
     // reads and writes those as "Steam Cloud" and copies them into the home on start. They have to change with the
     // cloud's, or the game puts its old copy back over the downloaded one.
     // Always this account's and this game's folder: another game may have files of the same names in its own.
-    const std::string own = "Steam/userdata/" + std::to_string(steam.account()) + "/" + std::to_string(s.appid) + "/remote";
-    const char* steam_home = std::getenv("MACHLATOR_STEAM_HOME");
+    const std::string own = account + "/" + std::to_string(s.appid) + "/remote";
     std::error_code ec;
     if (steam_home && *steam_home && fs::is_directory(resolve(steam_home, own), ec)) s.mirror = resolve(steam_home, own);
     MLR_LOGI(kTag, "Steam Cloud: Valve's Remote Storage copy of them in the Steam client's home: %s",
@@ -1734,7 +1935,7 @@ void sync_before(Session& s) {
             if (p == Prepared::kNoPlace) s.upload = false;
             return;
         }
-        State state = load_state(s.data_dir, s.owner, s.ufs);
+        State state = load_state(s.data_dir, s.owner, s.place());
         if (s.ufs && !state.base.empty()) {
             // A state older than a sync that went on elsewhere (or from a test build) names neither side: start fresh.
             int64_t newest = 0;
@@ -1756,7 +1957,8 @@ void sync_before(Session& s) {
         }
         std::set<std::string> kept;
         download(s, steam, cloud, state, kept);
-        save_state(s.data_dir, state, s.ufs);
+        save_state(s.data_dir, state, s.place());
+        if (s.direct) MLR_LOGI(kTag, "Steam Cloud: the Steam client lists %d file(s) for the game", steam.storage_count());
         refresh_host = s.mirror_changed;
         if (s.upload) {
             g_stop = false;
@@ -1764,7 +1966,7 @@ void sync_before(Session& s) {
             upload(s, steam, cloud, state, kept, false);
             g_at_start = false;
             g_stop = false;
-            save_state(s.data_dir, state, s.ufs);
+            save_state(s.data_dir, state, s.place());
         }
     }
     if (refresh_host) {
@@ -1787,7 +1989,7 @@ void sync_after(Session& s) {
         if (!read_rules(s.data_dir, ufs, 0)) return;
     } else {
         // A save written as the game ended is left a second to be whole. Nothing changed here: Steam is not asked.
-        const State state = load_state(s.data_dir, s.owner, s.ufs);
+        const State state = load_state(s.data_dir, s.owner, s.place());
         std::vector<Local> local;
         for (int i = 0; i < 5; ++i) {
             int64_t newest = 0;
@@ -1820,9 +2022,9 @@ void sync_after(Session& s) {
         }
         if (!list_cloud(steam, s.appid, s.maps, cloud, s.ufs)) return;
     }
-    State state = load_state(s.data_dir, s.owner, s.ufs);
+    State state = load_state(s.data_dir, s.owner, s.place());
     upload(s, steam, cloud, state, {}, true);
-    save_state(s.data_dir, state, s.ufs);
+    save_state(s.data_dir, state, s.place());
 }
 
 }  // namespace

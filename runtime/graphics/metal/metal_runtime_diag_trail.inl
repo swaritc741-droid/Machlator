@@ -66,6 +66,8 @@ void init() {
     if (!g_vk->create_buffer(kSlots * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, kHost, g_buf) || !g_buf.mapped ||
         (apart && (!g_vk->create_buffer(kArgsSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT, kHost, g_args) || !g_args.mapped))) {
         MLR_LOGW(kTag, "Draw trail: no buffer for it");
+        if (g_buf.buffer != VK_NULL_HANDLE) g_vk->destroy_buffer(g_buf);
+        if (g_args.buffer != VK_NULL_HANDLE) g_vk->destroy_buffer(g_args);
         g_buf = {};
         g_args = {};
         return;

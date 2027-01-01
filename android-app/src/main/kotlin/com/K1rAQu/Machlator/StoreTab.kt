@@ -604,6 +604,7 @@ class StoreTab(
     private fun mark(state: StoreListing.State, shop: String, wrapper: String?, checking: Boolean): Pair<String, Int>? = when (state) {
         StoreListing.State.ARM, StoreListing.State.DECLARED -> null
         StoreListing.State.EON -> str(R.string.eon_a_windows_game_with_its) to Ui.WARN
+        StoreListing.State.TRANSLATED -> str(R.string.intel_store_mark) to Ui.WARN
         StoreListing.State.INTEL -> str(R.string.intel_only_needs_rosetta_will_not) to Ui.DANGER
         StoreListing.State.WRAPPER -> wrapperMark(wrapper ?: "Wine") to Ui.DANGER
         StoreListing.State.CONFLICT -> str(R.string.the_publisher_says_apple_silicon_the) to Ui.WARN
@@ -762,15 +763,8 @@ class StoreTab(
         }
     }
 
-    /** Steam's names of languages for the phone's language; the game itself is English. */
-    private fun systemLanguage(): String = when (Locale.getDefault().language) {
-        "ru" -> "russian"; "uk" -> "ukrainian"; "de" -> "german"; "fr" -> "french"; "it" -> "italian"; "pl" -> "polish"; "ja" -> "japanese"
-        "ko" -> "koreana"; "tr" -> "turkish"; "cs" -> "czech"; "hu" -> "hungarian"; "nl" -> "dutch"; "sv" -> "swedish"; "th" -> "thai"
-        "es" -> if (Locale.getDefault().country in setOf("ES", "")) "spanish" else "latam"
-        "pt" -> if (Locale.getDefault().country == "BR") "brazilian" else "portuguese"
-        "zh" -> if (Locale.getDefault().country in setOf("TW", "HK")) "tchinese" else "schinese"
-        else -> ""
-    }
+    /** Steam's name of the phone's language, for a language pack; none for English, which the game itself is. */
+    private fun systemLanguage(): String = SteamOffline.language(Locale.getDefault()).takeIf { it != "english" } ?: ""
 
     /**
      * Before a game with add-ons or language packs is installed: which of them to take. The choice is kept for the
@@ -860,8 +854,12 @@ class StoreTab(
 
     /** Reads the game's file lists, looks at its executable, then asks before anything is downloaded. */
     private fun askInstall(game: SteamSession.Game, into: File?, branch: String = SteamStore.branchOf(activity, game.appId)) {
-        val parent = into ?: StoreJob.installedParent(activity, "steam", game.appId.toString()) ?: DmgInstallUi.defaultInstallDir(activity)
+        val folderGame = FolderGames.ofSteam(game.appId)
+        // One that belongs to another game goes beside it.
+        val parent = into ?: StoreJob.installedParent(activity, "steam", game.appId.toString())
+            ?: folderGame?.let { StoreJob.installedParent(activity, "steam", it.baseSteamId.toString()) } ?: DmgInstallUi.defaultInstallDir(activity)
         if (preparing.isNotEmpty() || !folderUsable(parent)) return
+        if (SteamStore.mustBeAdded(game)) { askToAdd(game) { askInstall(game, into, branch) }; return }
         // The network first (its question, if any), then the preparation window: never two windows at once.
         StoreNet.gate(activity, game.name, go = {
             // The branch can be changed whatever the look at this one says: another may be the one that runs here.
@@ -870,7 +868,7 @@ class StoreTab(
                 SteamStore.prepare(activity, game, parent, prep, branch) { p, why ->
                     done(p != null, why) {
                         confirmInstall(game.name, p!!.plan, p.exe, p.wrapper, p.room, p.free, p.remaining,
-                            str(R.string.a_game_protected_by_steam_s),
+                            if (folderGame != null) folderGameNote(folderGame, p.plan.dest) else "",
                             start = { SteamStore.start(activity, p) }, another = { askInstall(game, it, branch) }, more = another)
                     }
                 }
@@ -881,6 +879,29 @@ class StoreTab(
             renderRows()
         })
     }
+
+    /** A free game that is not on the account yet: added to it only when the player says so here. */
+    private fun askToAdd(game: SteamSession.Game, then: () -> Unit) {
+        AlertDialog.Builder(activity).setTitle(game.name)
+            .setMessage(str(R.string.free_game_to_account, game.name))
+            .setNegativeButton(str(R.string.cancel), null)
+            .setPositiveButton(str(R.string.free_game_add)) { _, _ ->
+                SteamStore.addFree(activity, game) { why ->
+                    activity.runOnUiThread {
+                        if (activity.isDestroyed) return@runOnUiThread
+                        if (why == null) then()
+                        else AlertDialog.Builder(activity).setTitle(game.name).setMessage(str(R.string.free_game_not_added, game.name, why))
+                            .setPositiveButton(str(android.R.string.ok), null).show()
+                    }
+                }
+            }
+            .show()
+    }
+
+    /** What a game without an .app needs beside its own files. */
+    private fun folderGameNote(g: FolderGames.Game, dest: File): String =
+        str(R.string.folder_game_dotnet, g.name) + if (File(dest, g.baseApp).normalize().isDirectory) "" else
+            "\n\n" + str(R.string.folder_game_needs, g.name, g.baseName, dest.parent ?: "")
 
     /** Which branch of the game is downloaded; null when it has only the public one. Another one: what it takes is read anew ([pick]). */
     private fun branchRow(game: SteamSession.Game, now: String, pick: (String) -> Unit): View? {
@@ -940,7 +961,13 @@ class StoreTab(
         // A wrapper with its own translator for arm64 (newer eON ports): nothing speaks against trying it.
         val tryWrapper = exe?.info?.hasArm64 == true && wrapper?.translatesForArm == true
         val arm = exe?.info?.hasArm64 == true && (wrapper == null || tryWrapper)
+        val translated = !arm && exe?.info?.runs == MachO.CPU_X86_64 && wrapper == null
+        // Nothing the launcher could start or put among the games: said before the gigabytes, not after them (Saints Row:
+        // The Third and Serious Sam 3 of Steam, 2026-12-30: 15 GB, then no tile and no word).
+        val noProgram = exe == null && wrapper == null && StoreListing.bundles(plan.files.map { it.path }, emptyList()).isEmpty()
         when {
+            noProgram -> line((if (StoreListing.forLinux(plan.files.map { it.path })) str(R.string.store_gives_linux_files) + " " else "") +
+                str(R.string.store_gives_no_mac_program), Ui.DANGER)
             tryWrapper -> line(str(R.string.a_windows_game_in_an_eon), Ui.WARN)
             // A second check beside the executable's: an arm64 executable may be the wrapper itself.
             wrapper != null -> line(str(R.string.a_windows_game_in_an_wrapper, wrapper.kind, wrapper.evidence.joinToString("; ")), Ui.DANGER)
@@ -948,11 +975,14 @@ class StoreTab(
             !exe.info.isMachO -> line(str(R.string.what_the_game_starts_with_is, exe.path), Ui.WARN)
             // arm64 is what most listed games are: nothing to say (the player's remark: too much text here).
             arm -> {}
+            translated -> line(str(R.string.intel_note), Ui.WARN)
+            // No 64-bit code at all: it would not run with Rosetta either.
+            !exe.info.hasX86_64 -> line(str(R.string.store_program_is_32_bit, exe.path, exe.info.describe()), Ui.DANGER)
             // The file the answer was read from is named: the player may have read elsewhere that the game has an arm64
             // build (2026-12-15, Mafia III), and what counts is what this store gives.
             else -> line(str(R.string.checked_just_now_the_store_s, exe.path, exe.info.describe()), Ui.DANGER)
         }
-        if (arm) onlineNote(notes).takeIf { it.isNotEmpty() }?.let { line(it, Ui.WARN) }
+        if (arm || translated) onlineNote(notes).takeIf { it.isNotEmpty() }?.let { line(it, Ui.WARN) }
         line(str(R.string.size) + gb(plan.bytes) +
             (if (remaining < plan.bytes) str(R.string.already_downloaded) + gb(plan.bytes - remaining) else ""), Ui.TEXT)
         line(str(R.string.into) + plan.dest.absolutePath)
@@ -971,7 +1001,7 @@ class StoreTab(
             .setView(android.widget.ScrollView(activity).apply { addView(content) })
             .setNegativeButton(str(R.string.cancel), null)
             .setNeutralButton(str(R.string.another_folder)) { _, _ -> pickFolder { chosen -> another(chosen) } }
-        if (enough) b.setPositiveButton(if (arm || (exe == null && wrapper == null)) str(R.string.download_2) else str(R.string.download_anyway)) { _, _ ->
+        if (enough) b.setPositiveButton(if (arm || translated || (exe == null && wrapper == null && !noProgram)) str(R.string.download_2) else str(R.string.download_anyway)) { _, _ ->
             // The download's notification needs the player's leave on Android 13 and later; the download works without it.
             if (activity.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
                 runCatching { activity.requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 0) }

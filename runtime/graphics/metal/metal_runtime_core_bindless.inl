@@ -562,6 +562,7 @@ bool ensure_bindless_infra() {
                      "will not get pipelines");
         }
         g_fetch_raster_order = g_vk->raster_order_color_enabled();
+        g_fetch_readers = g_fetch_raster_order && g_vk->is_mesa_turnip() && fetch_readers_wanted();
     }
 
     if (!g_vk->create_buffer(
@@ -1020,6 +1021,29 @@ void fetch_barrier_locked(VkCommandBuffer cmd) {
 constexpr VkSubpassDependency kFetchSelfDep{0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                                             VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT};
+// ... which with g_fetch_readers allows the barrier the other way too (fetch_order_locked).
+VkSubpassDependency fetch_self_dep() {
+    VkSubpassDependency d = kFetchSelfDep;
+    if (g_fetch_readers) {
+        d.srcStageMask |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        d.dstStageMask |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    }
+    return d;
+}
+
+// g_fetch_readers: the barrier in front of the next draw of a fetch pass, if it needs one.
+void fetch_order_locked(MlrMTLCommandBuffer* cb, const MlrMTLRenderPipelineState* pso) {
+    const FetchOrder::Wait wait = cb->fetch_order.draw(pso->fetch, pso->writes_colour);
+    if (pso->fetch) hot_add(kHotFetchDraws);
+    if (wait == FetchOrder::Wait::kForWrites) {
+        fetch_barrier_locked(cb->cmd);
+        hot_add(kHotFetchWaitWrites);
+    } else if (wait == FetchOrder::Wait::kForReads) {
+        vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_DEPENDENCY_BY_REGION_BIT, 0, nullptr, 0, nullptr, 0, nullptr);
+        hot_add(kHotFetchWaitReads);
+    }
+}
 
 // Writes the sampled descriptor (binding 0) and, for ShaderWrite textures, the storage descriptor
 // (binding 2) at the same slot. `layout` is the texture's home layout (tex_home_layout()).

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """PC test of the launcher's launch-script reading (LaunchScript.kt), per-store installed state (StoreInstalls.kt),
 the library's keys (LibraryIds.kt), the words of the running-game notification (RunningGameNotice.kt), the choice
-of an update (AppRelease.kt), the order of the library (LibraryOrder.kt), the files for the NPU (NpuFiles.kt, NpuPacks.kt, NfruFile.kt), the connections (Https.kt), the variables field (RuntimeVars.kt)
+of an update (AppRelease.kt), the order of the library (LibraryOrder.kt), the files for the NPU (NpuFiles.kt, NpuPacks.kt, NfruFile.kt), the connections (Https.kt), the choice of a Steam server (SteamCm.kt), what a
+game without Steam's client is told (SteamOffline.kt), the variables field (RuntimeVars.kt)
 and the texts for a system that answers in another language (TextTable.kt).
 
 Compiles the Android-free sources with tests/test_library/LauncherLogicTest.kt and runs them on this machine's JVM.
@@ -28,8 +29,8 @@ import launcher_strings  # noqa: E402
 WORK = ROOT / "work" / "test_launcher_logic"
 KT = ROOT / "android-app" / "src" / "main" / "kotlin" / "com" / "K1rAQu" / "Machlator"
 SOURCES = [KT / "LaunchScript.kt", KT / "StoreInstalls.kt", KT / "LibraryIds.kt", KT / "RunningGameNotice.kt", KT / "AppRelease.kt",
-           KT / "NpuFiles.kt", KT / "NfruFile.kt", KT / "Https.kt", KT / "NpuPacks.kt", KT / "RuntimeVars.kt", KT / "GameProfiles.kt", KT / "RecordNames.kt", KT / "RecordedHudPlace.kt", KT / "LibraryOrder.kt",
-           KT / "GameOptions.kt", KT / "DriverCaches.kt", KT / "CarouselMath.kt", KT / "PadGeometry.kt", KT / "ProcessEnd.kt", KT / "RunRecord.kt", KT / "NxNativeFiles.kt", KT / "TextTable.kt",
+           KT / "NpuFiles.kt", KT / "NfruFile.kt", KT / "Https.kt", KT / "SteamCm.kt", KT / "SteamHostIdle.kt", KT / "SteamOffline.kt", KT / "NpuPacks.kt", KT / "RuntimeVars.kt", KT / "GameProfiles.kt", KT / "RecordNames.kt", KT / "RecordedHudPlace.kt", KT / "LibraryOrder.kt",
+           KT / "GameOptions.kt", KT / "DriverCaches.kt", KT / "CarouselMath.kt", KT / "PadGeometry.kt", KT / "ProcessEnd.kt", KT / "CpuFeatures.kt", KT / "RunRecord.kt", KT / "NxNativeFiles.kt", KT / "TextTable.kt",
            Path(__file__).resolve().parent / "LauncherLogicTest.kt"]
 
 
@@ -65,7 +66,10 @@ def main() -> int:
     print(">>", " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True, env=tc.env())
     java = Path(tc.env()["JAVA_HOME"]) / "bin" / ("java.exe" if sys.platform == "win32" else "java")
-    run = [str(java), "-cp", f"{jar}{sep}{tc.kotlin_stdlib}{sep}{libs}", "LauncherLogicTestKt", str(WORK / "l10n")]
+    l10n = (KT / "L10n.kt").read_text(encoding="utf-8")  # needs Android: only its languages are read
+    codes = dict(re.findall(r'const val (\w+) = "([\w-]+)"', l10n))
+    languages = [codes[n] for n in re.findall(r"^        (\w+) to \"", l10n, re.M) if n != "AUTO"]
+    run = [str(java), f"-Dlauncher.languages={','.join(languages)}", "-cp", f"{jar}{sep}{tc.kotlin_stdlib}{sep}{libs}", "LauncherLogicTestKt", str(WORK / "l10n")]
     print(">>", " ".join(run), flush=True)
     return subprocess.run(run).returncode
 

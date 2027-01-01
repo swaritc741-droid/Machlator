@@ -200,7 +200,32 @@ int main() {
     release(o);
     check(g_dealloc == n, "and is freed by the runtime");
 
-    // 6. Threads: every object made is freed once, the count ends at zero.
+    // 6. A class whose -dealloc is sent with the life cycle off (add_dealloc_root), and one with an allocator of its own, which
+    // is left out: its -dealloc would give the runtime's memory to that allocator.
+    check(!objc::object_lifecycle(), "the life cycle is off");
+    static int s_dealloc = 0, s_destructed = 0;
+    objc::ObjcClass* library = objc::register_class("TestLibrary", objc::lookup_class("NSObject"), 32);
+    objc::register_method(library, "dealloc", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) {
+        ++s_dealloc;
+        static const objc::SEL s_sel = objc::register_selector("dealloc");
+        const auto imp = sym<objc::IMP (*)(void*, objc::SEL)>("_class_getMethodImplementation")(objc::lookup_class("NSObject"), s_sel);
+        reinterpret_cast<void (*)(void*, objc::SEL)>(imp)(self, s_sel);  // [super dealloc]
+    }));
+    library->own_dealloc = reinterpret_cast<objc::IMP>(1);
+    library->own_cxx_destruct = reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) { ++s_destructed; });
+    library->from_game = library->lifecycle_in_chain = true;
+    release(objc::alloc_object(library, library->instance_size));
+    check(s_dealloc == 0 && s_destructed == 0, "with the life cycle off no -dealloc is sent");
+    check(objc::mark_dealloc_class(library), "a class of the runtime's memory is taken");
+    auto* lib = objc::alloc_object(library, library->instance_size);
+    retain(lib);
+    release(lib);
+    check(s_dealloc == 0, "a held one stays");
+    release(lib);
+    check(s_dealloc == 1 && s_destructed == 1, "its last release sends -dealloc, and the destructor runs once");
+    check(!objc::mark_dealloc_class(stats) && !stats->dealloc_always, "a class with an +allocWithZone: of its own is not");
+
+    // 7. Threads: every object made is freed once, the count ends at zero.
     g_dealloc = 0;
     std::vector<std::thread> ts;
     for (int t = 0; t < 8; ++t) {

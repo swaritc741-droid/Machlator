@@ -1,37 +1,36 @@
-## Machlator Mali 0.6.51.1
+## Machlator Mali 0.6.72.1
 
-Our Mali fork of Machlator, now on upstream **Machlator 0.6.51** (it was 0.6.19). All fork changes are kept.
-**Not affiliated with Capcom. You need your own macOS copy of any game; none is included.**
-The first start of each game takes longer after the update, because shaders are translated again.
+Our Mali fork of Machlator, now on upstream **Machlator 0.6.72** (it was 0.6.51). All fork changes are kept. New name for the same app: **Machlator Mali** with the chip icon.
 
-### New from upstream Machlator (0.6.43, 0.6.49, 0.6.51)
-- **Resident Evil Village:** shader descriptions are made only when the game asks (less memory). Textures such as light maps, normal maps and sky pictures stay in small formats on Mali: about 110 MiB less.
-- **Mali:** known mistakes of the phone's own Mali driver are worked around. A driver that cannot show a picture falls back to the phone's own driver by itself.
-- **Slow shaders:** an extra thread builds the small shaders while a huge one is still being built, so the scene is not left empty.
-- **Memory:** graphics memory is taken only where the game keeps something (Unreal Engine games). Files a game has read are released. Blank blocks are really blank and big ones take no memory until used.
-- **Shaders for every game:** fixes for tiny floats (white flashes), packed vertex formats, tessellation, MetalFX spatial scaler too dark, black draws that only mark stencil.
-- **Launcher:** Simplified Chinese interface, the chosen language applies on all phones, Steam Cloud for Remote Storage saves, GPU clock in the HUD, video encoding by the processor by default (a setting switches it).
-- **Controls:** a quick tap on a menu is a whole click; mouse and stylus work better (stylus side button is right click).
-- **Games:** HITMAN World of Assassination and Gear.Club Stradale supported, Sniper Elite 4 playable, Death Stranding faster, Palworld faster, Path of Exile 2 gamepad, touch and mouse fixes, NBA 2K crash fixes.
-- Some of this is untested on Mali by upstream or by me.
+### Games (tested on a Pixel 9a, Mali-G715)
+- **Resident Evil Village:** as before, about 20-30 fps in low settings.
+- **Sniper Elite 4:** **playable with a custom driver** (PanVK, tested: faux123 universal v2.1.0-beta-18). With the phone's own driver it crashes at start.
+- **Cyberpunk 2077:** **early stage.** It still crashes (the GPU is lost after a few minutes, the longest run was 16 minutes) and is only really playable with a custom driver. It uses the two experimental switches below.
 
-### Kept from this fork
-- Built-in skip of two Resident Evil Village mesh draws that hang Mali (turn it off with a line `env MACHLATOR_NO_DEFAULT_SKIP=1` in `machlator_dispatch_skip.txt` in the game folder), RE8 frame-time fix, thermal and frame-pacing hint that reports GPU time, console touch layout.
-- Name "Machlator Mali" and the chip icon.
+### New in this fork
+- The custom driver now loads on Android 17.
+- **Fuller GPU fault reports:** the faulting address, the pass and shaders the GPU stopped in (with their files in the dump folder), and the argument tables of the suspect draw.
+- **Switches (Debug > Runtime switches, off by default):**
+  - `MACHLATOR_SG_EMU`: 32-lane SIMD-group shuffles and reductions in compute shaders, emulated through shared memory on 16-lane Mali GPUs. Can hang a shader.
+  - `MACHLATOR_ADDR_FLOOR`: shader pointers below `0x4000000000` and out-of-range texture-table indices read as zero instead of crashing the GPU. The picture may glitch.
+  - `MACHLATOR_KEEP_BLOCKS`: emptied GPU memory blocks stay allocated.
 
-### Updates in the app
-- From this version the app's update check can see new releases of this repository. Earlier fork builds (0.6.19-re8.1, 0.6.19-mali.1) cannot, so **install this APK by hand once**; it installs over them.
+### From upstream Machlator (0.6.53 to 0.6.72)
+Fixes for Intel-Mac games (experimental), one tile per game, a better translation of often-run code (switch it off with `MACHLATOR_X86_TIER`), and many small repairs in windows, files, saves and the network. Details in the [upstream notes](release-notes/0.6.72.md).
 
 ### Compatible GPUs (my assessment)
-- **Tested:** Mali-G715 (Pixel 9a, Tensor G4), Resident Evil Village about 20-30 fps on low settings. **0.6.51 itself is not yet tested by me on a phone.**
-- **Expected, untested:** Tensor G3, Mali-G720 / G725 / G925 (Dimensity 9300, 9400), Adreno 7xx and 8xx.
-- **Not supported:** Mali older than G610 (for example G77), PowerVR (Pixel 10).
-- 8 GB of RAM or more, Android 12 or newer, Vulkan 1.1.
+- **Tested:** Mali-G715 (Pixel 9a, Tensor G4) only.
+- **Expected to work:** Tensor G3, Dimensity 8200 and newer, Dimensity 9000 series, Snapdragon 8 Gen 1 and newer.
+- **Too slow:** Helio G-series (including G99), Unisoc, Dimensity 700-920. **Not supported:** PowerVR (Pixel 10).
+- The full table, with and without a custom driver, is in the README. 8 GB of RAM or more, Android 12 or newer, Vulkan 1.1.
+
+### Updates in the app
+The in-app update check sees releases of this repository from 0.6.51.1 on. Older fork builds (0.6.19-re8.1, 0.6.19-mali.1) must be updated by hand once; this APK installs over the fork's earlier one.
 
 ### Known problems
-- GPU device lost after some minutes in some scenes; missing or flickering meshes. The skip helps but is not a full fix.
-- Heavy scenes 11-25 fps, first start slow, the phone gets hot.
+- Cyberpunk 2077 crashes; the cause is not fully known. Heavy scenes run at 11-25 fps, the first start is slow, the phone gets hot.
+- The 0.6.72 merge has not been tested by me on a phone yet.
 - The APK is signed with a debug key; install updates only from this repository.
 
 ### Credits
-Machlator by K1rAQu and contributors (MIT); upstream thanks to @maxjivi05, @deszo333, @Terobyte, @EasonZys26, @timyang2005. Mali fork by swaritc741-droid. Built with Claude (Anthropic).
+Machlator by K1rAQu and contributors (MIT). Mali fork by swaritc741-droid. Built with Claude (Anthropic).

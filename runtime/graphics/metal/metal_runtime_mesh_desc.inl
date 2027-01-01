@@ -516,6 +516,7 @@ VkPipeline compile(const GfxBuild& b) {
         gpci.pStages = stages;
         gpci.layout = b.layout;
         gpci.renderPass = b.rp;
+        gpci.flags |= careful_flags(m.stage[kMesh]->fn.fn, fs);
         InflightPipeline* inflight = inflight_begin();
         if (inflight) {
             std::snprintf(inflight->desc, sizeof(inflight->desc), "mesh pipeline object=%s mesh=%s fragment=%s (%ux%ux%u, %ux%ux%u)",
@@ -845,7 +846,7 @@ VkPipeline pipeline_for(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineSta
     if (pso->fetch && (!enc->active_sig.fetch || enc->fetch_set == VK_NULL_HANDLE)) return VK_NULL_HANDLE;  // resolve_pso_pipeline
     const bool clamp = g_static_depth_clamp && enc->raster.depth_clip_mode == 1 && pso->rasterization_enabled &&
                        g_depth_clamp_allowed.load(std::memory_order_relaxed);
-    const RtSignature& sig = enc->active_render_pass != VK_NULL_HANDLE ? enc->active_sig : pso->sig;
+    const RtSignature& sig = enc->active_render_pass != VK_NULL_HANDLE ? enc->sig_for(pso) : pso->sig;
     const DrawWait why = draw_waits_because(enc, pso);
     Variant* v = find_variant(pso->mesh, sig, clamp, shape);
     if (!v) v = add_variant(pso, sig, clamp, shape, why == DrawWait::kNo);
@@ -1004,9 +1005,9 @@ void offer_methods() {
         using objc::IMP;
         using objc::SEL;
         objc::register_method(g_cls_device, "newRenderPipelineStateWithMeshDescriptor:options:reflection:error:",
-                              reinterpret_cast<IMP>(&new_pipeline_state));
+                              ::machlator::x86::host_fn(&new_pipeline_state));
         objc::register_method(g_cls_device, "newRenderPipelineStateWithMeshDescriptor:options:completionHandler:",
-            reinterpret_cast<IMP>(+[](MlrMTLDevice* dev, SEL sel, Desc* d, uint64_t options, void* block) {
+            ::machlator::x86::host_fn(+[](MlrMTLDevice* dev, SEL sel, Desc* d, uint64_t options, void* block) {
                 void* err = nullptr;
                 void* pso = new_pipeline_state(dev, sel, d, options, nullptr, &err);
                 devextra::call_handler(block, pso, err, true, "newRenderPipelineState");
@@ -1018,7 +1019,7 @@ void offer_methods() {
         objc::register_method(g_cls_render_enc, "drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:", MLR_ENC_IMP(&enc_draw_threads));
         objc::register_method(g_cls_render_enc, "drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:", MLR_ENC_IMP(&enc_draw_groups_indirect));
         const auto ask = [](const char* sel, uint64_t (*fn)(MlrMTLRenderPipelineState*, SEL)) {
-            objc::register_method(g_cls_pso, sel, reinterpret_cast<IMP>(fn));
+            objc::register_method(g_cls_pso, sel, ::machlator::x86::host_fn(fn));
         };
         ask("maxTotalThreadsPerObjectThreadgroup", +[](MlrMTLRenderPipelineState* s, SEL) -> uint64_t { return s && s->mesh ? s->mesh->max_threads[kObject] : 0; });
         ask("maxTotalThreadsPerMeshThreadgroup", +[](MlrMTLRenderPipelineState* s, SEL) -> uint64_t { return s && s->mesh ? s->mesh->max_threads[kMesh] : 0; });
@@ -1044,8 +1045,8 @@ void set_linked(Desc* d, objc::SEL, objc::ObjcObject* l) {
 }
 template <int S, class V, V (Desc::*Field)[2]>
 void pair_property(objc::ObjcClass* c, const char* getter, const char* setter) {
-    objc::register_method(c, getter, reinterpret_cast<objc::IMP>(+[](Desc* d, objc::SEL) -> V { return d ? (d->*Field)[S] : V{}; }));
-    objc::register_method(c, setter, reinterpret_cast<objc::IMP>(+[](Desc* d, objc::SEL, V v) { if (d) (d->*Field)[S] = v; }));
+    objc::register_method(c, getter, ::machlator::x86::host_fn(+[](Desc* d, objc::SEL) -> V { return d ? (d->*Field)[S] : V{}; }));
+    objc::register_method(c, setter, ::machlator::x86::host_fn(+[](Desc* d, objc::SEL, V v) { if (d) (d->*Field)[S] = v; }));
 }
 
 void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) {
@@ -1053,7 +1054,7 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
     using objc::SEL;
     mesh_fallback::g_cls_keeper = objc::register_class("MlrMeshWork", nsobj, sizeof(mesh_fallback::Keeper));
     static objc::ObjcClass* const s_cls = objc::register_class("MlrMTLMeshRenderPipelineDescriptor", g_cls_pso_desc, sizeof(Desc));
-    const auto on = [](const char* sel, auto fn) { objc::register_method(s_cls, sel, reinterpret_cast<IMP>(fn)); };
+    const auto on = [](const char* sel, auto fn) { objc::register_method(s_cls, sel, ::machlator::x86::host_fn(fn)); };
     on("init", &desc_init);
     on("reset", &desc_reset);
     on("copyWithZone:", &desc_copy);
