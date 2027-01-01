@@ -77,7 +77,7 @@ class LibraryActivity : Activity(), TurnedScreen {
         private const val DRIVE_WATCH_MS = 2500L
         private const val KEY_WELCOME_DONE = "welcome_done"
         /** The project's home: source code, releases, bug reports (the About card links to it). */
-        private const val PROJECT_URL = "https://github.com/K1rAQu/Machlator"
+        private const val PROJECT_URL = "https://github.com/swaritc741-droid/Machlator"
         private const val SUPPORT_URL = "https://ko-fi.com/k1raqu"
     }
 
@@ -1311,7 +1311,7 @@ class LibraryActivity : Activity(), TurnedScreen {
         about.addView(ui.stat("Android", Build.VERSION.RELEASE ?: "?", Ui.TEXT))
         col.addView(about, ui.panelLp())
         col.addView(ui.rows(
-            ui.action(str(R.string.project_page), "github.com/K1rAQu/Machlator") { openLink(PROJECT_URL) },
+            ui.action(str(R.string.project_page), "github.com/swaritc741-droid/Machlator") { openLink(PROJECT_URL) },
             ui.action(str(R.string.report_a_problem), "") { openLink("$PROJECT_URL/issues") },
             ui.action(str(R.string.support_the_project), SUPPORT_URL.removePrefix("https://")) { openLink(SUPPORT_URL) },
             ui.action(str(R.string.licences), "") { showLicences() },

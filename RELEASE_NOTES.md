@@ -1,4 +1,4 @@
-## Machlator Mali 0.6.72.1
+## Machlator Mali 0.6.72.2
 
 Our Mali fork of Machlator, now on upstream **Machlator 0.6.72** (it was 0.6.51). All fork changes are kept. New name for the same app: **Machlator Mali** with the chip icon.
 
@@ -25,6 +25,7 @@ Fixes for Intel-Mac games (experimental), one tile per game, a better translatio
 - The full table, with and without a custom driver, is in the README. 8 GB of RAM or more, Android 12 or newer, Vulkan 1.1.
 
 ### Updates in the app
+The app's project page link and update check both point to this repository, not the original Machlator.
 The in-app update check sees releases of this repository from 0.6.51.1 on. Older fork builds (0.6.19-re8.1, 0.6.19-mali.1) must be updated by hand once; this APK installs over the fork's earlier one.
 
 ### Known problems
