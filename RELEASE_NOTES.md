@@ -1,4 +1,4 @@
-## Machlator Mali 0.6.72.2
+## Machlator Mali 0.6.72.3
 
 Our Mali fork of Machlator, now on upstream **Machlator 0.6.72** (it was 0.6.51). All fork changes are kept. New name for the same app: **Machlator Mali** with the chip icon.
 
