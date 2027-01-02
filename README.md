@@ -4,6 +4,8 @@
 
 <h1 align="center">Machlator Mali</h1>
 
+<h3 align="center">📱 Built entirely on a Google Pixel 9a, together with Claude.<br>No laptop. No Windows PC. Just a phone.</h3>
+
 <p align="center">
   Run <b>macOS games built for Apple silicon</b> (tested with <b>Resident Evil Village</b>, <b>Sniper Elite 4</b> and an early <b>Cyberpunk 2077</b>) on Android phones with <b>Mali GPUs</b>,<br>
   directly on the phone: no emulator, no Wine, no virtual machine.
